@@ -47,6 +47,9 @@ namespace detail {
 // larger than 4 KiB, so a 32 KiB batch is used instead of a 4 KiB recv. It is
 // still bounded, which keeps one event from monopolising the worker.
 inline constexpr std::size_t kReadBatch = 32U * 1024U;
+// WEB stream hand-offs a reactor may hold before draining its inbox; beyond
+// that Runtime::inject_web_stream() refuses (the WEB session closes the stream).
+inline constexpr std::size_t kWebInboxLimit = 4096;
 // One ME read event: a ME socket multiplexes hundreds of clients, so a larger
 // batch means fewer recv() calls and more answers coalesced into each
 // client's TLS record and send (flush_s2c_batches). The read buffer is sized
@@ -1401,6 +1404,8 @@ struct Runtime::Impl {
         me,
         listener,
         wake,
+        // Cross-thread hand-off queue (inbox_): WEB proxy logical streams.
+        inbox,
         signal,
         fallback_backend,
         direct_backend,
@@ -1631,6 +1636,10 @@ struct Runtime::Impl {
         // PROXY protocol LOCAL/UNKNOWN: `peer` is the front itself, not a
         // client, so it is never scored as a suspect.
         bool front_peer{false};
+        // A WEB proxy logical stream (Runtime::inject_web_stream): raw
+        // obfuscated2 without FakeTLS, user fixed by the WEB session, peer
+        // taken from the trusted front. Never masked, never a suspect.
+        bool web_stream{false};
         // The user's own ad tag (UserPolicy::ad_tag) for RPC_PROXY_REQ; the
         // global one when unset. Reloaded with the user snapshot.
         bool has_ad_tag{false};
@@ -1916,8 +1925,31 @@ struct Runtime::Impl {
     void accept_clients(Time now);
     // `peer` is the address accept4() returned; nullopt falls back to
     // getpeername().
+    // `web_stream`: a WEB proxy logical stream (start_web_stream), adopted
+    // past the ClientHello stage.
     Client* make_client(io::UniqueFd fd, Time now, control::RejectReason& failure,
-                        std::optional<io::Endpoint> peer = std::nullopt);
+                        std::optional<io::Endpoint> peer = std::nullopt,
+                        bool web_stream = false);
+
+    // WEB proxy logical streams (Runtime::inject_web_stream). The hand-off is
+    // posted from any thread into this reactor's inbox and adopted on the
+    // reactor thread; a refused or late hand-off closes its descriptor.
+    struct WebStreamHandoff {
+        io::UniqueFd fd;
+        io::Endpoint peer;
+        std::string user;
+        WebSecretMode mode{WebSecretMode::dd};
+    };
+    // Thread-safe. False once the reactor is stopping (the fd is closed).
+    bool post_web_stream(WebStreamHandoff handoff);
+    void drain_inbox(Time now);
+    void start_web_stream(WebStreamHandoff handoff, Time now);
+    // Admission shared by FakeTLS and WEB streams after the user is known:
+    // expiry, data quota, per-user connection slot, rates. False = rejected
+    // and closed.
+    bool admit_user(Client& client, const control::UserRecord& user, Time now);
+    // Unique-IP and IP-history accounting once the handshake reply is out.
+    bool admit_user_ip(Client& client, const control::UserRecord& user);
     // Client object pool. acquire_client() returns a default-constructed,
     // fully reset Client; recycle_client() returns one after close_client has
     // removed every external reference, and is noexcept.
@@ -2276,6 +2308,14 @@ struct Runtime::Impl {
     std::uint32_t listener_events_{0};
     std::uint32_t wake_events_{0};
     std::uint32_t signal_events_{0};
+    // WEB stream hand-offs from other threads (post_web_stream). The eventfd
+    // is created in setup() and never replaced, so posting needs no lock on it.
+    io::UniqueFd inbox_fd_;
+    std::uint64_t inbox_token_{0};
+    std::uint32_t inbox_events_{0};
+    std::mutex inbox_mutex_;
+    std::vector<WebStreamHandoff> inbox_;
+    bool inbox_closed_{false};
 
     std::unordered_map<std::uint64_t, Target> targets_;
     std::unordered_map<std::uint64_t, std::unique_ptr<Client>> clients_;
@@ -2451,6 +2491,10 @@ struct Runtime::RuntimeState {
     void set_shaping(const ShapingConfig& shaping) noexcept;
     void set_ad_tag(const std::array<std::uint8_t, 16>& tag);
     void on_reload(std::function<void()> hook);
+    bool inject_web_stream(io::UniqueFd fd, io::Endpoint peer, std::string user,
+                           WebSecretMode mode);
+    // Round-robin reactor choice for WEB stream hand-offs.
+    std::atomic<std::size_t> next_web_reactor{0};
 
 private:
     void run_impl();

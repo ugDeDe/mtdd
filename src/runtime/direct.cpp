@@ -158,13 +158,16 @@ bool Runtime::Impl::start_direct(Client& client, std::int16_t dc, Time now) {
         }
         break;
     }
-    // Padded intermediate: the client's Secure FakeTLS plaintext is already
-    // padded-intermediate framing, so relay it verbatim instead of decoding and
-    // re-framing (which would corrupt encrypted lengths/CRC/padding).
-    header[56] = 0xdd;
-    header[57] = 0xdd;
-    header[58] = 0xdd;
-    header[59] = 0xdd;
+    // The client's transport bytes are relayed verbatim (decoding and
+    // re-framing would corrupt encrypted lengths/CRC/padding), so the DC gets
+    // the client's own tag: padded intermediate for FakeTLS, and intermediate
+    // too for a `plain` WEB stream.
+    const std::uint8_t tag_byte =
+        client.tls && client.tls->proto_tag() == protocol::ProtoTag::Intermediate ? 0xee : 0xdd;
+    header[56] = tag_byte;
+    header[57] = tag_byte;
+    header[58] = tag_byte;
+    header[59] = tag_byte;
     put_u16(header.data() + 60, static_cast<std::uint16_t>(dc));
     header[62] = 0;
     header[63] = 0;

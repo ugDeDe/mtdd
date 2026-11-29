@@ -571,6 +571,15 @@ class FakeTlsConnection {
     // (clamped to kSecureMaxPadding). 3 restores the historical 0..3.
     std::size_t secure_max_padding{kSecureMaxPadding};
     ServerHelloOptions server_hello;
+    // Raw obfuscated2 stream, no TLS layer (a WEB proxy logical stream): the
+    // connection starts in State::Obfuscation, feed() takes the 64-byte init
+    // and then plain AES-CTR ciphertext, send()/send_transport_message()
+    // append ciphertext without record headers and leave open_record at
+    // kNoOpenRecord. The ClientHello fields above are unused.
+    bool raw_obfuscation{false};
+    // Raw mode only: also accept the intermediate tag (0xeeeeeeee) besides
+    // secure (0xdddddddd). A `dd` secret mode forbids it.
+    bool allow_intermediate{false};
   };
 
   enum class State { ClientHello, Obfuscation, Ready, Closed, Failed };
@@ -625,7 +634,8 @@ class FakeTlsConnection {
   std::int16_t dc_id() const;
   const ClientHelloInfo& client_hello() const;
   // SHA-256(raw obfuscation handshake[8..56]); all-zero until state()==Ready.
-  // Prefer client_hello().canonical_hmac for the TLS replay decision.
+  // Prefer client_hello().canonical_hmac for the TLS replay decision; in raw
+  // mode this is the only replay key.
   std::array<std::uint8_t, 32> replay_key() const;
   std::string_view error() const;
   // Allocated capacity (bytes), not length, for aggregate budget accounting.

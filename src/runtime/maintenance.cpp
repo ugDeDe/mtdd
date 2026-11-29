@@ -396,6 +396,13 @@ void Runtime::Impl::unpause_clients_if_possible(Time now) {
 void Runtime::Impl::begin_shutdown(Time now) {
     if (stopping_) return;
     stopping_ = true;
+    {
+        // No WEB stream is adopted while draining; queued ones are closed.
+        std::vector<WebStreamHandoff> dropped;
+        const std::lock_guard lock{inbox_mutex_};
+        inbox_closed_ = true;
+        dropped.swap(inbox_);
+    }
     stats_.set_ready(worker_index_, false);
     shutdown_deadline_ = now + config_.shutdown_timeout;
     if (listener_.valid()) {
@@ -512,6 +519,12 @@ void Runtime::Impl::shutdown_pump(Time now) {
 void Runtime::Impl::finalize() {
     if (finalized_) return;
     finalized_ = true;
+    {
+        std::vector<WebStreamHandoff> dropped;
+        const std::lock_guard lock{inbox_mutex_};
+        inbox_closed_ = true;
+        dropped.swap(inbox_);
+    }
     // Never keep accepting after the reactor's event loop has ended, including
     // the fatal-error path that skips begin_shutdown().
     if (listener_.valid()) {

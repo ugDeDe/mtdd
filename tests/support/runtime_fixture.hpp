@@ -451,6 +451,10 @@ public:
         runtime.set_tunables(clients_per_writer, connections_per_dc);
     }
     void set_me_writer_cap(std::uint32_t total) { runtime.set_me_writer_cap(total); }
+    bool inject_web_stream(mtdd::io::UniqueFd fd, mtdd::io::Endpoint peer, std::string user,
+                           mtdd::WebSecretMode mode) {
+        return runtime.inject_web_stream(std::move(fd), std::move(peer), std::move(user), mode);
+    }
     std::vector<std::uint64_t> accepted_per_worker() const {
         return runtime.accepted_clients_per_worker();
     }

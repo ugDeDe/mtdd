@@ -681,6 +681,61 @@ struct FakeTlsConnection::Impl {
     return Status::Ok;
   }
 
+  // Parses the 64-byte obfuscated2 init at the front of `stream` and keys the
+  // ciphers. FakeTLS serves only the secure tag; raw mode may also allow
+  // intermediate.
+  Status take_obfuscation(bool& progress) {
+    ObfuscationParams params;
+    const auto st = parse_obfuscation_handshake(
+        std::span<const std::uint8_t>(stream).first(kObfuscationHandshakeSize), cfg.secret, params);
+    if (st == ObfuscationStatus::NeedMoreData) return Status::NeedMoreData;
+    if (st != ObfuscationStatus::Ok) {
+      return fail(st == ObfuscationStatus::UnsupportedTag ? "unsupported transport tag"
+                                                          : "invalid obfuscation handshake");
+    }
+    const bool intermediate_ok = cfg.raw_obfuscation && cfg.allow_intermediate;
+    if (params.tag != ProtoTag::Secure &&
+        !(params.tag == ProtoTag::Intermediate && intermediate_ok)) {
+      return fail(cfg.raw_obfuscation
+                      ? "unsupported transport tag for this secret mode"
+                      : "unsupported transport tag: only secure/padded-intermediate is served over FakeTLS");
+    }
+    replay = obfuscation_replay_key(
+        std::span<const std::uint8_t>(stream).first(kObfuscationHandshakeSize));
+    decryptor = std::make_unique<crypto::AesCtr>(params.decrypt_key, params.decrypt_iv);
+    decryptor->skip(kObfuscationHandshakeSize);
+    encryptor = std::make_unique<crypto::AesCtr>(params.encrypt_key, params.encrypt_iv);
+    obf = std::move(params);
+    stream.erase(stream.begin(), stream.begin() + static_cast<std::ptrdiff_t>(kObfuscationHandshakeSize));
+    state = State::Ready;
+    progress = true;
+    return Status::Ok;
+  }
+
+  // Raw mode: the init, then AES-CTR ciphertext decrypted straight from `wire`
+  // into plaintext_out (no copy of the ciphertext).
+  Status feed_raw(std::span<const std::uint8_t> wire, std::vector<std::uint8_t>& plaintext_out) {
+    bool progress = false;
+    if (state == State::Obfuscation) {
+      const std::size_t take = std::min(kObfuscationHandshakeSize - stream.size(), wire.size());
+      append(stream, wire.first(take));
+      wire = wire.subspan(take);
+      if (stream.size() < kObfuscationHandshakeSize) return Status::NeedMoreData;
+      if (const Status st = take_obfuscation(progress); st != Status::Ok) return st;
+      release_if_large(stream);
+    }
+    if (state == State::Ready && !wire.empty()) {
+      if (plaintext_out.size() + wire.size() > cfg.max_pending_plaintext) {
+        return fail("plaintext output limit exceeded");
+      }
+      const std::size_t old = plaintext_out.size();
+      plaintext_out.resize(old + wire.size());
+      decryptor->apply(wire, std::span<std::uint8_t>(plaintext_out).subspan(old));
+      progress = true;
+    }
+    return progress ? Status::Ok : Status::NeedMoreData;
+  }
+
   // Consume every complete TLS record currently buffered. The caller bounds the
   // *residue* after this returns, so a recv() batch can contain many records.
   Status consume_tls_records(bool& progress, std::vector<std::uint8_t>& to_client) {
@@ -745,6 +800,7 @@ FakeTlsConnection::FakeTlsConnection(Config config) {
   if (!config.clock) config.clock = &system_now;
   impl_ = std::make_unique<Impl>();
   impl_->cfg = std::move(config);
+  if (impl_->cfg.raw_obfuscation) impl_->state = State::Obfuscation;
 }
 
 FakeTlsConnection::~FakeTlsConnection() = default;
@@ -757,6 +813,7 @@ Status FakeTlsConnection::feed(std::span<const std::uint8_t> wire,
   auto& s = *impl_;
   if (s.state == State::Failed) return Status::ProtocolError;
   if (s.state == State::Closed) return Status::Closed;
+  if (s.cfg.raw_obfuscation) return s.feed_raw(wire, plaintext_out);
 
   // Relay hot path: records straight from `wire`, bodies decrypted directly
   // into plaintext_out (see feed_ready).
@@ -785,26 +842,8 @@ Status FakeTlsConnection::feed(std::span<const std::uint8_t> wire,
   }
 
   if (s.state == State::Obfuscation && s.stream.size() >= kObfuscationHandshakeSize) {
-    ObfuscationParams params;
-    const auto st = parse_obfuscation_handshake(
-        std::span<const std::uint8_t>(s.stream).first(kObfuscationHandshakeSize), s.cfg.secret, params);
-    if (st == ObfuscationStatus::Ok) {
-      if (params.tag != ProtoTag::Secure) {
-        return s.fail("unsupported transport tag: only secure/padded-intermediate is served over FakeTLS");
-      }
-      s.replay = obfuscation_replay_key(
-          std::span<const std::uint8_t>(s.stream).first(kObfuscationHandshakeSize));
-      s.decryptor = std::make_unique<crypto::AesCtr>(params.decrypt_key, params.decrypt_iv);
-      s.decryptor->skip(kObfuscationHandshakeSize);
-      s.encryptor = std::make_unique<crypto::AesCtr>(params.encrypt_key, params.encrypt_iv);
-      s.obf = std::move(params);
-      s.stream.erase(s.stream.begin(), s.stream.begin() + static_cast<std::ptrdiff_t>(kObfuscationHandshakeSize));
-      s.state = State::Ready;
-      progress = true;
-    } else if (st != ObfuscationStatus::NeedMoreData) {
-      return s.fail(st == ObfuscationStatus::UnsupportedTag ? "unsupported transport tag"
-                                                            : "invalid obfuscation handshake");
-    }
+    const Status st = s.take_obfuscation(progress);
+    if (st != Status::Ok && st != Status::NeedMoreData) return st;
   }
 
   if (s.state == State::Ready && !s.stream.empty()) {
@@ -841,6 +880,13 @@ Status FakeTlsConnection::send(std::span<const std::uint8_t> plaintext,
       before(to_client.data(), plaintext.data() + plaintext.size())) {
     alias_copy.assign(plaintext.begin(), plaintext.end());
     plaintext = alias_copy;
+  }
+  if (s.cfg.raw_obfuscation) {
+    if (open_record) *open_record = kNoOpenRecord;
+    const std::size_t body_offset = to_client.size();
+    append(to_client, plaintext);
+    s.encryptor->apply(std::span<std::uint8_t>(to_client).subspan(body_offset));
+    return Status::Ok;
   }
   reserve_growing(to_client, to_client.size() + plaintext.size() + records * kTlsHeaderSize);
   std::size_t off = 0;
@@ -948,6 +994,13 @@ Status FakeTlsConnection::send_transport_message(ProtoTag tag,
     }
   };
 
+  if (s.cfg.raw_obfuscation) {
+    if (open_record) *open_record = kNoOpenRecord;
+    const std::size_t body_offset = to_client.size();
+    append_frame_range(0, frame_size);
+    s.encryptor->apply(std::span<std::uint8_t>(to_client).subspan(body_offset));
+    return Status::Ok;
+  }
   std::size_t off = 0;
   if (const std::size_t room = open_record_room(to_client, open_record, kMaxBody); room != 0) {
     const std::size_t n = std::min(room, frame_size);

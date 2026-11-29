@@ -31,6 +31,8 @@
 // the mandatory ad-tag unless Direct fallback is explicitly configured.
 #pragma once
 
+#include "mtdd/io.hpp"
+
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -61,6 +63,10 @@ struct ShapingState {
 };
 class MetadataProvider;
 class RevisionBarrier;
+
+// Secret mode of a WEB proxy capability: `plain` accepts the intermediate and
+// secure obfuscated2 tags, `dd` only secure (padded intermediate).
+enum class WebSecretMode : std::uint8_t { plain, dd };
 
 namespace control {
 class Statistics;
@@ -133,6 +139,16 @@ public:
     // These prove that SO_REUSEPORT distributes work; both are bounded by the
     // configured worker count and never read on the relay hot path.
     std::vector<std::uint64_t> accepted_clients_per_worker() const;
+
+    /// Thread-safe. Adopts one WEB proxy logical stream: `fd` carries the raw
+    /// obfuscated2 stream of the authenticated WEB session (no FakeTLS) for
+    /// `user` in `mode`; `peer` is the client address taken from the trusted
+    /// front. The stream is relayed like a FakeTLS client (ME, ad tag, limits,
+    /// statistics) but never masked. Returns false (and closes `fd`) when the
+    /// runtime is stopping. Unknown or disabled users are closed after
+    /// adoption, like a failed handshake.
+    bool inject_web_stream(io::UniqueFd fd, io::Endpoint peer, std::string user,
+                           WebSecretMode mode);
     std::vector<std::uint64_t> replay_rejections_per_worker() const;
 
 private:

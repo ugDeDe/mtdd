@@ -1,6 +1,6 @@
 # WEB-прокси в mtdd: спецификация
 
-Статус: черновик проекта, ничего из описанного ещё не реализовано.
+Статус: этап 1 (ядро) реализован, этапы 2–5 — проект.
 Дата: 2026-11-29.
 
 ## Содержание
@@ -416,11 +416,17 @@ base path.
 
 Каждый этап — отдельные коммиты с тестами, полный ctest и ASan/UBSan.
 
-1. **Ядро.** Сырой режим `FakeTlsConnection`; вход потока через socketpair с
-   известным пользователем и адресом; `fallback_proxy_protocol`.
-   Тесты: рукопожатие `plain`/`dd` и отказ чужого тега, replay, ошибка
-   рукопожатия закрывает только поток, relay через ME и Direct, заголовок
-   PROXY v2 у маскировки.
+1. **Ядро — сделано.** Сырой режим `FakeTlsConnection`
+   (`raw_obfuscation`, `allow_intermediate`); `Runtime::inject_web_stream(fd,
+   peer, user, mode)` — потокобезопасная передача fd (socketpair) в очередь
+   реактора (`Kind::inbox`, eventfd, до `kWebInboxLimit` ожидающих), дальше
+   обычный `Client` с флагом `web_stream`; тег intermediate для `plain` в
+   decoder, ME и Direct; `fallback_proxy_protocol` и `encode_proxy_v2`.
+   Тесты: `RawObfuscation.*`, `WebStream.*` (Direct и ME, адрес фронта в ME,
+   `plain`/`dd`, неизвестный/выключенный пользователь, чужой секрет, replay,
+   тайм-аут, отказ после остановки, ни одного байта в маскировку),
+   `ProxyHeader.EncodedV2RoundTripsThroughTheScanner`,
+   `ProxyProtocol.FallbackHeader*`, `Config.FallbackProxyProtocolNeedsAFixedTarget`.
 2. **HTTP, credentials, `websocket` и `https`, мост, decoy.** Тесты: векторы capability v1/v2
    из протокола, маршрутизация (подлинный/мусорный/чужой credential, неверный
    метод/путь → 404 или decoy), токены и их отзыв, `/up` (порядок, повтор,

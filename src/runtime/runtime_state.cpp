@@ -382,6 +382,20 @@ void Runtime::on_reload(std::function<void()> hook) { state_->on_reload(std::mov
 
 void Runtime::set_ad_tag(const std::array<std::uint8_t, 16>& tag) { state_->set_ad_tag(tag); }
 
+bool Runtime::RuntimeState::inject_web_stream(io::UniqueFd fd, io::Endpoint peer,
+                                              std::string user, WebSecretMode mode) {
+    if (reactors.empty() || !fd.valid()) return false;
+    const std::size_t index =
+        next_web_reactor.fetch_add(1, std::memory_order_relaxed) % reactors.size();
+    return reactors[index]->post_web_stream(
+        Impl::WebStreamHandoff{std::move(fd), std::move(peer), std::move(user), mode});
+}
+
+bool Runtime::inject_web_stream(io::UniqueFd fd, io::Endpoint peer, std::string user,
+                                WebSecretMode mode) {
+    return state_->inject_web_stream(std::move(fd), std::move(peer), std::move(user), mode);
+}
+
 void Runtime::set_shaping(const ShapingConfig& shaping) noexcept {
     state_->set_shaping(shaping);
 }

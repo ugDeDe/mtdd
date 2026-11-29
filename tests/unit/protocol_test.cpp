@@ -1111,4 +1111,158 @@ TEST(Transport, RejectsMalformedAndUnsupported) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Raw obfuscated2 mode (WEB proxy logical streams): no TLS layer at all.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+FakeTlsConnection raw_conn(bool allow_intermediate, CountingRng& rng) {
+  FakeTlsConnection::Config cfg;
+  cfg.secret = kSecret;
+  cfg.random = rng.fn();
+  cfg.raw_obfuscation = true;
+  cfg.allow_intermediate = allow_intermediate;
+  return FakeTlsConnection(cfg);
+}
+
+}  // namespace
+
+TEST(RawObfuscation, StartsInObfuscationAndDecryptsEverySplit) {
+  const auto obf = make_client_obfuscation(kSecret, 0xdddddddd, 2);
+  Bytes payload(300);
+  for (std::size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<std::uint8_t>(i * 13);
+  Bytes encrypted = payload;
+  crypto::AesCtr client_enc(obf.dec_key, obf.dec_iv);
+  client_enc.skip(64);
+  client_enc.apply(encrypted);
+  const Bytes wire = cat({obf.wire, encrypted});
+
+  for (std::size_t split = 0; split <= wire.size(); ++split) {
+    CountingRng rng;
+    auto conn = raw_conn(false, rng);
+    ASSERT_EQ(conn.state(), FakeTlsConnection::State::Obfuscation);
+    std::vector<std::uint8_t> to_client, plain;
+    const auto first = std::span<const std::uint8_t>(wire).first(split);
+    const auto second = std::span<const std::uint8_t>(wire).subspan(split);
+    const Status a = conn.feed(first, to_client, plain);
+    EXPECT_EQ(a, split >= 64 ? Status::Ok : Status::NeedMoreData) << "split=" << split;
+    const Status b = conn.feed(second, to_client, plain);
+    if (!second.empty()) {
+      EXPECT_EQ(b, Status::Ok) << "split=" << split;
+    }
+    EXPECT_TRUE(to_client.empty()) << "raw mode never writes a handshake reply";
+    EXPECT_EQ(conn.state(), FakeTlsConnection::State::Ready);
+    EXPECT_EQ(conn.proto_tag(), ProtoTag::Secure);
+    EXPECT_EQ(conn.dc_id(), 2);
+    EXPECT_EQ(plain, payload) << "split=" << split;
+    EXPECT_EQ(conn.replay_key(), obfuscation_replay_key(obf.wire));
+  }
+}
+
+TEST(RawObfuscation, IntermediateTagOnlyWhenAllowed) {
+  const auto obf = make_client_obfuscation(kSecret, 0xeeeeeeee, 4);
+  {
+    CountingRng rng;
+    auto conn = raw_conn(true, rng);
+    std::vector<std::uint8_t> to_client, plain;
+    EXPECT_EQ(conn.feed(obf.wire, to_client, plain), Status::Ok);
+    EXPECT_EQ(conn.proto_tag(), ProtoTag::Intermediate);
+  }
+  {
+    CountingRng rng;
+    auto conn = raw_conn(false, rng);
+    std::vector<std::uint8_t> to_client, plain;
+    EXPECT_EQ(conn.feed(obf.wire, to_client, plain), Status::ProtocolError);
+    EXPECT_EQ(conn.state(), FakeTlsConnection::State::Failed);
+  }
+  // Abridged and a wrong secret are refused in every mode.
+  for (const bool allow : {false, true}) {
+    CountingRng rng;
+    auto conn = raw_conn(allow, rng);
+    std::vector<std::uint8_t> to_client, plain;
+    EXPECT_EQ(conn.feed(make_client_obfuscation(kSecret, 0xefefefef, 2).wire, to_client, plain),
+              Status::ProtocolError);
+    A16 wrong = kSecret;
+    wrong[0] ^= 1;
+    CountingRng rng2;
+    auto other = raw_conn(allow, rng2);
+    EXPECT_EQ(other.feed(make_client_obfuscation(wrong, 0xdddddddd, 2).wire, to_client, plain),
+              Status::ProtocolError);
+  }
+}
+
+TEST(RawObfuscation, FakeTlsModeStillRefusesIntermediate) {
+  // allow_intermediate is a raw-mode switch only.
+  const auto obf = make_client_obfuscation(kSecret, 0xeeeeeeee, 2);
+  FakeTlsConnection::Config cfg;
+  cfg.secret = kSecret;
+  CountingRng rng;
+  cfg.random = rng.fn();
+  cfg.clock = [] { return kNow; };
+  cfg.allow_intermediate = true;
+  FakeTlsConnection conn(cfg);
+  std::vector<std::uint8_t> to_client, plain;
+  const Bytes wire = cat({from_hex(kClientHelloHex), tls_wrap(0x14, from_hex("01")),
+                          tls_wrap(0x17, obf.wire)});
+  EXPECT_EQ(conn.feed(wire, to_client, plain), Status::ProtocolError);
+}
+
+TEST(RawObfuscation, SendWritesBareCiphertextAndClosesOpenRecord) {
+  const auto obf = make_client_obfuscation(kSecret, 0xdddddddd, 2);
+  for (const std::size_t size : {4u, 16384u, 16388u, 70000u}) {
+    Bytes payload(size);
+    for (std::size_t i = 0; i < payload.size(); ++i) {
+      payload[i] = static_cast<std::uint8_t>(i * 7 + size);
+    }
+    CountingRng rng_a;
+    auto conn_a = raw_conn(false, rng_a);
+    CountingRng rng_b;
+    auto conn_b = raw_conn(false, rng_b);
+    std::vector<std::uint8_t> to_client, plain;
+    ASSERT_EQ(conn_a.feed(obf.wire, to_client, plain), Status::Ok);
+    ASSERT_EQ(conn_b.feed(obf.wire, to_client, plain), Status::Ok);
+
+    // Two-step: frame, then send(). Fused: send_transport_message(). Both
+    // are bare AES-CTR over the frame, with no TLS record headers.
+    CountingRng frame_rng;
+    frame_rng.total = 5;
+    const auto frame_fn = frame_rng.fn();
+    Bytes frame;
+    encode_transport_message(ProtoTag::Secure, payload, frame, &frame_fn);
+    Bytes out_a;
+    std::size_t open_a = 0;
+    ASSERT_EQ(conn_a.send(frame, out_a, &open_a), Status::Ok);
+    EXPECT_EQ(open_a, FakeTlsConnection::kNoOpenRecord);
+    CountingRng fused_rng;
+    fused_rng.total = 5;
+    Bytes out_b;
+    std::size_t open_b = 0;
+    ASSERT_EQ(conn_b.send_transport_message(ProtoTag::Secure, payload, out_b, fused_rng.fn(), &open_b),
+              Status::Ok);
+    EXPECT_EQ(open_b, FakeTlsConnection::kNoOpenRecord);
+    EXPECT_EQ(out_a, out_b) << "size=" << size;
+    ASSERT_EQ(out_a.size(), frame.size());
+    crypto::AesCtr client_dec(obf.enc_key, obf.enc_iv);
+    client_dec.apply(out_a);
+    EXPECT_EQ(out_a, frame) << "size=" << size;
+  }
+}
+
+TEST(RawObfuscation, PlaintextLimitAndNoSendBeforeReady) {
+  FakeTlsConnection::Config cfg;
+  cfg.secret = kSecret;
+  CountingRng rng;
+  cfg.random = rng.fn();
+  cfg.raw_obfuscation = true;
+  cfg.max_pending_plaintext = 64;
+  FakeTlsConnection conn(cfg);
+  Bytes out;
+  EXPECT_EQ(conn.send(Bytes(4, 1), out), Status::ProtocolError);
+  const auto obf = make_client_obfuscation(kSecret, 0xdddddddd, 2);
+  std::vector<std::uint8_t> to_client, plain;
+  const Bytes wire = cat({obf.wire, Bytes(65, 0)});
+  EXPECT_EQ(conn.feed(wire, to_client, plain), Status::ProtocolError);
+}
+
 }  // namespace mtdd::protocol

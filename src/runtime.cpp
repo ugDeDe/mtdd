@@ -412,6 +412,8 @@ void Runtime::Impl::setup() {
     wake_.reset(::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC));
     if (!wake_) throw syscall_error("eventfd");
     shared_->register_wake(wake_.get());
+    inbox_fd_.reset(::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC));
+    if (!inbox_fd_) throw syscall_error("eventfd");
 
     const int backlog = config_.max_connections == 0
                             ? 4096
@@ -470,6 +472,7 @@ void Runtime::Impl::setup() {
     };
     add_fixed(Kind::listener, listener_.get(), EPOLLIN, listener_events_, listener_token_);
     add_fixed(Kind::wake, wake_.get(), EPOLLIN, wake_events_, wake_token_);
+    add_fixed(Kind::inbox, inbox_fd_.get(), EPOLLIN, inbox_events_, inbox_token_);
 
     // signalfd only works for signals that are actually blocked by the process.
     // The leader blocks SIGINT/SIGTERM before creating threads. When a test or a
@@ -914,6 +917,16 @@ void Runtime::Impl::handle_event(const Target& target, std::uint32_t events, Tim
         // peers, not only itself.
         request_stop();
         begin_shutdown(now);
+        break;
+    }
+    case Kind::inbox: {
+        std::uint64_t value = 0;
+        ssize_t read = 0;
+        do {
+            read = ::read(inbox_fd_.get(), &value, sizeof(value));
+        } while (read < 0 && errno == EINTR);
+        (void)read;
+        drain_inbox(now);
         break;
     }
     case Kind::signal: {

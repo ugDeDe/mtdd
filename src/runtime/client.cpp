@@ -233,7 +233,8 @@ void Runtime::Impl::accept_clients(Time now) {
 
 Runtime::Impl::Client* Runtime::Impl::make_client(io::UniqueFd fd, Time now,
                                                  control::RejectReason& failure,
-                                                 std::optional<io::Endpoint> accepted_peer) {
+                                                 std::optional<io::Endpoint> accepted_peer,
+                                                 bool web_stream) {
     if (!budget_allows(detail::kBudgetHeadroom + 8192)) {
         failure = control::RejectReason::buffer_budget;
         return nullptr;
@@ -250,7 +251,7 @@ Runtime::Impl::Client* Runtime::Impl::make_client(io::UniqueFd fd, Time now,
     }
     // With PROXY protocol only the configured fronts may connect: anyone else
     // could name an arbitrary client address in the header.
-    if (config_.proxy_protocol &&
+    if (config_.proxy_protocol && !web_stream &&
         std::none_of(proxy_allow_.begin(), proxy_allow_.end(), [&](const detail::WatchNet& net) {
             return detail::watch_net_contains(net, *protocol_peer);
         })) {
@@ -284,9 +285,10 @@ Runtime::Impl::Client* Runtime::Impl::make_client(io::UniqueFd fd, Time now,
     // (setup()) and inherited by every accepted socket: no per-connection
     // setsockopt calls on the accept path.
     owned->peer = *protocol_peer;
+    owned->web_stream = web_stream;
     // Behind a PROXY-protocol front the saved SYN is the front's, not the
-    // client's: no TCP fingerprint then.
-    if (config_.fingerprint && !config_.proxy_protocol) {
+    // client's: no TCP fingerprint then (nor on a WEB stream's socketpair).
+    if (config_.fingerprint && !config_.proxy_protocol && !web_stream) {
         std::array<std::uint8_t, 128> syn{};
         socklen_t length = sizeof(syn);
         if (::getsockopt(owned->fd.get(), IPPROTO_TCP, TCP_SAVED_SYN, syn.data(), &length) == 0) {
@@ -294,11 +296,14 @@ Runtime::Impl::Client* Runtime::Impl::make_client(io::UniqueFd fd, Time now,
         }
     }
     owned->accepted_at = now;
-    owned->phase = config_.proxy_protocol ? Client::Phase::proxy_header : Client::Phase::tls_hello;
+    // A WEB stream has no ClientHello: its obfuscated2 init is the first byte.
+    owned->phase = web_stream             ? Client::Phase::tls_handshake
+                   : config_.proxy_protocol ? Client::Phase::proxy_header
+                                            : Client::Phase::tls_hello;
     owned->out.emplace(config_.connection_queue_bytes);
     owned->last_activity = now;
     owned->handshake_pending = true;
-    owned->hello.reserve(512);
+    if (!web_stream) owned->hello.reserve(512);
 
     std::uint64_t token = 0;
     Client* raw = owned.get();
@@ -316,9 +321,14 @@ Runtime::Impl::Client* Runtime::Impl::make_client(io::UniqueFd fd, Time now,
     ++handshake_count_;
     handshake_reserved = false;
     try {
-        const auto hold = config_.proxy_protocol ? std::chrono::milliseconds{0}
-                                                 : hello_hold_delay();
-        if (hold.count() > 0) {
+        const auto hold = config_.proxy_protocol || web_stream ? std::chrono::milliseconds{0}
+                                                               : hello_hold_delay();
+        if (web_stream) {
+            // Nothing to mask: a stream that never completes its init closes
+            // at handshake_timeout.
+            raw->deadline_kind = Client::DeadlineKind::handshake;
+            deadlines_.set(token, now + config_.handshake_timeout);
+        } else if (hold.count() > 0) {
             raw->hello_hold = true;
             raw->deadline_kind = Client::DeadlineKind::hello_hold;
             deadlines_.set(token, now + hold);
@@ -327,7 +337,7 @@ Runtime::Impl::Client* Runtime::Impl::make_client(io::UniqueFd fd, Time now,
         }
         reaccount(*raw);
         update_client_interest(*raw);
-        if (!config_.proxy_protocol) admit_client_peer(*raw, now);
+        if (!config_.proxy_protocol || web_stream) admit_client_peer(*raw, now);
     } catch (...) {
         // close_client() is safe here: handshake accounting is still pending and
         // no user metrics have been attached yet.
@@ -386,7 +396,7 @@ void Runtime::Impl::admit_client_peer(Client& client, Time now) {
         }
     }
     bool repeat_visit = false;
-    if (config_.suspects && !client.front_peer) {
+    if (config_.suspects && !client.front_peer && !client.web_stream) {
         const auto seen = shared_->suspects.accept(client.peer, now);
         if (seen.known && config_.suspect_watch_score != 0 &&
             seen.score >= static_cast<double>(config_.suspect_watch_score) &&
@@ -766,45 +776,158 @@ void Runtime::Impl::process_client_hello(Client& client, Time now) {
         watch_log(client, "auth", "result=ok user=" + user->name +
                                       " platform=" + detail::platform_name(client.platform));
     }
-    client.generation = user->generation;
-    client.metrics = stats_.user(user->name);
+    if (!admit_user(client, *user, now)) return;
+    begin_client_tls(client, *user, std::move(info), record, now);
+    if (clients_.find(token) != clients_.end()) reaccount(client);
+}
+
+bool Runtime::Impl::admit_user(Client& client, const control::UserRecord& user, Time now) {
+    (void)now;
+    client.generation = user.generation;
+    client.metrics = stats_.user(user.name);
     if (!client.metrics) {
         reject_close(client, control::RejectReason::overload,
                      control::HandshakeResult::failure);
-        return;
+        return false;
     }
     // Policy gates run after auth and replay, before any slot is reserved, so a
     // rejected user never holds a connection slot.
-    if (user->policy.expires_at && *user->policy.expires_at <= unix_now()) {
+    if (user.policy.expires_at && *user.policy.expires_at <= unix_now()) {
         reject_close(client, control::RejectReason::user_expired,
                      control::HandshakeResult::failure);
-        return;
+        return false;
     }
     // Live connections' batched payload (detail::PayloadBatch) is not yet in
     // this total; it trails by at most one flush per connection.
-    if (user->policy.data_quota_bytes &&
-        client.metrics->quota_used_bytes() >= *user->policy.data_quota_bytes) {
+    if (user.policy.data_quota_bytes &&
+        client.metrics->quota_used_bytes() >= *user.policy.data_quota_bytes) {
         reject_close(client, control::RejectReason::user_quota_exceeded,
                      control::HandshakeResult::failure);
-        return;
+        return false;
     }
     // Reserve the per-user connection slot atomically: checking the count and
     // then opening would let two reactors both pass at the limit. On any later
     // failure close_client() rolls the reservation back because
     // metrics_counted is already true.
-    if (user->max_connections) {
-        if (!client.metrics->try_connection_open(*user->max_connections)) {
+    if (user.max_connections) {
+        if (!client.metrics->try_connection_open(*user.max_connections)) {
             reject_close(client, control::RejectReason::user_connection_limit,
                          control::HandshakeResult::failure);
-            return;
+            return false;
         }
     } else {
         client.metrics->connection_opened();
     }
     client.metrics_counted = true;
-    load_client_rates(client, *user);
-    begin_client_tls(client, *user, std::move(info), record, now);
-    if (clients_.find(token) != clients_.end()) reaccount(client);
+    load_client_rates(client, user);
+    return true;
+}
+
+bool Runtime::Impl::admit_user_ip(Client& client, const control::UserRecord& user) {
+    const auto ip_result = count_client_unique_ip(client, user.policy.max_unique_ips);
+    if (ip_result != IpCountResult::ok) {
+        reject_close(client,
+                     ip_result == IpCountResult::limit ? control::RejectReason::user_ip_limit
+                                                       : control::RejectReason::overload,
+                     control::HandshakeResult::failure);
+        return false;
+    }
+    refresh_ip_history();
+    stats_.observe_ip_history(client.ip_key);
+    stats_.pool().observe(client.user_name, client.ip_key, false);
+    note_ip_payload(client, 0);  // unique_ip_min_bytes == 0: active at handshake
+    return true;
+}
+
+bool Runtime::Impl::post_web_stream(WebStreamHandoff handoff) {
+    {
+        const std::lock_guard lock{inbox_mutex_};
+        // Bounded: a reactor that stopped draining must not queue without end.
+        if (inbox_closed_ || inbox_.size() >= detail::kWebInboxLimit) return false;
+        inbox_.push_back(std::move(handoff));
+    }
+    const std::uint64_t one = 1;
+    ssize_t written = 0;
+    do {
+        written = ::write(inbox_fd_.get(), &one, sizeof(one));
+    } while (written < 0 && errno == EINTR);
+    return true;
+}
+
+void Runtime::Impl::drain_inbox(Time now) {
+    std::vector<WebStreamHandoff> batch;
+    {
+        const std::lock_guard lock{inbox_mutex_};
+        batch.swap(inbox_);
+    }
+    for (auto& handoff : batch) {
+        try {
+            start_web_stream(std::move(handoff), now);
+        } catch (const std::exception&) {
+            // The descriptor is closed with the hand-off; the stream reconnects.
+        }
+    }
+}
+
+void Runtime::Impl::start_web_stream(WebStreamHandoff handoff, Time now) {
+    if (stopping_) return;
+    if (!shared_->try_connection(config_.max_connections)) {
+        stats_.connection_rejected(control::RejectReason::overload);
+        return;
+    }
+    stats_.connection_accepted();
+    Client* client = nullptr;
+    try {
+        control::RejectReason failure = control::RejectReason::overload;
+        client = make_client(std::move(handoff.fd), now, failure, handoff.peer, true);
+        if (client == nullptr) {
+            stats_.connection_rejected(failure);
+            stats_.connection_closed();
+            shared_->release_connection();
+            return;
+        }
+        client->connection_counted = true;
+    } catch (...) {
+        stats_.connection_closed();
+        shared_->release_connection();
+        throw;
+    }
+    const std::uint64_t token = client->token;
+    const auto snapshot = users_snapshot_ ? users_snapshot_ : users_.snapshot();
+    const control::UserRecord* user = snapshot ? snapshot->find(handoff.user) : nullptr;
+    std::array<std::uint8_t, 16> secret{};
+    if (user == nullptr || !user->enabled || !parse_user_secret(user->secret_hex, secret)) {
+        if (client->watched) watch_log(*client, "auth", "result=web_unknown_user");
+        reject_close(*client, control::RejectReason::auth_failed,
+                     control::HandshakeResult::failure);
+        return;
+    }
+    client->user_name = user->name;
+    client->auth_at = now;
+    if (client->watched) {
+        watch_log(*client, "auth",
+                  std::string("result=ok web=") +
+                      (handoff.mode == WebSecretMode::dd ? "dd" : "plain") + " user=" + user->name);
+    }
+    if (!admit_user(*client, *user, now)) {
+        protocol::crypto::secure_zero(secret);
+        return;
+    }
+    protocol::FakeTlsConnection::Config tls_config;
+    tls_config.secret = secret;
+    protocol::crypto::secure_zero(secret);
+    tls_config.random = random_;
+    tls_config.raw_obfuscation = true;
+    tls_config.allow_intermediate = handoff.mode == WebSecretMode::plain;
+    tls_config.max_pending_plaintext = detail::kReadBatch + 2U * protocol::kFakeTlsMaxRecordBody;
+    // Nobody but the WEB client sees this stream, so random padding would only
+    // cost bytes: 0 is a valid secure padding length.
+    tls_config.secure_max_padding = 0;
+    client->tls.emplace(std::move(tls_config));
+    if (!admit_user_ip(*client, *user)) return;
+    if (clients_.find(token) == clients_.end()) return;
+    update_client_interest(*client);
+    reaccount(*client);
 }
 
 void Runtime::Impl::rebuild_hello_keys(
@@ -1092,18 +1215,7 @@ void Runtime::Impl::begin_client_tls(Client& client, const control::UserRecord& 
                      control::HandshakeResult::failure);
         return;
     }
-    const auto ip_result = count_client_unique_ip(client, user.policy.max_unique_ips);
-    if (ip_result != IpCountResult::ok) {
-        reject_close(client,
-                     ip_result == IpCountResult::limit ? control::RejectReason::user_ip_limit
-                                                       : control::RejectReason::overload,
-                     control::HandshakeResult::failure);
-        return;
-    }
-    refresh_ip_history();
-    stats_.observe_ip_history(client.ip_key);
-    stats_.pool().observe(client.user_name, client.ip_key, false);
-    note_ip_payload(client, 0);  // unique_ip_min_bytes == 0: active at handshake
+    if (!admit_user_ip(client, user)) return;
     client.phase = Client::Phase::tls_handshake;
     // Counted once the hello is certain to go out (held or already queued).
     if (choice.automatic) stats_.server_hello_auto_delay(delay);
@@ -1345,11 +1457,29 @@ void Runtime::Impl::client_tls_ready(Client& client, Time now) {
     // The share was first computed at authentication, before the DC (and so
     // the media classes) was known.
     if (client.media[0] || client.media[1]) recompute_rate_share(client);
-    if (tag != protocol::ProtoTag::Secure || dc == 0) {
+    // FakeTLS only ever yields secure; a WEB stream in `plain` mode may also
+    // use intermediate (the protocol layer enforced the secret mode).
+    const bool tag_ok = tag == protocol::ProtoTag::Secure ||
+                        (client.web_stream && tag == protocol::ProtoTag::Intermediate);
+    if (!tag_ok || dc == 0) {
         reject_close(client, control::RejectReason::auth_failed,
                      client.handshake_pending ? std::optional{control::HandshakeResult::failure}
                                               : std::nullopt);
         return;
+    }
+    if (client.web_stream) {
+        // A WEB stream has no ClientHello HMAC: its obfuscated2 init is the
+        // replay key, in the same process-wide cache.
+        const auto outcome = shared_->replay.insert(client.tls->replay_key(), now);
+        if (outcome == detail::ReplayCache::Outcome::evicted) stats_.replay_cache_evicted();
+        if (outcome == detail::ReplayCache::Outcome::duplicate) {
+            if (client.watched) watch_log(client, "auth", "result=replay");
+            shared_->replay_rejected_per_worker[worker_index_].fetch_add(
+                1, std::memory_order_relaxed);
+            reject_close(client, control::RejectReason::auth_failed,
+                         control::HandshakeResult::replay);
+            return;
+        }
     }
     if (direct_route_enabled(dc)) {
         // Success is recorded only once the upstream connect is established
@@ -1376,8 +1506,7 @@ void Runtime::Impl::client_tls_ready(Client& client, Time now) {
     std::size_t decoder_limit = config_.max_frame_bytes;
     if (decoder_limit > detail::kDecoderHeadroom) decoder_limit -= detail::kDecoderHeadroom;
     try {
-        client.decoder.emplace(protocol::TransportDecoder::Config{
-            protocol::ProtoTag::Secure, decoder_limit});
+        client.decoder.emplace(protocol::TransportDecoder::Config{tag, decoder_limit});
     } catch (const std::exception&) {
         reject_close(client, control::RejectReason::invalid_request,
                      client.handshake_pending ? std::optional{control::HandshakeResult::failure}
