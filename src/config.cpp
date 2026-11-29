@@ -393,7 +393,7 @@ Config Config::parse(const nlohmann::json& value, const std::filesystem::path& b
         "global_buffer_bytes", "handshake_timeout_seconds", "client_clock_skew_seconds", "idle_timeout_seconds", "shutdown_timeout_seconds",
         "server_hello_delay_min_ms", "server_hello_delay_max_ms", "server_hello_delay_auto",
         "s2c_padding_max_bytes", "hello_masking_timeout_ms", "hello_hold_min_ms", "hello_hold_max_ms", "relay_max_age_min_seconds",
-        "relay_max_age_max_seconds", "relay_max_age_idle_seconds", "metadata_refresh_seconds", "fallback_host", "fallback_port", "masking", "unique_ip_stats_path", "usage_state_path",
+        "relay_max_age_max_seconds", "relay_max_age_idle_seconds", "metadata_refresh_seconds", "fallback_host", "fallback_port", "fallback_proxy_protocol", "masking", "unique_ip_stats_path", "usage_state_path",
         "direct_fallback_enabled", "direct_fallback_dcs", "me_connections_per_dc",
         "me_clients_per_writer", "client_keepalive_seconds", "client_ack_timeout_seconds",
         "media_user_rate_kbps", "media_total_rate_kbps", "device_window_seconds", "watch_ips",
@@ -435,6 +435,11 @@ Config Config::parse(const nlohmann::json& value, const std::filesystem::path& b
     }
     config.fallback_port = static_cast<std::uint16_t>(number(value, "fallback_port", 0, 0, 65535));
     config.masking = boolean(value, "masking", config.masking);
+    config.fallback_proxy_protocol = boolean(value, "fallback_proxy_protocol", false);
+    // Only a fixed local target can expect the header; the real site of
+    // tls_domain would see garbage before the ClientHello.
+    if (config.fallback_proxy_protocol && config.fallback_port == 0)
+        throw std::invalid_argument("fallback_proxy_protocol requires fallback_port");
     if (config.fallback_port != 0 &&
         (config.fallback_port == config.proxy_port || config.fallback_port == config.control_port))
         throw std::invalid_argument("fallback port must differ from proxy and control ports");
@@ -738,6 +743,7 @@ nlohmann::json Config::public_view() const {
         {"metrics_token_env", metrics_token_env},
         {"fallback_host", fallback_host},
         {"fallback_port", fallback_port},
+        {"fallback_proxy_protocol", fallback_proxy_protocol},
         {"masking", masking},
         {"tls_domain", tls_domain},
         {"ad_tag_set", std::any_of(ad_tag.begin(), ad_tag.end(), [](auto b) { return b != 0; })},

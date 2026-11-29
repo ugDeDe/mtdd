@@ -462,6 +462,19 @@ bool Runtime::Impl::start_fallback(Client& client, std::span<const std::uint8_t>
     if (!client.c2b) {
         client.c2b.emplace(c2b_capacity);
     }
+    if (config_.fallback_proxy_protocol && fallback_enabled()) {
+        // The fixed local target learns the client address: PROXY v2 before
+        // any client byte. Destination is the address the client connected to.
+        const auto local = io::local_endpoint(client.fd.get());
+        const auto destination = local ? to_protocol_endpoint(*local) : std::nullopt;
+        const auto header =
+            protocol::encode_proxy_v2(client.peer, destination ? *destination : client.peer);
+        if (client.c2b->append(header) != io::AppendStatus::ok) {
+            reaccount(client);
+            close_client(client.token);
+            return true;
+        }
+    }
     if (!prefetched.empty()) {
         if (!budget_allows(prefetched.size() + 1024U) ||
             prefetched.size() > client.c2b->max_bytes()) {

@@ -91,6 +91,10 @@ struct Config {
     std::vector<std::string> proxy_protocol_allow{"127.0.0.0/8", "::1"};
     std::string fallback_host{"127.0.0.1"};
     std::uint16_t fallback_port{0}; // Nonzero pins the masking relay to this target.
+    // Begin every masking connection to the fixed fallback target with a PROXY
+    // protocol v2 header naming the client, so a local site (for example the
+    // TLS front of the WEB proxy) sees real addresses. Requires fallback_port.
+    bool fallback_proxy_protocol{false};
     // Probe masking on by default: unrecognised ClientHellos are relayed to the
     // real server of the probed SNI name when it belongs to tls_domain.
     bool masking{true};

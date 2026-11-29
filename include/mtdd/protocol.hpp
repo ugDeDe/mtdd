@@ -408,6 +408,12 @@ struct ProxyHeaderScan {
 // header, a TCP source address with port 0.
 [[nodiscard]] ProxyHeaderScan scan_proxy_header(std::span<const std::uint8_t> wire);
 
+// PROXY protocol v2 header (command PROXY, TCP) naming `source` as the client
+// and `destination` as the address it connected to. A mixed IPv4/IPv6 pair is
+// sent as IPv6 with the IPv4 address mapped.
+[[nodiscard]] std::vector<std::uint8_t> encode_proxy_v2(const Endpoint& source,
+                                                       const Endpoint& destination);
+
 // ---------------------------------------------------------------------------
 // SOCKS5 CONNECT client (RFC 1928; RFC 1929 username/password) for outbound
 // upstreams. A byte state machine: the caller owns the socket, sends what

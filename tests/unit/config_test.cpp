@@ -509,6 +509,19 @@ TEST(Config, FallbackDefaultsDisabledAndAcceptsFixedLoopback) {
     EXPECT_EQ(mtdd::Config::parse(value, "/work").fallback_host, "::1");
 }
 
+TEST(Config, FallbackProxyProtocolNeedsAFixedTarget) {
+    EXPECT_FALSE(mtdd::Config::parse(minimal_config(), "/work").fallback_proxy_protocol);
+    auto value = minimal_config();
+    value["fallback_proxy_protocol"] = true;
+    EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+    value["fallback_port"] = 18443;
+    const auto parsed = mtdd::Config::parse(value, "/work");
+    EXPECT_TRUE(parsed.fallback_proxy_protocol);
+    EXPECT_EQ(parsed.public_view().at("fallback_proxy_protocol"), true);
+    value["fallback_proxy_protocol"] = "yes";
+    EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+}
+
 TEST(Config, FallbackAcceptsRemoteMaskingTargets) {
     for (const auto* host : {"1.1.1.1", "::1", "127.0.0.1", "github.com", "localhost",
                              "127.0.0.1.example.org"}) {

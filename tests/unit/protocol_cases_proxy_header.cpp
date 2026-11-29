@@ -209,4 +209,39 @@ TEST(ProxyHeader, ByteByByteAgreesWithAllAtOnce) {
   }
 }
 
+TEST(ProxyHeader, EncodedV2RoundTripsThroughTheScanner) {
+  const auto v4a = Endpoint::v4({203, 0, 113, 7}, 40001);
+  const auto v4b = Endpoint::v4({127, 0, 0, 1}, 443);
+  std::array<std::uint8_t, 16> six{};
+  six[0] = 0x20;
+  six[1] = 0x01;
+  six[15] = 0x09;
+  const auto v6 = Endpoint::v6(six, 51000);
+
+  const auto plain = encode_proxy_v2(v4a, v4b);
+  EXPECT_EQ(plain.size(), 28U);
+  auto scan = scan_proxy_header(plain);
+  ASSERT_EQ(scan.status, Scan::Ok);
+  EXPECT_EQ(scan.length, plain.size());
+  ASSERT_TRUE(scan.source);
+  EXPECT_EQ(*scan.source, v4a);
+
+  const auto both6 = encode_proxy_v2(v6, v6);
+  EXPECT_EQ(both6.size(), 52U);
+  scan = scan_proxy_header(both6);
+  ASSERT_EQ(scan.status, Scan::Ok);
+  ASSERT_TRUE(scan.source);
+  EXPECT_EQ(*scan.source, v6);
+
+  // Mixed families: IPv6 with the IPv4 source mapped.
+  const auto mixed = encode_proxy_v2(v4a, v6);
+  scan = scan_proxy_header(mixed);
+  ASSERT_EQ(scan.status, Scan::Ok);
+  ASSERT_TRUE(scan.source);
+  EXPECT_TRUE(scan.source->ipv6);
+  const std::array<std::uint8_t, 16> mapped{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 203, 0, 113, 7};
+  EXPECT_EQ(scan.source->address, mapped);
+  EXPECT_EQ(scan.source->port, 40001);
+}
+
 }  // namespace mtdd::protocol
