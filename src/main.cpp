@@ -3,6 +3,7 @@
 #include "mtdd/metadata.hpp"
 #include "mtdd/runtime.hpp"
 #include "mtdd/runtime_support.hpp"
+#include "mtdd/web_gateway.hpp"
 #include "shaping_override.hpp"
 
 #include <pthread.h>
@@ -236,10 +237,27 @@ int serve(const mtdd::Config& config, const std::filesystem::path& config_path) 
         }
         metrics_endpoint = config.metrics_host + ':' + std::to_string(scraping.value());
     }
+    // WEB proxy gateway (docs/web-proxy.md): streams go to the reactors'
+    // inboxes, which accept them from construction on.
+    std::unique_ptr<mtdd::web::Gateway> web_gateway;
+    if (config.web.enabled) {
+        mtdd::web::GatewayDeps deps;
+        deps.inject = [&runtime](mtdd::io::UniqueFd fd, mtdd::io::Endpoint peer, std::string user,
+                                 mtdd::WebSecretMode mode) {
+            return runtime.inject_web_stream(std::move(fd), std::move(peer), std::move(user), mode);
+        };
+        deps.users = &users;
+        web_gateway = std::make_unique<mtdd::web::Gateway>(config, std::move(deps));
+        web_gateway->start();
+    }
     std::cerr << "mtdd " << MTDD_VERSION << ": proxy=" << config.proxy_host << ':' << runtime.port()
               << " management=" << management_endpoint
-              << " metrics=" << metrics_endpoint << '\n';
+              << " metrics=" << metrics_endpoint
+              << (web_gateway ? " web=" + config.web.listen_host + ':' + std::to_string(web_gateway->port())
+                              : std::string{})
+              << '\n';
     const auto stop_listeners = [&] {
+        if (web_gateway) web_gateway->stop();
         if (exporter) exporter->stop();
         if (management) management->stop();
     };

@@ -509,6 +509,50 @@ TEST(Config, FallbackDefaultsDisabledAndAcceptsFixedLoopback) {
     EXPECT_EQ(mtdd::Config::parse(value, "/work").fallback_host, "::1");
 }
 
+TEST(Config, WebIsOffByDefaultAndValidatedWhenEnabled) {
+    const auto defaults = mtdd::Config::parse(minimal_config(), "/work");
+    EXPECT_FALSE(defaults.web.enabled);
+    EXPECT_EQ(defaults.web.token_key_path, "/work/web-token.key");
+
+    auto value = minimal_config();
+    value["web"] = {{"enabled", true}, {"decoy", "127.0.0.1:18081"}};
+    const auto parsed = mtdd::Config::parse(value, "/work");
+    EXPECT_TRUE(parsed.web.enabled);
+    EXPECT_EQ(parsed.web.hosts, std::vector<std::string>{"example.org"});  // tls_domain
+    EXPECT_EQ(parsed.web.listen_host, "127.0.0.1");
+    EXPECT_EQ(parsed.web.listen_port, 18080);
+    EXPECT_EQ(parsed.web.decoy_port, 18081);
+    EXPECT_EQ(parsed.web.carrier, "websocket");
+    EXPECT_EQ(parsed.public_view().at("web").at("decoy"), "127.0.0.1:18081");
+
+    value["web"] = {{"enabled", true},
+                    {"decoy", "127.0.0.1:18081"},
+                    {"hosts", {"Proxy.Example.COM"}},
+                    {"base_path", "a/b-c"},
+                    {"carrier", "https"},
+                    {"listen", "[::1]:18090"}};
+    const auto custom = mtdd::Config::parse(value, "/work");
+    EXPECT_EQ(custom.web.hosts, std::vector<std::string>{"proxy.example.com"});
+    EXPECT_EQ(custom.web.base_path, "a/b-c");
+    EXPECT_EQ(custom.web.listen_host, "::1");
+
+    const std::vector<nlohmann::json> bad = {
+        {{"enabled", true}},                                                       // no decoy
+        {{"enabled", true}, {"decoy", "127.0.0.1:18081"}, {"listen", "0.0.0.0:18080"}},
+        {{"enabled", true}, {"decoy", "127.0.0.1:18081"}, {"carrier", "quic"}},
+        {{"enabled", true}, {"decoy", "127.0.0.1:18081"}, {"base_path", "/x"}},
+        {{"enabled", true}, {"decoy", "127.0.0.1:18081"}, {"hosts", {"bad host"}}},
+        {{"enabled", true}, {"decoy", "127.0.0.1:18080"}},                         // decoy == listen
+        {{"enabled", true}, {"decoy", "127.0.0.1:18081"}, {"surprise", 1}},
+        {{"enabled", true}, {"decoy", "127.0.0.1:18081"}, {"long_poll_seconds", 1}},
+    };
+    for (const auto& web : bad) {
+        auto broken = minimal_config();
+        broken["web"] = web;
+        EXPECT_THROW(mtdd::Config::parse(broken, "/work"), std::invalid_argument) << web.dump();
+    }
+}
+
 TEST(Config, FallbackProxyProtocolNeedsAFixedTarget) {
     EXPECT_FALSE(mtdd::Config::parse(minimal_config(), "/work").fallback_proxy_protocol);
     auto value = minimal_config();

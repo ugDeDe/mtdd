@@ -1,0 +1,599 @@
+#include "../support/runtime_fixture.hpp"
+
+#include "mtdd/web.hpp"
+#include "mtdd/web_gateway.hpp"
+
+#include <poll.h>
+
+#include <regex>
+
+// ---------------------------------------------------------------------------
+// WEB proxy gateway end to end: the test plays the TLS front (plain HTTP with
+// X-Forwarded-For) and the bridge page; streams reach a fake Direct DC
+// through the real core.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+using mtdd::web::FrameType;
+
+constexpr const char* kHost = "proxy.example.com";
+// PROTOCOL.md vectors for secret 000102..0f on proxy.example.com.
+constexpr const char* kCapPlain = "MHLEY5PmW1GWqJkSrlmJpvJUiLhBH_QKy6yKg8a0JPk";
+constexpr const char* kCapDd = "IpJrt3e7sKtzPyoXy6w-Zj6GGEvsvclN66JzQEfPYLA";
+
+struct GwDirectScope {
+    explicit GwDirectScope(std::uint16_t port) {
+        mtdd::detail::set_direct_endpoint_override(
+            mtdd::detail::DirectEndpointOverride{"127.0.0.1", port});
+    }
+    ~GwDirectScope() { mtdd::detail::set_direct_endpoint_override(std::nullopt); }
+    GwDirectScope(const GwDirectScope&) = delete;
+    GwDirectScope& operator=(const GwDirectScope&) = delete;
+};
+
+struct Response {
+    int status{0};
+    std::map<std::string, std::string> headers;  // lowercase names
+    Bytes body;
+};
+
+Bytes text_of(std::string_view value) { return Bytes(value.begin(), value.end()); }
+
+// Reads one response; bodies by Content-Length (none for 101/204).
+bool read_response(int fd, Response& out, Bytes& carry, int timeout_ms = 5000) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    auto fill = [&]() {
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              deadline - std::chrono::steady_clock::now())
+                              .count();
+        if (left <= 0) return false;
+        pollfd pfd{fd, POLLIN, 0};
+        if (::poll(&pfd, 1, static_cast<int>(left)) <= 0) return false;
+        std::array<std::uint8_t, 65536> chunk{};
+        const ssize_t got = ::recv(fd, chunk.data(), chunk.size(), 0);
+        if (got <= 0) return false;
+        carry.insert(carry.end(), chunk.begin(), chunk.begin() + got);
+        return true;
+    };
+    std::size_t end = std::string::npos;
+    while (true) {
+        const std::string_view view(reinterpret_cast<const char*>(carry.data()), carry.size());
+        end = view.find("\r\n\r\n");
+        if (end != std::string::npos) break;
+        if (!fill()) return false;
+    }
+    const std::string head(reinterpret_cast<const char*>(carry.data()), end);
+    carry.erase(carry.begin(), carry.begin() + static_cast<std::ptrdiff_t>(end + 4));
+    std::istringstream lines(head);
+    std::string line;
+    std::getline(lines, line);
+    out = Response{};
+    out.status = std::stoi(line.substr(9, 3));
+    while (std::getline(lines, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const auto colon = line.find(':');
+        if (colon == std::string::npos) continue;
+        std::string name = line.substr(0, colon);
+        for (auto& c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        out.headers[name] = line.substr(colon + 2);
+    }
+    std::size_t length = 0;
+    if (out.headers.count("content-length")) length = std::stoul(out.headers["content-length"]);
+    while (carry.size() < length) {
+        if (!fill()) return false;
+    }
+    out.body.assign(carry.begin(), carry.begin() + static_cast<std::ptrdiff_t>(length));
+    carry.erase(carry.begin(), carry.begin() + static_cast<std::ptrdiff_t>(length));
+    return true;
+}
+
+// One front connection (keep-alive).
+class Front {
+public:
+    explicit Front(std::uint16_t port) : fd_(connect_loopback(port)) {}
+    ~Front() {
+        if (fd_ >= 0) ::close(fd_);
+    }
+    Front(const Front&) = delete;
+    Front& operator=(const Front&) = delete;
+    int fd() const { return fd_; }
+    Bytes& carry() { return carry_; }
+
+    bool request(const std::string& method, const std::string& target,
+                 std::vector<std::pair<std::string, std::string>> headers, const Bytes& body,
+                 Response& response, const std::string& host = kHost, int timeout_ms = 5000) {
+        std::string head = method + " " + target + " HTTP/1.1\r\nHost: " + host + "\r\n";
+        headers.emplace_back("X-Forwarded-For", "203.0.113.77");
+        for (const auto& [name, value] : headers) head += name + ": " + value + "\r\n";
+        if (!body.empty() || method == "POST") head += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+        head += "\r\n";
+        Bytes wire = text_of(head);
+        append(wire, body);
+        if (!send_all(fd_, wire)) return false;
+        return read_response(fd_, response, carry_, timeout_ms);
+    }
+
+private:
+    int fd_{-1};
+    Bytes carry_;
+};
+
+// Client side of one logical stream: obfuscated2 (secure, DC 2) over DATA.
+class StreamCrypto {
+public:
+    explicit StreamCrypto(std::uint8_t salt) {
+        Bytes raw(64);
+        for (std::size_t i = 0; i < raw.size(); ++i) raw[i] = static_cast<std::uint8_t>(i + salt);
+        for (std::size_t i = 56; i < 60; ++i) raw[i] = 0xdd;
+        raw[60] = 2;
+        raw[61] = 0;
+        const auto secret = secret_bytes();
+        Bytes key_input(raw.begin() + 8, raw.begin() + 40);
+        append(key_input, secret);
+        A16 iv{};
+        std::copy_n(raw.begin() + 40, 16, iv.begin());
+        c2s_.emplace(mtdd::protocol::crypto::sha256(key_input), iv);
+        Bytes reversed;
+        for (int i = 55; i >= 8; --i) reversed.push_back(raw[static_cast<std::size_t>(i)]);
+        Bytes enc_input(reversed.begin(), reversed.begin() + 32);
+        append(enc_input, secret);
+        A16 s2c_iv{};
+        std::copy_n(reversed.begin() + 32, 16, s2c_iv.begin());
+        s2c_.emplace(mtdd::protocol::crypto::sha256(enc_input), s2c_iv);
+        Bytes encrypted = raw;
+        c2s_->apply(encrypted);
+        init_.assign(raw.begin(), raw.begin() + 56);
+        init_.insert(init_.end(), encrypted.begin() + 56, encrypted.end());
+    }
+    // The init plus one transport message, as the app would send them.
+    Bytes first_bytes(const Bytes& payload) {
+        Bytes out = init_;
+        Bytes frame;
+        put32(frame, static_cast<std::uint32_t>(payload.size()));
+        append(frame, payload);
+        c2s_->apply(frame);
+        append(out, frame);
+        return out;
+    }
+    // Feeds relay DATA; true once one whole message is decoded into `payload`.
+    bool feed(const Bytes& data, Bytes& payload) {
+        Bytes plain = data;
+        s2c_->apply(plain);
+        append(plain_, plain);
+        if (plain_.size() < 4) return false;
+        const std::uint32_t length = rd32(plain_, 0);
+        if (plain_.size() < 4 + length) return false;
+        payload.assign(plain_.begin() + 4, plain_.begin() + 4 + static_cast<std::ptrdiff_t>(length));
+        return true;
+    }
+
+private:
+    Bytes init_;
+    Bytes plain_;
+    std::optional<mtdd::protocol::crypto::AesCtr> c2s_;
+    std::optional<mtdd::protocol::crypto::AesCtr> s2c_;
+};
+
+struct Frame {
+    FrameType type;
+    std::uint32_t stream;
+    Bytes payload;
+};
+
+std::vector<Frame> frames_of(const Bytes& batch) {
+    std::vector<Frame> out;
+    std::size_t pos = 0;
+    while (pos < batch.size()) {
+        mtdd::web::FrameView view;
+        std::size_t used = 0;
+        if (mtdd::web::parse_frame(std::span<const std::uint8_t>(batch).subspan(pos), view, used) !=
+            mtdd::web::FrameStatus::ok) {
+            ADD_FAILURE() << "malformed relay batch";
+            break;
+        }
+        out.push_back({view.type, view.stream, Bytes(view.payload.begin(), view.payload.end())});
+        pos += used;
+    }
+    return out;
+}
+
+Bytes frame_bytes(FrameType type, std::uint32_t stream, const Bytes& payload = {}) {
+    Bytes out;
+    mtdd::web::append_frame(out, type, stream, payload);
+    return out;
+}
+
+struct Harness {
+    mtdd::test::FakeDirectDc dc{2};
+    GwDirectScope scope{dc.port()};
+    EchoBackend site;
+    Daemon daemon{1, true, [](mtdd::Config& config) {
+                      config.direct_fallback_enabled = true;
+                      config.direct_fallback_dcs = {2};
+                  }};
+    std::unique_ptr<mtdd::web::Gateway> gateway;
+
+    explicit Harness(const std::function<void(mtdd::WebConfig&)>& tweak = {}) {
+        EXPECT_TRUE(daemon.services.add_user("alice", std::string(kSecretHex)));
+        EXPECT_TRUE(wait_for([&] { return daemon.services.metadata->snapshot() != nullptr; }, 3s));
+        mtdd::Config config = daemon.services.config;
+        config.web.enabled = true;
+        config.web.listen_port = 0;
+        config.web.hosts = {kHost};
+        config.web.decoy_host = "127.0.0.1";
+        config.web.decoy_port = site.port();
+        config.web.token_key_path = daemon.services.dir.path() / "web-token.key";
+        config.web.long_poll = 5s;
+        if (tweak) tweak(config.web);
+        mtdd::web::GatewayDeps deps;
+        deps.inject = [this](mtdd::io::UniqueFd fd, mtdd::io::Endpoint peer, std::string user,
+                             mtdd::WebSecretMode mode) {
+            return daemon.inject_web_stream(std::move(fd), std::move(peer), std::move(user), mode);
+        };
+        deps.users = daemon.services.store.get();
+        gateway = std::make_unique<mtdd::web::Gateway>(config, std::move(deps));
+        gateway->start();
+    }
+    ~Harness() {
+        if (gateway) gateway->stop();
+    }
+
+    std::string bridge(Front& front, const std::string& cap = kCapDd) {
+        Response page;
+        if (!front.request("GET", "/?bridge=" + cap, {}, {}, page) || page.status != 200) return {};
+        const std::string html(page.body.begin(), page.body.end());
+        std::smatch match;
+        if (!std::regex_search(html, match, std::regex("bootstrap:\"([A-Za-z0-9_-]{43})\""))) return {};
+        return match[1];
+    }
+
+    std::string create(Front& front, const std::string& bootstrap, Response& response) {
+        if (!front.request("POST", "/api/v1/session", {{"Authorization", "Bearer " + bootstrap}},
+                           frame_bytes(FrameType::hello, 0, Bytes{1}), response)) {
+            return {};
+        }
+        return response.status == 200 ? response.headers["x-session-token"] : std::string{};
+    }
+};
+
+mtdd::control::UserMetricsSnapshot alice_stats(Daemon& daemon) {
+    const auto snapshot = daemon.services.stats.snapshot();
+    const auto found = snapshot.users.find("alice");
+    return found == snapshot.users.end() ? mtdd::control::UserMetricsSnapshot{} : found->second;
+}
+
+} // namespace
+
+TEST(WebGateway, BridgePageForAnAuthenticCapabilityOnly) {
+    Harness h;
+    Front front(h.gateway->port());
+    Response page;
+    ASSERT_TRUE(front.request("GET", std::string("/?bridge=") + kCapPlain, {}, {}, page));
+    EXPECT_EQ(page.status, 200);
+    EXPECT_NE(page.headers["content-security-policy"].find("script-src 'nonce-"), std::string::npos);
+    EXPECT_NE(page.headers["content-security-policy"].find("connect-src 'self' wss://proxy.example.com"),
+              std::string::npos);
+    EXPECT_EQ(page.headers["cache-control"], "no-store");
+    const std::string html(page.body.begin(), page.body.end());
+    EXPECT_NE(html.find("TelegramWebProxy"), std::string::npos);
+    EXPECT_EQ(h.site.accepted(), 0U);
+    EXPECT_EQ(h.gateway->counters().bridge_pages, 1U);
+}
+
+TEST(WebGateway, EverythingElseGoesToTheSiteVerbatim) {
+    Harness h;
+    const std::vector<std::pair<std::string, std::string>> cases = {
+        {"/", kHost},
+        {"/?bridge=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", kHost},  // wrong capability
+        {"/?bridge=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "other.example.org"},  // foreign host
+        {"/about.html?x=1", kHost},
+    };
+    for (const auto& [target, host] : cases) {
+        const int fd = connect_loopback(h.gateway->port());
+        ASSERT_GE(fd, 0);
+        const std::string request = "GET " + target + " HTTP/1.1\r\nHost: " + host + "\r\nAccept: */*\r\n\r\n";
+        ASSERT_TRUE(send_all(fd, text_of(request)));
+        // The echo site returns what it got: the request with "Connection: close" added.
+        const std::string expected = "GET " + target + " HTTP/1.1\r\nHost: " + host +
+                                     "\r\nAccept: */*\r\nConnection: close\r\n\r\n";
+        Bytes echoed(expected.size());
+        ASSERT_TRUE(recv_exact(fd, echoed.data(), echoed.size(), 3000)) << target;
+        EXPECT_EQ(std::string(echoed.begin(), echoed.end()), expected);
+        ::close(fd);
+    }
+    // A random token on a carrier endpoint is just another site request.
+    const int fd = connect_loopback(h.gateway->port());
+    const std::string api = std::string("POST /api/v1/up HTTP/1.1\r\nHost: ") + kHost +
+                            "\r\nAuthorization: Bearer AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\r\n"
+                            "Content-Length: 0\r\n\r\n";
+    ASSERT_TRUE(send_all(fd, text_of(api)));
+    std::array<std::uint8_t, 16> start{};
+    EXPECT_TRUE(recv_exact(fd, start.data(), start.size(), 3000));
+    EXPECT_EQ(std::string(start.begin(), start.end()), "POST /api/v1/up ");
+    ::close(fd);
+    EXPECT_TRUE(wait_for([&] { return h.site.accepted() == cases.size() + 1; }, 2000ms));
+    EXPECT_EQ(h.gateway->counters().bridge_pages, 0U);
+}
+
+TEST(WebGateway, AuthenticCredentialNeverReachesTheSite) {
+    Harness h;
+    Front front(h.gateway->port());
+    const auto bootstrap = h.bridge(front);
+    ASSERT_FALSE(bootstrap.empty());
+    const std::vector<std::vector<std::pair<std::string, std::string>>> leaks = {
+        {{"Cookie", std::string("a=") + kCapDd}},
+        {{"Referer", "https://x/?t=" + bootstrap}},
+    };
+    for (const auto& headers : leaks) {
+        Response response;
+        ASSERT_TRUE(front.request("GET", "/page", headers, {}, response));
+        EXPECT_EQ(response.status, 404);
+        EXPECT_EQ(response.headers["cache-control"], "no-store");
+    }
+    // Percent-encoded and in a non-canonical query.
+    Response response;
+    ASSERT_TRUE(front.request("GET", std::string("/?x=1&bridge=") + kCapDd, {}, {}, response));
+    EXPECT_EQ(response.status, 404);
+    // Even on a host that is not ours: the capability must not leak to a site.
+    ASSERT_TRUE(front.request("GET", std::string("/?bridge=") + kCapDd, {}, {}, response,
+                              "other.example.org"));
+    EXPECT_EQ(response.status, 404);
+    std::string encoded(kCapPlain);
+    encoded.replace(0, 1, "%4D");  // 'M'
+    ASSERT_TRUE(front.request("GET", "/p?c=" + encoded, {}, {}, response));
+    EXPECT_EQ(response.status, 404);
+    EXPECT_EQ(h.site.accepted(), 0U);
+}
+
+TEST(WebGateway, HttpsCarrierRelaysAStreamToTheDc) {
+    Harness h([](mtdd::WebConfig& web) { web.carrier = "https"; });
+    Front front(h.gateway->port());
+    const auto bootstrap = h.bridge(front);
+    ASSERT_FALSE(bootstrap.empty());
+    Response created;
+    const auto token = h.create(front, bootstrap, created);
+    ASSERT_FALSE(token.empty()) << created.status;
+    EXPECT_EQ(created.headers["x-carrier-mode"], "https");
+    EXPECT_EQ(created.body, frame_bytes(FrameType::welcome, 0));
+    // A retried create returns the same session.
+    Response again;
+    EXPECT_EQ(h.create(front, bootstrap, again), token);
+
+    StreamCrypto stream(1);
+    const Bytes payload(200, 0x5a);
+    Bytes up = frame_bytes(FrameType::open, 1);
+    append(up, frame_bytes(FrameType::data, 1, stream.first_bytes(payload)));
+    Response ack;
+    ASSERT_TRUE(front.request("POST", "/api/v1/up", {{"Authorization", "Bearer " + token}, {"X-Up-Seq", "1"}},
+                              up, ack));
+    EXPECT_EQ(ack.status, 204);
+    EXPECT_EQ(ack.headers["x-up-ack"], "1");
+
+    Front poller(h.gateway->port());
+    std::uint64_t cursor = 0;
+    Bytes echoed;
+    bool done = false;
+    bool saw_window = false;
+    for (int i = 0; i < 20 && !done; ++i) {
+        Response down;
+        ASSERT_TRUE(poller.request("POST", "/api/v1/down",
+                                   {{"Authorization", "Bearer " + token},
+                                    {"X-Down-Cursor", std::to_string(cursor)}},
+                                   {}, down, kHost, 8000));
+        ASSERT_TRUE(down.status == 200 || down.status == 204) << down.status;
+        cursor = std::stoull(down.headers["x-down-cursor"]);
+        for (const auto& frame : frames_of(down.body)) {
+            if (frame.type == FrameType::window) saw_window = true;
+            if (frame.type == FrameType::data && frame.stream == 1) done = stream.feed(frame.payload, echoed);
+        }
+    }
+    ASSERT_TRUE(done) << "no answer from the DC through the HTTPS carrier";
+    EXPECT_EQ(echoed, payload);
+    EXPECT_TRUE(saw_window) << "uplink credit must come back as WINDOW";
+    EXPECT_TRUE(h.dc.header_ok());
+    // The client address is the front's X-Forwarded-For.
+    EXPECT_EQ(alice_stats(h.daemon).unique_ips_active, 1U);
+    EXPECT_EQ(alice_stats(h.daemon).active_connections, 1U);
+
+    // The token used the wrong way gets a local 404, not the site.
+    Response wrong;
+    ASSERT_TRUE(front.request("GET", "/api/v1/up", {{"Authorization", "Bearer " + token}}, {}, wrong));
+    EXPECT_EQ(wrong.status, 404);
+    EXPECT_EQ(h.site.accepted(), 0U);
+
+    // DELETE ends the session and its streams.
+    Response gone;
+    ASSERT_TRUE(front.request("DELETE", "/api/v1/session", {{"Authorization", "Bearer " + token}}, {}, gone));
+    EXPECT_EQ(gone.status, 204);
+    EXPECT_TRUE(wait_for([&] { return alice_stats(h.daemon).active_connections == 0; }, 3000ms));
+}
+
+namespace {
+
+Bytes ws_client_frame(std::uint8_t opcode, const Bytes& payload) {
+    Bytes out{static_cast<std::uint8_t>(0x80 | opcode)};
+    const std::array<std::uint8_t, 4> mask{9, 8, 7, 6};
+    if (payload.size() < 126) {
+        out.push_back(static_cast<std::uint8_t>(0x80 | payload.size()));
+    } else {
+        out.push_back(0x80 | 126);
+        out.push_back(static_cast<std::uint8_t>(payload.size() >> 8));
+        out.push_back(static_cast<std::uint8_t>(payload.size()));
+    }
+    out.insert(out.end(), mask.begin(), mask.end());
+    for (std::size_t i = 0; i < payload.size(); ++i) out.push_back(payload[i] ^ mask[i & 3]);
+    return out;
+}
+
+// Reads one server frame: opcode and payload.
+bool read_ws_frame(int fd, Bytes& carry, std::uint8_t& opcode, Bytes& payload) {
+    const auto need = [&](std::size_t n) {
+        while (carry.size() < n) {
+            pollfd pfd{fd, POLLIN, 0};
+            if (::poll(&pfd, 1, 5000) <= 0) return false;
+            std::array<std::uint8_t, 65536> chunk{};
+            const ssize_t got = ::recv(fd, chunk.data(), chunk.size(), 0);
+            if (got <= 0) return false;
+            carry.insert(carry.end(), chunk.begin(), chunk.begin() + got);
+        }
+        return true;
+    };
+    if (!need(2)) return false;
+    opcode = carry[0] & 0x0f;
+    std::size_t length = carry[1] & 0x7f;
+    std::size_t header = 2;
+    if (length == 126) {
+        if (!need(4)) return false;
+        length = (static_cast<std::size_t>(carry[2]) << 8) | carry[3];
+        header = 4;
+    } else if (length == 127) {
+        if (!need(10)) return false;
+        length = 0;
+        for (int i = 2; i < 10; ++i) length = (length << 8) | carry[static_cast<std::size_t>(i)];
+        header = 10;
+    }
+    if (!need(header + length)) return false;
+    payload.assign(carry.begin() + static_cast<std::ptrdiff_t>(header),
+                   carry.begin() + static_cast<std::ptrdiff_t>(header + length));
+    carry.erase(carry.begin(), carry.begin() + static_cast<std::ptrdiff_t>(header + length));
+    return true;
+}
+
+} // namespace
+
+TEST(WebGateway, WebSocketCarrierRelaysAStreamAndEndsWithTheSocket) {
+    Harness h;
+    Front front(h.gateway->port());
+    const auto bootstrap = h.bridge(front);
+    ASSERT_FALSE(bootstrap.empty());
+    Response created;
+    const auto token = h.create(front, bootstrap, created);
+    ASSERT_FALSE(token.empty());
+    EXPECT_EQ(created.headers["x-carrier-mode"], "websocket");
+
+    const int fd = connect_loopback(h.gateway->port());
+    ASSERT_GE(fd, 0);
+    const std::string upgrade = std::string("GET /api/v1/ws HTTP/1.1\r\nHost: ") + kHost +
+                                "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
+                                "Sec-WebSocket-Protocol: tproxy-v1." + token + "\r\nX-Forwarded-For: 198.51.100.4\r\n\r\n";
+    ASSERT_TRUE(send_all(fd, text_of(upgrade)));
+    Bytes carry;
+    Response switched;
+    ASSERT_TRUE(read_response(fd, switched, carry));
+    ASSERT_EQ(switched.status, 101);
+    EXPECT_EQ(switched.headers["sec-websocket-accept"], "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+    EXPECT_EQ(switched.headers["sec-websocket-protocol"], "tproxy-v1." + token);
+
+    StreamCrypto stream(2);
+    const Bytes payload(1000, 0x6b);
+    Bytes batch = frame_bytes(FrameType::open, 5);
+    append(batch, frame_bytes(FrameType::data, 5, stream.first_bytes(payload)));
+    ASSERT_TRUE(send_all(fd, ws_client_frame(0x2, batch)));
+    Bytes echoed;
+    bool done = false;
+    for (int i = 0; i < 20 && !done; ++i) {
+        std::uint8_t opcode = 0;
+        Bytes message;
+        ASSERT_TRUE(read_ws_frame(fd, carry, opcode, message));
+        ASSERT_EQ(opcode, 0x2);
+        for (const auto& frame : frames_of(message)) {
+            if (frame.type == FrameType::data && frame.stream == 5) done = stream.feed(frame.payload, echoed);
+        }
+    }
+    ASSERT_TRUE(done);
+    EXPECT_EQ(echoed, payload);
+    EXPECT_EQ(alice_stats(h.daemon).active_connections, 1U);
+
+    // Losing the WebSocket ends the session and its streams.
+    ::close(fd);
+    EXPECT_TRUE(wait_for([&] { return alice_stats(h.daemon).active_connections == 0; }, 3000ms));
+    EXPECT_TRUE(wait_for([&] { return h.gateway->counters().streams_live == 0; }, 3000ms));
+    Response dead;
+    ASSERT_TRUE(front.request("POST", "/api/v1/up", {{"Authorization", "Bearer " + token}, {"X-Up-Seq", "1"}},
+                              frame_bytes(FrameType::open, 6), dead));
+    EXPECT_EQ(dead.status, 404) << "an ended session's token is authentic but unusable";
+    EXPECT_EQ(h.site.accepted(), 0U);
+}
+
+TEST(WebGateway, DisablingTheUserEndsItsSession) {
+    Harness h([](mtdd::WebConfig& web) { web.carrier = "https"; });
+    Front front(h.gateway->port());
+    const auto bootstrap = h.bridge(front);
+    Response created;
+    const auto token = h.create(front, bootstrap, created);
+    ASSERT_FALSE(token.empty());
+    mtdd::control::UpdateUserRequest update;
+    update.name = "alice";
+    update.enabled = false;
+    ASSERT_TRUE(h.daemon.services.store->update_user(update).ok());
+    EXPECT_TRUE(wait_for([&] { return h.gateway->counters().sessions_live == 0; }, 3000ms));
+    // A disabled user's capability is no longer authentic: the request is
+    // an ordinary site request (the echo site returns it).
+    const int fd = connect_loopback(h.gateway->port());
+    const std::string request = std::string("GET /?bridge=") + kCapDd + " HTTP/1.1\r\nHost: " + kHost + "\r\n\r\n";
+    ASSERT_TRUE(send_all(fd, text_of(request)));
+    std::array<std::uint8_t, 14> start{};
+    EXPECT_TRUE(recv_exact(fd, start.data(), start.size(), 3000));
+    EXPECT_EQ(std::string(start.begin(), start.end()), "GET /?bridge=I");
+    ::close(fd);
+    EXPECT_EQ(h.gateway->counters().bridge_pages, 1U);
+}
+
+namespace {
+
+std::string run_command(const std::string& command, int& status) {
+    std::string output;
+    FILE* pipe = ::popen(command.c_str(), "r");
+    if (pipe == nullptr) {
+        status = -1;
+        return output;
+    }
+    std::array<char, 4096> chunk{};
+    while (std::fgets(chunk.data(), static_cast<int>(chunk.size()), pipe) != nullptr) output += chunk.data();
+    status = ::pclose(pipe);
+    return output;
+}
+
+std::uint16_t free_port() {
+    auto probe = mtdd::io::listen_tcp("127.0.0.1", 0);
+    const auto local = mtdd::io::local_endpoint(probe.fd.get());
+    return local ? local->port : 0;
+}
+
+void run_bridge_under_node(const std::string& carrier) {
+    int status = 0;
+    (void)run_command("node --version", status);
+    if (status != 0) GTEST_SKIP() << "node is not installed";
+    const std::uint16_t port = free_port();
+    ASSERT_NE(port, 0);
+    const std::string host = "127.0.0.1:" + std::to_string(port);
+    Harness h([&](mtdd::WebConfig& web) {
+        web.listen_port = port;
+        web.hosts = {host};
+        web.carrier = carrier;
+    });
+    Bytes dd{0xdd};
+    const auto secret = secret_bytes();
+    dd.insert(dd.end(), secret.begin(), secret.end());
+    const auto capability = mtdd::web::base64url(mtdd::web::derive_capability(dd, host, ""));
+    const auto harness =
+        std::filesystem::path(__FILE__).parent_path().parent_path() / "support" / "web_bridge_harness.mjs";
+    const std::string output = run_command(
+        "node " + harness.string() + " " + std::to_string(port) + " " + capability + " " +
+            std::string(kSecretHex) + " 70000 2>&1",
+        status);
+    EXPECT_EQ(status, 0) << output;
+    EXPECT_NE(output.find("OK " + carrier), std::string::npos) << output;
+    EXPECT_TRUE(h.dc.header_ok());
+    // {"t":"close"} from the app deletes the session.
+    EXPECT_TRUE(wait_for([&] { return h.gateway->counters().sessions_live == 0; }, 3000ms));
+    EXPECT_EQ(h.site.accepted(), 0U);
+}
+
+} // namespace
+
+TEST(WebGateway, BridgeScriptRunsEndToEndOverWebSocket) { run_bridge_under_node("websocket"); }
+
+TEST(WebGateway, BridgeScriptRunsEndToEndOverHttps) { run_bridge_under_node("https"); }

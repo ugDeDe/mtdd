@@ -384,6 +384,108 @@ std::uint64_t default_global_buffer_bytes(std::uint64_t memory_bytes) {
     return std::clamp<std::uint64_t>(memory_bytes / 4, 64ULL << 20, kMaxGlobalBufferBytes);
 }
 
+namespace {
+
+bool web_base_path(const std::string& path) {
+    if (path.empty()) return true;
+    if (path.size() > 128) return false;
+    bool start = true;
+    for (const char c : path) {
+        const bool alnum = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+        if (c == '/') {
+            if (start) return false;
+            start = true;
+        } else if (start) {
+            if (!alnum) return false;
+            start = false;
+        } else if (!alnum && c != '_' && c != '-') {
+            return false;
+        }
+    }
+    return !start;
+}
+
+std::vector<std::string> string_list(const nlohmann::json& value, const char* key, std::size_t limit) {
+    std::vector<std::string> out;
+    if (!value.contains(key)) return out;
+    const auto& field = value.at(key);
+    if (!field.is_array() || field.size() > limit) {
+        throw std::invalid_argument(std::string("web.") + key + " must be an array of at most " +
+                                    std::to_string(limit) + " strings");
+    }
+    for (const auto& entry : field) {
+        if (!entry.is_string() || entry.get<std::string>().empty() || entry.get<std::string>().size() > 253) {
+            throw std::invalid_argument(std::string("web.") + key + " entries must be non-empty strings");
+        }
+        out.push_back(entry.get<std::string>());
+    }
+    return out;
+}
+
+void parse_web(const nlohmann::json& value, Config& config, const std::filesystem::path& base) {
+    if (!value.is_object()) throw std::invalid_argument("web must be an object");
+    const std::set<std::string> allowed{
+        "enabled", "listen", "trusted_proxies", "hosts", "base_path", "carrier", "users", "decoy",
+        "token_key_path", "long_poll_seconds", "reconnect_grace_seconds", "batch_bytes",
+        "max_sessions", "max_sessions_per_user", "max_streams_per_session"};
+    for (const auto& [key, field] : value.items()) {
+        (void)field;
+        if (!allowed.contains(key)) throw std::invalid_argument("unknown web option: " + key);
+    }
+    auto& web = config.web;
+    web.enabled = boolean(value, "enabled", false);
+    if (value.contains("listen")) {
+        if (!split_address(text(value, "listen", ""), web.listen_host, web.listen_port))
+            throw std::invalid_argument("web.listen must be IPv4:port or [IPv6]:port");
+    }
+    if (!loopback(web.listen_host))
+        throw std::invalid_argument("web.listen must be a loopback address: only the TLS front may reach it");
+    web.trusted_proxies = networks(value, "trusted_proxies", web.trusted_proxies);
+    web.hosts = string_list(value, "hosts", 16);
+    for (auto& host : web.hosts) {
+        std::transform(host.begin(), host.end(), host.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (!valid_domain(host)) throw std::invalid_argument("web.hosts entries must be DNS hostnames");
+    }
+    if (web.hosts.empty() && !config.tls_domain.empty()) {
+        std::string host = config.tls_domain;
+        std::transform(host.begin(), host.end(), host.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        web.hosts.push_back(std::move(host));
+    }
+    web.base_path = value.contains("base_path") ? text(value, "base_path", "") : "";
+    if (!web_base_path(web.base_path))
+        throw std::invalid_argument("web.base_path must be '/'-separated [A-Za-z0-9][A-Za-z0-9_-]* segments");
+    web.carrier = text(value, "carrier", web.carrier);
+    if (web.carrier != "websocket" && web.carrier != "https")
+        throw std::invalid_argument("web.carrier must be \"websocket\" or \"https\"");
+    web.users = string_list(value, "users", 4096);
+    if (value.contains("decoy")) {
+        if (!split_address(text(value, "decoy", ""), web.decoy_host, web.decoy_port))
+            throw std::invalid_argument("web.decoy must be IPv4:port or [IPv6]:port");
+    }
+    web.token_key_path = value.contains("token_key_path")
+                             ? resolve(base, text(value, "token_key_path", ""))
+                             : config.users_path.parent_path() / "web-token.key";
+    web.long_poll = std::chrono::seconds(number(value, "long_poll_seconds", 25, 5, 60));
+    web.reconnect_grace = std::chrono::seconds(number(value, "reconnect_grace_seconds", 120, 10, 3600));
+    web.batch_bytes = number(value, "batch_bytes", 2U << 20, 64U * 1024U, 2U << 20);
+    web.max_sessions = number(value, "max_sessions", 1024, 1, 100000);
+    web.max_sessions_per_user = number(value, "max_sessions_per_user", 16, 1, 1024);
+    web.max_streams_per_session = number(value, "max_streams_per_session", 64, 1, 1024);
+    if (!web.enabled) return;
+    if (web.hosts.empty()) throw std::invalid_argument("web.hosts is required when tls_domain is not set");
+    if (web.decoy_port == 0) throw std::invalid_argument("web.decoy is required: the site the WEB hosts serve");
+    for (const std::uint16_t taken : {config.proxy_port, config.control_port, config.metrics_port}) {
+        if (taken != 0 && taken == web.listen_port && loopback(config.proxy_host))
+            throw std::invalid_argument("web.listen must not reuse another listener's port");
+    }
+    if (web.decoy_port == web.listen_port && web.decoy_host == web.listen_host)
+        throw std::invalid_argument("web.decoy must not point at web.listen");
+}
+
+} // namespace
+
 Config Config::parse(const nlohmann::json& value, const std::filesystem::path& base) {
     if (!value.is_object()) throw std::invalid_argument("configuration must be a JSON object");
     const std::set<std::string> allowed{
@@ -401,7 +503,7 @@ Config Config::parse(const nlohmann::json& value, const std::filesystem::path& b
         "api_read_token_env", "control_allow",
         "metrics_host", "metrics_port", "metrics_token_env", "metrics_allow", "unique_ip_min_bytes",
         "proxy_protocol", "proxy_protocol_allow", "upstreams", "masking_scope", "me_nat_ip",
-        "me_connections_per_dc_total", "me_ipv6", "me_config_v6_path", "shaping"};
+        "me_connections_per_dc_total", "me_ipv6", "me_config_v6_path", "shaping", "web"};
     for (const auto& [key, ignored] : value.items()) {
         (void)ignored;
         if (!allowed.contains(key)) throw std::invalid_argument("unknown configuration option: " + key);
@@ -666,6 +768,11 @@ Config Config::parse(const nlohmann::json& value, const std::filesystem::path& b
             config.direct_fallback_dcs.push_back(dc);
         }
     }
+    if (value.contains("web")) {
+        parse_web(value.at("web"), config, base);
+    } else {
+        config.web.token_key_path = config.users_path.parent_path() / "web-token.key";
+    }
     return config;
 }
 
@@ -785,6 +892,26 @@ nlohmann::json Config::public_view() const {
         {"masking_scope", masking_scope},
         {"me_nat_ip", me_nat_ip},
         {"shaping", shaping_view(shaping)},
+        {"web",
+         {{"enabled", web.enabled},
+          {"listen", (web.listen_host.find(':') != std::string::npos ? "[" + web.listen_host + "]"
+                                                                     : web.listen_host) +
+                         ":" + std::to_string(web.listen_port)},
+          {"trusted_proxies", web.trusted_proxies},
+          {"hosts", web.hosts},
+          {"base_path", web.base_path},
+          {"carrier", web.carrier},
+          {"users", web.users},
+          {"decoy", (web.decoy_host.find(':') != std::string::npos ? "[" + web.decoy_host + "]"
+                                                                   : web.decoy_host) +
+                        ":" + std::to_string(web.decoy_port)},
+          {"token_key_path", web.token_key_path.string()},
+          {"long_poll_seconds", web.long_poll.count()},
+          {"reconnect_grace_seconds", web.reconnect_grace.count()},
+          {"batch_bytes", web.batch_bytes},
+          {"max_sessions", web.max_sessions},
+          {"max_sessions_per_user", web.max_sessions_per_user},
+          {"max_streams_per_session", web.max_streams_per_session}}},
         {"device_window_seconds", device_window.count()}};
 }
 

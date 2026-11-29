@@ -55,6 +55,34 @@ struct MediaShapingRule {
     bool operator==(const MediaShapingRule&) const = default;
 };
 
+// WEB proxy gateway (docs/web-proxy.md). A TLS front (Caddy) sends every
+// request of the WEB hosts as plain HTTP/1.1 to `listen`; authenticated bridge
+// and carrier requests are served here, everything else goes to `decoy`.
+struct WebConfig {
+    bool enabled{false};
+    std::string listen_host{"127.0.0.1"};
+    std::uint16_t listen_port{18080};
+    // Fronts whose single X-Forwarded-For address is the client's.
+    std::vector<std::string> trusted_proxies{"127.0.0.1/32", "::1/128"};
+    // Public hostnames (lowercase); default: tls_domain.
+    std::vector<std::string> hosts;
+    std::string base_path;
+    // Carrier of new sessions: "websocket" (the bridge falls back to https
+    // when the socket does not open) or "https".
+    std::string carrier{"websocket"};
+    // Users allowed on WEB; empty = every enabled user.
+    std::vector<std::string> users;
+    std::string decoy_host{"127.0.0.1"};
+    std::uint16_t decoy_port{0};
+    std::filesystem::path token_key_path;
+    std::chrono::seconds long_poll{25};
+    std::chrono::seconds reconnect_grace{120};
+    std::size_t batch_bytes{2U << 20};
+    std::size_t max_sessions{1024};
+    std::size_t max_sessions_per_user{16};
+    std::size_t max_streams_per_session{64};
+};
+
 struct ShapingConfig {
     MediaShapingRule media_download;  // Telegram -> client
     MediaShapingRule media_upload;    // client -> Telegram
@@ -237,6 +265,7 @@ struct Config {
     // Media shaping (see MediaShapingRule). The legacy top-level keys
     // media_user_rate_kbps / media_total_rate_kbps fill media_download.
     ShapingConfig shaping;
+    WebConfig web;
     // How long a device's auth key stays listed in the devices gauge after its
     // last connection closed. An idle key never blocks a new device.
     std::chrono::seconds device_window{900};
