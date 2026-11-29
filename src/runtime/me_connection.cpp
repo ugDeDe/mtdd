@@ -220,6 +220,9 @@ void Runtime::Impl::fail_me(MeConn& me, Time now) {
         note_me_dial_result(me, false, now);
     }
     me.state = MeConn::State::backoff;
+    // The socket is gone, so its budget pause can never resume: keep the
+    // elapsed time in the maximum. The relay flag stays for housekeeping.
+    end_me_budget_pause(me, now, false);
     me.flush_pending = false;  // staged requests die with the session
     if (me.ping_token != 0) deadlines_.erase(me.ping_token);
     me.pending_pings.clear();

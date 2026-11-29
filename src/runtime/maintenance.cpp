@@ -340,18 +340,9 @@ void Runtime::Impl::unpause_clients_if_possible(Time now) {
             for (auto& me : pool.conns) {
                 if (me && me->budget_paused) {
                     me->budget_paused = false;
-                    ++me->budget_resumes;
-                    if (me->budget_paused_at != Time{}) {
-                        const auto age = now > me->budget_paused_at
-                                             ? std::chrono::duration_cast<
-                                                   std::chrono::milliseconds>(
-                                                   now - me->budget_paused_at)
-                                                   .count()
-                                             : 0;
-                        me->budget_pause_max_ms =
-                            std::max(me->budget_pause_max_ms,
-                                     static_cast<std::uint64_t>(age > 0 ? age : 0));
-                    }
+                    // A pause its socket's failure already ended (backoff
+                    // member) is not a resume.
+                    end_me_budget_pause(*me, now, true);
                     update_me_interest(*me);
                 }
             }

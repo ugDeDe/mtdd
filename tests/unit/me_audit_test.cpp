@@ -537,6 +537,141 @@ TEST(MeAudit, MeBudgetPauseAndResumeAreVisiblePerWorker) {
     test.reactor->me_pool_.clear();
 }
 
+// A paused member that retires without resuming keeps its pause in the
+// published maximum, and retirement is not counted as a resume.
+TEST(MeAudit, BudgetPauseMaxSurvivesPausedRetirement) {
+    AuditReactor test("me-budget-retire");
+    auto ready = make_ready();
+    auto owned = std::make_unique<mtdd::Runtime::Impl::MeConn>();
+    auto& me = *owned;
+    me.dc = 2;
+    me.state = mtdd::Runtime::Impl::MeConn::State::ready;
+    me.session = std::move(ready.session);
+    me.token = test.reactor->add_target({mtdd::Runtime::Impl::Kind::me, &me});
+    int sockets[2];
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets), 0);
+    me.fd.reset(sockets[0]);
+    mtdd::io::UniqueFd peer(sockets[1]);
+    auto& pool = test.reactor->me_pool_[2];
+    pool.desired_generation = 1;
+    pool.serving_generation = 1;
+    pool.scale_target = 1;
+    pool.conns.push_back(std::move(owned));
+
+    test.reactor->update_me_interest(me);
+    ASSERT_NE(me.armed & EPOLLIN, 0u);
+    const auto paused_at = mtdd::Runtime::Impl::Clock::now();
+    test.reactor->budget_used_ = test.config.global_buffer_bytes;
+    test.reactor->read_me(me, paused_at);
+    ASSERT_TRUE(me.budget_paused);
+    ASSERT_EQ(me.budget_pauses, 1u);
+
+    // The running pause is visible before retirement.
+    test.reactor->publish_me_worker_diagnostics(
+        2, paused_at + std::chrono::milliseconds{250});
+    auto snapshot = test.stats.snapshot();
+    EXPECT_EQ(snapshot.workers[0].me_dcs.at("2").max_pause_age_ms, 250u);
+
+    // Retire the still-paused member without ever resuming it. The elapsed
+    // pause must be folded into the retained maximum before the object dies.
+    me.draining = true;
+    me.draining_deadline = paused_at;
+    test.reactor->reap_me_pool(paused_at + std::chrono::seconds{2});
+    ASSERT_TRUE(pool.conns.empty());
+
+    test.reactor->publish_me_worker_diagnostics(
+        2, paused_at + std::chrono::seconds{2});
+    snapshot = test.stats.snapshot();
+    const auto& retired = snapshot.workers[0].me_dcs.at("2");
+    EXPECT_EQ(retired.budget_paused_connections, 0u)
+        << "a retired member is not a currently paused socket";
+    EXPECT_EQ(retired.current_pause_age_ms, 0u);
+    EXPECT_GE(retired.max_pause_age_ms, 2000u)
+        << "the maximum dropped when a paused member retired";
+    EXPECT_EQ(retired.budget_pauses_total, 1u);
+    EXPECT_EQ(retired.budget_resumes_total, 0u)
+        << "retirement without a resume must not count as one";
+
+    // Future samples must never go back below that observed maximum.
+    test.reactor->publish_me_worker_diagnostics(
+        2, paused_at + std::chrono::seconds{10});
+    snapshot = test.stats.snapshot();
+    EXPECT_GE(snapshot.workers[0].me_dcs.at("2").max_pause_age_ms, 2000u);
+
+    test.reactor->me_pool_.clear();
+}
+
+// A pause its socket's failure ended is not a currently paused socket and
+// is not counted as a resume when housekeeping clears the relay flag.
+TEST(MeAudit, BudgetPausedBackoffMemberIsNotACurrentlyPausedSocket) {
+    AuditReactor test("me-budget-backoff");
+    auto ready = make_ready();
+    auto owned = std::make_unique<mtdd::Runtime::Impl::MeConn>();
+    auto& me = *owned;
+    me.dc = 2;
+    me.state = mtdd::Runtime::Impl::MeConn::State::ready;
+    me.session = std::move(ready.session);
+    me.token = test.reactor->add_target({mtdd::Runtime::Impl::Kind::me, &me});
+    int sockets[2];
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets), 0);
+    me.fd.reset(sockets[0]);
+    mtdd::io::UniqueFd peer(sockets[1]);
+    me.clients = 2;
+    auto& pool = test.reactor->me_pool_[2];
+    pool.desired_generation = 1;
+    pool.serving_generation = 1;
+    pool.scale_target = 1;
+    pool.conns.push_back(std::move(owned));
+
+    test.reactor->update_me_interest(me);
+    ASSERT_NE(me.armed & EPOLLIN, 0u);
+    const auto paused_at = mtdd::Runtime::Impl::Clock::now();
+    test.reactor->budget_used_ = test.config.global_buffer_bytes;
+    test.reactor->read_me(me, paused_at);
+    ASSERT_TRUE(me.budget_paused);
+    ASSERT_EQ(me.budget_pauses, 1u);
+
+    // Fail the socket while it is budget-paused. The relay flag is retained
+    // (existing behavior) but the member now has no fd and no clients.
+    test.reactor->fail_me(me, paused_at + std::chrono::milliseconds{150});
+    ASSERT_EQ(me.state, mtdd::Runtime::Impl::MeConn::State::backoff);
+    ASSERT_FALSE(me.fd.valid());
+    ASSERT_TRUE(me.budget_paused)
+        << "diagnostics must not clear the existing relay gate";
+    ASSERT_GT(me.next_attempt, paused_at + std::chrono::milliseconds{150})
+        << "the failed member must still be scheduled for retry";
+
+    test.reactor->publish_me_worker_diagnostics(
+        2, paused_at + std::chrono::seconds{5});
+    auto snapshot = test.stats.snapshot();
+    const auto& backoff = snapshot.workers[0].me_dcs.at("2");
+    EXPECT_EQ(backoff.budget_paused_connections, 0u)
+        << "a closed/backoff member without a socket was reported as paused";
+    EXPECT_EQ(backoff.bound_clients_on_paused, 0u);
+    EXPECT_EQ(backoff.current_pause_age_ms, 0u);
+    EXPECT_GE(backoff.max_pause_age_ms, 150u)
+        << "the terminal pause duration was not retained";
+    EXPECT_EQ(backoff.budget_pauses_total, 1u);
+    EXPECT_EQ(backoff.budget_resumes_total, 0u);
+
+    // Housekeeping still clears the retained relay flag and re-arms nothing
+    // without a socket, but that terminal clear is not a resume.
+    test.reactor->budget_used_ = 0;
+    test.reactor->unpause_clients_if_possible(
+        paused_at + std::chrono::seconds{5});
+    EXPECT_FALSE(me.budget_paused);
+    EXPECT_EQ(me.budget_resumes, 0u)
+        << "a terminal pause was counted as a successful resume";
+    test.reactor->publish_me_worker_diagnostics(
+        2, paused_at + std::chrono::seconds{6});
+    snapshot = test.stats.snapshot();
+    EXPECT_EQ(snapshot.workers[0].me_dcs.at("2").budget_resumes_total, 0u);
+    EXPECT_GE(snapshot.workers[0].me_dcs.at("2").max_pause_age_ms, 150u);
+
+    test.reactor->remove_target(me.token);
+    test.reactor->me_pool_.clear();
+}
+
 // A valid RPC_PROXY_ANS whose payload this client's encoder rejects (empty or
 // unaligned) is a fault of that answer only: the client is closed, the shared
 // ME writer and the other clients multiplexed on it keep working.

@@ -298,7 +298,12 @@ void Runtime::Impl::publish_me_worker_diagnostics(std::int16_t dc, Time now) noe
                     std::max(values.worst_writer_rtt_us, worst);
                 if (connection->slow_since != Time{}) ++values.slow_writers;
             }
-            if (!connection->budget_paused) continue;
+            // A failed member in backoff keeps the relay flag until
+            // housekeeping clears it, but has no socket: not a paused read.
+            if (!connection->budget_paused || !connection->fd.valid() ||
+                connection->state != MeConn::State::ready) {
+                continue;
+            }
             ++values.budget_paused_connections;
             values.bound_clients_on_paused += connection->clients;
             if (connection->budget_paused_at == Time{} ||
@@ -408,6 +413,19 @@ void Runtime::Impl::fold_me_control(MeConn& me) noexcept {
     me.control_malformed = 0;
 }
 
+void Runtime::Impl::end_me_budget_pause(MeConn& me, Time now, bool resumed) noexcept {
+    if (me.budget_paused_at == Time{}) return;
+    const auto age = now > me.budget_paused_at
+                         ? std::chrono::duration_cast<std::chrono::milliseconds>(
+                               now - me.budget_paused_at)
+                               .count()
+                         : 0;
+    me.budget_pause_max_ms =
+        std::max(me.budget_pause_max_ms, static_cast<std::uint64_t>(age > 0 ? age : 0));
+    me.budget_paused_at = Time{};
+    if (resumed) ++me.budget_resumes;
+}
+
 void Runtime::Impl::fold_me_counters(MeConn& me) noexcept {
     fold_me_control(me);
     if (const auto found = me_pool_.find(me.dc); found != me_pool_.end()) {
@@ -464,7 +482,7 @@ void Runtime::Impl::advance_me_generation(std::int16_t dc, Time now) {
         if (connection->clients == 0) {
             // Never-ready intermediate generation: nothing can be served by it,
             // so it is closed immediately instead of accumulating sockets.
-            retire_me(*connection);
+            retire_me(*connection, now);
         } else {
             // Clients are already bound to it (cold start only): keep them, but
             // never give it new clients.
@@ -696,7 +714,7 @@ void Runtime::Impl::reap_me_pool(Time now) {
                 dead.push_back(connection.get());
             }
         }
-        for (MeConn* connection : dead) retire_me(*connection);
+        for (MeConn* connection : dead) retire_me(*connection, now);
     }
 }
 
@@ -875,12 +893,15 @@ void Runtime::Impl::scale_me_pool(std::int16_t dc, Time now) {
     recompute_ready();
 }
 
-void Runtime::Impl::retire_me(MeConn& me) {
+void Runtime::Impl::retire_me(MeConn& me, Time now) {
     const std::int16_t dc = me.dc;
     DcPool* pool = nullptr;
     if (const auto found = me_pool_.find(dc); found != me_pool_.end()) {
         pool = &found->second;
     }
+    // A pause still running when the member leaves the pool keeps its
+    // duration in the retained maximum; retiring is not a resume.
+    end_me_budget_pause(me, now, false);
     // Fold inbound control counters and socket bytes before the session is
     // released: the per-DC totals stay monotone across replacements.
     fold_me_counters(me);

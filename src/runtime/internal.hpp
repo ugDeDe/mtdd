@@ -2155,10 +2155,15 @@ struct Runtime::Impl {
     // mirrors. Called exactly once, when the connection leaves the pool: a
     // failed connection keeps its slot (and its byte mirror) across retries.
     void fold_me_counters(MeConn& me) noexcept;
+    // Ends the running budget pause of `me` (budget_paused_at), folding its
+    // duration into budget_pause_max_ms. `resumed`: the read was re-armed on
+    // the same socket (counted in budget_resumes); otherwise the socket failed
+    // or retired. budget_paused itself is left to the caller.
+    void end_me_budget_pause(MeConn& me, Time now, bool resumed) noexcept;
     void reap_me_pool(Time now);
     void evict_slow_me_writers(Time now);
     void scale_me_pool(std::int16_t dc, Time now);
-    void retire_me(MeConn& me);
+    void retire_me(MeConn& me, Time now);
     // Successor-first metadata replacement: build the new generation, keep the
     // working generation serving until the successor is ready, and only then
     // drain the older one.
