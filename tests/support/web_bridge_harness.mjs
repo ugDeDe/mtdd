@@ -3,10 +3,12 @@
 // one logical stream (obfuscated2, secure tag, DC 2) whose payload must come
 // back from the echo DC. Prints "OK <carrier>" and exits 0 on success.
 //
-// usage: node web_bridge_harness.mjs <port> <capability> <secret-hex> <payload-bytes>
+// usage: node web_bridge_harness.mjs <port> <capability> <secret-hex> <payload-bytes> [webview|port]
+// `port` plays Desktop's loopback parent page: a MessageChannel instead of
+// TelegramWebProxy, whole batches both ways, object controls.
 import crypto from 'node:crypto';
 
-const [port, capability, secretHex, payloadSize] = process.argv.slice(2);
+const [port, capability, secretHex, payloadSize, boundary = 'webview'] = process.argv.slice(2);
 const origin = `http://127.0.0.1:${port}`;
 const fail = (why) => { console.log('FAIL ' + why); process.exit(1); };
 setTimeout(() => fail('timeout'), 20000);
@@ -21,7 +23,9 @@ if (!match) fail('no script');
 const nonce = crypto.randomBytes(32).toString('base64url');
 const posted = [];
 let wake = null;
-const bridge = { postMessage(value) { posted.push(value); if (wake) wake(); }, onmessage: null };
+const push = (value) => { posted.push(value); if (wake) wake(); };
+const bridge = { postMessage: push, onmessage: null };
+const listeners = {};
 const next = async (predicate) => {
   for (;;) {
     const index = posted.findIndex(predicate);
@@ -30,10 +34,11 @@ const next = async (predicate) => {
   }
 };
 globalThis.window = globalThis;
-globalThis.TelegramWebProxy = bridge;
-globalThis.location = { hash: '#android=' + nonce, pathname: '/', host: `127.0.0.1:${port}` };
+if (boundary === 'webview') globalThis.TelegramWebProxy = bridge;
+globalThis.parent = boundary === 'port' ? { frame: 'loopback parent' } : globalThis;
+globalThis.location = { hash: boundary === 'webview' ? '#android=' + nonce : '', pathname: '/', host: `127.0.0.1:${port}` };
 globalThis.history = { replaceState() {} };
-globalThis.addEventListener = () => {};
+globalThis.addEventListener = (type, fn) => { listeners[type] = fn; };
 const realFetch = globalThis.fetch;
 globalThis.fetch = (url, init) => realFetch(origin + url, init);
 const RealWebSocket = globalThis.WebSocket;
@@ -46,8 +51,36 @@ globalThis.WebSocket = class extends RealWebSocket {
 };
 (0, eval)(match[1]);
 
-const init = JSON.parse(await next((v) => typeof v === 'string' && v.includes('tproxy-android-init')));
-if (init.v !== 1 || init.nonce !== nonce) fail('bad init');
+let send;
+if (boundary === 'webview') {
+  const init = JSON.parse(await next((v) => typeof v === 'string' && v.includes('tproxy-android-init')));
+  if (init.v !== 1 || init.nonce !== nonce) fail('bad init');
+  send = (data) => bridge.onmessage({ data });
+} else {
+  const channel = new MessageChannel();
+  // A message from anywhere but the loopback parent is ignored.
+  listeners.message({ source: {}, origin: 'http://127.0.0.1:4242', data: { t: 'tproxy-init', v: 1 }, ports: [channel.port2] });
+  listeners.message({ source: globalThis.parent, origin: 'https://evil.example', data: { t: 'tproxy-init', v: 1 }, ports: [channel.port2] });
+  const real = new MessageChannel();
+  listeners.message({ source: globalThis.parent, origin: 'http://127.0.0.1:4242', data: { t: 'tproxy-init', v: 1 }, ports: [real.port2] });
+  real.port1.onmessage = (e) => push(e.data);
+  send = (data) => real.port1.postMessage(data);
+}
+// Relay frames reaching the app, one by one (batches are split in port mode).
+const frames = [];
+const nextFrame = async () => {
+  while (!frames.length) {
+    const value = Buffer.from(await next((v) => v instanceof ArrayBuffer));
+    let p = 0;
+    while (p < value.length) {
+      const length = value.readUInt32BE(p + 4);
+      frames.push(value.subarray(p, p + 8 + length));
+      p += 8 + length;
+    }
+    if (boundary === 'webview' && frames.length !== 1) fail('more than one frame in a message');
+  }
+  return frames.shift();
+};
 
 const frame = (type, stream, payload = Buffer.alloc(0)) => {
   const out = Buffer.alloc(8 + payload.length);
@@ -57,8 +90,8 @@ const frame = (type, stream, payload = Buffer.alloc(0)) => {
   return out;
 };
 const buffer = (bytes) => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.length);
-bridge.onmessage({ data: buffer(frame(0x10, 0, Buffer.from([1]))) });
-const welcome = Buffer.from(await next((v) => v instanceof ArrayBuffer));
+send(buffer(frame(0x10, 0, Buffer.from([1]))));
+const welcome = await nextFrame();
 if (welcome.length !== 8 || welcome[0] !== 0x11) fail('no WELCOME');
 
 // One stream: obfuscated2 init + one transport message.
@@ -78,13 +111,11 @@ const message = Buffer.alloc(4 + payload.length);
 message.writeUInt32LE(payload.length, 0);
 payload.copy(message, 4);
 const up = Buffer.concat([frame(0x01, 1), frame(0x02, 1, Buffer.concat([initWire, c2s.update(message)]))]);
-bridge.onmessage({ data: buffer(up) });
+send(buffer(up));
 
 let plain = Buffer.alloc(0);
 for (;;) {
-  const value = Buffer.from(await next((v) => v instanceof ArrayBuffer));
-  // One frame per postMessage, as the apps expect.
-  if (value.length !== 8 + value.readUInt32BE(4)) fail('more than one frame in a message');
+  const value = await nextFrame();
   const type = value[0];
   const stream = value.readUInt32BE(0) & 0xffffff;
   if (type === 0x03 && stream === 1) fail('stream closed');
@@ -94,6 +125,8 @@ for (;;) {
 }
 const length = plain.readUInt32LE(0);
 if (!plain.subarray(4, 4 + length).equals(payload)) fail('echo mismatch');
-bridge.onmessage({ data: JSON.stringify({ t: 'close' }) });
+const connected = posted.some((v) => (typeof v === 'string' ? v.includes('"connected"') : v && v.state === 'connected'));
+if (!connected) fail('no connected status');
+send(boundary === 'webview' ? JSON.stringify({ t: 'close' }) : { t: 'close' });
 console.log('OK ' + carrier);
 setTimeout(() => process.exit(0), 200);

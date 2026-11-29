@@ -562,7 +562,7 @@ std::uint16_t free_port() {
     return local ? local->port : 0;
 }
 
-void run_bridge_under_node(const std::string& carrier) {
+void run_bridge_under_node(const std::string& carrier, const std::string& boundary = "webview") {
     int status = 0;
     (void)run_command("node --version", status);
     if (status != 0) GTEST_SKIP() << "node is not installed";
@@ -582,7 +582,7 @@ void run_bridge_under_node(const std::string& carrier) {
         std::filesystem::path(__FILE__).parent_path().parent_path() / "support" / "web_bridge_harness.mjs";
     const std::string output = run_command(
         "node " + harness.string() + " " + std::to_string(port) + " " + capability + " " +
-            std::string(kSecretHex) + " 70000 2>&1",
+            std::string(kSecretHex) + " 70000 " + boundary + " 2>&1",
         status);
     EXPECT_EQ(status, 0) << output;
     EXPECT_NE(output.find("OK " + carrier), std::string::npos) << output;
@@ -597,3 +597,7 @@ void run_bridge_under_node(const std::string& carrier) {
 TEST(WebGateway, BridgeScriptRunsEndToEndOverWebSocket) { run_bridge_under_node("websocket"); }
 
 TEST(WebGateway, BridgeScriptRunsEndToEndOverHttps) { run_bridge_under_node("https"); }
+
+TEST(WebGateway, BridgeScriptServesTheLoopbackParentBoundary) {
+    run_bridge_under_node("websocket", "port");
+}

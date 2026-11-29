@@ -8,7 +8,12 @@
 // frame per postMessage (Desktop and Android expect exactly that). The app
 // may replace postMessage after init (Android's base64 shim), so it is looked
 // up on every call. Controls: {"t":"close"} from the app ends the session;
-// {"t":"status","state":"connecting"|"failed"} goes to the app.
+// {"t":"status","state":"connecting"|"connected"|"failed"} goes to the app.
+//
+// Loopback boundary (Desktop's system-browser fallback): a numeric loopback
+// parent frames this page and posts {t:'tproxy-init',v:1} with one
+// MessagePort. Then whole frame batches travel as ArrayBuffers both ways and
+// controls are plain objects.
 
 #include "bridge.hpp"
 
@@ -25,7 +30,10 @@ const OPTS={mode:'same-origin',credentials:'omit',cache:'no-store',redirect:'err
 const api=p=>CFG.base+'api/v1/'+p;
 const app=()=>window.TelegramWebProxy;
 const post=v=>{try{const b=app();if(b&&typeof b.postMessage==='function')b.postMessage(v)}catch(e){}};
-const control=o=>post(JSON.stringify(o));
+// Where app-bound output goes: the WebView object (one frame per message,
+// JSON controls) or a loopback MessagePort (batches, object controls).
+let sink={deliver:buf=>split(buf,f=>post(f)),control:o=>post(JSON.stringify(o))};
+const control=o=>sink.control(o);
 let nonce=null;
 {const m=/^#android=([A-Za-z0-9_-]{43})$/.exec(location.hash||'');if(m)nonce=m[1];}
 try{history.replaceState(null,'',location.pathname)}catch(e){}
@@ -47,7 +55,7 @@ const split=(buf,each)=>{
  }
  return true;
 };
-const toApp=buf=>{if(!split(buf,f=>post(f)))fail();};
+const toApp=buf=>{if(!split(buf,()=>{})){fail();return;}sink.deliver(buf);};
 const takeBatch=()=>{
  let n=0,k=0;
  while(k<S.queue.length&&(k===0||n+S.queue[k].length<=MAX_BATCH)){n+=S.queue[k].length;k++;}
@@ -144,14 +152,15 @@ const create=async hello=>{
   if(!token||!Number.isSafeInteger(cursor)||S.closed)throw new Error('session');
   S.token=token;S.cursor=cursor;
   toApp(body);
+  control({t:'status',state:'connected'});
   if(mode==='websocket')startWs();else startHttps();
  }catch(e){fail();}
 };
 const onApp=ev=>{
  if(S.closed)return;
  const d=ev&&ev.data;
- if(typeof d==='string'){
-  let o=null;try{o=JSON.parse(d);}catch(e){return;}
+ if(typeof d==='string'||(d&&typeof d==='object'&&!(d instanceof ArrayBuffer))){
+  let o=d;if(typeof d==='string'){try{o=JSON.parse(d);}catch(e){return;}}
   if(o&&o.t==='close'){S.closed=true;teardown();}
   return;
  }
@@ -163,11 +172,27 @@ const onApp=ev=>{
  }
  enqueue(d);
 };
-const b=app();
-if(!b||!nonce)return;
-try{b.onmessage=onApp;}catch(e){return;}
-control({t:'tproxy-android-init',v:1,nonce});
 addEventListener('pagehide',()=>{if(!S.closed){S.closed=true;teardown();}});
+const b=app();
+if(b&&nonce){
+ try{b.onmessage=onApp;}catch(e){return;}
+ control({t:'tproxy-android-init',v:1,nonce});
+ return;
+}
+// Loopback parent: accepted once, only from the parent frame, only from an
+// explicit numeric loopback origin, only the exact init object with one port.
+let adopted=false;
+addEventListener('message',ev=>{
+ if(adopted||window.parent===window||ev.source!==window.parent)return;
+ if(!/^http:\/\/127\.0\.0\.1:[0-9]{1,5}$/.test(ev.origin||''))return;
+ const d=ev.data;
+ if(!d||typeof d!=='object'||d.t!=='tproxy-init'||d.v!==1||Object.keys(d).length!==2)return;
+ if(!ev.ports||ev.ports.length!==1)return;
+ adopted=true;
+ const port=ev.ports[0];
+ sink={deliver:buf=>{try{port.postMessage(buf,[buf]);}catch(e){}},control:o=>{try{port.postMessage(o);}catch(e){}}};
+ port.onmessage=e=>onApp({data:e.data});
+});
 })();)JS";
 
 }  // namespace
