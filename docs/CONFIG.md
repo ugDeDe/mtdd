@@ -504,15 +504,17 @@ TLS и проксирует домен в mtdd:
 }
 ```
 
-Пример Caddyfile (сверьте синтаксис со своей версией Caddy; порт 80 для
-выпуска сертификата слушает сам Caddy):
+Caddyfile, проверенный на Caddy 2.11.7: всё на loopback, кроме порта 80
+(выпуск сертификата и редирект на HTTPS):
 
 ```caddyfile
 {
+	default_bind 127.0.0.1
 	https_port 18443
-	servers :18443 {
+	servers 127.0.0.1:18443 {
 		listener_wrappers {
 			proxy_protocol {
+				timeout 5s
 				allow 127.0.0.1/32
 			}
 			tls
@@ -521,18 +523,27 @@ TLS и проксирует домен в mtdd:
 	}
 }
 
+http://proxy.example.com {
+	bind 0.0.0.0
+	redir https://{host}{uri} permanent
+}
+
 proxy.example.com {
 	reverse_proxy 127.0.0.1:18080 {
-		header_up X-Forwarded-For {remote_host}
 		flush_interval -1
 	}
 }
 
-http://127.0.0.1:18081 {
+http://:18081 {
 	root * /srv/site
 	file_server
 }
 ```
+
+`X-Forwarded-For` Caddy ставит сам: ровно один адрес клиента, а за
+`proxy_protocol` — настоящий. Сайт-приманка объявлен как `http://:18081`, а не
+`http://127.0.0.1:18081`: шлюз передаёт исходный `Host`, и блок, привязанный к
+имени `127.0.0.1`, отвечал бы на настоящий домен пустой страницей.
 
 Весь домен (или весь `base_path`) должен идти в mtdd: если фронт будет
 выделять только пути транспорта, запросы с меткой и без неё станут
