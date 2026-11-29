@@ -1,4 +1,5 @@
 #include "internal.hpp"
+#include "random.hpp"
 
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -315,11 +316,14 @@ Runtime::Impl::Client* Runtime::Impl::make_client(io::UniqueFd fd, Time now,
     ++handshake_count_;
     handshake_reserved = false;
     try {
-        deadlines_.set(token, now + config_.handshake_timeout);
-        if (masking_enabled() && config_.hello_masking_timeout.count() > 0 &&
-            config_.hello_masking_timeout < config_.handshake_timeout) {
-            raw->deadline_kind = Client::DeadlineKind::hello_masking;
-            deadlines_.set(token, now + config_.hello_masking_timeout);
+        const auto hold = config_.proxy_protocol ? std::chrono::milliseconds{0}
+                                                 : hello_hold_delay();
+        if (hold.count() > 0) {
+            raw->hello_hold = true;
+            raw->deadline_kind = Client::DeadlineKind::hello_hold;
+            deadlines_.set(token, now + hold);
+        } else {
+            arm_hello_deadlines(*raw, now);
         }
         reaccount(*raw);
         update_client_interest(*raw);
@@ -331,6 +335,47 @@ Runtime::Impl::Client* Runtime::Impl::make_client(io::UniqueFd fd, Time now,
         throw;
     }
     return raw;
+}
+
+void Runtime::Impl::arm_hello_deadlines(Client& client, Time now) {
+    client.deadline_kind = Client::DeadlineKind::handshake;
+    deadlines_.set(client.token, now + config_.handshake_timeout);
+    if (masking_enabled() && config_.hello_masking_timeout.count() > 0 &&
+        config_.hello_masking_timeout < config_.handshake_timeout) {
+        client.deadline_kind = Client::DeadlineKind::hello_masking;
+        deadlines_.set(client.token, now + config_.hello_masking_timeout);
+    }
+}
+
+std::chrono::milliseconds Runtime::Impl::hello_hold_delay() {
+    const auto low = config_.hello_hold_min.count();
+    const auto high = config_.hello_hold_max.count();
+    if (high <= 0) return std::chrono::milliseconds{0};
+    if (high <= low) return config_.hello_hold_max;
+    const auto span = static_cast<std::uint64_t>(high - low) + 1U;
+    return std::chrono::milliseconds(
+        low + static_cast<std::chrono::milliseconds::rep>(detail::random_u32(random_) % span));
+}
+
+void Runtime::Impl::release_hello_hold(Client& client, Time now) {
+    client.hello_hold = false;
+    // The listener's minimal receive buffer (and the window clamp it set at
+    // the handshake) were inherited; lift both so the window opens. With
+    // window scale 0 the advertised window cannot exceed 64 KiB anyway.
+    const int rcvbuf = 128 * 1024;
+    const int clamp = 65535;
+    (void)::setsockopt(client.fd.get(), SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+    (void)::setsockopt(client.fd.get(), IPPROTO_TCP, TCP_WINDOW_CLAMP, &clamp, sizeof(clamp));
+    if (client.watched) {
+        watch_log(client, "hello_hold",
+                  "held_ms=" + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                  now - client.accepted_at)
+                                                  .count()));
+    }
+    arm_hello_deadlines(client, now);
+    // Level-triggered: bytes queued during the pause raise EPOLLIN at once,
+    // and reading them sends the window update.
+    update_client_interest(client);
 }
 
 void Runtime::Impl::admit_client_peer(Client& client, Time now) {
@@ -402,6 +447,7 @@ void Runtime::Impl::handle_client(Client& client, std::uint32_t events, Time now
 void Runtime::Impl::read_client(Client& client, Time now) {
     if (client.draining || client.budget_paused || client.read_eof || client.close_requested) return;
     if (!client.held_server_hello.empty()) return;  // released by its deadline
+    if (client.hello_hold) return;  // released by its deadline
     if (client.c2s_backpressured) return;  // resumed by flush_direct()/pump_c2s()
     if (client.rate_pause_c2s) return;  // resumed by process_rate_resumes()
     if (client.phase == Client::Phase::relay && client.rate_up != 0 &&

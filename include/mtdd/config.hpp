@@ -197,6 +197,20 @@ struct Config {
     // Telegram sends its ClientHello right after connect. 0 = off (wait
     // handshake_timeout, then close); at or above handshake_timeout = off.
     std::chrono::milliseconds hello_masking_timeout{5000};
+    // Pause in the middle of the ClientHello (TCP flow control). The listener
+    // gets the smallest receive buffer the kernel allows, so the SYN-ACK
+    // offers a ~1.1 KB window and the first ClientHello bytes fill it: the
+    // client's stack then sees a zero window and waits. Each connection is
+    // left unread for a delay drawn from [min, max]; then its buffer is
+    // enlarged and read, the window opens and the client sends the rest. A
+    // ClientHello that fits the first window (the 517-byte record) is only
+    // delayed. Costs: every connection's window scale is 0 (client->proxy
+    // window at most 64 KiB, upload <= 64 KiB per RTT) and the SYN-ACK window
+    // is unusual. Handshake and masking timeouts start when the pause ends.
+    // max 0 (the default) = off; max defaults to min.
+    std::chrono::milliseconds hello_hold_min{0};
+    std::chrono::milliseconds hello_hold_max{0};
+    static constexpr std::chrono::milliseconds kMaxHelloHold{5000};
     // Relay session lifetime. Each session draws its own lifetime uniformly
     // from [min, max] when it starts relaying; past it, the session is closed
     // as soon as it has been silent for relay_max_age_idle (no bytes either

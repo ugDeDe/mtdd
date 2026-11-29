@@ -392,7 +392,7 @@ Config Config::parse(const nlohmann::json& value, const std::filesystem::path& b
         "workers", "max_connections", "max_handshakes", "max_frame_bytes", "connection_queue_bytes",
         "global_buffer_bytes", "handshake_timeout_seconds", "client_clock_skew_seconds", "idle_timeout_seconds", "shutdown_timeout_seconds",
         "server_hello_delay_min_ms", "server_hello_delay_max_ms", "server_hello_delay_auto",
-        "s2c_padding_max_bytes", "hello_masking_timeout_ms", "relay_max_age_min_seconds",
+        "s2c_padding_max_bytes", "hello_masking_timeout_ms", "hello_hold_min_ms", "hello_hold_max_ms", "relay_max_age_min_seconds",
         "relay_max_age_max_seconds", "relay_max_age_idle_seconds", "metadata_refresh_seconds", "fallback_host", "fallback_port", "masking", "unique_ip_stats_path", "usage_state_path",
         "direct_fallback_enabled", "direct_fallback_dcs", "me_connections_per_dc",
         "me_clients_per_writer", "client_keepalive_seconds", "client_ack_timeout_seconds",
@@ -600,6 +600,17 @@ Config Config::parse(const nlohmann::json& value, const std::filesystem::path& b
         number(value, "s2c_padding_max_bytes", config.s2c_padding_max_bytes, 0, 15));
     config.hello_masking_timeout = std::chrono::milliseconds(
         number(value, "hello_masking_timeout_ms", config.hello_masking_timeout.count(), 0, 60000));
+    const auto max_hold = static_cast<std::uint64_t>(Config::kMaxHelloHold.count());
+    const auto hold_min = number(value, "hello_hold_min_ms", 0, 0, max_hold);
+    config.hello_hold_min = std::chrono::milliseconds(hold_min);
+    config.hello_hold_max =
+        std::chrono::milliseconds(number(value, "hello_hold_max_ms", hold_min, 0, max_hold));
+    if (config.hello_hold_min > config.hello_hold_max)
+        throw std::invalid_argument("hello_hold_min_ms must not exceed hello_hold_max_ms");
+    // Behind a PROXY-protocol front the accepted socket is the front's: its
+    // window does not reach the client.
+    if (config.proxy_protocol && config.hello_hold_max.count() > 0)
+        throw std::invalid_argument("hello_hold_*_ms cannot be used with proxy_protocol");
     const auto age_min = number(value, "relay_max_age_min_seconds", 0, 0, 7 * 86400);
     config.relay_max_age_min = std::chrono::seconds(age_min);
     config.relay_max_age_max = std::chrono::seconds(
@@ -754,6 +765,8 @@ nlohmann::json Config::public_view() const {
         {"server_hello_delay_auto", server_hello_delay_auto},
         {"s2c_padding_max_bytes", s2c_padding_max_bytes},
         {"hello_masking_timeout_ms", hello_masking_timeout.count()},
+        {"hello_hold_min_ms", hello_hold_min.count()},
+        {"hello_hold_max_ms", hello_hold_max.count()},
         {"relay_max_age_min_seconds", relay_max_age_min.count()},
         {"relay_max_age_max_seconds", relay_max_age_max.count()},
         {"relay_max_age_idle_seconds", relay_max_age_idle.count()},

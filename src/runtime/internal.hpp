@@ -1431,7 +1431,10 @@ struct Runtime::Impl {
             // held_server_hello is released when it fires (server_hello_delay_*)
             server_hello_delay,
             // ClientHello still incomplete at hello_masking_timeout: masking
-            hello_masking
+            hello_masking,
+            // hello_hold_*: the socket is left unread (zero window) until this
+            // fires; then the window opens and the handshake deadlines start.
+            hello_hold
         };
 
         std::uint64_t token{};
@@ -1483,6 +1486,8 @@ struct Runtime::Impl {
         bool connection_counted{false};
         bool metrics_counted{false};
         bool handshake_pending{false};
+        // Unread on purpose until its hello_hold deadline (hello_hold_*_ms).
+        bool hello_hold{false};
         bool draining{false};
         bool budget_paused{false};
         // Set when the budget paused this client's reads before its handshake
@@ -1954,6 +1959,10 @@ struct Runtime::Impl {
     // The server_hello_delay deadline: sends the held ServerHello and starts
     // the handshake deadline.
     void release_server_hello(Client& client, Time now);
+    // hello_hold_*_ms: per-connection pause, and its end (window reopened).
+    std::chrono::milliseconds hello_hold_delay();
+    void release_hello_hold(Client& client, Time now);
+    void arm_hello_deadlines(Client& client, Time now);
     void pump_client_out(Client& client);
     bool push_client_wire(Client& client, std::span<const std::uint8_t> wire,
                           bool rearm_interest = true);

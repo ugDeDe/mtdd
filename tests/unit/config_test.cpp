@@ -381,6 +381,39 @@ TEST(Config, ServerHelloDelayIsOffByDefaultAndBounded) {
     EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
 }
 
+TEST(Config, HelloHoldIsOffByDefaultAndBounded) {
+    const auto defaults = mtdd::Config::parse(minimal_config(), "/work");
+    EXPECT_EQ(defaults.hello_hold_min.count(), 0);
+    EXPECT_EQ(defaults.hello_hold_max.count(), 0);
+    EXPECT_EQ(defaults.public_view()["hello_hold_max_ms"].get<std::int64_t>(), 0);
+
+    auto value = minimal_config();
+    value["hello_hold_min_ms"] = 1000;
+    value["hello_hold_max_ms"] = 3000;
+    const auto parsed = mtdd::Config::parse(value, "/work");
+    EXPECT_EQ(parsed.hello_hold_min, std::chrono::milliseconds(1000));
+    EXPECT_EQ(parsed.hello_hold_max, std::chrono::milliseconds(3000));
+    EXPECT_EQ(parsed.public_view()["hello_hold_min_ms"].get<std::int64_t>(), 1000);
+    EXPECT_EQ(parsed.public_view()["hello_hold_max_ms"].get<std::int64_t>(), 3000);
+
+    value["hello_hold_max_ms"] = 5001;
+    EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+    value["hello_hold_max_ms"] = 999;
+    EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument) << "min > max";
+    value.erase("hello_hold_max_ms");
+    EXPECT_EQ(mtdd::Config::parse(value, "/work").hello_hold_max,
+              std::chrono::milliseconds(1000))
+        << "a minimum alone is a fixed hold";
+}
+
+TEST(Config, HelloHoldRejectsProxyProtocol) {
+    auto value = minimal_config();
+    value["hello_hold_min_ms"] = 1000;
+    value["proxy_protocol"] = true;
+    value["proxy_protocol_allow"] = nlohmann::json::array({"10.0.0.0/8"});
+    EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+}
+
 TEST(Config, S2cPaddingMaxDefaultsToFifteenAndIsBounded) {
     const auto defaults = mtdd::Config::parse(minimal_config(), "/work");
     EXPECT_EQ(defaults.s2c_padding_max_bytes, 15U);

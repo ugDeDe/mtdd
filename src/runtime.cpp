@@ -428,6 +428,15 @@ void Runtime::Impl::setup() {
     // per-connection setsockopt. Small FakeTLS records: no Nagle. Keepalive and
     // TCP_USER_TIMEOUT find vanished peers instead of idle_timeout.
     (void)io::set_tcp_nodelay(listener_.get());
+    // hello_hold: the smallest receive buffer (the kernel rounds it up to its
+    // minimum) makes the SYN-ACK offer a ~1.1 KB window, inherited by every
+    // accepted socket; release_hello_hold() enlarges it per connection.
+    if (config_.hello_hold_max.count() > 0 && !config_.proxy_protocol) {
+        const int smallest = 1;
+        if (::setsockopt(listener_.get(), SOL_SOCKET, SO_RCVBUF, &smallest, sizeof(smallest)) != 0) {
+            throw syscall_error("setsockopt SO_RCVBUF (hello_hold)");
+        }
+    }
     // Keep each connection's SYN for the platform fingerprint (read once in
     // make_client; the kernel frees it on read or close).
     if (config_.fingerprint) {
@@ -810,7 +819,7 @@ void Runtime::Impl::update_client_interest(Client& client) {
     // processed (or answered) before the hello is out.
     if (!client.read_eof && !client.draining && !client.budget_paused &&
         !client.close_requested && !rate_paused && !client.c2s_backpressured &&
-        client.held_server_hello.empty()) {
+        client.held_server_hello.empty() && !client.hello_hold) {
         desired |= EPOLLIN;
     }
     if (client_wants_write(client)) desired |= EPOLLOUT;

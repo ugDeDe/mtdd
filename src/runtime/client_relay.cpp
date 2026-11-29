@@ -383,6 +383,10 @@ void Runtime::Impl::on_client_deadline(Client& client, Time now) {
         release_server_hello(client, now);
         return;
     }
+    if (client.deadline_kind == Client::DeadlineKind::hello_hold) {
+        release_hello_hold(client, now);
+        return;
+    }
     if (client.deadline_kind == Client::DeadlineKind::fallback_idle) {
         on_fallback_deadline(client, now);
         return;
