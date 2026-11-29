@@ -444,6 +444,7 @@ enum class ApiRoute {
   shaping,
   pool,
   pool_hll,
+  web,
 };
 enum class ApiMethod { get, post, patch, delete_, other };
 
@@ -876,6 +877,22 @@ class Statistics {
   void set_device_lister(DeviceLister lister);
   std::vector<DeviceInfo> devices(const std::string& user) const;
 
+  // WEB proxy gateway counters (GET /v1/web, mtdd_web_*), provided by the
+  // gateway when it runs.
+  struct WebStats {
+    uint64_t bridge_pages{0};       // bridge pages served (authentic capability)
+    uint64_t sessions_created{0};
+    uint64_t sessions_live{0};
+    uint64_t sessions_websocket{0}; // live sessions carried by a WebSocket
+    uint64_t streams_live{0};
+    uint64_t stream_refused{0};     // OPENs the core or a limit refused
+    uint64_t decoy_requests{0};     // requests passed to the site
+    uint64_t local_404{0};          // authentic credentials used the wrong way
+  };
+  using WebLister = std::function<WebStats()>;
+  void set_web_lister(WebLister lister);
+  std::optional<WebStats> web_stats() const;
+
   // Runtime suspect table (GET /v1/suspects), provided by the runtime.
   struct SuspectInfo {
     std::string ip;
@@ -1121,6 +1138,12 @@ struct HttpOptions {
   std::string public_host;
   uint16_t public_port{0};
   std::string tls_domain;
+  // WEB proxy: links (tg://webproxy) for users allowed on it; empty hosts =
+  // WEB is off.
+  std::vector<std::string> web_hosts;
+  std::string web_base_path;
+  std::vector<std::string> web_users;  // empty = every user
+  std::string web_carrier;
   std::string bind_address{"127.0.0.1"};
   uint16_t port{0};  // 0 => ephemeral, actual port from start()
   // Required; never persisted or logged by this module. Supplied by the leader

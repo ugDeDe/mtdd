@@ -108,6 +108,7 @@
 | `POST /v1/pool` | admin | Задать набор профилей пулов |
 | `DELETE /v1/pool` | admin | Снять все профили |
 | `GET /v1/pool/hll` | read | Регистры HLL профилей для объединения между процессами |
+| `GET /v1/web` | read | WEB-прокси: включён ли шлюз, хосты, `base_path`, транспорт и счётчики (страницы-мосты, сессии по транспортам, потоки, отказы, запросы к сайту, локальные 404) |
 | `GET /v1/shaping` | read | Правила шейпинга медиа, их источник и живые счётчики (см. [Шейпинг медиа](#шейпинг-медиа)) |
 | `PATCH /v1/shaping` | admin | Временно изменить правила шейпинга |
 | `DELETE /v1/shaping` | admin | Вернуть правила шейпинга из конфигурации |
@@ -121,7 +122,7 @@
 | `GET /v1/users/{name}` | read | Пользователь со статистикой |
 | `PATCH /v1/users/{name}` | admin | Изменить поля |
 | `DELETE /v1/users/{name}` | admin | Удалить и отозвать сессии |
-| `GET /v1/users/{name}/links` | admin | Ссылки `https://t.me/proxy` и `tg://` |
+| `GET /v1/users/{name}/links` | admin | Ссылки `https://t.me/proxy` и `tg://`; при включённом WEB-прокси ещё массив `web` со ссылками `https://t.me/webproxy` и `tg://webproxy` по каждому хосту (секрет `dd`, под `base_path` — `base64url(0x70 ‖ 0xdd ‖ секрет)`) |
 | `POST /v1/users/{name}/rotate-secret` | admin | Новый секрет, старые сессии отзываются |
 | `POST /v1/users/{name}/enable` | admin | Включить |
 | `POST /v1/users/{name}/disable` | admin | Выключить и отозвать сессии |

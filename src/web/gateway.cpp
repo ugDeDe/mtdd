@@ -1467,12 +1467,16 @@ struct Gateway::Impl {
             }
         }
         counters.sessions_live.store(sessions.size(), std::memory_order_relaxed);
+        std::uint64_t websocket = 0;
+        for (const auto& [token, session] : sessions) websocket += session->ws != nullptr;
+        counters.sessions_websocket.store(websocket, std::memory_order_relaxed);
     }
 
     struct AtomicCounters {
         std::atomic<std::uint64_t> bridge_pages{0};
         std::atomic<std::uint64_t> sessions_created{0};
         std::atomic<std::uint64_t> sessions_live{0};
+        std::atomic<std::uint64_t> sessions_websocket{0};
         std::atomic<std::uint64_t> streams_live{0};
         std::atomic<std::uint64_t> decoy_requests{0};
         std::atomic<std::uint64_t> local_404{0};
@@ -1541,6 +1545,7 @@ GatewayCounters Gateway::counters() const {
     out.bridge_pages = c.bridge_pages.load(std::memory_order_relaxed);
     out.sessions_created = c.sessions_created.load(std::memory_order_relaxed);
     out.sessions_live = c.sessions_live.load(std::memory_order_relaxed);
+    out.sessions_websocket = c.sessions_websocket.load(std::memory_order_relaxed);
     out.streams_live = c.streams_live.load(std::memory_order_relaxed);
     out.decoy_requests = c.decoy_requests.load(std::memory_order_relaxed);
     out.local_404 = c.local_404.load(std::memory_order_relaxed);

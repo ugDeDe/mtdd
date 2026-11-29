@@ -20,7 +20,7 @@ namespace {
 constexpr size_t kRejectReasonCount = 13;
 constexpr size_t kHandshakeResultCount = 4;
 constexpr size_t kBufferStateCount = 3;
-constexpr size_t kApiRouteCount = 25;
+constexpr size_t kApiRouteCount = 26;
 constexpr size_t kApiMethodCount = 5;
 constexpr size_t kApiStatusCount = 14;
 constexpr size_t kMeSlotCount = 13;  // -203, -5..-1, 1..5, 203, other
@@ -59,7 +59,7 @@ constexpr std::array<const char*, kApiRouteCount> kApiRouteLabels = {
     "/v1/stats/summary", "/v1/stats/me", "/v1/stats/users", "/v1/events",
     "/v1/users/{name}/enable", "/v1/users/{name}/disable",
     "/v1/users/{name}/reset-quota", "/v1/users/{name}/devices", "/v1/suspects",
-    "/v1/ad-tag", "/v1/ja4", "/v1/shaping", "/v1/pool", "/v1/pool/hll"};
+    "/v1/ad-tag", "/v1/ja4", "/v1/shaping", "/v1/pool", "/v1/pool/hll", "/v1/web"};
 
 constexpr std::array<const char*, kApiMethodCount> kApiMethodLabels = {
     "GET", "POST", "PATCH", "DELETE", "OTHER"};
@@ -140,6 +140,7 @@ size_t route_index(ApiRoute route) {
     case ApiRoute::shaping: return 22;
     case ApiRoute::pool: return 23;
     case ApiRoute::pool_hll: return 24;
+    case ApiRoute::web: return 25;
   }
   return 7;
 }
@@ -574,6 +575,7 @@ struct Statistics::Impl {
   mutable std::mutex build_mutex;
   mutable std::mutex device_mutex;
   Statistics::DeviceLister device_lister;
+  Statistics::WebLister web_lister;
   Statistics::SuspectLister suspect_lister;
   Ja4Table ja4;
   Statistics::ServerTimingLister server_timing_lister;
@@ -659,6 +661,17 @@ void Statistics::set_build_info(std::string version) {
 void Statistics::set_device_lister(DeviceLister lister) {
   std::lock_guard<std::mutex> lock(impl_->device_mutex);
   impl_->device_lister = std::move(lister);
+}
+
+void Statistics::set_web_lister(WebLister lister) {
+  std::lock_guard<std::mutex> lock(impl_->device_mutex);
+  impl_->web_lister = std::move(lister);
+}
+
+std::optional<Statistics::WebStats> Statistics::web_stats() const {
+  std::lock_guard<std::mutex> lock(impl_->device_mutex);
+  if (!impl_->web_lister) return std::nullopt;
+  return impl_->web_lister();
 }
 
 std::vector<Statistics::DeviceInfo> Statistics::devices(const std::string& user) const {
@@ -1695,6 +1708,17 @@ std::string Statistics::prometheus_text() const {
                   snapshot.suspect_events_total[index]);
   }
   append_metric(out, "mtdd_suspect_shadow_bans_total", "", snapshot.suspect_shadow_bans_total);
+  if (const auto web = web_stats()) {
+    append_metric(out, "mtdd_web_bridge_pages_total", "", web->bridge_pages);
+    append_metric(out, "mtdd_web_sessions_created_total", "", web->sessions_created);
+    append_metric(out, "mtdd_web_sessions", "carrier=\"websocket\"", web->sessions_websocket);
+    append_metric(out, "mtdd_web_sessions", "carrier=\"https\"",
+                  web->sessions_live - std::min(web->sessions_live, web->sessions_websocket));
+    append_metric(out, "mtdd_web_streams", "", web->streams_live);
+    append_metric(out, "mtdd_web_streams_refused_total", "", web->stream_refused);
+    append_metric(out, "mtdd_web_decoy_requests_total", "", web->decoy_requests);
+    append_metric(out, "mtdd_web_local_404_total", "", web->local_404);
+  }
   // JA4 fingerprints stay in GET /v1/ja4: only aggregates here, never a
   // fingerprint label (a scanner can mint unlimited distinct values).
   append_metric(out, "mtdd_ja4_fingerprints", "", impl_->ja4.size());

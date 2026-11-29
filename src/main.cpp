@@ -168,6 +168,12 @@ int serve(const mtdd::Config& config, const std::filesystem::path& config_path) 
     http.public_host = config.public_host;
     http.public_port = config.public_port;
     http.tls_domain = config.tls_domain;
+    if (config.web.enabled) {
+        http.web_hosts = config.web.hosts;
+        http.web_base_path = config.web.base_path;
+        http.web_users = config.web.users;
+        http.web_carrier = config.web.carrier;
+    }
     http.config_json = config.public_view().dump();
     http.system_info_json =
         nlohmann::json{{"workers_configured", config.workers},
@@ -249,6 +255,19 @@ int serve(const mtdd::Config& config, const std::filesystem::path& config_path) 
         deps.users = &users;
         web_gateway = std::make_unique<mtdd::web::Gateway>(config, std::move(deps));
         web_gateway->start();
+        stats.set_web_lister([gateway = web_gateway.get()] {
+            const auto c = gateway->counters();
+            mtdd::control::Statistics::WebStats out;
+            out.bridge_pages = c.bridge_pages;
+            out.sessions_created = c.sessions_created;
+            out.sessions_live = c.sessions_live;
+            out.sessions_websocket = c.sessions_websocket;
+            out.streams_live = c.streams_live;
+            out.stream_refused = c.stream_refused;
+            out.decoy_requests = c.decoy_requests;
+            out.local_404 = c.local_404;
+            return out;
+        });
     }
     std::cerr << "mtdd " << MTDD_VERSION << ": proxy=" << config.proxy_host << ':' << runtime.port()
               << " management=" << management_endpoint
@@ -257,7 +276,10 @@ int serve(const mtdd::Config& config, const std::filesystem::path& config_path) 
                               : std::string{})
               << '\n';
     const auto stop_listeners = [&] {
-        if (web_gateway) web_gateway->stop();
+        if (web_gateway) {
+            stats.set_web_lister(nullptr);  // before the gateway it reads goes away
+            web_gateway->stop();
+        }
         if (exporter) exporter->stop();
         if (management) management->stop();
     };

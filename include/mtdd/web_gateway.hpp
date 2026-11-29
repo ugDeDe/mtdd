@@ -36,6 +36,7 @@ struct GatewayCounters {
     std::uint64_t bridge_pages{0};
     std::uint64_t sessions_created{0};
     std::uint64_t sessions_live{0};
+    std::uint64_t sessions_websocket{0};
     std::uint64_t streams_live{0};
     std::uint64_t decoy_requests{0};
     std::uint64_t local_404{0};

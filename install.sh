@@ -555,6 +555,9 @@ links = data.get("links", {})
 mark = "" if data.get("enabled") else " (disabled)"
 print("  {}{}: {}".format(data.get("name", "?"), mark, links.get("telegram", "")))
 print("  tg://: {}".format(links.get("native", "")))
+for web in links.get("web", []):
+    print("  WEB: {}".format(web.get("telegram", "")))
+    print("  tg://webproxy: {}".format(web.get("native", "")))
 ' || { err "Не удалось разобрать ссылку для $name"; return 1; }
 }
 

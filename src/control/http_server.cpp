@@ -67,6 +67,32 @@ std::string percent_encode(std::string_view value) {
   return out;
 }
 
+// Unpadded base64url (WEB link secret under a base path).
+std::string base64url_encode(const std::vector<unsigned char>& data) {
+  static constexpr char kAlphabet[] =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  std::string out;
+  std::size_t i = 0;
+  for (; i + 3 <= data.size(); i += 3) {
+    const uint32_t v = (uint32_t{data[i]} << 16) | (uint32_t{data[i + 1]} << 8) | data[i + 2];
+    out += kAlphabet[(v >> 18) & 63];
+    out += kAlphabet[(v >> 12) & 63];
+    out += kAlphabet[(v >> 6) & 63];
+    out += kAlphabet[v & 63];
+  }
+  if (data.size() - i == 1) {
+    const uint32_t v = uint32_t{data[i]} << 16;
+    out += kAlphabet[(v >> 18) & 63];
+    out += kAlphabet[(v >> 12) & 63];
+  } else if (data.size() - i == 2) {
+    const uint32_t v = (uint32_t{data[i]} << 16) | (uint32_t{data[i + 1]} << 8);
+    out += kAlphabet[(v >> 18) & 63];
+    out += kAlphabet[(v >> 12) & 63];
+    out += kAlphabet[(v >> 6) & 63];
+  }
+  return out;
+}
+
 std::string hex_encode(std::string_view value) {
   constexpr char hex[] = "0123456789abcdef";
   std::string out;
@@ -295,6 +321,7 @@ struct ControlServer::Impl {
       case ApiRoute::shaping: handle_shaping(request, method, status); break;
       case ApiRoute::pool: handle_pool(request, method, status); break;
       case ApiRoute::pool_hll: handle_pool_hll(request, status); break;
+      case ApiRoute::web: handle_web(request, status); break;
       case ApiRoute::rotate_secret:
         handle_rotate(request, route.name, status);
         break;
@@ -493,6 +520,57 @@ struct ControlServer::Impl {
     }
     status = 200;
     send_json(request, status, json{{"data", pool.view()}});
+  }
+
+  void handle_web(evhttp_request* request, int& status) {
+    const auto web = stats.web_stats();
+    json data{{"enabled", web.has_value()},
+              {"hosts", options.web_hosts},
+              {"base_path", options.web_base_path},
+              {"carrier", options.web_carrier}};
+    if (web) {
+      data["stats"] = {{"bridge_pages", web->bridge_pages},
+                       {"sessions_created", web->sessions_created},
+                       {"sessions_live", web->sessions_live},
+                       {"sessions_websocket", web->sessions_websocket},
+                       {"streams_live", web->streams_live},
+                       {"stream_refused", web->stream_refused},
+                       {"decoy_requests", web->decoy_requests},
+                       {"local_404", web->local_404}};
+    }
+    status = 200;
+    send_json(request, status, json{{"data", std::move(data)}});
+  }
+
+  // WEB links of one user: dd secret, one per host. Under a base path the
+  // server carries "host/path" and the secret is base64url(0x70 || 0xdd || s).
+  json web_links(const UserRecord& user) const {
+    json out = json::array();
+    if (options.web_hosts.empty() || !user.enabled) return out;
+    if (!options.web_users.empty() &&
+        std::find(options.web_users.begin(), options.web_users.end(), user.name) ==
+            options.web_users.end()) {
+      return out;
+    }
+    std::string secret;
+    if (options.web_base_path.empty()) {
+      secret = "dd" + user.secret_hex;
+    } else {
+      std::vector<unsigned char> marked{0x70, 0xdd};
+      for (std::size_t i = 0; i + 1 < user.secret_hex.size(); i += 2) {
+        marked.push_back(static_cast<unsigned char>(std::stoul(user.secret_hex.substr(i, 2), nullptr, 16)));
+      }
+      secret = base64url_encode(marked);
+    }
+    for (const auto& host : options.web_hosts) {
+      const std::string server =
+          options.web_base_path.empty() ? host : host + "/" + options.web_base_path;
+      const std::string query = "server=" + percent_encode(server) + "&secret=" + secret;
+      out.push_back({{"host", host},
+                     {"telegram", "https://t.me/webproxy?" + query},
+                     {"native", "tg://webproxy?" + query}});
+    }
+    return out;
   }
 
   void handle_pool_hll(evhttp_request* request, int& status) {
@@ -1454,8 +1532,10 @@ struct ControlServer::Impl {
         "&port=" + std::to_string(options.public_port) + "&secret=ee" +
         user->secret_hex + hex_encode(link_domain);
     status = 200;
+    json links{{"telegram", "https://t.me/proxy?" + query}, {"native", "tg://proxy?" + query}};
+    if (auto web = web_links(*user); !web.empty()) links["web"] = std::move(web);
     send_json(request, status, json{{"data", {{"name", user->name}, {"enabled", user->enabled},
-        {"links", {{"telegram", "https://t.me/proxy?" + query}, {"native", "tg://proxy?" + query}}}}}}, users->revision);
+        {"links", std::move(links)}}}}, users->revision);
   }
 
   void handle_devices(evhttp_request* request, const std::string& name, int& status) {
