@@ -10,12 +10,13 @@ FakeTLS, управление через API и динамический пул 
 <img alt="Telegram MTProto" src="https://img.shields.io/badge/Telegram-MTProto-26A5E4?logo=telegram&amp;logoColor=white">
 <img alt="systemd" src="https://img.shields.io/badge/service-systemd-536b82">
 <img alt="Prometheus metrics" src="https://img.shields.io/badge/metrics-Prometheus-E6522C?logo=prometheus&amp;logoColor=white">
-<a href="https://github.com/ugDeDe/mtdd/releases"><img alt="Release downloads" src="https://img.shields.io/github/downloads/ugDeDe/mtdd/total?label=downloads&amp;style=flat-square"></a>
+<a href="https://github.com/ugDeDe/mtdd/releases"><img alt="Release downloads" src="https://img.shields.io/github/downloads/ugDeDe/mtdd/mtdd-linux-x86_64?label=downloads&amp;style=flat-square"></a>
 <img alt="MIT" src="https://img.shields.io/badge/license-MIT-2ea44f">
 
-<p><sub>Бейдж <code>downloads</code> считает скачивания файлов всех релизов GitHub
-(assets), включая повторные установки, обновления и служебные файлы. Это не
-число уникальных установок; телеметрии в mtdd нет.</sub></p>
+<p><sub>Бейдж <code>downloads</code> считает скачивания бинарника <code>mtdd-linux-x86_64</code>
+во всех релизах GitHub, включая повторные установки и обновления; файл
+<code>SHA256SUMS</code> не учитывается. Это не число уникальных установок;
+телеметрии в mtdd нет.</sub></p>
 
 **[🚀 Установка](#быстрый-старт)** · **[🎛️ Лаунчер](#лаунчер-управления)** · **[⚙️ Настройки](docs/CONFIG.md)** · **[🔑 API и ссылки](#управление-и-наблюдение)** · **[📚 Техдокументация](docs/TECHNICAL.md)** · **[❓ FAQ](#faq)**
 
