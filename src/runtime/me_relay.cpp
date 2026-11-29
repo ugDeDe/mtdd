@@ -523,15 +523,15 @@ void Runtime::Impl::deliver_payload(MeConn& me, const detail::ConnId& id,
         detail::trim_scratch(wire_buffer_);
         reaccount_shared();
         return;
-    } catch (const std::exception&) {
-        // A malformed payload rejected by the shared framing layer is a
-        // session-level protocol fault, not a per-client failure.
-        defer_me_failure(me);
-        detail::trim_scratch(wire_buffer_);
-        reaccount_shared();
-        return;
     } catch (...) {
-        defer_me_failure(me);
+        // The ME frame was already decoded and accepted, and the shared
+        // session's cipher and sequence are untouched by this client's
+        // encoder. A payload that encoder rejects (empty, unaligned, too
+        // large) is a fault of this answer only: close that conn id and keep
+        // the shared writer and every other client multiplexed on it.
+        ++me.ans_dropped_other;
+        stats_.me_answer(worker_index_, me.dc, control::MeAnswerResult::dropped_other);
+        defer_close(client.token);
         detail::trim_scratch(wire_buffer_);
         reaccount_shared();
         return;

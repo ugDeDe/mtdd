@@ -37,6 +37,7 @@
 #include "mtdd/metadata.hpp"
 #include "mtdd/protocol.hpp"
 #include "mtdd/runtime_support.hpp"
+#include "../support/fake_tls_fixture.hpp"
 
 #define private public
 #include "mtdd/runtime.hpp"
@@ -532,6 +533,91 @@ TEST(MeAudit, MeBudgetPauseAndResumeAreVisiblePerWorker) {
     EXPECT_EQ(resumed.budget_pauses_total, 1u);
     EXPECT_EQ(resumed.budget_resumes_total, 1u);
 
+    test.reactor->remove_target(me.token);
+    test.reactor->me_pool_.clear();
+}
+
+// A valid RPC_PROXY_ANS whose payload this client's encoder rejects (empty or
+// unaligned) is a fault of that answer only: the client is closed, the shared
+// ME writer and the other clients multiplexed on it keep working.
+TEST(MeAudit, ClientAnswerEncodingFailureClosesOnlyThatClient) {
+    AuditReactor test("me-answer-contain");
+    auto ready = make_ready();
+    auto owned = std::make_unique<mtdd::Runtime::Impl::MeConn>();
+    auto& me = *owned;
+    me.dc = 2;
+    me.state = mtdd::Runtime::Impl::MeConn::State::ready;
+    me.session = std::move(ready.session);
+    me.token = test.reactor->add_target({mtdd::Runtime::Impl::Kind::me, &me});
+    int sockets[2];
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets), 0);
+    me.fd.reset(sockets[0]);
+    mtdd::io::UniqueFd peer(sockets[1]);
+    auto& pool = test.reactor->me_pool_[2];
+    pool.desired_generation = 1;
+    pool.serving_generation = 1;
+    pool.scale_target = 1;
+    pool.conns.push_back(std::move(owned));
+
+    const auto add_client = [&](std::uint64_t token, std::uint8_t id_byte) {
+        auto client = std::make_unique<mtdd::Runtime::Impl::Client>();
+        client->token = token;
+        client->me = &me;
+        client->phase = mtdd::Runtime::Impl::Client::Phase::relay;
+        client->tls.emplace(mtdd::test::ready_fake_tls());
+        client->out.emplace(test.config.connection_queue_bytes);
+        client->metrics = std::make_shared<mtdd::control::UserMetrics>();
+        client->conn_id.fill(id_byte);
+        client->conn_registered = true;
+        auto* raw = client.get();
+        test.reactor->clients_by_conn_.emplace(client->conn_id, token);
+        test.reactor->clients_.emplace(token, std::move(client));
+        ++me.clients;
+        return raw;
+    };
+
+    auto* good = add_client(20202, 0x22);
+    const auto good_conn = good->conn_id;
+
+    const std::vector<Bytes> bad_payloads = {Bytes{}, Bytes{0x01, 0x02, 0x03}};
+    std::uint64_t bad_token = 30303;
+    for (const auto& bad_payload : bad_payloads) {
+        auto* bad = add_client(bad_token, static_cast<std::uint8_t>(bad_token));
+        const auto bad_conn = bad->conn_id;
+        const auto seq_before = me.session->write_seq();
+        const auto dropped_before = me.ans_dropped_other;
+        test.reactor->deliver_payload(me, bad_conn, bad_payload,
+                                      mtdd::Runtime::Impl::Clock::now());
+
+        EXPECT_TRUE(bad->close_requested)
+            << "the client whose answer could not be encoded was not closed";
+        EXPECT_EQ(me.ans_dropped_other, dropped_before + 1);
+        ASSERT_FALSE(me.failure_deferred)
+            << "a client answer encoding error failed the shared ME writer";
+        ASSERT_EQ(me.state, mtdd::Runtime::Impl::MeConn::State::ready);
+        ASSERT_TRUE(me.session && me.session->ready());
+        EXPECT_EQ(me.session->write_seq(), seq_before);
+
+        test.reactor->process_deferred();
+        EXPECT_EQ(test.reactor->clients_.count(bad_token), 0u);
+        EXPECT_EQ(me.clients, 1u) << "closing one client disturbed its siblings";
+        EXPECT_EQ(test.reactor->clients_by_conn_.count(good_conn), 1u);
+        EXPECT_EQ(good->me, &me);
+        EXPECT_FALSE(good->close_requested);
+        ++bad_token;
+    }
+
+    // The sibling still receives a valid answer through the same writer.
+    const Bytes good_payload{0x0a, 0x0b, 0x0c, 0x0d};
+    const auto delivered_before = me.ans_delivered;
+    test.reactor->deliver_payload(me, good_conn, good_payload,
+                                  mtdd::Runtime::Impl::Clock::now());
+    EXPECT_EQ(me.ans_delivered, delivered_before + 1);
+    EXPECT_TRUE(!good->s2c_batch.empty() || !good->out->empty())
+        << "the valid answer was not staged";
+    EXPECT_FALSE(me.failure_deferred);
+
+    test.reactor->close_client(20202);
     test.reactor->remove_target(me.token);
     test.reactor->me_pool_.clear();
 }
