@@ -119,6 +119,8 @@ int serve(const mtdd::Config& config, const std::filesystem::path& config_path) 
     mtdd::control::Statistics stats;
     stats.set_build_info(MTDD_VERSION);
     stats.enable_ip_history(config.unique_ip_stats_path.string());
+    // Pool profile (/v1/pool) and its history live next to the IP history.
+    stats.pool().open(config.unique_ip_stats_path);
     mtdd::MetadataProvider metadata{config};
     mtdd::Runtime runtime{config, users, stats, metadata, applied};
     // Media shaping: the config file's rules, or a live API override

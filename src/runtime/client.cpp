@@ -1102,6 +1102,7 @@ void Runtime::Impl::begin_client_tls(Client& client, const control::UserRecord& 
     }
     refresh_ip_history();
     stats_.observe_ip_history(client.ip_key);
+    stats_.pool().observe(client.user_name, client.ip_key, false);
     note_ip_payload(client, 0);  // unique_ip_min_bytes == 0: active at handshake
     client.phase = Client::Phase::tls_handshake;
     // Counted once the hello is certain to go out (held or already queued).

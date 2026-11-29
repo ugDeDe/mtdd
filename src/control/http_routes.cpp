@@ -99,7 +99,9 @@ RouteInfo classify_route(evhttp_request* request) {
       {"/v1/suspects", ApiRoute::suspects},
       {"/v1/ad-tag", ApiRoute::ad_tag},
       {"/v1/ja4", ApiRoute::ja4},
-      {"/v1/shaping", ApiRoute::shaping}};
+      {"/v1/shaping", ApiRoute::shaping},
+      {"/v1/pool", ApiRoute::pool},
+      {"/v1/pool/hll", ApiRoute::pool_hll}};
   for (const auto& [fixed, route] : kFixed) {
     if (path == fixed) {
       info.route = route;
@@ -152,7 +154,11 @@ bool method_allowed(ApiRoute route, ApiMethod method) {
     case ApiRoute::events:
     case ApiRoute::suspects:
     case ApiRoute::ja4:
+    case ApiRoute::pool_hll:
       return method == ApiMethod::get;
+    case ApiRoute::pool:
+      return method == ApiMethod::get || method == ApiMethod::post ||
+             method == ApiMethod::delete_;
     case ApiRoute::users:
       return method == ApiMethod::get || method == ApiMethod::post;
     case ApiRoute::user:

@@ -293,6 +293,8 @@ struct ControlServer::Impl {
       case ApiRoute::ja4: handle_ja4(request, status); break;
       case ApiRoute::ad_tag: handle_ad_tag(request, method, status); break;
       case ApiRoute::shaping: handle_shaping(request, method, status); break;
+      case ApiRoute::pool: handle_pool(request, method, status); break;
+      case ApiRoute::pool_hll: handle_pool_hll(request, status); break;
       case ApiRoute::rotate_secret:
         handle_rotate(request, route.name, status);
         break;
@@ -452,6 +454,56 @@ struct ControlServer::Impl {
     audit(request, tag ? "ad_tag.override" : "ad_tag.reset", outcome, "", {"ad_tag"});
     status = 200;
     send_json(request, status, json{{"data", ad_tag_view()}});
+  }
+
+  // Pool profiles (control::PoolProfiles): POST replaces the whole set,
+  // DELETE drops it.
+  // Saved next to the unique-IP history, not in users.json, so a user manager
+  // that rewrites the users file (MTProxyL) does not undo it.
+  void handle_pool(evhttp_request* request, ApiMethod method, int& status) {
+    auto& pool = stats.pool();
+    if (method == ApiMethod::post) {
+      BodyRead body = read_body(request, options.max_body_bytes, false);
+      if (body.error) {
+        status = body.error->status;
+        send_error(request, status, body.error->type, body.error->message);
+        return;
+      }
+      std::string error;
+      try {
+        error = pool.apply(body.value);
+      } catch (const std::exception& e) {
+        status = 500;
+        send_error(request, status, "io_error", e.what());
+        return;
+      }
+      if (!error.empty()) {
+        status = 400;
+        send_error(request, status, "invalid_field", error);
+        return;
+      }
+      MutationOutcome outcome;
+      outcome.applied = true;
+      audit(request, "pool.set", outcome, "", {"profiles"});
+    } else if (method == ApiMethod::delete_) {
+      pool.clear();
+      MutationOutcome outcome;
+      outcome.applied = true;
+      audit(request, "pool.clear", outcome, "", {});
+    }
+    status = 200;
+    send_json(request, status, json{{"data", pool.view()}});
+  }
+
+  void handle_pool_hll(evhttp_request* request, int& status) {
+    json registers = stats.pool().registers();
+    if (registers["profiles"].empty()) {
+      status = 404;
+      send_error(request, status, "not_found", "no pool profile with an hll_key");
+      return;
+    }
+    status = 200;
+    send_json(request, status, json{{"data", std::move(registers)}});
   }
 
   // Live media shaping. The rules, their validation and the override state

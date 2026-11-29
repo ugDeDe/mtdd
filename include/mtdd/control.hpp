@@ -6,6 +6,8 @@
 // libevent. Implementation lives in src/control/.
 #pragma once
 
+#include <mtdd/pool_profile.hpp>
+
 #include "mtdd/ip_history.hpp"
 
 #include <array>
@@ -440,6 +442,8 @@ enum class ApiRoute {
   ad_tag,
   ja4,
   shaping,
+  pool,
+  pool_hll,
 };
 enum class ApiMethod { get, post, patch, delete_, other };
 
@@ -949,6 +953,9 @@ class Statistics {
 
   // Startup-only, once, before the reactor/control threads run. An empty path
   // is memory-only. Construction may throw a generic startup/read error.
+  // Pool profile (GET/PUT/DELETE /v1/pool): weighted ad tags and the pool's
+  // mergeable unique-IP history. Shared by the runtime and the control API.
+  PoolProfiles& pool() noexcept;
   void enable_ip_history(std::string path = {});
   // False when history is disabled. Exceptions are contained and counted.
   bool rotate_ip_history(int64_t unix_seconds) noexcept;

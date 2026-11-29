@@ -147,6 +147,7 @@ void Runtime::Impl::qualify_client_unique_ip(Client& client) {
     }
     refresh_ip_history();
     stats_.observe_ip_history_active(client.ip_key);
+    stats_.pool().observe(client.user_name, client.ip_key, true);
 }
 
 void Runtime::Impl::decrement_client_unique_ip(Client& client) noexcept {
@@ -207,6 +208,9 @@ void Runtime::Impl::refresh_ip_history() {
     const auto now = std::chrono::duration_cast<std::chrono::seconds>(
                          std::chrono::system_clock::now().time_since_epoch())
                          .count();
+    // The pool history (control::PoolProfile) has its own calendar state:
+    // seed it from the pool users' exact maps when it rotated.
+    if (stats_.pool().rotate(now)) seed_pool_history();
     if (!stats_.rotate_ip_history(now)) return;
     // A calendar period changed. Exactly one reactor observes rotate() == true
     // and seeds every currently active exact IP once, so long-lived sessions are
@@ -227,6 +231,31 @@ void Runtime::Impl::refresh_ip_history() {
     }
     for (const auto& key : active) stats_.observe_ip_history(key);
     for (const auto& key : qualified) stats_.observe_ip_history_active(key);
+}
+
+void Runtime::Impl::seed_pool_history() {
+    auto& pool = stats_.pool();
+    std::vector<std::pair<std::string, detail::IpKey>> seen;
+    std::vector<std::pair<std::string, detail::IpKey>> qualified;
+    try {
+        const std::lock_guard lock{shared_->ip_mutex};
+        for (const auto& [user, keys] : shared_->user_unique_ip_counts) {
+            if (!pool.member(user)) continue;
+            for (const auto& [key, count] : keys) {
+                if (count != 0) seen.emplace_back(user, key);
+            }
+        }
+        for (const auto& [user, keys] : shared_->user_active_ip_counts) {
+            if (!pool.member(user)) continue;
+            for (const auto& [key, count] : keys) {
+                if (count != 0) qualified.emplace_back(user, key);
+            }
+        }
+    } catch (...) {
+        return;  // allocation failure: the new period starts unseeded
+    }
+    for (const auto& [user, key] : seen) pool.observe(user, key, false);
+    for (const auto& [user, key] : qualified) pool.observe(user, key, true);
 }
 
 } // namespace mtdd

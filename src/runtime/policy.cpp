@@ -136,6 +136,39 @@ void Runtime::Impl::load_client_rates(Client& client, const control::UserRecord&
 void Runtime::Impl::load_client_ad_tag(Client& client, const control::UserRecord& user) noexcept {
     // The store admits only 32 lowercase hex digits, not all zero; anything
     // else falls back to the global tag.
+    load_client_own_ad_tag(client, user);
+    // Pool profile: one weighted tag per connection, kept for its lifetime.
+    // A changed tag list (new generation) or a user moved to another pool
+    // draws again on the next reload.
+    auto& pool = stats_.pool();
+    try {
+        const std::uint64_t generation = pool.generation(client.user_name);
+        if (client.pool_generation != 0 && client.pool_generation != generation) {
+            release_pool_tag(client);
+        }
+        if (client.pool_generation == 0) {
+            if (const auto pick = pool.acquire(client.user_name)) {
+                client.pool_slot = pick->slot;
+                client.pool_generation = pick->generation;
+                client.pool_tag = pick->tag;
+            }
+        }
+    } catch (...) {
+        // Allocation failure: the connection keeps its own tag.
+    }
+    if (client.pool_generation != 0) {
+        client.ad_tag.bytes = client.pool_tag;
+        client.has_ad_tag = true;
+    }
+}
+
+void Runtime::Impl::release_pool_tag(Client& client) noexcept {
+    if (client.pool_generation == 0) return;
+    stats_.pool().release(client.pool_slot, client.pool_generation);
+    client.pool_generation = 0;
+}
+
+void Runtime::Impl::load_client_own_ad_tag(Client& client, const control::UserRecord& user) noexcept {
     const std::string& hex = user.policy.ad_tag;
     client.has_ad_tag = false;
     if (hex.size() != client.ad_tag.bytes.size() * 2) return;

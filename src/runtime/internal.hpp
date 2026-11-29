@@ -1635,6 +1635,11 @@ struct Runtime::Impl {
         // global one when unset. Reloaded with the user snapshot.
         bool has_ad_tag{false};
         protocol::AdTag ad_tag{};
+        // Pool profile tag (control::PoolProfile::acquire): drawn once per
+        // connection, it replaces the user's own tag. generation 0 = none.
+        std::uint32_t pool_slot{0};
+        std::uint64_t pool_generation{0};
+        std::array<std::uint8_t, 16> pool_tag{};
         // Suspect detection (suspects.cpp): connection timeline and what the
         // first MTProto frames looked like.
         Time accepted_at{};
@@ -1893,6 +1898,8 @@ struct Runtime::Impl {
     void load_client_rates(Client& client, const control::UserRecord& user);
     // Client::ad_tag from UserPolicy::ad_tag (live: called again on reload).
     void load_client_ad_tag(Client& client, const control::UserRecord& user) noexcept;
+    void load_client_own_ad_tag(Client& client, const control::UserRecord& user) noexcept;
+    void release_pool_tag(Client& client) noexcept;
     void charge_rate(Client& client, control::Direction direction, std::uint64_t bytes,
                      Time now);
     void process_rate_resumes(Time now);
@@ -2096,6 +2103,7 @@ struct Runtime::Impl {
     }
     void qualify_client_unique_ip(Client& client);
     void refresh_ip_history();
+    void seed_pool_history();
     void defer_close(std::uint64_t token);
     void defer_close_conn(const detail::ConnId& id);
     bool fallback_enabled() const noexcept;

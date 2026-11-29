@@ -61,6 +61,22 @@ struct IpHistorySnapshot {
   bool persistence_enabled{};
 };
 
+// Raw sketch registers for merging across processes (element-wise max). Only
+// meaningful between histories that share one HMAC key and period starts.
+struct IpHistoryRegisters {
+  static constexpr size_t kCount = 1024;
+  using Registers = std::array<uint8_t, kCount>;
+  Registers hour{};
+  Registers day{};
+  Registers week{};
+  Registers hour_active{};
+  Registers day_active{};
+  Registers week_active{};
+  int64_t hour_started_at{};
+  int64_t day_started_at{};
+  int64_t week_started_at{};
+};
+
 class IpHistory {
  public:
   // Canonical 16-byte address without port. The caller must normalize IPv4 and
@@ -69,6 +85,11 @@ class IpHistory {
 
   // Empty path means memory-only mode (no background thread, no disk I/O).
   explicit IpHistory(std::filesystem::path path = {});
+  // Same, with a caller-chosen HMAC key instead of a random one, so several
+  // processes hashing with the same key produce mergeable registers. A state
+  // file written under another key is not loaded (its sketches start empty)
+  // and is overwritten by the next checkpoint.
+  IpHistory(std::filesystem::path path, const std::array<uint8_t, 32>& key);
   ~IpHistory();
 
   IpHistory(const IpHistory&) = delete;
@@ -91,6 +112,9 @@ class IpHistory {
   // Consistent copy of estimates and timestamps. Does not rotate or perform
   // I/O. Counts are HLL estimates of unique IPs, never unique people.
   IpHistorySnapshot snapshot() const;
+
+  // Consistent copy of the raw registers and period starts. Does not rotate.
+  IpHistoryRegisters registers() const;
 
   // Synchronous checkpoint. Returns true when no checkpoint was needed or it
   // succeeded. Outside the proxy reactor thread only.

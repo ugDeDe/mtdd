@@ -20,7 +20,7 @@ namespace {
 constexpr size_t kRejectReasonCount = 13;
 constexpr size_t kHandshakeResultCount = 4;
 constexpr size_t kBufferStateCount = 3;
-constexpr size_t kApiRouteCount = 23;
+constexpr size_t kApiRouteCount = 25;
 constexpr size_t kApiMethodCount = 5;
 constexpr size_t kApiStatusCount = 14;
 constexpr size_t kMeSlotCount = 13;  // -203, -5..-1, 1..5, 203, other
@@ -59,7 +59,7 @@ constexpr std::array<const char*, kApiRouteCount> kApiRouteLabels = {
     "/v1/stats/summary", "/v1/stats/me", "/v1/stats/users", "/v1/events",
     "/v1/users/{name}/enable", "/v1/users/{name}/disable",
     "/v1/users/{name}/reset-quota", "/v1/users/{name}/devices", "/v1/suspects",
-    "/v1/ad-tag", "/v1/ja4", "/v1/shaping"};
+    "/v1/ad-tag", "/v1/ja4", "/v1/shaping", "/v1/pool", "/v1/pool/hll"};
 
 constexpr std::array<const char*, kApiMethodCount> kApiMethodLabels = {
     "GET", "POST", "PATCH", "DELETE", "OTHER"};
@@ -138,6 +138,8 @@ size_t route_index(ApiRoute route) {
     case ApiRoute::ad_tag: return 20;
     case ApiRoute::ja4: return 21;
     case ApiRoute::shaping: return 22;
+    case ApiRoute::pool: return 23;
+    case ApiRoute::pool_hll: return 24;
   }
   return 7;
 }
@@ -609,6 +611,7 @@ struct Statistics::Impl {
   std::array<std::atomic<uint64_t>, kRejectReasonCount> rejected_by_reason;
   std::array<std::atomic<uint64_t>, kHandshakeResultCount> handshakes;
   std::unique_ptr<IpHistory> ip_history;
+  PoolProfiles pool;
   std::atomic<uint64_t> ip_history_failures{0};
 };
 
@@ -762,6 +765,8 @@ void Statistics::set_qualified_unique_ips(uint64_t value) noexcept {
 void Statistics::set_unique_ip_min_bytes(uint64_t value) noexcept {
   impl_->unique_ip_min_bytes.store(value, std::memory_order_relaxed);
 }
+
+PoolProfiles& Statistics::pool() noexcept { return impl_->pool; }
 
 void Statistics::enable_ip_history(std::string path) {
   if (impl_->ip_history) {

@@ -1,3 +1,4 @@
+#include <nlohmann/json.hpp>
 #include "../support/runtime_fixture.hpp"
 
 // ---------------------------------------------------------------------------
@@ -76,4 +77,38 @@ TEST(UserAdTag, NoGlobalTagRelaysWithoutTheProxyTag) {
     Bytes response;
     ASSERT_TRUE(client.read_message(response));
     EXPECT_EQ(response, (Bytes{0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x33, 0x44}));
+}
+
+// Pool profile (/v1/pool): a pool user's connection carries the weighted pool
+// tag instead of the user's own one, and its IP lands in the pool history.
+TEST(UserAdTag, PoolProfileTagReplacesThePersonalOne) {
+    FakeMe me{me_secret()};
+    Daemon daemon(me.port(), true);
+    ASSERT_TRUE(daemon.services.add_user("alice", std::string(kSecretHex)));
+    mtdd::control::UpdateUserRequest update;
+    update.name = "alice";
+    update.policy.ad_tag = std::string("c0c1c2c3c4c5c6c7c8c9cacbcccdcecf");
+    ASSERT_TRUE(daemon.services.store->update_user(update).ok());
+    const nlohmann::json profile = {{"profiles", {{"main", {
+        {"users", {"alice"}},
+        {"hll_key", std::string(64, 'b')},
+        {"ad_tags", {{{"ad_tag", "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf"}, {"weight", 1}}}}}}}}};
+    ASSERT_EQ(daemon.services.stats.pool().apply(profile), "");
+    ASSERT_TRUE(wait_for([&] { return daemon.services.metadata->snapshot() != nullptr; }, 3s));
+    ASSERT_TRUE(wait_for([&] { return daemon.services.stats.ready(); }, 3s));
+
+    TestClient client(daemon.port(), secret_bytes());
+    ASSERT_TRUE(client.valid());
+    ASSERT_TRUE(client.send_hello());
+    ASSERT_TRUE(client.start_obfuscation(2));
+    ASSERT_TRUE(client.send_message(burst_payload(0)));
+    ASSERT_EQ(me.future().wait_for(5s), std::future_status::ready);
+    const auto observation = me.future().get();
+    ASSERT_TRUE(observation.ok);
+    std::array<std::uint8_t, 16> expected{};
+    for (std::size_t i = 0; i < expected.size(); ++i) expected[i] = static_cast<std::uint8_t>(0xa0 + i);
+    EXPECT_EQ(observation.ad_tag, expected);
+    const auto view = daemon.services.stats.pool().view()["profiles"]["main"];
+    EXPECT_EQ(view["ad_tags"][0]["assigned"].get<std::uint64_t>(), 1u);
+    EXPECT_GE(view["hll"]["day"].get<std::uint64_t>(), 1u);
 }
