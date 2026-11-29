@@ -1,0 +1,256 @@
+#include "mtdd/web_session.hpp"
+
+#include <gtest/gtest.h>
+
+#include <set>
+#include <vector>
+
+namespace mtdd::web {
+namespace {
+
+using Bytes = std::vector<std::uint8_t>;
+
+struct Harness {
+    std::set<std::uint32_t> opened;
+    std::vector<std::uint32_t> closed;
+    std::set<std::uint32_t> refuse;
+    Session session;
+
+    explicit Harness(SessionLimits limits = {})
+        : session(limits, Session::Hooks{
+                              [this](std::uint32_t id) {
+                                  if (refuse.count(id)) return false;
+                                  opened.insert(id);
+                                  return true;
+                              },
+                              [this](std::uint32_t id) { closed.push_back(id); }}) {}
+};
+
+Bytes frames(std::initializer_list<std::tuple<FrameType, std::uint32_t, Bytes>> list) {
+    Bytes out;
+    for (const auto& [type, stream, payload] : list) append_frame(out, type, stream, payload);
+    return out;
+}
+
+struct Parsed {
+    FrameType type;
+    std::uint32_t stream;
+    Bytes payload;
+};
+
+std::vector<Parsed> parse_all(std::span<const std::uint8_t> batch) {
+    std::vector<Parsed> out;
+    std::size_t pos = 0;
+    while (pos < batch.size()) {
+        FrameView frame;
+        std::size_t used = 0;
+        EXPECT_EQ(parse_frame(batch.subspan(pos), frame, used), FrameStatus::ok);
+        if (used == 0) break;
+        out.push_back({frame.type, frame.stream, Bytes(frame.payload.begin(), frame.payload.end())});
+        pos += used;
+    }
+    return out;
+}
+
+std::uint32_t window_delta(const Bytes& payload) {
+    return (static_cast<std::uint32_t>(payload[0]) << 24) | (static_cast<std::uint32_t>(payload[1]) << 16) |
+           (static_cast<std::uint32_t>(payload[2]) << 8) | payload[3];
+}
+
+TEST(WebSession, StreamLifecycleAndCreditBothWays) {
+    Harness h;
+    ASSERT_EQ(h.session.apply(frames({{FrameType::open, 1, {}},
+                                      {FrameType::data, 1, Bytes(100, 0x11)}})),
+              Session::Uplink::ok);
+    EXPECT_TRUE(h.opened.count(1));
+    ASSERT_EQ(h.session.uplink(1).size(), 100U);
+    EXPECT_EQ(h.session.uplink_pending(), 100U);
+    h.session.uplink_written(1, 60);
+    EXPECT_EQ(h.session.uplink(1).size(), 40U);
+    h.session.uplink_written(1, 40);
+    EXPECT_TRUE(h.session.uplink(1).empty());
+    EXPECT_EQ(h.session.uplink_pending(), 0U);
+
+    // Backend output, then the batch carries the returned credit first.
+    EXPECT_EQ(h.session.downlink_room(1), kMaxRelayData);
+    h.session.push_downlink(1, Bytes(10, 0x22));
+    h.session.push_downlink(1, Bytes(5, 0x23));  // coalesced into one DATA
+    EXPECT_TRUE(h.session.has_downlink());
+    const auto batch = h.session.take_batch();
+    const auto out = parse_all(batch);
+    ASSERT_EQ(out.size(), 2U);
+    EXPECT_EQ(out[0].type, FrameType::window);
+    EXPECT_EQ(window_delta(out[0].payload), 100U);
+    EXPECT_EQ(out[1].type, FrameType::data);
+    EXPECT_EQ(out[1].payload.size(), 15U);
+    EXPECT_FALSE(h.session.has_downlink());
+
+    h.session.backend_closed(1);
+    EXPECT_FALSE(h.session.live(1));
+    const auto closing = parse_all(h.session.take_batch());
+    ASSERT_EQ(closing.size(), 1U);
+    EXPECT_EQ(closing[0].type, FrameType::close);
+    EXPECT_EQ(closing[0].stream, 1U);
+    // Late frames for the closed stream are ignored, not fatal.
+    EXPECT_EQ(h.session.apply(frames({{FrameType::data, 1, Bytes(4, 1)},
+                                      {FrameType::window, 1, Bytes{0, 0, 1, 0}},
+                                      {FrameType::close, 1, {}}})),
+              Session::Uplink::ok);
+}
+
+TEST(WebSession, RelaySendsOnlyWithinClientCredit) {
+    Harness h;
+    ASSERT_EQ(h.session.apply(frames({{FrameType::open, 3, {}}})), Session::Uplink::ok);
+    std::size_t sent = 0;
+    while (const std::size_t room = h.session.downlink_room(3)) {
+        h.session.push_downlink(3, Bytes(room, 0x44));
+        sent += room;
+        (void)h.session.take_batch();
+    }
+    EXPECT_EQ(sent, kInitialCredit);
+    ASSERT_EQ(h.session.apply(frames({{FrameType::window, 3, Bytes{0, 0, 0x10, 0}}})),
+              Session::Uplink::ok);
+    EXPECT_EQ(h.session.downlink_room(3), 0x1000U);
+}
+
+TEST(WebSession, ProtocolViolationsFailTheSession) {
+    const std::vector<Bytes> bad = {
+        frames({{FrameType::data, 9, Bytes(4, 1)}}),                          // never opened
+        frames({{FrameType::open, 2, {}}, {FrameType::open, 2, {}}}),         // reused id
+        frames({{FrameType::hello, 0, Bytes{1}}}),                            // HELLO after create
+        frames({{FrameType::ping, 0, Bytes{1}}}),                             // PING from the client
+        frames({{FrameType::open, 4, {}}, {FrameType::data, 4, Bytes(kInitialCredit + 1, 0)}}),
+        Bytes{0x02, 0, 0},                                                    // truncated frame
+    };
+    for (const auto& batch : bad) {
+        Harness h;
+        EXPECT_EQ(h.session.apply(batch), Session::Uplink::fail);
+        EXPECT_TRUE(h.opened.empty()) << "a failed batch must not open streams";
+    }
+    // An id closed by the relay cannot be reopened either.
+    Harness h;
+    ASSERT_EQ(h.session.apply(frames({{FrameType::open, 5, {}}})), Session::Uplink::ok);
+    h.session.backend_closed(5);
+    EXPECT_EQ(h.session.apply(frames({{FrameType::open, 5, {}}})), Session::Uplink::fail);
+}
+
+TEST(WebSession, RefusedOpenClosesOnlyThatStream) {
+    SessionLimits limits;
+    limits.max_streams = 1;
+    Harness h(limits);
+    h.refuse.insert(7);
+    ASSERT_EQ(h.session.apply(frames({{FrameType::open, 7, {}},
+                                      {FrameType::data, 7, Bytes(8, 1)},
+                                      {FrameType::open, 8, {}},
+                                      {FrameType::open, 9, {}}})),
+              Session::Uplink::ok);
+    EXPECT_FALSE(h.session.live(7));  // the hook refused it
+    EXPECT_TRUE(h.session.live(8));
+    EXPECT_FALSE(h.session.live(9));  // over max_streams
+    const auto out = parse_all(h.session.take_batch());
+    ASSERT_EQ(out.size(), 2U);
+    EXPECT_EQ(out[0].type, FrameType::close);
+    EXPECT_EQ(out[0].stream, 7U);
+    EXPECT_EQ(out[1].stream, 9U);
+    EXPECT_EQ(h.session.uplink_pending(), 0U) << "DATA for a refused stream is dropped";
+}
+
+TEST(WebSession, FullUplinkBudgetRetriesWithoutApplying) {
+    SessionLimits limits;
+    limits.uplink_bytes = 1000;
+    Harness h(limits);
+    ASSERT_EQ(h.session.apply(frames({{FrameType::open, 1, {}}, {FrameType::data, 1, Bytes(900, 1)}})),
+              Session::Uplink::ok);
+    const auto batch = frames({{FrameType::open, 2, {}}, {FrameType::data, 1, Bytes(200, 2)}});
+    EXPECT_EQ(h.session.apply(batch), Session::Uplink::retry);
+    EXPECT_FALSE(h.session.live(2)) << "a retried batch applies nothing";
+    EXPECT_EQ(h.session.uplink_pending(), 900U);
+    h.session.uplink_written(1, 900);
+    EXPECT_EQ(h.session.apply(batch), Session::Uplink::ok);
+    EXPECT_TRUE(h.session.live(2));
+}
+
+TEST(WebSession, ClientCloseAbortsTheStreamBothWays) {
+    Harness h;
+    ASSERT_EQ(h.session.apply(frames({{FrameType::open, 1, {}}, {FrameType::open, 2, {}},
+                                      {FrameType::data, 1, Bytes(50, 1)}})),
+              Session::Uplink::ok);
+    h.session.push_downlink(1, Bytes(30, 3));
+    h.session.push_downlink(2, Bytes(20, 4));
+    ASSERT_EQ(h.session.apply(frames({{FrameType::close, 1, {}}})), Session::Uplink::ok);
+    EXPECT_EQ(h.closed, std::vector<std::uint32_t>{1});
+    EXPECT_EQ(h.session.uplink_pending(), 0U);
+    const auto out = parse_all(h.session.take_batch());
+    ASSERT_EQ(out.size(), 1U) << "queued output for the closed stream is dropped";
+    EXPECT_EQ(out[0].stream, 2U);
+    h.session.close_all();
+    EXPECT_EQ(h.closed, (std::vector<std::uint32_t>{1, 2}));
+}
+
+TEST(WebSession, SequencedUplinkIsIdempotentForTheLastBody) {
+    Harness h;
+    const auto first = frames({{FrameType::open, 1, {}}});
+    const auto second = frames({{FrameType::data, 1, Bytes(10, 1)}});
+    EXPECT_EQ(h.session.apply_sequenced(2, first), Session::Uplink::fail);  // must start at 1
+    EXPECT_EQ(h.session.apply_sequenced(1, first), Session::Uplink::ok);
+    EXPECT_EQ(h.session.apply_sequenced(1, first), Session::Uplink::ok);    // lost response: again
+    EXPECT_EQ(h.session.apply_sequenced(2, second), Session::Uplink::ok);
+    EXPECT_EQ(h.session.uplink_pending(), 10U) << "the retry was not applied twice";
+    EXPECT_EQ(h.session.apply_sequenced(2, first), Session::Uplink::fail);  // same seq, other body
+    EXPECT_EQ(h.session.apply_sequenced(4, second), Session::Uplink::fail);
+    EXPECT_EQ(h.session.last_up_seq(), 2U);
+}
+
+TEST(WebSession, DownlinkCursorReplaysUntilAcknowledged) {
+    Harness h;
+    ASSERT_EQ(h.session.apply(frames({{FrameType::open, 1, {}}})), Session::Uplink::ok);
+    auto down = h.session.poll_down(0);
+    EXPECT_EQ(down.kind, Session::Down::Kind::wait);
+    EXPECT_EQ(down.cursor, 0U);
+    h.session.push_downlink(1, Bytes(10, 7));
+    down = h.session.poll_down(0);
+    ASSERT_EQ(down.kind, Session::Down::Kind::batch);
+    EXPECT_EQ(down.cursor, 1U);
+    const Bytes first(down.body.begin(), down.body.end());
+    h.session.push_downlink(1, Bytes(5, 8));
+    // The response was lost: the same cursor replays the same bytes.
+    down = h.session.poll_down(0);
+    ASSERT_EQ(down.kind, Session::Down::Kind::batch);
+    EXPECT_EQ(Bytes(down.body.begin(), down.body.end()), first);
+    EXPECT_EQ(down.cursor, 1U);
+    // Acknowledged: the next batch.
+    down = h.session.poll_down(1);
+    ASSERT_EQ(down.kind, Session::Down::Kind::batch);
+    EXPECT_EQ(down.cursor, 2U);
+    EXPECT_EQ(parse_all(down.body)[0].payload, Bytes(5, 8));
+    EXPECT_EQ(h.session.poll_down(0).kind, Session::Down::Kind::bad);
+    EXPECT_EQ(h.session.poll_down(7).kind, Session::Down::Kind::bad);
+    down = h.session.poll_down(2);
+    EXPECT_EQ(down.kind, Session::Down::Kind::wait);
+    EXPECT_EQ(down.cursor, 2U);
+}
+
+TEST(WebSession, BatchesRespectTheByteLimitAndCountUnackedRoom) {
+    SessionLimits limits;
+    limits.batch_bytes = 100 * 1024;
+    limits.downlink_bytes = 300 * 1024;
+    Harness h(limits);
+    ASSERT_EQ(h.session.apply(frames({{FrameType::open, 1, {}}})), Session::Uplink::ok);
+    std::size_t pushed = 0;
+    while (const std::size_t room = h.session.downlink_room(1)) {
+        h.session.push_downlink(1, Bytes(room, 1));
+        pushed += room;
+    }
+    EXPECT_GE(pushed, 290U * 1024U);
+    EXPECT_LE(pushed, 300U * 1024U);
+    auto down = h.session.poll_down(0);
+    ASSERT_EQ(down.kind, Session::Down::Kind::batch);
+    EXPECT_LE(down.body.size(), 100U * 1024U);
+    // The unacknowledged batch still occupies the budget.
+    EXPECT_EQ(h.session.downlink_room(1), 0U);
+    (void)h.session.poll_down(1);
+    EXPECT_GT(h.session.downlink_room(1), 0U);
+}
+
+}  // namespace
+}  // namespace mtdd::web
