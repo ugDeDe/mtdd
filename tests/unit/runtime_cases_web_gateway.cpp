@@ -528,6 +528,9 @@ TEST(WebGateway, WebSocketCarrierRelaysAStreamAndEndsWithTheSocket) {
                               frame_bytes(FrameType::open, 6), dead));
     EXPECT_EQ(dead.status, 404) << "an ended session's token is authentic but unusable";
     EXPECT_EQ(h.site.accepted(), 0U);
+    const auto counters = h.gateway->counters();
+    EXPECT_EQ(counters.session_ends[static_cast<std::size_t>(mtdd::web::SessionEnd::ws_closed)], 1U);
+    EXPECT_EQ(counters.misses[static_cast<std::size_t>(mtdd::web::Miss::session_gone)], 1U);
 }
 
 TEST(WebGateway, DisablingTheUserEndsItsSession) {
@@ -541,7 +544,12 @@ TEST(WebGateway, DisablingTheUserEndsItsSession) {
     update.name = "alice";
     update.enabled = false;
     ASSERT_TRUE(h.daemon.services.store->update_user(update).ok());
-    EXPECT_TRUE(wait_for([&] { return h.gateway->counters().sessions_live == 0; }, 3000ms));
+    // sessions_live is refreshed on the loop's tick, so wait for the end itself.
+    EXPECT_TRUE(wait_for(
+        [&] {
+            return h.gateway->counters().session_ends[static_cast<std::size_t>(mtdd::web::SessionEnd::revoked)] == 1;
+        },
+        3000ms));
     // A disabled user's capability is no longer authentic: the request is
     // an ordinary site request (the echo site returns it).
     const int fd = connect_loopback(h.gateway->port());

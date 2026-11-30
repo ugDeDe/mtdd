@@ -184,6 +184,8 @@ struct AtomicCounters {
     std::atomic<std::uint64_t> stream_refused{0};
     std::atomic<std::uint64_t> native_tls{0};
     std::atomic<std::uint64_t> handoffs{0};
+    std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(SessionEnd::count)> session_ends{};
+    std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(Miss::count)> misses{};
 };
 
 // State shared by every event loop. Sessions themselves belong to one loop
@@ -279,6 +281,8 @@ struct Loop {
         int route{0};
         std::string token;
         std::size_t handoff{0};
+        Miss miss{Miss::bad_request};  // why api_route() refused
+        SessionEnd end{SessionEnd::ws_error};  // why a WebSocket drop ends its session
         // Parked /down.
         SessionEntry* session{nullptr};
         std::uint64_t cursor{0};
@@ -454,7 +458,7 @@ struct Loop {
         }
         std::vector<std::string> tokens;
         for (const auto& [token, session] : sessions) tokens.push_back(token);
-        for (const auto& token : tokens) close_session(token);
+        for (const auto& token : tokens) close_session(token, SessionEnd::shutdown);
         pending_pumps.clear();
         ended_streams.clear();
         for (auto& [id, conn] : conns) {
@@ -619,7 +623,7 @@ struct Loop {
             // The front finished sending; a parked or unfinished request has
             // nobody to answer.
             if (conn.state == Conn::State::websocket && conn.session) {
-                close_session(conn.session->token);
+                close_session(conn.session->token, SessionEnd::ws_closed);
             }
             drop(conn);
             return;
@@ -675,6 +679,7 @@ struct Loop {
         if (host.size() > 4 && host.compare(host.size() - 4, 4, ":443") == 0) host.resize(host.size() - 4);
         const bool ours = hosts.count(host) != 0;
         conn.token.clear();
+        conn.miss = Miss::bad_request;
         const std::string_view target = request.target;
         const auto question = target.find('?');
         const std::string_view path = target.substr(0, question);
@@ -699,13 +704,16 @@ struct Loop {
             hand_off(conn);
             return;
         }
-        if (kind == kDecoy && leaks_credential(conn)) kind = kLocal404;
+        if (kind == kDecoy && leaks_credential(conn)) {
+            kind = kLocal404;
+            conn.miss = Miss::leak;
+        }
         if (kind == kDecoy) {
             start_decoy(conn, conn.head_bytes, now);
             return;
         }
         if (kind == kLocal404) {
-            local_404(conn, true);
+            local_404(conn, true, conn.miss);
             return;
         }
         conn.route = kind;
@@ -762,17 +770,26 @@ struct Loop {
             conn.handoff = info->owner;
             return kHandoff;
         }
+        conn.miss = Miss::bad_request;
         if (!query.empty()) return kLocal404;
         if (rest == "api/v1/session") {
             if (request.method == "POST" && info->kind == TokenKind::bootstrap) {
-                return bootstraps.count(token) ? kCreate : kLocal404;
+                if (bootstraps.count(token)) return kCreate;
+                conn.miss = Miss::bootstrap_spent;
+                return kLocal404;
             }
             if (request.method == "DELETE" && info->kind == TokenKind::session) {
-                return sessions.count(token) ? kDelete : kLocal404;
+                if (sessions.count(token)) return kDelete;
+                conn.miss = Miss::session_gone;
+                return kLocal404;
             }
             return kLocal404;
         }
-        if (info->kind != TokenKind::session || !sessions.count(token)) return kLocal404;
+        if (info->kind != TokenKind::session) return kLocal404;
+        if (!sessions.count(token)) {
+            conn.miss = Miss::session_gone;
+            return kLocal404;
+        }
         if (rest == "api/v1/up") return request.method == "POST" || request.method == "PUT" ? kUp : kLocal404;
         if (rest == "api/v1/down") return request.method == "POST" || request.method == "PUT" ? kDown : kLocal404;
         return request.method == "GET" ? kWs : kLocal404;
@@ -850,7 +867,7 @@ struct Loop {
             const auto found = user_generations.find(session->user);
             if (found == user_generations.end() || found->second != session->generation) revoked.push_back(token);
         }
-        for (const auto& token : revoked) close_session(token);
+        for (const auto& token : revoked) close_session(token, SessionEnd::revoked);
     }
 
     void rebuild_credential_strings() {
@@ -871,8 +888,9 @@ struct Loop {
         flush(conn);
     }
 
-    void local_404(Conn& conn, bool keep_alive) {
+    void local_404(Conn& conn, bool keep_alive, Miss why = Miss::bad_request) {
         counters.local_404.fetch_add(1, std::memory_order_relaxed);
+        counters.misses[static_cast<std::size_t>(why)].fetch_add(1, std::memory_order_relaxed);
         HttpResponse response;
         response.status = 404;
         if (conn.state == Conn::State::head || conn.state == Conn::State::body) {
@@ -940,7 +958,7 @@ struct Loop {
         switch (conn.route) {
             case kCreate: create_session(conn, now); return;
             case kDelete: {
-                close_session(conn.token);
+                close_session(conn.token, SessionEnd::deleted);
                 HttpResponse done;
                 done.status = 204;
                 respond(conn, std::move(done), true);
@@ -1061,7 +1079,7 @@ struct Loop {
             return;
         }
         if (result == Session::Uplink::fail) {
-            close_session(session->token);
+            close_session(session->token, SessionEnd::protocol_error);
             local_404(conn, false);
             return;
         }
@@ -1089,7 +1107,7 @@ struct Loop {
         }
         const auto down = session->logic->poll_down(*cursor);
         if (down.kind == Session::Down::Kind::bad) {
-            close_session(session->token);
+            close_session(session->token, SessionEnd::protocol_error);
             local_404(conn, false);
             return;
         }
@@ -1169,7 +1187,7 @@ struct Loop {
             conn.ws_has_pending = false;
             conn.ws_pending.clear();
             if (result == Session::Uplink::fail) {
-                close_session(session->token);
+                close_session(session->token, SessionEnd::protocol_error);
                 return;
             }
         }
@@ -1182,7 +1200,7 @@ struct Loop {
             pos += used;
             if (status == WsReader::Status::need_more) break;
             if (status != WsReader::Status::ok) {
-                ws_close(conn, status == WsReader::Status::too_big ? 1009 : 1002);
+                ws_close(conn, status == WsReader::Status::too_big ? 1009 : 1002, SessionEnd::ws_protocol);
                 return;
             }
             session->last_seen = now;
@@ -1193,12 +1211,13 @@ struct Loop {
             }
             if (message.opcode == WsOpcode::pong) continue;
             if (message.opcode != WsOpcode::binary) {
-                ws_close(conn, message.opcode == WsOpcode::close ? 1000 : 1003);
+                ws_close(conn, message.opcode == WsOpcode::close ? 1000 : 1003,
+                         message.opcode == WsOpcode::close ? SessionEnd::ws_closed : SessionEnd::ws_protocol);
                 return;
             }
             const auto result = session->logic->apply(message.payload);
             if (result == Session::Uplink::fail) {
-                ws_close(conn, 1002);
+                ws_close(conn, 1002, SessionEnd::protocol_error);
                 return;
             }
             if (result == Session::Uplink::retry) {
@@ -1213,7 +1232,7 @@ struct Loop {
         pump(*session);
     }
 
-    void ws_close(Conn& conn, std::uint16_t code) {
+    void ws_close(Conn& conn, std::uint16_t code, SessionEnd why) {
         const std::array<std::uint8_t, 2> payload{static_cast<std::uint8_t>(code >> 8),
                                                   static_cast<std::uint8_t>(code)};
         append_ws_frame(conn.out, WsOpcode::close, payload);
@@ -1222,7 +1241,7 @@ struct Loop {
         conn.session = nullptr;
         if (session) {
             session->ws = nullptr;
-            close_session(session->token);
+            close_session(session->token, why);
         }
         conn.state = Conn::State::closing;
         flush(conn);
@@ -1341,12 +1360,13 @@ struct Loop {
         }
     }
 
-    void close_session(const std::string& token) {
+    void close_session(const std::string& token, SessionEnd why) {
         const auto found = sessions.find(token);
         if (found == sessions.end()) return;
         SessionEntry& session = *found->second;
         if (session.closing) return;
         session.closing = true;
+        counters.session_ends[static_cast<std::size_t>(why)].fetch_add(1, std::memory_order_relaxed);
         session.logic->close_all();  // drops every stream through the hook
         if (session.parked != nullptr) {
             Conn* conn = session.parked;
@@ -1595,7 +1615,7 @@ struct Loop {
             if (session->parked == &conn) session->parked = nullptr;
             if (session->ws == &conn) {
                 session->ws = nullptr;
-                close_session(session->token);  // a WebSocket loss ends the session
+                close_session(session->token, conn.end);  // a WebSocket loss ends the session
             }
         }
         if (conn.fd.valid()) {
@@ -1646,7 +1666,7 @@ struct Loop {
         for (auto& [token, session] : sessions) {
             if (session->ws == nullptr && now - session->last_seen > web.reconnect_grace) expired.push_back(token);
         }
-        for (const auto& token : expired) close_session(token);
+        for (const auto& token : expired) close_session(token, SessionEnd::https_idle);
         for (auto& [id, conn_ptr] : conns) {
             Conn& conn = *conn_ptr;
             if (conn.state == Conn::State::closing) continue;
@@ -1669,6 +1689,7 @@ struct Loop {
             if (conn.state == Conn::State::websocket) {
                 const auto idle = now - conn.last_rx;
                 if (idle > 2 * web.long_poll) {
+                    conn.end = SessionEnd::ws_ping_timeout;
                     drop(conn);
                 } else if (idle > web.long_poll && !conn.ping_sent) {
                     append_ws_frame(conn.out, WsOpcode::ping, {});
@@ -1794,6 +1815,10 @@ GatewayCounters Gateway::counters() const {
     out.stream_refused = c.stream_refused.load(std::memory_order_relaxed);
     out.native_tls = c.native_tls.load(std::memory_order_relaxed);
     out.handoffs = c.handoffs.load(std::memory_order_relaxed);
+    for (std::size_t i = 0; i < out.session_ends.size(); ++i) {
+        out.session_ends[i] = c.session_ends[i].load(std::memory_order_relaxed);
+    }
+    for (std::size_t i = 0; i < out.misses.size(); ++i) out.misses[i] = c.misses[i].load(std::memory_order_relaxed);
     return out;
 }
 

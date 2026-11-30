@@ -273,6 +273,12 @@ int serve(const mtdd::Config& config, const std::filesystem::path& config_path) 
             out.stream_refused = c.stream_refused;
             out.decoy_requests = c.decoy_requests;
             out.local_404 = c.local_404;
+            for (std::size_t i = 0; i < c.session_ends.size(); ++i) {
+                out.session_ends.emplace_back(mtdd::web::kSessionEndNames[i], c.session_ends[i]);
+            }
+            for (std::size_t i = 0; i < c.misses.size(); ++i) {
+                out.local_404_reasons.emplace_back(mtdd::web::kMissNames[i], c.misses[i]);
+            }
             return out;
         });
     }

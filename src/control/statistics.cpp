@@ -1718,6 +1718,12 @@ std::string Statistics::prometheus_text() const {
     append_metric(out, "mtdd_web_streams_refused_total", "", web->stream_refused);
     append_metric(out, "mtdd_web_decoy_requests_total", "", web->decoy_requests);
     append_metric(out, "mtdd_web_local_404_total", "", web->local_404);
+    for (const auto& [reason, count] : web->session_ends) {
+      append_metric(out, "mtdd_web_session_ends_total", "reason=\"" + reason + "\"", count);
+    }
+    for (const auto& [reason, count] : web->local_404_reasons) {
+      append_metric(out, "mtdd_web_local_404_reasons_total", "reason=\"" + reason + "\"", count);
+    }
   }
   // JA4 fingerprints stay in GET /v1/ja4: only aggregates here, never a
   // fingerprint label (a scanner can mint unlimited distinct values).

@@ -13,6 +13,7 @@
 #include "mtdd/runtime.hpp"
 #include "mtdd/web.hpp"
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -35,6 +36,35 @@ struct GatewayDeps {
     RandomBytes random;
 };
 
+// Why a session ended.
+enum class SessionEnd : std::uint8_t {
+    ws_closed,        // the client closed its WebSocket (close frame or EOF)
+    ws_error,         // the WebSocket failed (reset, write error)
+    ws_ping_timeout,  // no answer to a ping for a second idle period
+    ws_protocol,      // a malformed WebSocket frame or message
+    deleted,          // DELETE /session (the bridge ended it)
+    https_idle,       // no HTTPS request within web.reconnect_grace
+    revoked,          // the user was disabled, deleted or rotated
+    protocol_error,   // bad relay frames, sequence or cursor
+    shutdown,
+    count
+};
+inline constexpr std::array<const char*, static_cast<std::size_t>(SessionEnd::count)> kSessionEndNames{
+    "ws_closed", "ws_error", "ws_ping_timeout", "ws_protocol", "deleted",
+    "https_idle", "revoked", "protocol_error", "shutdown"};
+
+// Why an authentic credential got the local 404.
+enum class Miss : std::uint8_t {
+    session_gone,     // a session token whose session has ended
+    bootstrap_spent,  // a bootstrap already used, expired or unknown
+    ws_taken,         // a second WebSocket for one session
+    bad_request,      // wrong method, path, query or body
+    leak,             // a credential in a request bound for the site
+    count
+};
+inline constexpr std::array<const char*, static_cast<std::size_t>(Miss::count)> kMissNames{
+    "session_gone", "bootstrap_spent", "ws_taken", "bad_request", "leak"};
+
 struct GatewayCounters {
     std::uint64_t bridge_pages{0};
     std::uint64_t sessions_created{0};
@@ -46,6 +76,8 @@ struct GatewayCounters {
     std::uint64_t stream_refused{0};
     std::uint64_t native_tls{0};  // connections adopted from the native TLS front
     std::uint64_t handoffs{0};    // requests moved to the event loop owning their token
+    std::array<std::uint64_t, static_cast<std::size_t>(SessionEnd::count)> session_ends{};
+    std::array<std::uint64_t, static_cast<std::size_t>(Miss::count)> misses{};
 };
 
 class Gateway {
