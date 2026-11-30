@@ -473,6 +473,30 @@ std::optional<HttpError> parse_policy_patch(const json& body, UserPolicyPatch& o
       out.ad_tag = body["ad_tag"].get<std::string>();
     }
   }
+  if (body.contains("modes")) {
+    const auto& list = body["modes"];
+    if (list.is_null()) {
+      out.modes = std::uint8_t{0};
+    } else {
+      std::vector<std::string> names;
+      bool strings = list.is_array();
+      if (strings) {
+        for (const auto& item : list) {
+          if (!item.is_string()) {
+            strings = false;
+            break;
+          }
+          names.push_back(item.get<std::string>());
+        }
+      }
+      const auto modes = strings ? parse_mode_names(names) : std::nullopt;
+      if (!modes) {
+        return HttpError{400, "invalid_field",
+                         "modes must be null or a non-empty list of \"ee\", \"dd\", \"web\""};
+      }
+      out.modes = *modes;
+    }
+  }
   return std::nullopt;
 }
 
@@ -508,6 +532,7 @@ UserPolicy apply_policy_patch(const UserPolicyPatch& patch) {
       if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
     }
   }
+  if (patch.modes) policy.modes = *patch.modes;
   return policy;
 }
 
@@ -530,6 +555,7 @@ json policy_json(const UserPolicy& policy) {
   out["canary"] = policy.canary;
   out["tls_domain"] = policy.tls_domain.empty() ? json(nullptr) : json(policy.tls_domain);
   out["ad_tag"] = policy.ad_tag.empty() ? json(nullptr) : json(policy.ad_tag);
+  out["modes"] = policy.modes == 0 ? json(nullptr) : json(mode_names(policy.modes));
   return out;
 }
 

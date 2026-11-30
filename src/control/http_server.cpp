@@ -555,6 +555,7 @@ struct ControlServer::Impl {
   json web_links(const UserRecord& user) const {
     json out = json::array();
     if (options.web_hosts.empty() || !user.enabled) return out;
+    if ((user_modes(options.modes, user.policy.modes) & kModeWeb) == 0) return out;
     if (!options.web_users.empty() &&
         std::find(options.web_users.begin(), options.web_users.end(), user.name) ==
             options.web_users.end()) {
@@ -1331,7 +1332,7 @@ struct ControlServer::Impl {
                                   "rate_limit_down_bytes_per_sec",
                                   "media_rate_limit_up_bytes_per_sec",
                                   "media_rate_limit_down_bytes_per_sec", "note", "canary",
-                                  "tls_domain", "ad_tag"})) {
+                                  "tls_domain", "ad_tag", "modes"})) {
       status = error->status;
       send_error(request, status, error->type, error->message);
       return;
@@ -1441,7 +1442,7 @@ struct ControlServer::Impl {
                                              "rate_limit_down_bytes_per_sec",
                                              "media_rate_limit_up_bytes_per_sec",
                                              "media_rate_limit_down_bytes_per_sec", "note",
-                                             "canary", "tls_domain", "ad_tag"})) {
+                                             "canary", "tls_domain", "ad_tag", "modes"})) {
         status = error->status;
         send_error(request, status, error->type, error->message);
         return;
@@ -1529,19 +1530,32 @@ struct ControlServer::Impl {
       send_error(request, status, "not_found", "user not found", users->revision);
       return;
     }
+    // One group per mode the server offers and the user may use: ee
+    // (FakeTLS), dd (plain obfuscated2) and web. The top-level "telegram" and
+    // "native" repeat the ee link for older clients of this API.
+    const std::uint8_t modes = user_modes(options.modes, user->policy.modes);
     const std::string& link_domain =
         user->policy.tls_domain.empty() ? options.tls_domain : user->policy.tls_domain;
-    if (options.public_host.empty() || options.public_port == 0 || link_domain.empty()) {
+    const bool addressed = !options.public_host.empty() && options.public_port != 0;
+    json links = json::object();
+    const auto proxy_link = [&](const std::string& secret) {
+      const std::string query = "server=" + percent_encode(options.public_host) +
+                                "&port=" + std::to_string(options.public_port) + "&secret=" + secret;
+      return json{{"telegram", "https://t.me/proxy?" + query}, {"native", "tg://proxy?" + query}};
+    };
+    if ((modes & kModeEe) != 0 && addressed && !link_domain.empty()) {
+      links["ee"] = proxy_link("ee" + user->secret_hex + hex_encode(link_domain));
+      links["telegram"] = links["ee"]["telegram"];
+      links["native"] = links["ee"]["native"];
+    }
+    if ((modes & kModeDd) != 0 && addressed) links["dd"] = proxy_link("dd" + user->secret_hex);
+    if (auto web = web_links(*user); !web.empty()) links["web"] = std::move(web);
+    if (links.empty() && (modes & (kModeEe | kModeDd)) != 0 && !addressed) {
       status = 503;
       send_error(request, status, "public_address_unconfigured", "configure public_host to generate links");
       return;
     }
-    const std::string query = "server=" + percent_encode(options.public_host) +
-        "&port=" + std::to_string(options.public_port) + "&secret=ee" +
-        user->secret_hex + hex_encode(link_domain);
     status = 200;
-    json links{{"telegram", "https://t.me/proxy?" + query}, {"native", "tg://proxy?" + query}};
-    if (auto web = web_links(*user); !web.empty()) links["web"] = std::move(web);
     send_json(request, status, json{{"data", {{"name", user->name}, {"enabled", user->enabled},
         {"links", std::move(links)}}}}, users->revision);
   }

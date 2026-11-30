@@ -422,7 +422,10 @@ std::vector<std::string> string_list(const nlohmann::json& value, const char* ke
     return out;
 }
 
-void parse_web(const nlohmann::json& value, Config& config, const std::filesystem::path& base) {
+// `forced`: whether "modes" turns WEB on (it then decides; a contrary
+// web.enabled is an error).
+void parse_web(const nlohmann::json& value, Config& config, const std::filesystem::path& base,
+               std::optional<bool> forced) {
     if (!value.is_object()) throw std::invalid_argument("web must be an object");
     const std::set<std::string> allowed{
         "enabled", "listen", "trusted_proxies", "hosts", "base_path", "carrier", "users", "decoy",
@@ -434,7 +437,10 @@ void parse_web(const nlohmann::json& value, Config& config, const std::filesyste
         if (!allowed.contains(key)) throw std::invalid_argument("unknown web option: " + key);
     }
     auto& web = config.web;
-    web.enabled = boolean(value, "enabled", false);
+    web.enabled = boolean(value, "enabled", forced.value_or(false));
+    if (forced && web.enabled != *forced)
+        throw std::invalid_argument(*forced ? "modes has \"web\" but web.enabled is false"
+                                            : "web.enabled is true but modes has no \"web\"");
     if (value.contains("listen")) {
         if (!split_address(text(value, "listen", ""), web.listen_host, web.listen_port))
             throw std::invalid_argument("web.listen must be IPv4:port or [IPv6]:port");
@@ -527,7 +533,7 @@ Config Config::parse(const nlohmann::json& value, const std::filesystem::path& b
         "api_read_token_env", "control_allow",
         "metrics_host", "metrics_port", "metrics_token_env", "metrics_allow", "unique_ip_min_bytes",
         "proxy_protocol", "proxy_protocol_allow", "upstreams", "masking_scope", "me_nat_ip",
-        "me_connections_per_dc_total", "me_ipv6", "me_config_v6_path", "shaping", "web"};
+        "me_connections_per_dc_total", "me_ipv6", "me_config_v6_path", "shaping", "web", "modes"};
     for (const auto& [key, ignored] : value.items()) {
         (void)ignored;
         if (!allowed.contains(key)) throw std::invalid_argument("unknown configuration option: " + key);
@@ -792,10 +798,34 @@ Config Config::parse(const nlohmann::json& value, const std::filesystem::path& b
             config.direct_fallback_dcs.push_back(dc);
         }
     }
+    std::optional<bool> web_forced;
+    if (value.contains("modes")) {
+        const auto& list = value.at("modes");
+        std::vector<std::string> names;
+        bool strings = list.is_array();
+        if (strings) {
+            for (const auto& item : list) {
+                if (!item.is_string()) {
+                    strings = false;
+                    break;
+                }
+                names.push_back(item.get<std::string>());
+            }
+        }
+        const auto modes = strings ? parse_mode_names(names) : std::nullopt;
+        if (!modes) throw std::invalid_argument("modes must be a non-empty list of \"ee\", \"dd\" and \"web\"");
+        config.modes = *modes;
+        web_forced = (config.modes & kModeWeb) != 0;
+        if (*web_forced && !value.contains("web"))
+            throw std::invalid_argument("modes has \"web\": add the web section (decoy, hosts)");
+    }
     if (value.contains("web")) {
-        parse_web(value.at("web"), config, base);
+        parse_web(value.at("web"), config, base, web_forced);
     } else {
         config.web.token_key_path = config.users_path.parent_path() / "web-token.key";
+    }
+    if (!web_forced) {
+        config.modes = static_cast<std::uint8_t>(kModeEe | (config.web.enabled ? kModeWeb : 0));
     }
     return config;
 }
@@ -876,6 +906,7 @@ nlohmann::json Config::public_view() const {
         {"fallback_port", fallback_port},
         {"fallback_proxy_protocol", fallback_proxy_protocol},
         {"masking", masking},
+        {"modes", mode_names(modes)},
         {"tls_domain", tls_domain},
         {"ad_tag_set", std::any_of(ad_tag.begin(), ad_tag.end(), [](auto b) { return b != 0; })},
         {"users_path", users_path.string()},

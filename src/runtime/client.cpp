@@ -503,6 +503,12 @@ void Runtime::Impl::read_client(Client& client, Time now) {
             limit = scan.status == protocol::HelloStatus::NeedMoreData
                         ? std::min(limit, scan.want)
                         : 0;
+            // Mode dd: not TLS, so up to the end of the obfuscated2 header.
+            if (scan.status == protocol::HelloStatus::NotTls && (config_.modes & kModeDd) != 0 &&
+                client.hello.size() < protocol::kObfuscationHandshakeSize) {
+                limit = std::min(detail::kReadBatch - total,
+                                 protocol::kObfuscationHandshakeSize - client.hello.size());
+            }
             if (limit == 0) break;
         }
         if (limit > read_buffer_.size()) limit = read_buffer_.size();
@@ -592,6 +598,14 @@ void Runtime::Impl::consume_proxy_header(Client& client, Time now) {
 
 void Runtime::Impl::classify_client_hello(Client& client, Time now) {
     const auto scan = protocol::scan_client_hello(client.hello);
+    if (scan.status == protocol::HelloStatus::NotTls && (config_.modes & kModeDd) != 0) {
+        // Mode dd: a plain obfuscated2 client sends its 64-byte header at once.
+        if (client.hello.size() < protocol::kObfuscationHandshakeSize) {
+            reaccount(client);
+            return;
+        }
+        if (accept_raw_client(client, now)) return;
+    }
     if (scan.status == protocol::HelloStatus::NotTls ||
         scan.status == protocol::HelloStatus::Invalid) {
         // Not a ClientHello, split or not. Masking gets the bytes exactly
@@ -796,6 +810,82 @@ void Runtime::Impl::process_client_hello(Client& client, Time now) {
     if (clients_.find(token) != clients_.end()) reaccount(client);
 }
 
+bool Runtime::Impl::accept_raw_client(Client& client, Time now) {
+    const auto snapshot = users_snapshot_ ? users_snapshot_ : users_.snapshot();
+    if (!snapshot) return false;
+    if (hello_keys_snapshot_ != snapshot) rebuild_hello_keys(snapshot);
+    if (raw_keys_.empty()) return false;
+    const std::span<const std::uint8_t> header(client.hello.data(), protocol::kObfuscationHandshakeSize);
+    // key = SHA-256(header[8..40] || secret), iv = header[40..56]; the
+    // decrypted bytes 56..60 carry the transport tag, dd for this mode.
+    std::array<std::uint8_t, 48> material{};
+    std::copy_n(header.begin() + 8, 32, material.begin());
+    const RawKey* match = nullptr;
+    for (const auto& key : raw_keys_) {
+        std::copy(key.secret.begin(), key.secret.end(), material.begin() + 32);
+        auto aes_key = protocol::crypto::sha256(material);
+        std::array<std::uint8_t, protocol::kObfuscationHandshakeSize> plain{};
+        std::copy(header.begin(), header.end(), plain.begin());
+        protocol::crypto::AesCtr(aes_key, header.subspan<40, 16>()).apply(plain);
+        protocol::crypto::secure_zero(aes_key);
+        const bool secure = plain[56] == 0xdd && plain[57] == 0xdd && plain[58] == 0xdd && plain[59] == 0xdd;
+        protocol::crypto::secure_zero(plain);
+        if (secure) {
+            match = &key;
+            break;
+        }
+    }
+    protocol::crypto::secure_zero(material);
+    if (match == nullptr) return false;
+    const control::UserRecord& user = *match->user;
+    if (client.watched) watch_log(client, "auth", "result=ok dd user=" + user.name);
+
+    // The random part of the header is single-use, as a FakeTLS hello is: a
+    // captured header replayed gets what any stranger gets.
+    const auto digest = protocol::crypto::sha256(header.subspan(8, 48));
+    const auto outcome = shared_->replay.insert(digest, now);
+    if (outcome == detail::ReplayCache::Outcome::evicted) stats_.replay_cache_evicted();
+    if (outcome == detail::ReplayCache::Outcome::duplicate) {
+        if (client.watched) watch_log(client, "auth", "result=replay dd");
+        shared_->replay_rejected_per_worker[worker_index_].fetch_add(1, std::memory_order_relaxed);
+        if (!masking_enabled()) {
+            reject_close(client, control::RejectReason::auth_failed, control::HandshakeResult::replay);
+            return true;
+        }
+        record_handshake(client, control::HandshakeResult::replay);
+        stats_.connection_rejected(control::RejectReason::auth_failed);
+        const auto original = std::move(client.hello);
+        client.hello.clear();
+        start_fallback(client, original, now, original);
+        return true;
+    }
+    note_hello_success(client, user);
+    client.user_name = user.name;
+    client.auth_at = now;
+    client.canary = user.policy.canary;
+    if (client.canary) suspect(client, control::SuspectSignal::canary, {});
+    const std::uint64_t token = client.token;
+    if (!admit_user(client, user, now)) return true;
+    protocol::FakeTlsConnection::Config tls_config;
+    tls_config.secret = match->secret;
+    tls_config.random = random_;
+    tls_config.raw_obfuscation = true;
+    tls_config.allow_intermediate = false;
+    tls_config.max_pending_plaintext = detail::kReadBatch + 2U * protocol::kFakeTlsMaxRecordBody;
+    tls_config.secure_max_padding = config_.s2c_padding_max_bytes;
+    client.tls.emplace(std::move(tls_config));
+    if (!admit_user_ip(client, user)) return true;
+    if (clients_.find(token) == clients_.end()) return true;
+    client.phase = Client::Phase::tls_handshake;
+    std::vector<std::uint8_t> bytes = std::move(client.hello);
+    client.hello.clear();
+    feed_client_tls(client, bytes, now);
+    if (clients_.find(token) == clients_.end()) return true;
+    update_client_interest(client);
+    reaccount(client);
+    return true;
+}
+
 bool Runtime::Impl::admit_user(Client& client, const control::UserRecord& user, Time now) {
     (void)now;
     client.generation = user.generation;
@@ -917,7 +1007,11 @@ Runtime::Impl::Client* Runtime::Impl::adopt_web_client(io::UniqueFd fd, const io
     const auto snapshot = users_snapshot_ ? users_snapshot_ : users_.snapshot();
     const control::UserRecord* user = snapshot ? snapshot->find(user_name) : nullptr;
     std::array<std::uint8_t, 16> secret{};
-    if (user == nullptr || !user->enabled || !parse_user_secret(user->secret_hex, secret)) {
+    // Streams come only from the gateway, which runs only with WEB on: the
+    // user's own modes are what is left to check.
+    if (user == nullptr || !user->enabled ||
+        (user->policy.modes != 0 && (user->policy.modes & kModeWeb) == 0) ||
+        !parse_user_secret(user->secret_hex, secret)) {
         if (client->watched) watch_log(*client, "auth", "result=web_unknown_user");
         reject_close(*client, control::RejectReason::auth_failed,
                      control::HandshakeResult::failure);
@@ -967,6 +1061,8 @@ void Runtime::Impl::rebuild_hello_keys(
     hello_domain_keys_.clear();
     hello_any_domain_keys_.clear();
     hello_key_by_name_.clear();
+    for (auto& key : raw_keys_) protocol::crypto::secure_zero(key.secret);
+    raw_keys_.clear();
     hello_keys_snapshot_.reset();
     hello_keys_.reserve(snapshot->users.size());
     std::vector<std::pair<std::array<std::uint8_t, 16>, std::uint32_t>> secrets;
@@ -975,6 +1071,13 @@ void Runtime::Impl::rebuild_hello_keys(
         if (!candidate.enabled) continue;
         std::array<std::uint8_t, 16> secret{};
         if (!parse_user_secret(candidate.secret_hex, secret)) continue;
+        // Modes: the server's, narrowed by the user's own list.
+        const std::uint8_t modes = user_modes(config_.modes, candidate.policy.modes);
+        if ((modes & kModeDd) != 0) raw_keys_.push_back(RawKey{secret, &candidate});
+        if ((modes & kModeEe) == 0) {
+            protocol::crypto::secure_zero(secret);
+            continue;
+        }
         const auto index = static_cast<std::uint32_t>(hello_keys_.size());
         hello_keys_.emplace_back(secret);
         secrets.emplace_back(secret, index);

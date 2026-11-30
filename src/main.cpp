@@ -174,6 +174,7 @@ int serve(const mtdd::Config& config, const std::filesystem::path& config_path) 
         http.web_users = config.web.users;
         http.web_carrier = config.web.carrier;
     }
+    http.modes = config.modes;
     http.config_json = config.public_view().dump();
     http.system_info_json =
         nlohmann::json{{"workers_configured", config.workers},

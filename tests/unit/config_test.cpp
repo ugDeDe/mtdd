@@ -555,6 +555,42 @@ TEST(Config, WebIsOffByDefaultAndValidatedWhenEnabled) {
     }
 }
 
+TEST(Config, ModesDefaultFromWebAndDecideItWhenGiven) {
+    EXPECT_EQ(mtdd::Config::parse(minimal_config(), "/work").modes, mtdd::kModeEe);
+    auto legacy = minimal_config();
+    legacy["web"] = {{"enabled", true}, {"decoy", "127.0.0.1:18081"}};
+    EXPECT_EQ(mtdd::Config::parse(legacy, "/work").modes, mtdd::kModeEe | mtdd::kModeWeb)
+        << "without the key: ee, plus web when web.enabled";
+
+    auto value = minimal_config();
+    value["modes"] = {"web", "dd"};
+    value["web"] = {{"decoy", "127.0.0.1:18081"}};
+    const auto parsed = mtdd::Config::parse(value, "/work");
+    EXPECT_EQ(parsed.modes, mtdd::kModeDd | mtdd::kModeWeb);
+    EXPECT_TRUE(parsed.web.enabled) << "modes turns WEB on";
+    EXPECT_EQ(parsed.public_view().at("modes"), nlohmann::json::array({"dd", "web"}));
+
+    value["modes"] = {"ee"};
+    EXPECT_FALSE(mtdd::Config::parse(value, "/work").web.enabled) << "and off";
+
+    const std::vector<std::pair<nlohmann::json, nlohmann::json>> bad = {
+        {nlohmann::json::array(), nullptr},
+        {{"ee", "ee"}, nullptr},
+        {{"tls"}, nullptr},
+        {"ee", nullptr},
+        {{"web"}, nullptr},                                                   // no web section
+        {{"web"}, {{"enabled", false}, {"decoy", "127.0.0.1:18081"}}},       // contrary
+        {{"ee"}, {{"enabled", true}, {"decoy", "127.0.0.1:18081"}}},        // contrary
+        {{"web"}, {{"enabled", true}}},                                      // web section incomplete
+    };
+    for (const auto& [modes, web] : bad) {
+        auto broken = minimal_config();
+        broken["modes"] = modes;
+        if (!web.is_null()) broken["web"] = web;
+        EXPECT_THROW(mtdd::Config::parse(broken, "/work"), std::invalid_argument) << modes.dump() << web.dump();
+    }
+}
+
 TEST(Config, WebRotationRangesDefaultOffAndValidate) {
     auto value = minimal_config();
     value["web"] = {{"enabled", true}, {"decoy", "127.0.0.1:18081"}};

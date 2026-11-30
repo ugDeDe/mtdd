@@ -9,6 +9,7 @@
 #include <mtdd/pool_profile.hpp>
 
 #include "mtdd/ip_history.hpp"
+#include "mtdd/modes.hpp"
 
 #include <array>
 #include <atomic>
@@ -162,12 +163,15 @@ struct UserPolicy {
   // user's ME requests, so the sponsored channel shown to the user is the
   // one registered for this tag. The Direct DC route carries no ad tag.
   std::string ad_tag;
+  // Modes this user may use (kModeEe | kModeDd | kModeWeb), within the ones
+  // the server offers; 0 = all of the server's. The user's links follow it.
+  uint8_t modes{0};
 
   bool empty() const noexcept {
     return !expires_at && !data_quota_bytes && !max_unique_ips && !max_devices &&
            !rate_limit_up_bytes_per_sec && !rate_limit_down_bytes_per_sec &&
            !media_rate_limit_up_bytes_per_sec && !media_rate_limit_down_bytes_per_sec &&
-           note.empty() && !canary && tls_domain.empty() && ad_tag.empty();
+           note.empty() && !canary && tls_domain.empty() && ad_tag.empty() && modes == 0;
   }
   bool operator==(const UserPolicy&) const = default;
 };
@@ -189,12 +193,13 @@ struct UserPolicyPatch {
   std::optional<bool> canary;
   std::optional<std::string> tls_domain;  // "" clears (back to the global domain)
   std::optional<std::string> ad_tag;      // "" clears (back to the global ad tag)
+  std::optional<uint8_t> modes;           // 0 clears (back to every server mode)
 
   bool empty() const noexcept {
     return !expires_at && !data_quota_bytes && !max_unique_ips && !max_devices &&
            !rate_limit_up_bytes_per_sec && !rate_limit_down_bytes_per_sec &&
            !media_rate_limit_up_bytes_per_sec && !media_rate_limit_down_bytes_per_sec &&
-           !note && !canary && !tls_domain && !ad_tag;
+           !note && !canary && !tls_domain && !ad_tag && !modes;
   }
 };
 
@@ -1149,6 +1154,9 @@ struct HttpOptions {
   std::string web_base_path;
   std::vector<std::string> web_users;  // empty = every user
   std::string web_carrier;
+  // Modes the server offers (config "modes"): links are issued for these
+  // only, narrowed by each user's own modes.
+  uint8_t modes{kModeEe};
   std::string bind_address{"127.0.0.1"};
   uint16_t port{0};  // 0 => ephemeral, actual port from start()
   // Required; never persisted or logged by this module. Supplied by the leader

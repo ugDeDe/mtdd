@@ -271,6 +271,7 @@ std::optional<std::string> UserStore::validate_policy(const UserPolicy& policy) 
   if (!policy.ad_tag.empty() && !valid_ad_tag(policy.ad_tag)) {
     return "ad_tag must be 32 lowercase hexadecimal characters and not all zero";
   }
+  if ((policy.modes & ~kModeAll) != 0) return "modes must name ee, dd or web";
   return std::nullopt;
 }
 
@@ -539,6 +540,7 @@ Result<MutationOutcome> UserStore::update_user(const UpdateUserRequest& request)
   if (patch.note) policy.note = *patch.note;
   if (patch.tls_domain) policy.tls_domain = lower_ascii(*patch.tls_domain);
   if (patch.ad_tag) policy.ad_tag = lower_ascii(*patch.ad_tag);
+  if (patch.modes) policy.modes = *patch.modes;
   if (auto reason = validate_policy(policy)) {
     return Error{ErrorCode::invalid_field, *reason};
   }

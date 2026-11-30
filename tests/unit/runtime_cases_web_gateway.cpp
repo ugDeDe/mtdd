@@ -937,6 +937,31 @@ TEST(WebGateway, WebSocketV2SessionEndsWhenNoSocketReturns) {
     EXPECT_EQ(status, 404);
 }
 
+TEST(WebGateway, UserModesWithoutWebEndTheSessionAndTheBridge) {
+    Harness h([](mtdd::WebConfig& web) { web.carrier = "https"; });
+    Front front(h.gateway->port());
+    const auto bootstrap = h.bridge(front);
+    Response created;
+    ASSERT_FALSE(h.create(front, bootstrap, created).empty());
+    mtdd::control::UpdateUserRequest update;
+    update.name = "alice";
+    update.policy.modes = mtdd::kModeEe;
+    ASSERT_TRUE(h.daemon.services.store->update_user(update).ok());
+    EXPECT_TRUE(wait_for(
+        [&] {
+            return h.gateway->counters().session_ends[static_cast<std::size_t>(mtdd::web::SessionEnd::revoked)] == 1;
+        },
+        3000ms));
+    // The capability is no longer authentic: an ordinary site request.
+    const int fd = connect_loopback(h.gateway->port());
+    const std::string request = std::string("GET /?bridge=") + kCapDd + " HTTP/1.1\r\nHost: " + kHost + "\r\n\r\n";
+    ASSERT_TRUE(send_all(fd, text_of(request)));
+    std::array<std::uint8_t, 14> start{};
+    EXPECT_TRUE(recv_exact(fd, start.data(), start.size(), 3000));
+    EXPECT_EQ(std::string(start.begin(), start.end()), "GET /?bridge=I");
+    ::close(fd);
+}
+
 namespace {
 
 std::string run_command(const std::string& command, int& status) {
@@ -1232,4 +1257,97 @@ TEST(WebGateway, BenchmarkWebPathCpuPerGiB) {
     }
     const double fake = thread_cpu_seconds(h.daemon.worker_tid()) - fake0;
     std::printf("FakeTLS: reactor %.2f CPU-s/GiB\n", fake / gib);
+}
+
+// --- listener modes (config "modes", user policy "modes") --------------------
+// Here for StreamCrypto: a plain dd client sends exactly what a WEB stream
+// carries, straight over TCP.
+
+namespace {
+
+struct ModesHarness {
+    mtdd::test::FakeDirectDc dc{2};
+    GwDirectScope scope{dc.port()};
+    Daemon daemon;
+
+    explicit ModesHarness(std::uint8_t modes)
+        : daemon(1, true, [modes](mtdd::Config& config) {
+              config.direct_fallback_enabled = true;
+              config.direct_fallback_dcs = {2};
+              config.modes = modes;
+              config.masking = false;  // a refused client is closed, not relayed
+          }) {
+        EXPECT_TRUE(wait_for([&] { return daemon.services.metadata->snapshot() != nullptr; }, 3s));
+    }
+};
+
+// Sends a dd init and one message; the echo comes back when the proxy took it.
+bool dd_echoes(std::uint16_t port, StreamCrypto& stream, const Bytes& payload, Bytes* wire_out = nullptr) {
+    const int fd = connect_loopback(port);
+    if (fd < 0) return false;
+    const Bytes wire = stream.first_bytes(payload);
+    if (wire_out) *wire_out = wire;
+    bool echoed = false;
+    if (send_all(fd, wire)) {
+        Bytes got;
+        for (;;) {
+            std::array<std::uint8_t, 4096> chunk{};
+            pollfd pfd{fd, POLLIN, 0};
+            if (::poll(&pfd, 1, 2000) <= 0) break;
+            const ssize_t n = ::recv(fd, chunk.data(), chunk.size(), 0);
+            if (n <= 0) break;
+            Bytes part(chunk.begin(), chunk.begin() + n);
+            if (stream.feed(part, got)) {
+                echoed = got == payload;
+                break;
+            }
+        }
+    }
+    ::close(fd);
+    return echoed;
+}
+
+} // namespace
+
+TEST(ListenerModes, PlainDdClientRelaysToTheDc) {
+    ModesHarness h(mtdd::kModeEe | mtdd::kModeDd);
+    ASSERT_TRUE(h.daemon.services.add_user("alice", std::string(kSecretHex)));
+    StreamCrypto stream(7);
+    const Bytes payload(900, 0x5c);
+    Bytes wire;
+    EXPECT_TRUE(dd_echoes(h.daemon.port(), stream, payload, &wire));
+    EXPECT_TRUE(h.dc.header_ok());
+    EXPECT_TRUE(wait_for([&] { return alice_stats(h.daemon).active_connections == 0; }, 3000ms));
+
+    // The same header again is a replay: refused, never relayed.
+    const int fd = connect_loopback(h.daemon.port());
+    ASSERT_TRUE(send_all(fd, wire));
+    std::array<std::uint8_t, 64> sink{};
+    pollfd pfd{fd, POLLIN, 0};
+    ASSERT_EQ(::poll(&pfd, 1, 3000), 1);
+    EXPECT_LE(::recv(fd, sink.data(), sink.size(), 0), 0) << "a replayed dd header is closed, nothing relayed";
+    ::close(fd);
+    const auto snapshot = h.daemon.services.stats.snapshot();
+    const auto replay = snapshot.handshakes_by_result.find("replay");
+    ASSERT_NE(replay, snapshot.handshakes_by_result.end());
+    EXPECT_EQ(replay->second, 1U);
+}
+
+TEST(ListenerModes, DdIsOffUnlessTheServerAndTheUserAllowIt) {
+    {
+        ModesHarness h(mtdd::kModeEe);  // the default
+        ASSERT_TRUE(h.daemon.services.add_user("alice", std::string(kSecretHex)));
+        StreamCrypto stream(9);
+        EXPECT_FALSE(dd_echoes(h.daemon.port(), stream, Bytes(100, 1)));
+    }
+    {
+        ModesHarness h(mtdd::kModeEe | mtdd::kModeDd);
+        mtdd::control::CreateUserRequest request;
+        request.name = "alice";
+        request.secret = std::string(kSecretHex);
+        request.policy.modes = mtdd::kModeEe | mtdd::kModeWeb;  // not dd
+        ASSERT_TRUE(h.daemon.services.store->create_user(request).ok());
+        StreamCrypto stream(11);
+        EXPECT_FALSE(dd_echoes(h.daemon.port(), stream, Bytes(100, 1)));
+    }
 }

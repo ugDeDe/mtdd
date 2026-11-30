@@ -2034,6 +2034,10 @@ struct Runtime::Impl {
                             const control::UserRecord*& user,
                             std::optional<std::int64_t>& clock_skew);
     void rebuild_hello_keys(const std::shared_ptr<const control::UserSnapshot>& snapshot);
+    // Plain obfuscated2 (mode dd) on the listener: the 64-byte header of
+    // client.hello against every user allowed dd. True when the connection
+    // was taken (accepted, or refused as a replay); false: not ours.
+    bool accept_raw_client(Client& client, Time now);
     // Hints the user to the client's address and prefix (after replay check).
     void note_hello_success(const Client& client, const control::UserRecord& user);
     // True when the client's address is over the failed-probe threshold.
@@ -2425,6 +2429,12 @@ struct Runtime::Impl {
     std::unordered_map<std::string, std::vector<std::uint32_t>> hello_domain_keys_;
     std::vector<std::uint32_t> hello_any_domain_keys_;
     std::unordered_map<std::uint64_t, std::uint32_t> hello_key_by_name_;
+    // Mode dd: the secret of every enabled user allowed it (same snapshot).
+    struct RawKey {
+        std::array<std::uint8_t, 16> secret{};
+        const control::UserRecord* user{nullptr};
+    };
+    std::vector<RawKey> raw_keys_;
     // Candidates of the hello being authenticated (reused, no allocation).
     std::vector<const protocol::crypto::HmacSha256Key*> hello_candidates_;
     std::vector<std::uint32_t> hello_candidate_index_;

@@ -893,6 +893,9 @@ struct Loop {
             for (const auto& user : snapshot->users) {
                 if (!user.enabled || user.secret_hex.size() != 32) continue;
                 if (!allowed_users.empty() && !allowed_users.count(user.name)) continue;
+                // A user whose own modes leave out "web" (sessions of one
+                // already open end below: no generation for them).
+                if (user.policy.modes != 0 && (user.policy.modes & kModeWeb) == 0) continue;
                 Bytes secret;
                 for (std::size_t i = 0; i < 32; i += 2) {
                     const int high = hex(user.secret_hex[i]);

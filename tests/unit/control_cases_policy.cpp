@@ -394,6 +394,32 @@ TEST(UserPolicyStoreTest, PersonalTlsDomainPersistsInVersionTwo) {
   EXPECT_EQ(reopened.snapshot()->users[0].policy.tls_domain, "front.example.org");
 }
 
+TEST(UserPolicyStoreTest, PersonalModesPersistAndAreValidatedOnLoad) {
+  TempDir dir;
+  const auto path = dir.file("users.json");
+  {
+    auto store = open_store_or_throw(path);
+    CreateUserRequest request;
+    request.name = "alice";
+    request.policy.modes = mtdd::kModeEe | mtdd::kModeWeb;
+    ASSERT_TRUE(store.create_user(request).ok());
+    CreateUserRequest plain;
+    plain.name = "bob";
+    ASSERT_TRUE(store.create_user(plain).ok());
+  }
+  auto file = nlohmann::json::parse(read_text_file(path));
+  EXPECT_EQ(file["users"][0]["modes"], nlohmann::json::array({"ee", "web"}));
+  EXPECT_FALSE(file["users"][1].contains("modes")) << "no list of its own: not written";
+  {
+    auto reopened = open_store_or_throw(path);
+    EXPECT_EQ(reopened.snapshot()->find("alice")->policy.modes, mtdd::kModeEe | mtdd::kModeWeb);
+    EXPECT_EQ(reopened.snapshot()->find("bob")->policy.modes, 0);
+  }
+  file["users"][0]["modes"] = nlohmann::json::array({"ee", "quic"});
+  write_text_file(path, file.dump());
+  EXPECT_THROW(open_store_or_throw(path), std::exception) << "an unknown mode in the file fails closed";
+}
+
 TEST(UserPolicyHttpTest, PersonalAdTagIsValidatedNormalisedAndClearable) {
   Harness h;
   const auto created = h.req("POST", "/v1/users",

@@ -253,6 +253,25 @@ std::optional<Error> validate_policy_json(const json& j, UserPolicy& out) {
     }
     out.ad_tag = j["ad_tag"].get<std::string>();
   }
+  if (j.contains("modes")) {
+    const auto& list = j["modes"];
+    std::vector<std::string> names;
+    bool strings = list.is_array();
+    if (strings) {
+      for (const auto& item : list) {
+        if (!item.is_string()) {
+          strings = false;
+          break;
+        }
+        names.push_back(item.get<std::string>());
+      }
+    }
+    const auto modes = strings ? parse_mode_names(names) : std::nullopt;
+    if (!modes) {
+      return Error{ErrorCode::invalid_field, "user.modes must be a non-empty list of \"ee\", \"dd\", \"web\""};
+    }
+    out.modes = *modes;
+  }
   if (auto reason = UserStore::validate_policy(out)) {
     return Error{ErrorCode::invalid_field, "user: " + *reason};
   }
@@ -275,7 +294,7 @@ std::optional<Error> validate_user_json(const json& j, uint64_t version,
                      "rate_limit_up_bytes_per_sec",
                      "rate_limit_down_bytes_per_sec", "media_rate_limit_up_bytes_per_sec",
                      "media_rate_limit_down_bytes_per_sec", "note", "canary", "tls_domain",
-                     "ad_tag"})) {
+                     "ad_tag", "modes"})) {
     return error;
   }
   if (!j.contains("name") || !j["name"].is_string()) {
@@ -466,6 +485,7 @@ std::string serialize_snapshot(uint64_t revision,
       if (policy.canary) entry["canary"] = true;
       if (!policy.tls_domain.empty()) entry["tls_domain"] = policy.tls_domain;
       if (!policy.ad_tag.empty()) entry["ad_tag"] = policy.ad_tag;
+      if (policy.modes != 0) entry["modes"] = mode_names(policy.modes);
     }
     array.push_back(std::move(entry));
   }

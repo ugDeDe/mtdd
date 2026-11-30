@@ -1,5 +1,6 @@
 #pragma once
 
+#include "mtdd/modes.hpp"
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -168,6 +169,10 @@ struct Config {
     std::string metrics_token_env;
     std::vector<std::string> metrics_allow{"127.0.0.0/8", "::1"};
     std::string tls_domain;
+    // Connection modes the server offers (kModeEe | kModeDd | kModeWeb, see
+    // modes.hpp; config key "modes": ["ee", "dd", "web"]). Without the key:
+    // ee, plus web when web.enabled. With it, web.enabled follows it.
+    std::uint8_t modes{kModeEe};
     std::array<std::uint8_t, 16> ad_tag{};
     // Outbound upstreams; empty means one plain direct upstream.
     std::vector<UpstreamConfig> upstreams;
