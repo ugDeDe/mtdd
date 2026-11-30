@@ -141,6 +141,9 @@ Runtime::RuntimeState::RuntimeState(const Config& config,
             true, false));
         reactors.back()->masking_dns_ = masking_dns.get();
     }
+    // The native TLS front's hosts: FakeTLS mirrors the server this process
+    // itself runs for them, measured on loopback.
+    if (shared->web_tls) masking_dns->set_self_probe(config.web.hosts, bound);
     // Only publish the worker layout once every reactor exists: a listener-bind
     // failure above must not leave Statistics/RevisionBarrier configured for
     // reactors that were never created (their ack would never arrive).

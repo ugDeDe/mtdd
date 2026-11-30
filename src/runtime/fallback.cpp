@@ -124,7 +124,15 @@ MaskingResolver::MaskingResolver(const Config& config, control::UserStore& users
 
 MaskingResolver::~MaskingResolver() { stop(); }
 
+void MaskingResolver::set_self_probe(std::vector<std::string> hosts, std::uint16_t port) {
+    self_hosts_.clear();
+    for (const auto& host : hosts) self_hosts_.push_back(dns_key(host));
+    self_port_ = port;
+    names_valid_ = false;
+}
+
 bool MaskingResolver::needed() const {
+    if (!self_hosts_.empty()) return true;
     if (fallback_port_ != 0) return !io::is_numeric_address(fallback_host_);
     return masking_ && !tls_domain_.empty();
 }
@@ -214,7 +222,11 @@ void MaskingResolver::run_probe(std::unique_lock<std::mutex>& lock, const std::s
     // else the cached DNS answer. Never resolved here.
     std::string address;
     std::uint16_t port = probe_port_;
-    if (const auto override_target = masking_override()) {
+    if (std::find(self_hosts_.begin(), self_hosts_.end(), name) != self_hosts_.end()) {
+        // Measured on this process's own TLS front.
+        address = "127.0.0.1";
+        port = self_port_;
+    } else if (const auto override_target = masking_override()) {
         address = override_target->host;
         port = override_target->port;
     } else if (const auto entry = entries_.find(name); entry != entries_.end()) {
@@ -245,7 +257,10 @@ void MaskingResolver::run_probe(std::unique_lock<std::mutex>& lock, const std::s
         for (const auto sample : processing) probe.timing.add(sample);
         profile->timing = probe.timing.summary();
         probe.profile = profile;
-        if (profile->flight_records > 1 && profile->flight_records != probe.warned_records) {
+        const bool self = std::find(self_hosts_.begin(), self_hosts_.end(), name) != self_hosts_.end();
+        // This process's own TLS front (OpenSSL writes the flight as one
+        // record per message) is a known gap, not a choice of domain.
+        if (!self && profile->flight_records > 1 && profile->flight_records != probe.warned_records) {
             probe.warned_records = profile->flight_records;
             // One write per line keeps it whole in the journal.
             std::cerr << ("mtdd: masking domain " + name + " sends its TLS 1.3 flight in " +
@@ -284,6 +299,8 @@ std::optional<MaskingResolver::Names> MaskingResolver::configured_names() {
             list.push_back(std::move(key));
         }
     };
+    // The native TLS front's hosts: probed on loopback, nothing to resolve.
+    for (const auto& host : self_hosts_) add(names.probe, host);
     if (fallback_port_ != 0) {
         add(names.resolve, fallback_host_);
     } else if (masking_ && !tls_domain_.empty()) {

@@ -475,6 +475,10 @@ public:
 
     // No thread when no configured target is a hostname.
     void start();
+    // Native TLS front: the WEB hosts' real server is mtdd itself, so their
+    // flight is measured on 127.0.0.1:`port` (this process). Call before
+    // start().
+    void set_self_probe(std::vector<std::string> hosts, std::uint16_t port);
     // Waits for at most the one lookup in flight (a probe in flight is
     // cancelled within a poll slice). Idempotent.
     void stop() noexcept;
@@ -547,6 +551,8 @@ private:
     std::chrono::milliseconds retry_min_{kMaskingResolveRetryMin};
     std::optional<std::chrono::milliseconds> probe_delay_;
     std::uint16_t probe_port_{443};
+    std::vector<std::string> self_hosts_;
+    std::uint16_t self_port_{0};
     // configured_names() state (thread only).
     std::shared_ptr<const control::UserSnapshot> names_snapshot_;
     bool names_overridden_{false};
