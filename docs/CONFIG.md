@@ -567,6 +567,49 @@ Caddy из пути данных уходят.
 - Замер на 1 vCPU (загрузка файла сайта-приманки через 443): с Caddy
   4,56 CPU-с/ГиБ и ~165 МБ/с, со своим TLS 3,16 CPU-с/ГиБ и ~290 МБ/с.
 
+### FakeTLS и WEB на разных доменах
+
+FakeTLS (ссылки `ee`) отвечает после ServerHello ровно одной зашифрованной
+записью: так Telegram проверяет подпись, иначе нельзя. Настоящий TLS-сервер
+WEB-хоста — собственный фронт mtdd на OpenSSL или Caddy на Go — шлёт
+EncryptedExtensions…Finished отдельными записями. Если `tls_domain` совпадает с
+WEB-хостом, активная проверка обычным TLS-клиентом отличит FakeTLS от сервера
+(mtdd пишет об этом предупреждение при старте). Поэтому `ee` дают на другом
+`tls_domain`, у сервера которого flight одной записью, а WEB-хост держат
+только для WEB. Проверить домен:
+
+```sh
+echo | openssl s_client -connect ya.ru:443 -servername ya.ru -tls1_3 -msg 2>&1 |
+  awk '/^<<< .*ServerHello/{s=1} s&&/^>>>/{exit} s&&/^<<< .*InnerContent/{r++} END{print r}'
+```
+
+1 — подходит. На 2026-11-30: одна запись у `www.google.com`, `dl.google.com`,
+`www.cloudflare.com`, `yandex.ru`, `ya.ru`; четыре — у `vk.com`,
+`www.microsoft.com`, `www.apple.com`, `github.com`, `www.wikipedia.org`.
+Так же предупреждает журнал для уже работающего домена
+(`mtdd_masking_server_flight_records`).
+
+Схема с раздельными доменами и своим TLS: маскировка автоматическая (без
+`fallback_port`), чужие имена уходят на настоящий сайт `tls_domain`, WEB-хост
+обслуживает mtdd, Caddy нужен только для выпуска сертификата по HTTP-01 на
+порту 80 и сайта-приманки:
+
+```json
+{
+  "tls_domain": "ya.ru",
+  "web": {
+    "enabled": true,
+    "hosts": ["web.example.com"],
+    "decoy": "127.0.0.1:18081",
+    "tls_cert_path": "/etc/mtdd/web-tls/cert.pem",
+    "tls_key_path": "/etc/mtdd/web-tls/key.pem"
+  }
+}
+```
+
+В этой схеме WEB работает только со своим TLS (модуль `tls`): без него запросы
+WEB-хоста ушли бы маскировкой на сайт `tls_domain`.
+
 Весь домен (или весь `base_path`) должен идти в mtdd: если фронт будет
 выделять только пути транспорта, запросы с меткой и без неё станут
 различимы. Не включайте журналирование URI и заголовков: в них метки и
