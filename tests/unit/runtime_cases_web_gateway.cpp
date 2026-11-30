@@ -214,7 +214,7 @@ struct Harness {
                   }};
     std::unique_ptr<mtdd::web::Gateway> gateway;
 
-    explicit Harness(const std::function<void(mtdd::WebConfig&)>& tweak = {}) {
+    explicit Harness(const std::function<void(mtdd::WebConfig&)>& tweak = {}, std::size_t loops = 1) {
         EXPECT_TRUE(daemon.services.add_user("alice", std::string(kSecretHex)));
         EXPECT_TRUE(wait_for([&] { return daemon.services.metadata->snapshot() != nullptr; }, 3s));
         mtdd::Config config = daemon.services.config;
@@ -225,6 +225,7 @@ struct Harness {
         config.web.decoy_port = site.port();
         config.web.token_key_path = daemon.services.dir.path() / "web-token.key";
         config.web.long_poll = 5s;
+        config.workers = static_cast<std::uint32_t>(loops);  // gateway event loops
         if (tweak) tweak(config.web);
         mtdd::web::GatewayDeps deps;
         deps.inject = [this](mtdd::io::UniqueFd fd, mtdd::io::Endpoint peer, std::string user,
@@ -633,4 +634,62 @@ TEST(WebGateway, ManySessionsOfOneUserByDefault) {
         ASSERT_FALSE(h.create(front, h.bridge(front), created).empty()) << "session " << i;
     }
     EXPECT_TRUE(wait_for([&] { return h.gateway->counters().sessions_live == 40; }, 2000ms));
+}
+
+// Several event loops: every request on a fresh connection lands on some loop
+// (SO_REUSEPORT); a token of another loop moves the connection to its owner.
+TEST(WebGateway, SessionsWorkAcrossEventLoops) {
+    Harness h([](mtdd::WebConfig& web) { web.carrier = "https"; }, 4);
+    std::string bootstrap;
+    {
+        Front front(h.gateway->port());
+        bootstrap = h.bridge(front);
+    }
+    ASSERT_FALSE(bootstrap.empty());
+    std::string token;
+    {
+        Front front(h.gateway->port());
+        Response created;
+        token = h.create(front, bootstrap, created);
+    }
+    ASSERT_FALSE(token.empty());
+    StreamCrypto stream(7);
+    const Bytes payload(3000, 0x3c);
+    Bytes up = frame_bytes(FrameType::open, 1);
+    append(up, frame_bytes(FrameType::data, 1, stream.first_bytes(payload)));
+    {
+        Front front(h.gateway->port());
+        Response ack;
+        ASSERT_TRUE(front.request("POST", "/api/v1/up",
+                                  {{"Authorization", "Bearer " + token}, {"X-Up-Seq", "1"}}, up, ack));
+        ASSERT_EQ(ack.status, 204);
+    }
+    std::uint64_t cursor = 0;
+    Bytes echoed;
+    bool done = false;
+    for (int i = 0; i < 20 && !done; ++i) {
+        Front front(h.gateway->port());  // a new connection, maybe another loop, every time
+        Response down;
+        ASSERT_TRUE(front.request("POST", "/api/v1/down",
+                                  {{"Authorization", "Bearer " + token},
+                                   {"X-Down-Cursor", std::to_string(cursor)}},
+                                  {}, down, kHost, 8000));
+        ASSERT_TRUE(down.status == 200 || down.status == 204) << down.status;
+        cursor = std::stoull(down.headers["x-down-cursor"]);
+        for (const auto& frame : frames_of(down.body)) {
+            if (frame.type == FrameType::data && frame.stream == 1) done = stream.feed(frame.payload, echoed);
+        }
+    }
+    ASSERT_TRUE(done);
+    EXPECT_EQ(echoed, payload);
+    EXPECT_TRUE(wait_for([&] { return h.gateway->counters().sessions_live == 1; }, 2000ms));
+    EXPECT_EQ(h.site.accepted(), 0U) << "no authenticated request may reach the site";
+    // Many sessions spread over the loops, all usable.
+    for (int i = 0; i < 12; ++i) {
+        Front front(h.gateway->port());
+        Response created;
+        EXPECT_FALSE(h.create(front, h.bridge(front), created).empty()) << i;
+    }
+    EXPECT_TRUE(wait_for([&] { return h.gateway->counters().sessions_live == 13; }, 2000ms));
+    EXPECT_GT(h.gateway->counters().handoffs, 0U) << "no request crossed loops: the test proved nothing";
 }

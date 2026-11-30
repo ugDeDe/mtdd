@@ -42,6 +42,7 @@ struct GatewayCounters {
     std::uint64_t local_404{0};
     std::uint64_t stream_refused{0};
     std::uint64_t native_tls{0};  // connections adopted from the native TLS front
+    std::uint64_t handoffs{0};    // requests moved to the event loop owning their token
 };
 
 class Gateway {

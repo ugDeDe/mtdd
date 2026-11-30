@@ -30,6 +30,7 @@
 #include <cstring>
 #include <iostream>
 #include <mutex>
+#include <shared_mutex>
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
@@ -170,7 +171,88 @@ int hex(char c) noexcept {
 
 }  // namespace
 
-struct Gateway::Impl {
+struct Loop;
+
+struct AtomicCounters {
+    std::atomic<std::uint64_t> bridge_pages{0};
+    std::atomic<std::uint64_t> sessions_created{0};
+    std::atomic<std::uint64_t> streams_live{0};
+    std::atomic<std::uint64_t> decoy_requests{0};
+    std::atomic<std::uint64_t> local_404{0};
+    std::atomic<std::uint64_t> stream_refused{0};
+    std::atomic<std::uint64_t> native_tls{0};
+    std::atomic<std::uint64_t> handoffs{0};
+};
+
+// State shared by every event loop. Sessions themselves belong to one loop
+// (the owner byte of their tokens); only what all loops must agree on is
+// here: the key, the live tokens (so no loop leaks another loop's token to
+// the site) and the session limits.
+struct Shared {
+    Shared(const Config& config, GatewayDeps deps_in)
+        : web(config.web),
+          deps(std::move(deps_in)),
+          random(deps.random ? deps.random : RandomBytes(protocol::system_random())),
+          signer(load_token_key(config.web.token_key_path, random)) {
+        base = web.base_path.empty() ? "/" : "/" + web.base_path + "/";
+        for (const auto& entry : web.trusted_proxies) {
+            if (auto net = parse_net(entry)) trusted.push_back(*net);
+        }
+        hosts.insert(web.hosts.begin(), web.hosts.end());
+        allowed_users.insert(web.users.begin(), web.users.end());
+    }
+
+    void add_token(const std::string& token) {
+        const std::unique_lock lock{tokens_mutex};
+        tokens.insert(token);
+    }
+    void remove_token(const std::string& token) {
+        const std::unique_lock lock{tokens_mutex};
+        tokens.erase(token);
+    }
+    // One more session for `user` if the limits allow it.
+    bool reserve_session(const std::string& user) {
+        const std::lock_guard lock{sessions_mutex};
+        auto& mine = user_sessions[user];
+        if ((web.max_sessions != 0 && total_sessions >= web.max_sessions) ||
+            (web.max_sessions_per_user != 0 && mine >= web.max_sessions_per_user)) {
+            if (mine == 0) user_sessions.erase(user);
+            return false;
+        }
+        ++mine;
+        ++total_sessions;
+        return true;
+    }
+    void release_session(const std::string& user) {
+        const std::lock_guard lock{sessions_mutex};
+        if (const auto found = user_sessions.find(user); found != user_sessions.end() && --found->second == 0) {
+            user_sessions.erase(found);
+        }
+        if (total_sessions != 0) --total_sessions;
+    }
+
+    WebConfig web;
+    GatewayDeps deps;
+    RandomBytes random;
+    TokenSigner signer;
+    std::string base;
+    std::vector<Net> trusted;
+    std::unordered_set<std::string> hosts;
+    std::unordered_set<std::string> allowed_users;
+    AtomicCounters counters;
+    std::shared_mutex tokens_mutex;
+    StringSet tokens;  // live bootstrap and session tokens of every loop
+    std::mutex sessions_mutex;
+    std::unordered_map<std::string, std::size_t> user_sessions;
+    std::size_t total_sessions{0};
+    std::vector<std::unique_ptr<Loop>> loops;
+    std::atomic<bool> stopping{false};
+    std::atomic<std::size_t> next_adopt{0};
+};
+
+// One event loop of the gateway: its own epoll, its own SO_REUSEPORT listener
+// and the sessions whose tokens carry its index.
+struct Loop {
     struct SessionEntry;
 
     struct Conn {
@@ -194,6 +276,7 @@ struct Gateway::Impl {
         Bytes body_bytes;
         int route{0};
         std::string token;
+        std::size_t handoff{0};
         // Parked /down.
         SessionEntry* session{nullptr};
         std::uint64_t cursor{0};
@@ -258,20 +341,23 @@ struct Gateway::Impl {
         kUp,
         kDown,
         kWs,
+        kHandoff,  // a token of another loop: the connection moves there
     };
 
-    Impl(const Config& config, GatewayDeps deps_in)
-        : web(config.web),
-          deps(std::move(deps_in)),
-          random(deps.random ? deps.random : RandomBytes(protocol::system_random())),
-          signer(load_token_key(config.web.token_key_path, random)) {
-        base = web.base_path.empty() ? "/" : "/" + web.base_path + "/";
-        for (const auto& entry : web.trusted_proxies) {
-            if (auto net = parse_net(entry)) trusted.push_back(*net);
-        }
-        hosts.insert(web.hosts.begin(), web.hosts.end());
-        allowed_users.insert(web.users.begin(), web.users.end());
-        auto listened = io::listen_tcp(web.listen_host, web.listen_port, 1024, false);
+    Loop(Shared& shared_in, std::size_t index_in, std::uint16_t port)
+        : shared(shared_in),
+          web(shared_in.web),
+          deps(shared_in.deps),
+          random(shared_in.random),
+          signer(shared_in.signer),
+          base(shared_in.base),
+          trusted(shared_in.trusted),
+          hosts(shared_in.hosts),
+          allowed_users(shared_in.allowed_users),
+          counters(shared_in.counters),
+          stopping(shared_in.stopping),
+          index(index_in) {
+        auto listened = io::listen_tcp(web.listen_host, port, 1024, true);
         if (!listened.ok()) {
             errno = listened.error;
             throw std::system_error(errno, std::generic_category(), "cannot bind web.listen");
@@ -365,25 +451,65 @@ struct Gateway::Impl {
         }
     }
 
+    struct Adopted {
+        io::UniqueFd fd;
+        io::Endpoint peer;
+        Bytes prefix;  // request bytes another loop already read
+        bool native{false};
+    };
+
+    // Thread-safe: a connection for this loop (from the native TLS front, or
+    // handed over by another loop).
+    bool post(Adopted item) {
+        {
+            const std::lock_guard lock{adopt_mutex};
+            if (stopping.load(std::memory_order_relaxed) || adopted.size() >= 65536) return false;
+            adopted.push_back(std::move(item));
+        }
+        const std::uint64_t one = 1;
+        (void)::write(wake.get(), &one, sizeof(one));
+        return true;
+    }
+
     void take_adopted(Clock::time_point now) {
-        std::vector<std::pair<io::UniqueFd, io::Endpoint>> batch;
+        std::vector<Adopted> batch;
         {
             const std::lock_guard lock{adopt_mutex};
             batch.swap(adopted);
         }
-        for (auto& [fd, peer] : batch) {
+        for (auto& item : batch) {
             auto conn = std::make_unique<Conn>();
             conn->id = ++next_id;
-            conn->fd = std::move(fd);
-            conn->peer_ip = peer.address;
-            conn->peer_port = peer.port;
+            conn->fd = std::move(item.fd);
+            conn->peer_ip = item.peer.address;
+            conn->peer_port = item.peer.port;
             conn->started = now;
             conn->last_io = now;
+            conn->in = std::move(item.prefix);
             add(conn->fd.get(), tag(kConnKind, conn->id), EPOLLIN | EPOLLRDHUP);
             conn->armed = EPOLLIN | EPOLLRDHUP;
-            counters.native_tls.fetch_add(1, std::memory_order_relaxed);
+            if (item.native) counters.native_tls.fetch_add(1, std::memory_order_relaxed);
+            Conn& raw = *conn;
             conns.emplace(conn->id, std::move(conn));
+            // Bytes that arrived with the hand-off raise no epoll event.
+            if (!raw.in.empty()) {
+                process(raw, now);
+                if (raw.state != Conn::State::closing) update(raw);
+            }
         }
+    }
+
+    void hand_off(Conn& conn) {
+        Loop& owner = *shared.loops[conn.handoff];
+        (void)::epoll_ctl(epoll.get(), EPOLL_CTL_DEL, conn.fd.get(), nullptr);
+        Adopted item;
+        item.fd = std::move(conn.fd);
+        item.peer = io::Endpoint{conn.peer_ip, conn.peer_port};
+        item.prefix = std::move(conn.in);
+        conn.in.clear();
+        drop(conn);
+        counters.handoffs.fetch_add(1, std::memory_order_relaxed);
+        (void)owner.post(std::move(item));
     }
 
     void accept_conns(Clock::time_point now) {
@@ -531,6 +657,10 @@ struct Gateway::Impl {
                 kind = api_route(conn, rest, query);
             }
         }
+        if (kind == kHandoff) {
+            hand_off(conn);
+            return;
+        }
         if (kind == kDecoy && leaks_credential(conn)) kind = kLocal404;
         if (kind == kDecoy) {
             start_decoy(conn, conn.head_bytes, now);
@@ -587,6 +717,13 @@ struct Gateway::Impl {
         if (!raw || !signer.verify(*raw)) return kDecoy;
         const auto info = signer.verify(*raw);
         conn.token = token;
+        if (info->owner != index) {
+            // Another loop owns this session or bootstrap: the connection
+            // moves there with the bytes read so far.
+            if (info->owner >= shared.loops.size()) return kLocal404;
+            conn.handoff = info->owner;
+            return kHandoff;
+        }
         if (!query.empty()) return kLocal404;
         if (rest == "api/v1/session") {
             if (request.method == "POST" && info->kind == TokenKind::bootstrap) {
@@ -618,11 +755,15 @@ struct Gateway::Impl {
             }
         }
         std::size_t run = 0;
+        const std::shared_lock lock{shared.tokens_mutex};
         for (std::size_t i = 0; i < decoded.size(); ++i) {
             run = url_char(decoded[i]) ? run + 1 : 0;
             if (run < 43) continue;
             const std::string_view window(decoded.data() + i + 1 - 43, 43);
-            if (credential_strings.find(window) != credential_strings.end()) return true;
+            if (credential_strings.find(window) != credential_strings.end() ||
+                shared.tokens.find(window) != shared.tokens.end()) {
+                return true;
+            }
         }
         return false;
     }
@@ -677,8 +818,6 @@ struct Gateway::Impl {
     void rebuild_credential_strings() {
         credential_strings.clear();
         for (const auto& [key, cap] : capabilities) credential_strings.insert(key.substr(key.find('\n') + 1));
-        for (const auto& [token, entry] : bootstraps) credential_strings.insert(token);
-        for (const auto& [token, entry] : sessions) credential_strings.insert(token);
     }
 
     // --- local responses -------------------------------------------------------
@@ -720,9 +859,9 @@ struct Gateway::Impl {
             respond(conn, std::move(busy), true);
             return;
         }
-        const auto token = base64url(signer.issue(TokenKind::bootstrap, 0, random));
+        const auto token = base64url(signer.issue(TokenKind::bootstrap, static_cast<std::uint8_t>(index), random));
         bootstraps[token] = Bootstrap{who, now + kBootstrapTtl, {}};
-        credential_strings.insert(token);
+        shared.add_token(token);
         std::array<std::uint8_t, 18> nonce_bytes{};
         random(nonce_bytes);
         const auto page = bridge_page(token, base, host, base64url(nonce_bytes),
@@ -749,7 +888,7 @@ struct Gateway::Impl {
         for (auto it = bootstraps.begin(); it != bootstraps.end();) {
             const bool session_alive = !it->second.session.empty() && sessions.count(it->second.session);
             if (it->second.expires <= now && !session_alive) {
-                credential_strings.erase(it->first);
+                shared.remove_token(it->first);
                 it = bootstraps.erase(it);
             } else {
                 ++it;
@@ -809,10 +948,7 @@ struct Gateway::Impl {
                 local_404(conn, true);
                 return;
             }
-            const auto counted = user_sessions.find(bootstrap.who.user);
-            const std::size_t mine = counted == user_sessions.end() ? 0 : counted->second;
-            if ((web.max_sessions != 0 && sessions.size() >= web.max_sessions) ||
-                (web.max_sessions_per_user != 0 && mine >= web.max_sessions_per_user)) {
+            if (!shared.reserve_session(bootstrap.who.user)) {
                 HttpResponse busy;
                 busy.status = 503;
                 busy.headers.emplace_back("Retry-After", "1");
@@ -820,7 +956,7 @@ struct Gateway::Impl {
                 return;
             }
             auto session = std::make_unique<SessionEntry>();
-            session->token = base64url(signer.issue(TokenKind::session, 0, random));
+            session->token = base64url(signer.issue(TokenKind::session, static_cast<std::uint8_t>(index), random));
             session->bootstrap = found->first;
             session->user = bootstrap.who.user;
             session->generation = generation->second;
@@ -835,9 +971,8 @@ struct Gateway::Impl {
                 limits, Session::Hooks{[this, raw](std::uint32_t id) { return open_stream(*raw, id); },
                                        [this, raw](std::uint32_t id) { drop_stream(*raw, id); }});
             bootstrap.session = session->token;
-            credential_strings.insert(session->token);
+            shared.add_token(session->token);
             entry = raw;
-            ++user_sessions[session->user];
             sessions.emplace(session->token, std::move(session));
             counters.sessions_created.fetch_add(1, std::memory_order_relaxed);
         }
@@ -1200,12 +1335,10 @@ struct Gateway::Impl {
             conn->state = Conn::State::closing;
             flush(*conn);
         }
-        credential_strings.erase(token);
-        if (const auto mine = user_sessions.find(session.user); mine != user_sessions.end() && --mine->second == 0) {
-            user_sessions.erase(mine);
-        }
+        shared.remove_token(token);
+        shared.release_session(session.user);
         if (const auto bootstrap = bootstraps.find(session.bootstrap); bootstrap != bootstraps.end()) {
-            credential_strings.erase(bootstrap->first);
+            shared.remove_token(bootstrap->first);
             bootstraps.erase(bootstrap);
         }
         sessions.erase(found);
@@ -1496,55 +1629,59 @@ struct Gateway::Impl {
                 }
             }
         }
-        counters.sessions_live.store(sessions.size(), std::memory_order_relaxed);
+        live_sessions.store(sessions.size(), std::memory_order_relaxed);
         std::uint64_t websocket = 0;
         for (const auto& [token, session] : sessions) websocket += session->ws != nullptr;
-        counters.sessions_websocket.store(websocket, std::memory_order_relaxed);
+        live_websocket.store(websocket, std::memory_order_relaxed);
     }
 
-    struct AtomicCounters {
-        std::atomic<std::uint64_t> bridge_pages{0};
-        std::atomic<std::uint64_t> sessions_created{0};
-        std::atomic<std::uint64_t> sessions_live{0};
-        std::atomic<std::uint64_t> sessions_websocket{0};
-        std::atomic<std::uint64_t> streams_live{0};
-        std::atomic<std::uint64_t> decoy_requests{0};
-        std::atomic<std::uint64_t> local_404{0};
-        std::atomic<std::uint64_t> stream_refused{0};
-        std::atomic<std::uint64_t> native_tls{0};
-    };
-
-    WebConfig web;
-    GatewayDeps deps;
-    RandomBytes random;
-    TokenSigner signer;
-    std::string base;
-    std::vector<Net> trusted;
-    std::unordered_set<std::string> hosts;
-    std::unordered_set<std::string> allowed_users;
+    Shared& shared;
+    const WebConfig& web;
+    GatewayDeps& deps;
+    RandomBytes& random;
+    TokenSigner& signer;
+    const std::string& base;
+    const std::vector<Net>& trusted;
+    const std::unordered_set<std::string>& hosts;
+    const std::unordered_set<std::string>& allowed_users;
+    AtomicCounters& counters;
+    std::atomic<bool>& stopping;
+    const std::size_t index;
     io::UniqueFd listener;
     io::UniqueFd epoll;
     io::UniqueFd wake;
     std::uint16_t bound_port{0};
     std::thread thread;
-    std::atomic<bool> stopping{false};
-    bool started{false};
+    std::atomic<std::uint64_t> live_sessions{0};
+    std::atomic<std::uint64_t> live_websocket{0};
     std::uint64_t next_id{16};
     std::unordered_map<std::uint64_t, std::unique_ptr<Conn>> conns;
     std::vector<std::uint64_t> dead;
     std::vector<std::string> pending_pumps;
     std::unordered_map<std::string, std::unique_ptr<SessionEntry>> sessions;
-    std::unordered_map<std::string, std::size_t> user_sessions;  // live sessions per user
     std::unordered_map<std::uint64_t, std::pair<SessionEntry*, std::uint32_t>> stream_owner;
     std::unordered_map<std::string, Bootstrap> bootstraps;
     std::shared_ptr<const control::UserSnapshot> users_snapshot;
     bool users_dirty{true};
     std::unordered_map<std::string, Capability> capabilities;  // host "\n" capability
     std::unordered_map<std::string, std::uint64_t> user_generations;
-    StringSet credential_strings;
-    AtomicCounters counters;
+    StringSet credential_strings;  // this host's capabilities (live tokens are in Shared)
     std::mutex adopt_mutex;
-    std::vector<std::pair<io::UniqueFd, io::Endpoint>> adopted;
+    std::vector<Adopted> adopted;
+};
+
+struct Gateway::Impl {
+    Impl(const Config& config, GatewayDeps deps) : shared(config, std::move(deps)) {
+        std::size_t count = config.workers != 0 ? config.workers : std::thread::hardware_concurrency();
+        count = std::clamp<std::size_t>(count, 1, 64);
+        std::uint16_t port = config.web.listen_port;
+        for (std::size_t i = 0; i < count; ++i) {
+            shared.loops.push_back(std::make_unique<Loop>(shared, i, port));
+            port = shared.loops.front()->bound_port;  // every loop on the first one's port
+        }
+    }
+    Shared shared;
+    bool started{false};
 };
 
 Gateway::Gateway(const Config& config, GatewayDeps deps)
@@ -1555,46 +1692,53 @@ Gateway::~Gateway() { stop(); }
 void Gateway::start() {
     if (impl_->started) return;
     impl_->started = true;
-    impl_->thread = std::thread([impl = impl_.get()] {
-        try {
-            impl->run();
-        } catch (const std::exception& error) {
-            std::cerr << "mtdd: web gateway stopped: " << error.what() << "\n";
-        }
-    });
+    for (auto& loop : impl_->shared.loops) {
+        loop->thread = std::thread([raw = loop.get()] {
+            try {
+                raw->run();
+            } catch (const std::exception& error) {
+                std::cerr << "mtdd: web gateway loop stopped: " << error.what() << "\n";
+            }
+        });
+    }
 }
 
 void Gateway::stop() noexcept {
-    if (!impl_ || impl_->stopping.exchange(true)) return;
+    if (!impl_ || impl_->shared.stopping.exchange(true)) return;
     const std::uint64_t one = 1;
-    (void)::write(impl_->wake.get(), &one, sizeof(one));
-    if (impl_->thread.joinable()) impl_->thread.join();
+    for (auto& loop : impl_->shared.loops) (void)::write(loop->wake.get(), &one, sizeof(one));
+    for (auto& loop : impl_->shared.loops) {
+        if (loop->thread.joinable()) loop->thread.join();
+    }
 }
 
-std::uint16_t Gateway::port() const noexcept { return impl_->bound_port; }
+std::uint16_t Gateway::port() const noexcept { return impl_->shared.loops.front()->bound_port; }
 
 void Gateway::adopt(io::UniqueFd fd, io::Endpoint peer) {
-    {
-        const std::lock_guard lock{impl_->adopt_mutex};
-        if (impl_->stopping.load(std::memory_order_relaxed) || impl_->adopted.size() >= 4096) return;
-        impl_->adopted.emplace_back(std::move(fd), std::move(peer));
-    }
-    const std::uint64_t one = 1;
-    (void)::write(impl_->wake.get(), &one, sizeof(one));
+    auto& loops = impl_->shared.loops;
+    const std::size_t pick = impl_->shared.next_adopt.fetch_add(1, std::memory_order_relaxed) % loops.size();
+    Loop::Adopted item;
+    item.fd = std::move(fd);
+    item.peer = std::move(peer);
+    item.native = true;
+    (void)loops[pick]->post(std::move(item));
 }
 
 GatewayCounters Gateway::counters() const {
-    const auto& c = impl_->counters;
+    const auto& c = impl_->shared.counters;
     GatewayCounters out;
     out.bridge_pages = c.bridge_pages.load(std::memory_order_relaxed);
     out.sessions_created = c.sessions_created.load(std::memory_order_relaxed);
-    out.sessions_live = c.sessions_live.load(std::memory_order_relaxed);
-    out.sessions_websocket = c.sessions_websocket.load(std::memory_order_relaxed);
+    for (const auto& loop : impl_->shared.loops) {
+        out.sessions_live += loop->live_sessions.load(std::memory_order_relaxed);
+        out.sessions_websocket += loop->live_websocket.load(std::memory_order_relaxed);
+    }
     out.streams_live = c.streams_live.load(std::memory_order_relaxed);
     out.decoy_requests = c.decoy_requests.load(std::memory_order_relaxed);
     out.local_404 = c.local_404.load(std::memory_order_relaxed);
     out.stream_refused = c.stream_refused.load(std::memory_order_relaxed);
     out.native_tls = c.native_tls.load(std::memory_order_relaxed);
+    out.handoffs = c.handoffs.load(std::memory_order_relaxed);
     return out;
 }
 
