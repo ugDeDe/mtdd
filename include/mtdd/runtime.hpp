@@ -149,6 +149,13 @@ public:
     /// adoption, like a failed handshake.
     bool inject_web_stream(io::UniqueFd fd, io::Endpoint peer, std::string user,
                            WebSecretMode mode);
+
+    /// Native TLS front (Config::web.tls_cert_path): where a WEB connection
+    /// goes once its TLS session runs in the kernel — a plain-text socket and
+    /// the client address. Set before run(). Returns whether native TLS is
+    /// active (certificate loaded and kernel TLS available).
+    using WebTlsSink = std::function<void(io::UniqueFd, io::Endpoint)>;
+    bool set_web_tls_sink(WebTlsSink sink);
     std::vector<std::uint64_t> replay_rejections_per_worker() const;
 
 private:

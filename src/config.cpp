@@ -426,7 +426,7 @@ void parse_web(const nlohmann::json& value, Config& config, const std::filesyste
     if (!value.is_object()) throw std::invalid_argument("web must be an object");
     const std::set<std::string> allowed{
         "enabled", "listen", "trusted_proxies", "hosts", "base_path", "carrier", "users", "decoy",
-        "token_key_path", "long_poll_seconds", "reconnect_grace_seconds", "batch_bytes",
+        "token_key_path", "tls_cert_path", "tls_key_path", "long_poll_seconds", "reconnect_grace_seconds", "batch_bytes",
         "max_sessions", "max_sessions_per_user", "max_streams_per_session"};
     for (const auto& [key, field] : value.items()) {
         (void)field;
@@ -467,6 +467,10 @@ void parse_web(const nlohmann::json& value, Config& config, const std::filesyste
     web.token_key_path = value.contains("token_key_path")
                              ? resolve(base, text(value, "token_key_path", ""))
                              : config.users_path.parent_path() / "web-token.key";
+    if (value.contains("tls_cert_path")) web.tls_cert_path = resolve(base, text(value, "tls_cert_path", ""));
+    if (value.contains("tls_key_path")) web.tls_key_path = resolve(base, text(value, "tls_key_path", ""));
+    if (web.tls_cert_path.empty() != web.tls_key_path.empty())
+        throw std::invalid_argument("web.tls_cert_path and web.tls_key_path go together");
     web.long_poll = std::chrono::seconds(number(value, "long_poll_seconds", 25, 5, 60));
     web.reconnect_grace = std::chrono::seconds(number(value, "reconnect_grace_seconds", 120, 10, 3600));
     web.batch_bytes = number(value, "batch_bytes", 2U << 20, 64U * 1024U, 2U << 20);
@@ -906,6 +910,8 @@ nlohmann::json Config::public_view() const {
                                                                    : web.decoy_host) +
                         ":" + std::to_string(web.decoy_port)},
           {"token_key_path", web.token_key_path.string()},
+          {"tls_cert_path", web.tls_cert_path.string()},
+          {"tls_key_path", web.tls_key_path.string()},
           {"long_poll_seconds", web.long_poll.count()},
           {"reconnect_grace_seconds", web.reconnect_grace.count()},
           {"batch_bytes", web.batch_bytes},

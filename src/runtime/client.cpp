@@ -486,6 +486,10 @@ void Runtime::Impl::read_client(Client& client, Time now) {
                         ? std::min(limit, scan.want)
                         : 0;
             if (limit == 0) break;
+        } else if (client.phase == Client::Phase::tls_front) {
+            // Never past the end of a record: when the handshake completes
+            // no client byte may be left outside the kernel's record layer.
+            limit = std::min(limit, detail::tls_record_want(client.hello));
         } else if (client.phase == Client::Phase::tls_hello) {
             // Read only up to the end of the current record header or body:
             // no byte after the ClientHello (one or more records) lands in
@@ -542,6 +546,11 @@ void Runtime::Impl::consume_client_bytes(Client& client,
     if (client.phase == Client::Phase::tls_hello) {
         client.hello.insert(client.hello.end(), wire.begin(), wire.end());
         classify_client_hello(client, now);
+        return;
+    }
+    if (client.phase == Client::Phase::tls_front) {
+        client.hello.insert(client.hello.end(), wire.begin(), wire.end());
+        feed_tls_front(client, now);
         return;
     }
     feed_client_tls(client, wire, now);
@@ -694,8 +703,9 @@ void Runtime::Impl::process_client_hello(Client& client, Time now) {
         } else if (client.watched) {
             watch_log(client, "auth", "result=bad_secret");
         }
-        if (config_.suspects && !clock_skew) {
-            // E: someone who knows our domain but not a valid secret.
+        if (config_.suspects && !clock_skew && !web_host_hello(record)) {
+            // E: someone who knows our domain but not a valid secret. (A WEB
+            // host's ordinary TLS clients are the WEB proxy's users.)
             const auto sni = protocol::client_hello_sni(record);
             const bool ours = sni && !domain_for_sni(*sni).empty();
             if (config_.fingerprint) {

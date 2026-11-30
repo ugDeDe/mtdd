@@ -75,6 +75,13 @@ struct WebConfig {
     std::string decoy_host{"127.0.0.1"};
     std::uint16_t decoy_port{0};
     std::filesystem::path token_key_path;
+    // Native TLS front (stage 4): mtdd ends TLS for the WEB hosts itself with
+    // this certificate (PEM chain, key) and moves the session into kernel
+    // TLS. Empty = the TLS front (Caddy) behind masking does it. Reloaded when
+    // the files change. Needs the kernel "tls" module; without it mtdd logs
+    // that and keeps masking.
+    std::filesystem::path tls_cert_path;
+    std::filesystem::path tls_key_path;
     std::chrono::seconds long_poll{25};
     std::chrono::seconds reconnect_grace{120};
     std::size_t batch_bytes{2U << 20};

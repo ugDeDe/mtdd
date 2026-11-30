@@ -29,6 +29,7 @@
 #include <chrono>
 #include <cstring>
 #include <iostream>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
@@ -342,6 +343,7 @@ struct Gateway::Impl {
         if (value == kWakeTag) {
             std::uint64_t ignored = 0;
             (void)::read(wake.get(), &ignored, sizeof(ignored));
+            take_adopted(now);
             return;
         }
         const std::uint64_t kind = value >> kKindShift;
@@ -358,6 +360,27 @@ struct Gateway::Impl {
             on_decoy(conn, events, now);
         } else {
             on_conn(conn, events, now);
+        }
+    }
+
+    void take_adopted(Clock::time_point now) {
+        std::vector<std::pair<io::UniqueFd, io::Endpoint>> batch;
+        {
+            const std::lock_guard lock{adopt_mutex};
+            batch.swap(adopted);
+        }
+        for (auto& [fd, peer] : batch) {
+            auto conn = std::make_unique<Conn>();
+            conn->id = ++next_id;
+            conn->fd = std::move(fd);
+            conn->peer_ip = peer.address;
+            conn->peer_port = peer.port;
+            conn->started = now;
+            conn->last_io = now;
+            add(conn->fd.get(), tag(kConnKind, conn->id), EPOLLIN | EPOLLRDHUP);
+            conn->armed = EPOLLIN | EPOLLRDHUP;
+            counters.native_tls.fetch_add(1, std::memory_order_relaxed);
+            conns.emplace(conn->id, std::move(conn));
         }
     }
 
@@ -1481,6 +1504,7 @@ struct Gateway::Impl {
         std::atomic<std::uint64_t> decoy_requests{0};
         std::atomic<std::uint64_t> local_404{0};
         std::atomic<std::uint64_t> stream_refused{0};
+        std::atomic<std::uint64_t> native_tls{0};
     };
 
     WebConfig web;
@@ -1511,6 +1535,8 @@ struct Gateway::Impl {
     std::unordered_map<std::string, std::uint64_t> user_generations;
     StringSet credential_strings;
     AtomicCounters counters;
+    std::mutex adopt_mutex;
+    std::vector<std::pair<io::UniqueFd, io::Endpoint>> adopted;
 };
 
 Gateway::Gateway(const Config& config, GatewayDeps deps)
@@ -1539,6 +1565,16 @@ void Gateway::stop() noexcept {
 
 std::uint16_t Gateway::port() const noexcept { return impl_->bound_port; }
 
+void Gateway::adopt(io::UniqueFd fd, io::Endpoint peer) {
+    {
+        const std::lock_guard lock{impl_->adopt_mutex};
+        if (impl_->stopping.load(std::memory_order_relaxed) || impl_->adopted.size() >= 4096) return;
+        impl_->adopted.emplace_back(std::move(fd), std::move(peer));
+    }
+    const std::uint64_t one = 1;
+    (void)::write(impl_->wake.get(), &one, sizeof(one));
+}
+
 GatewayCounters Gateway::counters() const {
     const auto& c = impl_->counters;
     GatewayCounters out;
@@ -1550,6 +1586,7 @@ GatewayCounters Gateway::counters() const {
     out.decoy_requests = c.decoy_requests.load(std::memory_order_relaxed);
     out.local_404 = c.local_404.load(std::memory_order_relaxed);
     out.stream_refused = c.stream_refused.load(std::memory_order_relaxed);
+    out.native_tls = c.native_tls.load(std::memory_order_relaxed);
     return out;
 }
 

@@ -255,6 +255,12 @@ int serve(const mtdd::Config& config, const std::filesystem::path& config_path) 
         deps.users = &users;
         web_gateway = std::make_unique<mtdd::web::Gateway>(config, std::move(deps));
         web_gateway->start();
+        if (runtime.set_web_tls_sink([gateway = web_gateway.get()](mtdd::io::UniqueFd fd,
+                                                                    mtdd::io::Endpoint peer) {
+                gateway->adopt(std::move(fd), std::move(peer));
+            })) {
+            std::cerr << "mtdd: web: native TLS front active\n";
+        }
         stats.set_web_lister([gateway = web_gateway.get()] {
             const auto c = gateway->counters();
             mtdd::control::Statistics::WebStats out;

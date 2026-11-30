@@ -11,6 +11,7 @@
 #include "mtdd/metadata.hpp"
 #include "mtdd/protocol.hpp"
 #include "mtdd/runtime.hpp"
+#include "tls_front.hpp"
 #include "mtdd/runtime_support.hpp"
 
 #include <algorithm>
@@ -1145,6 +1146,13 @@ private:
     std::unordered_map<IpKey, Clock::time_point, IpKeyHash> next_;
 };
 
+// Native TLS front (stage 4): shared by every reactor, set before run().
+struct WebTlsFront {
+    std::unique_ptr<TlsContextHolder> contexts;
+    std::vector<std::string> hosts;  // lowercase
+    Runtime::WebTlsSink sink;
+};
+
 struct SharedState {
     SharedState(std::size_t worker_count, std::size_t budget_per_worker)
         : workers(worker_count == 0 ? 1 : worker_count),
@@ -1153,6 +1161,8 @@ struct SharedState {
 
     std::atomic<bool> stop{false};
     MaxAgeGate max_age;
+    // Non-null when the native TLS front is active.
+    std::unique_ptr<WebTlsFront> web_tls;
     // Wall clock (Unix seconds) when this process's replay cache started
     // empty. A hello signed before it may have been seen by a previous run.
     std::int64_t started_unix{std::chrono::duration_cast<std::chrono::seconds>(
@@ -1425,7 +1435,8 @@ struct Runtime::Impl {
     struct Client {
         // proxy_header: Config::proxy_protocol is on and the PROXY header has
         // not been read yet; `peer` is still the front's socket address.
-        enum class Phase : std::uint8_t { proxy_header, tls_hello, tls_handshake, relay, fallback };
+        // tls_front: a WEB host's real TLS handshake run by mtdd (stage 4).
+        enum class Phase : std::uint8_t { proxy_header, tls_hello, tls_handshake, relay, fallback, tls_front };
         enum class Route : std::uint8_t { me, direct };
         enum class DeadlineKind : std::uint8_t {
             handshake,
@@ -1640,6 +1651,8 @@ struct Runtime::Impl {
         // obfuscated2 without FakeTLS, user fixed by the WEB session, peer
         // taken from the trusted front. Never masked, never a suspect.
         bool web_stream{false};
+        // Native TLS front handshake (Phase::tls_front).
+        std::unique_ptr<detail::TlsFront> tls_front;
         // The user's own ad tag (UserPolicy::ad_tag) for RPC_PROXY_REQ; the
         // global one when unset. Reloaded with the user snapshot.
         bool has_ad_tag{false};
@@ -1942,6 +1955,14 @@ struct Runtime::Impl {
     };
     // Thread-safe. False once the reactor is stopping (the fd is closed).
     bool post_web_stream(WebStreamHandoff handoff);
+    // Native TLS front: a WEB host's ClientHello that FakeTLS did not
+    // authenticate gets a real TLS session here instead of masking.
+    bool native_tls_target(std::span<const std::uint8_t> hello) const;
+    // SNI of this (single-record) ClientHello is a WEB host.
+    bool web_host_hello(std::span<const std::uint8_t> record) const;
+    bool start_tls_front(Client& client, std::span<const std::uint8_t> records, Time now);
+    void feed_tls_front(Client& client, Time now);
+    void finish_tls_front(Client& client);
     void drain_inbox(Time now);
     void start_web_stream(WebStreamHandoff handoff, Time now);
     // Admission shared by FakeTLS and WEB streams after the user is known:
@@ -2493,6 +2514,7 @@ struct Runtime::RuntimeState {
     void on_reload(std::function<void()> hook);
     bool inject_web_stream(io::UniqueFd fd, io::Endpoint peer, std::string user,
                            WebSecretMode mode);
+    bool set_web_tls_sink(Runtime::WebTlsSink sink);
     // Round-robin reactor choice for WEB stream hand-offs.
     std::atomic<std::size_t> next_web_reactor{0};
 

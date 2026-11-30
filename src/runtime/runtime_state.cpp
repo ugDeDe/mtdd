@@ -14,6 +14,7 @@
 #include <cerrno>
 #include <cstring>
 #include <exception>
+#include <iostream>
 #include <stdexcept>
 #include <system_error>
 #include <string>
@@ -106,6 +107,24 @@ Runtime::RuntimeState::RuntimeState(const Config& config,
         protocol::crypto::secure_zero(warm);
     }
 
+    // Native TLS front: certificate loaded and the kernel can take the keys.
+    if (config.web.enabled && !config.web.tls_cert_path.empty()) {
+        if (!detail::ktls_supported()) {
+            std::cerr << "mtdd: web: kernel TLS is unavailable (load the \"tls\" module: "
+                         "modprobe tls); the TLS front behind masking keeps serving WEB\n";
+        } else {
+            auto front = std::make_unique<detail::WebTlsFront>();
+            front->contexts = std::make_unique<detail::TlsContextHolder>(config.web.tls_cert_path,
+                                                                         config.web.tls_key_path);
+            if (!front->contexts->loaded()) {
+                throw std::invalid_argument(front->contexts->last_error());
+            }
+            front->hosts = config.web.hosts;
+            shared->web_tls = std::move(front);
+            std::cerr << "mtdd: web: native TLS with kernel TLS for " << config.web.hosts.size()
+                      << " host(s)\n";
+        }
+    }
     masking_dns = std::make_unique<detail::MaskingResolver>(config, users);
     Config reactor_config = config;
     reactor_config.global_buffer_bytes = per_worker_budget;
@@ -390,6 +409,14 @@ bool Runtime::RuntimeState::inject_web_stream(io::UniqueFd fd, io::Endpoint peer
     return reactors[index]->post_web_stream(
         Impl::WebStreamHandoff{std::move(fd), std::move(peer), std::move(user), mode});
 }
+
+bool Runtime::RuntimeState::set_web_tls_sink(Runtime::WebTlsSink sink) {
+    if (!shared->web_tls) return false;
+    shared->web_tls->sink = std::move(sink);
+    return true;
+}
+
+bool Runtime::set_web_tls_sink(WebTlsSink sink) { return state_->set_web_tls_sink(std::move(sink)); }
 
 bool Runtime::inject_web_stream(io::UniqueFd fd, io::Endpoint peer, std::string user,
                                 WebSecretMode mode) {

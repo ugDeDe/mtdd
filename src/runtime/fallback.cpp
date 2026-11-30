@@ -453,6 +453,11 @@ bool Runtime::Impl::start_fallback(Client& client, std::span<const std::uint8_t>
                                    Time now, std::span<const std::uint8_t> client_hello) {
     if (!masking_enabled()) return false;
     if (client.phase == Client::Phase::fallback) return true;
+    // A WEB host's real TLS client: mtdd itself is the site (stage 4).
+    if (client.phase == Client::Phase::tls_hello && native_tls_target(prefetched) &&
+        start_tls_front(client, prefetched, now)) {
+        return true;
+    }
 
     // Room for the largest ClientHello as received: the maximum body plus the
     // header of every fragment record.

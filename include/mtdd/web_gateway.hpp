@@ -41,6 +41,7 @@ struct GatewayCounters {
     std::uint64_t decoy_requests{0};
     std::uint64_t local_404{0};
     std::uint64_t stream_refused{0};
+    std::uint64_t native_tls{0};  // connections adopted from the native TLS front
 };
 
 class Gateway {
@@ -56,6 +57,9 @@ public:
     void stop() noexcept;
     std::uint16_t port() const noexcept;
     GatewayCounters counters() const;
+    // Thread-safe. Takes a client connection whose TLS already runs in the
+    // kernel (native TLS front): plain HTTP from `peer`, the real client.
+    void adopt(io::UniqueFd fd, io::Endpoint peer);
 
 private:
     struct Impl;
