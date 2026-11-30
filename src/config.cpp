@@ -474,8 +474,8 @@ void parse_web(const nlohmann::json& value, Config& config, const std::filesyste
     web.long_poll = std::chrono::seconds(number(value, "long_poll_seconds", 25, 5, 60));
     web.reconnect_grace = std::chrono::seconds(number(value, "reconnect_grace_seconds", 120, 10, 3600));
     web.batch_bytes = number(value, "batch_bytes", 2U << 20, 64U * 1024U, 2U << 20);
-    web.max_sessions = number(value, "max_sessions", 1024, 1, 100000);
-    web.max_sessions_per_user = number(value, "max_sessions_per_user", 16, 1, 1024);
+    web.max_sessions = number(value, "max_sessions", 0, 0, 1000000);
+    web.max_sessions_per_user = number(value, "max_sessions_per_user", 0, 0, 1000000);
     web.max_streams_per_session = number(value, "max_streams_per_session", 64, 1, 1024);
     if (!web.enabled) return;
     if (web.hosts.empty()) throw std::invalid_argument("web.hosts is required when tls_domain is not set");

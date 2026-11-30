@@ -523,6 +523,8 @@ TEST(Config, WebIsOffByDefaultAndValidatedWhenEnabled) {
     EXPECT_EQ(parsed.web.listen_port, 18080);
     EXPECT_EQ(parsed.web.decoy_port, 18081);
     EXPECT_EQ(parsed.web.carrier, "websocket");
+    EXPECT_EQ(parsed.web.max_sessions, 0U) << "no global session limit by default";
+    EXPECT_EQ(parsed.web.max_sessions_per_user, 0U) << "one shared secret may serve thousands";
     EXPECT_EQ(parsed.public_view().at("web").at("decoy"), "127.0.0.1:18081");
 
     value["web"] = {{"enabled", true},

@@ -601,3 +601,36 @@ TEST(WebGateway, BridgeScriptRunsEndToEndOverHttps) { run_bridge_under_node("htt
 TEST(WebGateway, BridgeScriptServesTheLoopbackParentBoundary) {
     run_bridge_under_node("websocket", "port");
 }
+
+TEST(WebGateway, SessionLimitsApplyOnlyWhenConfigured) {
+    Harness h([](mtdd::WebConfig& web) {
+        web.carrier = "https";
+        web.max_sessions_per_user = 2;
+    });
+    Front front(h.gateway->port());
+    std::vector<std::string> tokens;
+    for (int i = 0; i < 2; ++i) {
+        Response created;
+        tokens.push_back(h.create(front, h.bridge(front), created));
+        ASSERT_FALSE(tokens.back().empty());
+    }
+    Response refused;
+    EXPECT_TRUE(h.create(front, h.bridge(front), refused).empty());
+    EXPECT_EQ(refused.status, 503);
+    EXPECT_EQ(refused.headers["retry-after"], "1");
+    // Ending one session frees its slot.
+    Response gone;
+    ASSERT_TRUE(front.request("DELETE", "/api/v1/session", {{"Authorization", "Bearer " + tokens[0]}}, {}, gone));
+    Response again;
+    EXPECT_FALSE(h.create(front, h.bridge(front), again).empty());
+}
+
+TEST(WebGateway, ManySessionsOfOneUserByDefault) {
+    Harness h([](mtdd::WebConfig& web) { web.carrier = "https"; });
+    Front front(h.gateway->port());
+    for (int i = 0; i < 40; ++i) {
+        Response created;
+        ASSERT_FALSE(h.create(front, h.bridge(front), created).empty()) << "session " << i;
+    }
+    EXPECT_TRUE(wait_for([&] { return h.gateway->counters().sessions_live == 40; }, 2000ms));
+}

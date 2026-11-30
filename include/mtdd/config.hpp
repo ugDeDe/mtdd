@@ -85,8 +85,10 @@ struct WebConfig {
     std::chrono::seconds long_poll{25};
     std::chrono::seconds reconnect_grace{120};
     std::size_t batch_bytes{2U << 20};
-    std::size_t max_sessions{1024};
-    std::size_t max_sessions_per_user{16};
+    // 0 = no limit (the default: one shared secret may serve tens of
+    // thousands of people; memory and max_connections bound the rest).
+    std::size_t max_sessions{0};
+    std::size_t max_sessions_per_user{0};
     std::size_t max_streams_per_session{64};
 };
 

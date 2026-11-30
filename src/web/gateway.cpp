@@ -57,7 +57,9 @@ constexpr std::size_t kMaxCreateBody = 64;
 constexpr std::size_t kSpliceBuffer = 256U * 1024U;
 constexpr std::size_t kWsMaxMessage = 4U << 20;
 constexpr std::size_t kWsOutLimit = 2U << 20;
-constexpr std::size_t kMaxBootstraps = 8192;
+// Live bridge bootstraps (two minutes each): room for a mass reconnect of
+// tens of thousands of devices after a restart.
+constexpr std::size_t kMaxBootstraps = 65536;
 constexpr auto kHeadTimeout = std::chrono::seconds(30);
 constexpr auto kDecoyIdle = std::chrono::seconds(300);
 constexpr auto kBootstrapTtl = std::chrono::seconds(120);
@@ -807,9 +809,10 @@ struct Gateway::Impl {
                 local_404(conn, true);
                 return;
             }
-            std::size_t mine = 0;
-            for (const auto& [token, session] : sessions) mine += session->user == bootstrap.who.user;
-            if (sessions.size() >= web.max_sessions || mine >= web.max_sessions_per_user) {
+            const auto counted = user_sessions.find(bootstrap.who.user);
+            const std::size_t mine = counted == user_sessions.end() ? 0 : counted->second;
+            if ((web.max_sessions != 0 && sessions.size() >= web.max_sessions) ||
+                (web.max_sessions_per_user != 0 && mine >= web.max_sessions_per_user)) {
                 HttpResponse busy;
                 busy.status = 503;
                 busy.headers.emplace_back("Retry-After", "1");
@@ -834,6 +837,7 @@ struct Gateway::Impl {
             bootstrap.session = session->token;
             credential_strings.insert(session->token);
             entry = raw;
+            ++user_sessions[session->user];
             sessions.emplace(session->token, std::move(session));
             counters.sessions_created.fetch_add(1, std::memory_order_relaxed);
         }
@@ -1197,6 +1201,9 @@ struct Gateway::Impl {
             flush(*conn);
         }
         credential_strings.erase(token);
+        if (const auto mine = user_sessions.find(session.user); mine != user_sessions.end() && --mine->second == 0) {
+            user_sessions.erase(mine);
+        }
         if (const auto bootstrap = bootstraps.find(session.bootstrap); bootstrap != bootstraps.end()) {
             credential_strings.erase(bootstrap->first);
             bootstraps.erase(bootstrap);
@@ -1527,6 +1534,7 @@ struct Gateway::Impl {
     std::vector<std::uint64_t> dead;
     std::vector<std::string> pending_pumps;
     std::unordered_map<std::string, std::unique_ptr<SessionEntry>> sessions;
+    std::unordered_map<std::string, std::size_t> user_sessions;  // live sessions per user
     std::unordered_map<std::uint64_t, std::pair<SessionEntry*, std::uint32_t>> stream_owner;
     std::unordered_map<std::string, Bootstrap> bootstraps;
     std::shared_ptr<const control::UserSnapshot> users_snapshot;
