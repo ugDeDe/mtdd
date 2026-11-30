@@ -479,7 +479,8 @@ bash "$MTDD_TEST_INSTALLER" --repo example/mtdd --branch dev --base-url "$MTDD_T
         self.assertIn("http://web.example.org {", snippet)
         self.assertIn("https://web.example.org:18443 {", snippet)
         self.assertIn("email ops@example.org", snippet)
-        self.assertIn("http://127.0.0.1:18081 {", snippet)
+        self.assertIn("http://:18081 {", snippet, "any Host: the gateway passes the visitor's")
+        self.assertIn("bind 127.0.0.1", snippet)
         self.assertTrue((sandbox / "varlib/mtdd-site/index.html").exists())
         self.assertEqual((sandbox / "etc/modules-load.d/mtdd-tls.conf").read_text(), "tls\n")
         path_unit = (sandbox / "etc/systemd/system/mtdd-webcert-sync.path").read_text()
@@ -1186,6 +1187,27 @@ class UserPolicyApiTest(PolicyShellCase):
         method, path, body, auth = seen[0]
         self.assertEqual((method, path, auth), ("PATCH", "/v1/users/bob", "Bearer " + "a" * 40))
         self.assertEqual(json.loads(body), {"note": 'x","enabled":false,"y":"'})
+
+    def test_users_add_sends_secret_and_modes_and_prints_links(self):
+        links = {"name": "bob", "enabled": True, "links": {
+            "ee": {"telegram": "https://t.me/proxy?secret=eeX", "native": "tg://proxy?secret=eeX"},
+            "telegram": "https://t.me/proxy?secret=eeX", "native": "tg://proxy?secret=eeX",
+            "web": [{"host": "w.example", "telegram": "https://t.me/webproxy?secret=ddX",
+                     "native": "tg://webproxy?secret=ddX"}]}}
+        seen = self.start_api({("GET", "/v1/users/bob/links"): (200, {"ok": True, "request_id": 4, "data": links})})
+        result = self.sh('user_secret=00112233445566778899AABBCCDDEEFF modes="web ee"; cmd_users_add bob')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        method, path, body, _ = seen[0]
+        self.assertEqual((method, path), ("POST", "/v1/users"))
+        self.assertEqual(json.loads(body), {"name": "bob", "secret": "00112233445566778899aabbccddeeff",
+                                            "modes": ["ee", "web"]})
+        self.assertIn("ee   https://t.me/proxy?secret=eeX", result.stdout)
+        self.assertIn("WEB  https://t.me/webproxy?secret=ddX", result.stdout)
+        self.assertNotIn("    dd   ", result.stdout, "no dd group in the API answer, none printed")
+        bad = self.sh('user_secret=xyz; cmd_users_add bob')
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("Секрет", bad.stderr)
+        self.assertEqual(len(seen), 2, "nothing is sent for a bad secret")
 
     def test_server_error_message_is_shown(self):
         self.start_api({("POST", "/v1/users/bob/reset-quota"): (

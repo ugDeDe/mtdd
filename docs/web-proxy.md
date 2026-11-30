@@ -115,6 +115,27 @@ capability = base64url без паддинга (43 символа)
 
 ## Развёртывание
 
+### Установщик (основной путь)
+
+`install.sh --modes ee,web --web-domain ДОМЕН` (или
+`mtdd-ctl modes ee,web --web-domain ДОМЕН` на работающем сервере) собирает
+схему этапа 4 без ручных шагов:
+
+```text
+клиент ─TCP:443─▶ mtdd ─┬─ FakeTLS (ee), dd ─────────────▶ relay → ME/DC
+                        ├─ SNI = ДОМЕН: свой TLS 1.3 → kTLS → шлюз → мост / сессии / сайт
+                        └─ прочее → маскировка на tls_domain
+клиент ─TCP:80──▶ Caddy: HTTP-01 Let's Encrypt, редирект на https
+           Caddy 127.0.0.1:18443 — держит сертификат ДОМЕН (только loopback)
+           Caddy 127.0.0.1:18081 — сайт-приманка /var/lib/mtdd-site
+mtdd-webcert-sync (path + timer) ─ копия сертификата ─▶ /etc/mtdd/web-tls
+```
+
+Caddy получает свой файл `/etc/caddy/mtdd.caddy` через `import` и не
+трогает 443. Без `ee` (`--modes web`) маскировки нет: любой TLS-клиент
+получает сертификат ДОМЕН. Подробности и параметры — в
+[CONFIG.md](CONFIG.md#web-прокси).
+
 ### Этапы 2–3: TLS снимает Caddy
 
 ```text

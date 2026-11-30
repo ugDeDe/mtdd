@@ -2612,7 +2612,7 @@ menu_user_policy() { # menu_user_policy ИМЯ — политики одного
         menu_row 5 'Лимит скорости ↑' 10 'Сбросить квоту'
         menu_row 11 'Лимит устройств' 12 'Устройства'
         menu_row 13 'Медиа-лимит ↓' 14 'Медиа-лимит ↑'
-        menu_row 0 'Назад'
+        menu_row 15 'Режимы ee · dd · web' 0 'Назад'
         menu_footer
         menu_read choice '  › ' || return 0
         case $choice in
@@ -2630,6 +2630,7 @@ menu_user_policy() { # menu_user_policy ИМЯ — политики одного
             13) menu_ask_set "$name" media_rate_limit_down_bytes_per_sec 'Медиа ↓ в секунду (например 1M; 0 — без личного лимита; Enter/none — как в конфиге)'; menu_pause ;;
             14) menu_ask_set "$name" media_rate_limit_up_bytes_per_sec 'Медиа ↑ в секунду (например 1M; 0 — без личного лимита; Enter/none — как в конфиге)'; menu_pause ;;
             11) menu_ask_set "$name" max_devices 'Макс. устройств (по auth_key_id; Enter/none — без лимита)'; menu_pause ;;
+            15) menu_ask_set "$name" modes 'Режимы через запятую (ee,dd,web; Enter/none — все режимы сервера)'; menu_pause ;;
             0|q|Q) return 0 ;;
             *) : ;;
         esac
@@ -2653,7 +2654,12 @@ menu_users() {
                 menu_pause ;;
             2)
                 menu_read name '  › Имя нового пользователя: ' || return 0
-                [[ -n $name ]] && menu_run cmd_users_add "$name"
+                if [[ -n $name ]]; then
+                    menu_read user_secret '  › Секрет (32 hex; Enter — случайный): ' || return 0
+                    menu_read modes '  › Режимы (ee,dd,web; Enter — все режимы сервера): ' || return 0
+                    menu_run cmd_users_add "$name"
+                    user_secret= modes=
+                fi
                 menu_pause ;;
             3)
                 menu_read name '  › Имя пользователя: ' || return 0
@@ -3471,7 +3477,8 @@ https://$host:18443 {
 }
 
 # The decoy site: what everyone but the Telegram bridge sees on $host.
-http://127.0.0.1:18081 {
+# Any Host (the gateway passes the visitor's), bound to loopback only.
+http://:18081 {
 	bind 127.0.0.1
 	root * $MTDD_SITE
 	file_server
