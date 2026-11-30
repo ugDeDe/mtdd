@@ -452,6 +452,16 @@ public:
     }
     void set_me_writer_cap(std::uint32_t total) { runtime.set_me_writer_cap(total); }
     bool set_web_tls_sink(mtdd::Runtime::WebTlsSink sink) { return runtime.set_web_tls_sink(std::move(sink)); }
+    // Runs `gateway`'s loops on the reactors (one per reactor). Destroy the
+    // gateway only after stop().
+    void attach_web_gateway(mtdd::web::GatewayDeps& deps) {
+        deps.open = [this](std::size_t index, mtdd::WebStreamPort& port, mtdd::io::Endpoint peer,
+                           std::string user, mtdd::WebSecretMode mode) {
+            return runtime.open_web_stream(index, port, std::move(peer), std::move(user), mode);
+        };
+        deps.loops = runtime.worker_count();
+    }
+    void set_web_driver(mtdd::WebLoopDriver driver) { runtime.set_web_driver(std::move(driver)); }
     bool inject_web_stream(mtdd::io::UniqueFd fd, mtdd::io::Endpoint peer, std::string user,
                            mtdd::WebSecretMode mode) {
         return runtime.inject_web_stream(std::move(fd), std::move(peer), std::move(user), mode);

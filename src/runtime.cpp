@@ -530,8 +530,10 @@ void Runtime::Impl::run() {
         stats_.set_worker_housekeeping_lateness(worker_index_, 0, 0);
 
         std::array<epoll_event, detail::kEpollBatch> events{};
+        register_web_loop();
         while (true) {
             now = Clock::now();
+            if (web_loop_token_ == 0) register_web_loop();
             if (exit_requested() && !stopping_) begin_shutdown(now);
             if (stopping_) {
                 shutdown_pump(now);
@@ -557,6 +559,7 @@ void Runtime::Impl::run() {
                 poll_users(now);
                 poll_metadata(now);
                 housekeeping(now);
+                if (web_loop_token_ != 0) shared_->web_driver.tick(worker_index_);
                 // Test seam: a synthetic fatal error leaves the loop like any
                 // other exception, so finalize() runs and run() rethrows.
                 if (detail::consume_reactor_fatal_for_test(worker_index_)) {
@@ -744,6 +747,9 @@ void Runtime::Impl::run() {
             // 150 ms housekeeping tick.
             const Time finished = Clock::now();
             finish_eof_clients(finished);
+            // The WEB gateway's deferred work and the socketless streams'
+            // notifications, once per iteration.
+            deliver_web_events();
             // Fallback pairs are pumped by their own read/write events; the
             // sweep only closes finished or expired pairs, so it runs from the
             // 150 ms housekeeping tick instead of after every epoll batch.
@@ -826,6 +832,28 @@ void Runtime::Impl::update_client_interest(Client& client) {
         desired |= EPOLLIN;
     }
     if (client_wants_write(client)) desired |= EPOLLOUT;
+    if (client.pipe) {
+        // A socketless WEB stream: no epoll. The gateway pushes input; once
+        // the stream takes input again after refusing some, its port hears
+        // it at the end of this iteration.
+        if ((desired & EPOLLIN) != 0 && client.pipe->want_input) {
+            client.pipe->want_input = false;
+            pipe_wakeups_.push_back(client.token);
+        }
+        // Output waits (a socket would arm EPOLLOUT): it moves at the end of
+        // this iteration if the session has room; with none, room() marks the
+        // port starved and output_ready() follows.
+        if ((desired & EPOLLOUT) != 0 && !client.pipe->output_queued && client.pipe->port->room() > 0) {
+            client.pipe->output_queued = true;
+            pipe_outputs_.push_back(client.token);
+        }
+        client.armed = desired;
+        return;
+    }
+    if (!client.fd.valid()) {  // a socketless stream before its pipe is attached
+        client.armed = desired;
+        return;
+    }
     set_interest(client.token, client.fd.get(), client.armed, desired);
 }
 
@@ -919,6 +947,9 @@ void Runtime::Impl::handle_event(const Target& target, std::uint32_t events, Tim
         begin_shutdown(now);
         break;
     }
+    case Kind::web_loop:
+        if (web_loop_token_ != 0) shared_->web_driver.ready(worker_index_);
+        break;
     case Kind::inbox: {
         std::uint64_t value = 0;
         ssize_t read = 0;

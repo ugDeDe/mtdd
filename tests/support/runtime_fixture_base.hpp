@@ -35,6 +35,7 @@
 #include <utility>
 #include <vector>
 
+#include "mtdd/web_gateway.hpp"
 #include "mtdd/config.hpp"
 #include "mtdd/control.hpp"
 #include "mtdd/io.hpp"

@@ -216,13 +216,15 @@ struct Harness {
     mtdd::test::FakeDirectDc dc{2};
     GwDirectScope scope{dc.port()};
     EchoBackend site;
-    Daemon daemon{1, true, [](mtdd::Config& config) {
-                      config.direct_fallback_enabled = true;
-                      config.direct_fallback_dcs = {2};
-                  }};
+    Daemon daemon;
     std::unique_ptr<mtdd::web::Gateway> gateway;
 
-    explicit Harness(const std::function<void(mtdd::WebConfig&)>& tweak = {}, std::size_t loops = 1) {
+    explicit Harness(const std::function<void(mtdd::WebConfig&)>& tweak = {}, std::size_t loops = 1)
+        : daemon(1, true, [loops](mtdd::Config& config) {
+              config.direct_fallback_enabled = true;
+              config.direct_fallback_dcs = {2};
+              config.workers = static_cast<std::uint32_t>(loops);  // one gateway loop per reactor
+          }) {
         EXPECT_TRUE(daemon.services.add_user("alice", std::string(kSecretHex)));
         EXPECT_TRUE(wait_for([&] { return daemon.services.metadata->snapshot() != nullptr; }, 3s));
         mtdd::Config config = daemon.services.config;
@@ -233,19 +235,16 @@ struct Harness {
         config.web.decoy_port = site.port();
         config.web.token_key_path = daemon.services.dir.path() / "web-token.key";
         config.web.long_poll = 5s;
-        config.workers = static_cast<std::uint32_t>(loops);  // gateway event loops
         if (tweak) tweak(config.web);
         mtdd::web::GatewayDeps deps;
-        deps.inject = [this](mtdd::io::UniqueFd fd, mtdd::io::Endpoint peer, std::string user,
-                             mtdd::WebSecretMode mode) {
-            return daemon.inject_web_stream(std::move(fd), std::move(peer), std::move(user), mode);
-        };
+        daemon.attach_web_gateway(deps);
         deps.users = daemon.services.store.get();
         gateway = std::make_unique<mtdd::web::Gateway>(config, std::move(deps));
-        gateway->start();
+        daemon.set_web_driver(gateway->driver());
     }
     ~Harness() {
         if (gateway) gateway->stop();
+        daemon.stop();  // the reactors run the gateway's loops
     }
 
     std::string bridge(Front& front, const std::string& cap = kCapDd) {
@@ -707,34 +706,23 @@ TEST(WebGateway, SessionsWorkAcrossEventLoops) {
     EXPECT_GT(h.gateway->counters().handoffs, 0U) << "no request crossed loops: the test proved nothing";
 }
 
+
 namespace {
 
-double task_cpu_seconds(const std::string& name_prefix) {
-    double total = 0;
-    for (const auto& entry : std::filesystem::directory_iterator("/proc/self/task")) {
-        std::ifstream comm(entry.path() / "comm");
-        std::string name;
-        std::getline(comm, name);
-        if (name.rfind(name_prefix, 0) != 0) continue;
-        total += thread_cpu_seconds(static_cast<pid_t>(std::stoi(entry.path().filename().string())));
-    }
-    return total;
-}
-
-}  // namespace
-
-// CPU per GiB of the WEB path (gateway loop + reactor) against a FakeTLS
-// client on the same core and fake DC. MTDD_BENCH=1 to run.
-TEST(WebGateway, BenchmarkWebPathCpuPerGiB) {
-    if (std::getenv("MTDD_BENCH") == nullptr) GTEST_SKIP() << "set MTDD_BENCH=1";
+// Echoes `total` bytes over one WebSocket stream through the fake Direct DC,
+// keeping the client's credit and WINDOW grants honest. `fd_out` is the
+// WebSocket, left open.
+void ws_echo(Harness& h, std::size_t total, int& fd_out) {
     constexpr std::size_t kChunk = 64 * 1024;
-    constexpr std::size_t kTotal = 256U << 20;
-    Harness h;
+    const std::size_t kTotal = total;
     Front front(h.gateway->port());
     Response created;
     const auto token = h.create(front, h.bridge(front), created);
     ASSERT_FALSE(token.empty());
     const int fd = connect_loopback(h.gateway->port());
+    fd_out = fd;
+    const int nodelay = 1;  // as browsers do for WebSockets
+    ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
     const std::string upgrade = std::string("GET /api/v1/ws HTTP/1.1\r\nHost: ") + kHost +
                                 "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                                 "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
@@ -747,9 +735,6 @@ TEST(WebGateway, BenchmarkWebPathCpuPerGiB) {
 
     StreamCrypto stream(9);
     const Bytes payload(kChunk, 0x5a);
-    const double web0 = task_cpu_seconds("mtdd-web");
-    const double reactor0 = thread_cpu_seconds(h.daemon.worker_tid());
-    const auto started = std::chrono::steady_clock::now();
     std::uint64_t credit = mtdd::web::kInitialCredit;
     std::size_t sent = 0, received = 0, window_due = 0;
     bool first = true;
@@ -784,20 +769,51 @@ TEST(WebGateway, BenchmarkWebPathCpuPerGiB) {
             window_due = 0;
         }
     }
+    EXPECT_GE(received, kTotal);  // the echo carries the framing too
+}
+
+}  // namespace
+
+// Large transfers both ways with the stream paused and resumed many times
+// (upstream backpressure, client credit, a bounded downlink).
+TEST(WebGateway, LargeTransferKeepsFlowControlBothWays) {
+    Harness h;
+    int fd = -1;
+    ws_echo(h, 16U << 20, fd);
+    if (fd >= 0) ::close(fd);
+    EXPECT_TRUE(wait_for([&] { return h.gateway->counters().streams_live == 0; }, 5000ms));
+}
+
+// CPU per GiB of the WEB path (reactor running the gateway loop) against a FakeTLS
+// client on the same core and fake DC. MTDD_BENCH=1 to run.
+TEST(WebGateway, BenchmarkWebPathCpuPerGiB) {
+    if (std::getenv("MTDD_BENCH") == nullptr) GTEST_SKIP() << "set MTDD_BENCH=1";
+    constexpr std::size_t kChunk = 64 * 1024;
+    constexpr std::size_t kTotal = 256U << 20;
+    Harness h;
+    const double reactor0 = thread_cpu_seconds(h.daemon.worker_tid());
+    const auto started = std::chrono::steady_clock::now();
+    int fd = -1;
+    ws_echo(h, kTotal, fd);
+    ASSERT_FALSE(HasFatalFailure());
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
-    const double web = task_cpu_seconds("mtdd-web") - web0;
     const double reactor = thread_cpu_seconds(h.daemon.worker_tid()) - reactor0;
     const double gib = 2.0 * static_cast<double>(kTotal) / (1U << 30);  // up + down
     ::close(fd);
-    std::printf("WEB: gateway %.2f + reactor %.2f = %.2f CPU-s/GiB (%.0f MB/s)\n", web / gib,
-                reactor / gib, (web + reactor) / gib, gib * 1073.741824 / seconds);
+    // The gateway's loop runs on the reactor: one thread holds the whole path.
+    std::printf("WEB: reactor with gateway %.2f CPU-s/GiB (%.0f MB/s)\n", reactor / gib,
+                gib * 1073.741824 / seconds);
     // The fake DC serves one connection at a time: let the WEB one end.
     ASSERT_TRUE(wait_for([&] { return h.gateway->counters().streams_live == 0; }, 5000ms));
     std::this_thread::sleep_for(300ms);
 
     // The same bytes over FakeTLS to the same fake DC.
+    const Bytes payload(kChunk, 0x5a);
+    const int nodelay = 1;
     TestClient client(h.daemon.port(), secret_bytes());
     ASSERT_TRUE(client.valid());
+    // Without it every message waits for a delayed ACK (~40 ms each).
+    ::setsockopt(client.fd(), IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
     ASSERT_TRUE(client.send_hello());
     ASSERT_TRUE(client.start_obfuscation(2));
     const double fake0 = thread_cpu_seconds(h.daemon.worker_tid());

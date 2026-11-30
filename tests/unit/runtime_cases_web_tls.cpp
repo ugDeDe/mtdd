@@ -172,19 +172,17 @@ struct TlsHarness {
         mtdd::Config config = daemon.services.config;
         config.web.token_key_path = daemon.services.dir.path() / "web-token.key";
         mtdd::web::GatewayDeps deps;
-        deps.inject = [this](mtdd::io::UniqueFd fd, mtdd::io::Endpoint peer, std::string user,
-                             mtdd::WebSecretMode mode) {
-            return daemon.inject_web_stream(std::move(fd), std::move(peer), std::move(user), mode);
-        };
+        daemon.attach_web_gateway(deps);
         deps.users = daemon.services.store.get();
         gateway = std::make_unique<mtdd::web::Gateway>(config, std::move(deps));
-        gateway->start();
+        daemon.set_web_driver(gateway->driver());
         active = daemon.set_web_tls_sink([this](mtdd::io::UniqueFd fd, mtdd::io::Endpoint peer) {
             gateway->adopt(std::move(fd), std::move(peer));
         });
     }
     ~TlsHarness() {
         if (gateway) gateway->stop();
+        daemon.stop();  // the reactors run the gateway's loops
     }
 };
 

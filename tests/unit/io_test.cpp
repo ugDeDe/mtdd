@@ -207,6 +207,29 @@ TEST(ByteQueueTest, AppendThenDrainPreservesBytesExactly) {
     EXPECT_EQ(drain_fd(reader.get()), payload);
 }
 
+TEST(ByteQueueTest, DrainToStopsWhereTheSinkStopsAndKeepsTheRest) {
+    ByteQueue queue(256 * 1024);
+    const auto payload = pattern(3 * ByteQueue::kChunkBytes + 123, 7);
+    ASSERT_EQ(queue.append(payload), AppendStatus::ok);
+    std::vector<std::uint8_t> taken;
+    std::size_t room = ByteQueue::kChunkBytes + 50;  // ends inside the second block
+    const auto sink = [&](std::span<const std::uint8_t> data) {
+        const std::size_t take = std::min(room, data.size());
+        taken.insert(taken.end(), data.begin(), data.begin() + static_cast<std::ptrdiff_t>(take));
+        room -= take;
+        return take;
+    };
+    EXPECT_EQ(queue.drain_to(sink, queue.bytes()), ByteQueue::kChunkBytes + 50);
+    EXPECT_EQ(queue.bytes(), payload.size() - taken.size());
+    room = 10;  // the budget caps it too
+    EXPECT_EQ(queue.drain_to(sink, 4), 4U);
+    room = payload.size();
+    EXPECT_EQ(queue.drain_to(sink, queue.bytes()), payload.size() - ByteQueue::kChunkBytes - 54);
+    EXPECT_TRUE(queue.empty());
+    EXPECT_EQ(taken, payload);
+    EXPECT_EQ(queue.drain_to(sink, 100), 0U);  // nothing pending: the sink is not called
+}
+
 TEST(ByteQueueTest, RejectedAppendLeavesQueueUnchanged) {
     ByteQueue queue(100);
     const auto payload = pattern(60, 2);

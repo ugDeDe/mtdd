@@ -454,15 +454,15 @@ void Runtime::Impl::handle_client(Client& client, std::uint32_t events, Time now
     }
 }
 
-void Runtime::Impl::read_client(Client& client, Time now) {
-    if (client.draining || client.budget_paused || client.read_eof || client.close_requested) return;
-    if (!client.held_server_hello.empty()) return;  // released by its deadline
-    if (client.hello_hold) return;  // released by its deadline
-    if (client.c2s_backpressured) return;  // resumed by flush_direct()/pump_c2s()
-    if (client.rate_pause_c2s) return;  // resumed by process_rate_resumes()
+bool Runtime::Impl::client_may_read(Client& client, Time now) {
+    if (client.draining || client.budget_paused || client.read_eof || client.close_requested) return false;
+    if (!client.held_server_hello.empty()) return false;  // released by its deadline
+    if (client.hello_hold) return false;  // released by its deadline
+    if (client.c2s_backpressured) return false;  // resumed by flush_direct()/pump_c2s()
+    if (client.rate_pause_c2s) return false;  // resumed by process_rate_resumes()
     if (client.phase == Client::Phase::relay && client.rate_up != 0 &&
         rate_gate(client, control::Direction::client_to_server, now)) {
-        return;
+        return false;
     }
     if (!budget_allows(detail::kClientReadReservation)) {
         client.budget_paused = true;
@@ -471,8 +471,13 @@ void Runtime::Impl::read_client(Client& client, Time now) {
         stats_.add_backpressure(control::Direction::client_to_server);
         note_budget_refusal(control::BudgetRefusal::client_read);
         update_client_interest(client);
-        return;
+        return false;
     }
+    return true;
+}
+
+void Runtime::Impl::read_client(Client& client, Time now) {
+    if (!client_may_read(client, now)) return;
     const std::uint64_t token = client.token;
     std::size_t total = 0;
     while (total < detail::kReadBatch) {
@@ -880,21 +885,27 @@ void Runtime::Impl::drain_inbox(Time now) {
 }
 
 void Runtime::Impl::start_web_stream(WebStreamHandoff handoff, Time now) {
-    if (stopping_) return;
+    (void)adopt_web_client(std::move(handoff.fd), handoff.peer, handoff.user, handoff.mode, now);
+}
+
+Runtime::Impl::Client* Runtime::Impl::adopt_web_client(io::UniqueFd fd, const io::Endpoint& peer,
+                                                       const std::string& user_name, WebSecretMode mode,
+                                                       Time now) {
+    if (stopping_) return nullptr;
     if (!shared_->try_connection(config_.max_connections)) {
         stats_.connection_rejected(control::RejectReason::overload);
-        return;
+        return nullptr;
     }
     stats_.connection_accepted();
     Client* client = nullptr;
     try {
         control::RejectReason failure = control::RejectReason::overload;
-        client = make_client(std::move(handoff.fd), now, failure, handoff.peer, true);
+        client = make_client(std::move(fd), now, failure, peer, true);
         if (client == nullptr) {
             stats_.connection_rejected(failure);
             stats_.connection_closed();
             shared_->release_connection();
-            return;
+            return nullptr;
         }
         client->connection_counted = true;
     } catch (...) {
@@ -904,40 +915,41 @@ void Runtime::Impl::start_web_stream(WebStreamHandoff handoff, Time now) {
     }
     const std::uint64_t token = client->token;
     const auto snapshot = users_snapshot_ ? users_snapshot_ : users_.snapshot();
-    const control::UserRecord* user = snapshot ? snapshot->find(handoff.user) : nullptr;
+    const control::UserRecord* user = snapshot ? snapshot->find(user_name) : nullptr;
     std::array<std::uint8_t, 16> secret{};
     if (user == nullptr || !user->enabled || !parse_user_secret(user->secret_hex, secret)) {
         if (client->watched) watch_log(*client, "auth", "result=web_unknown_user");
         reject_close(*client, control::RejectReason::auth_failed,
                      control::HandshakeResult::failure);
-        return;
+        return nullptr;
     }
     client->user_name = user->name;
     client->auth_at = now;
     if (client->watched) {
         watch_log(*client, "auth",
                   std::string("result=ok web=") +
-                      (handoff.mode == WebSecretMode::dd ? "dd" : "plain") + " user=" + user->name);
+                      (mode == WebSecretMode::dd ? "dd" : "plain") + " user=" + user->name);
     }
     if (!admit_user(*client, *user, now)) {
         protocol::crypto::secure_zero(secret);
-        return;
+        return nullptr;
     }
     protocol::FakeTlsConnection::Config tls_config;
     tls_config.secret = secret;
     protocol::crypto::secure_zero(secret);
     tls_config.random = random_;
     tls_config.raw_obfuscation = true;
-    tls_config.allow_intermediate = handoff.mode == WebSecretMode::plain;
+    tls_config.allow_intermediate = mode == WebSecretMode::plain;
     tls_config.max_pending_plaintext = detail::kReadBatch + 2U * protocol::kFakeTlsMaxRecordBody;
     // Nobody but the WEB client sees this stream, so random padding would only
     // cost bytes: 0 is a valid secure padding length.
     tls_config.secure_max_padding = 0;
     client->tls.emplace(std::move(tls_config));
-    if (!admit_user_ip(*client, *user)) return;
-    if (clients_.find(token) == clients_.end()) return;
+    if (!admit_user_ip(*client, *user)) return nullptr;
+    if (clients_.find(token) == clients_.end()) return nullptr;
     update_client_interest(*client);
     reaccount(*client);
+    return client;
 }
 
 void Runtime::Impl::rebuild_hello_keys(

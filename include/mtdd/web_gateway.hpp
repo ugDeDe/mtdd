@@ -3,9 +3,10 @@
 // WEB proxy gateway (docs/web-proxy.md, stage 2): a plain HTTP/1.1 listener
 // behind the TLS front. It serves the bridge page for an authentic
 // capability, runs the HTTPS and WebSocket carriers of authenticated
-// sessions, hands every logical stream to the core as a raw obfuscated2
-// client (Runtime::inject_web_stream), and passes every other request to the
-// decoy site unchanged. One event-loop thread.
+// sessions, hands every logical stream to the core as a socketless raw
+// obfuscated2 client (Runtime::open_web_stream), and passes every other
+// request to the decoy site unchanged. Its event loops run on the reactors
+// (driver()): loop i on reactor i, no threads of its own.
 
 #include "mtdd/config.hpp"
 #include "mtdd/io.hpp"
@@ -25,8 +26,10 @@ class UserStore;
 namespace web {
 
 struct GatewayDeps {
-    // Runtime::inject_web_stream.
-    std::function<bool(io::UniqueFd, io::Endpoint, std::string, WebSecretMode)> inject;
+    // Runtime::open_web_stream, called on loop `index`'s reactor.
+    std::function<WebStream*(std::size_t index, WebStreamPort&, io::Endpoint, std::string, WebSecretMode)> open;
+    // Event loops: Runtime::worker_count(); 0 = config.workers (or the cores).
+    std::size_t loops{0};
     control::UserStore* users{nullptr};
     // CSPRNG for tokens and page nonces; protocol::system_random() when empty.
     RandomBytes random;
@@ -53,8 +56,11 @@ public:
     Gateway(const Gateway&) = delete;
     Gateway& operator=(const Gateway&) = delete;
 
-    void start();
-    // Ends every session and joins the thread. Idempotent.
+    // For Runtime::set_web_driver (before the reactors run).
+    WebLoopDriver driver();
+    // Refuses new connections; each loop ends its sessions when its reactor
+    // ends (WebLoopDriver::stop). Destroy the gateway only after the
+    // reactors have stopped. Idempotent.
     void stop() noexcept;
     std::uint16_t port() const noexcept;
     GatewayCounters counters() const;

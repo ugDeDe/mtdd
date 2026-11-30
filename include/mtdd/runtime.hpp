@@ -37,6 +37,8 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <span>
+#include <string>
 #include <vector>
 
 namespace mtdd {
@@ -67,6 +69,51 @@ class RevisionBarrier;
 // Secret mode of a WEB proxy capability: `plain` accepts the intermediate and
 // secure obfuscated2 tags, `dd` only secure (padded intermediate).
 enum class WebSecretMode : std::uint8_t { plain, dd };
+
+// A WEB proxy logical stream without a socket (docs/web-proxy.md, stage 3).
+// The gateway's event loops run on the reactors' threads (WebLoopDriver), so
+// a stream's bytes move between the gateway and the core by calls. Every call
+// below happens on that reactor's thread.
+//
+// The gateway's side of one stream.
+class WebStreamPort {
+public:
+    virtual ~WebStreamPort() = default;
+    // Relay output the client may take now (its credit, the downlink room).
+    virtual std::size_t room() = 0;
+    // Relay output for the client, at most room() bytes.
+    virtual void push(std::span<const std::uint8_t> data) = 0;
+    // The stream takes client input again after refusing some (input() < size).
+    virtual void want_input() = 0;
+    // The core ended the stream (error, limits, revocation, shutdown). The
+    // WebStream is gone afterwards. Never called re-entrantly from input().
+    virtual void closed() = 0;
+};
+
+// The core's side of one stream; valid until port.closed() or close().
+class WebStream {
+public:
+    virtual ~WebStream() = default;
+    // Client bytes (raw obfuscated2), decrypted and relayed now; returns how
+    // many were taken (fewer while the stream is paused: budget, rate limit,
+    // upstream backpressure; want_input() follows).
+    virtual std::size_t input(std::span<const std::uint8_t> data) = 0;
+    // The client ended the stream (a CLOSE frame).
+    virtual void input_eof() = 0;
+    // room() grew: queued relay output may move now.
+    virtual void output_ready() = 0;
+    // The gateway ends the stream; no closed() follows.
+    virtual void close() = 0;
+};
+
+// Runs the gateway's event loops inside the reactors: loop i on reactor i.
+struct WebLoopDriver {
+    std::function<int(std::size_t)> fd;       // loop i's epoll descriptor
+    std::function<void(std::size_t)> ready;   // that descriptor is readable
+    std::function<void(std::size_t)> tick;    // every reactor housekeeping tick
+    std::function<void(std::size_t)> flush;   // end of every reactor iteration
+    std::function<void(std::size_t)> stop;    // the reactor ends: close everything
+};
 
 namespace control {
 class Statistics;
@@ -156,6 +203,19 @@ public:
     /// active (certificate loaded and kernel TLS available).
     using WebTlsSink = std::function<void(io::UniqueFd, io::Endpoint)>;
     bool set_web_tls_sink(WebTlsSink sink);
+
+    /// Runs the WEB gateway's event loops on the reactors (loop i on reactor
+    /// i, worker_count() loops). Once; reactors already running pick it up
+    /// within a housekeeping tick.
+    void set_web_driver(WebLoopDriver driver);
+
+    /// On reactor `reactor`'s thread only (from a WebLoopDriver callback):
+    /// opens a WEB logical stream for `user` in `mode` from `peer`, relayed
+    /// like a FakeTLS client but without a socket. nullptr when refused
+    /// (capacity, unknown or disabled user); otherwise valid until
+    /// port.closed() or WebStream::close().
+    WebStream* open_web_stream(std::size_t reactor, WebStreamPort& port, io::Endpoint peer,
+                               std::string user, WebSecretMode mode);
     std::vector<std::uint64_t> replay_rejections_per_worker() const;
 
 private:

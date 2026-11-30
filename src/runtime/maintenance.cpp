@@ -525,6 +525,14 @@ void Runtime::Impl::finalize() {
         inbox_closed_ = true;
         dropped.swap(inbox_);
     }
+    // The WEB gateway's loop on this reactor ends its sessions (and so its
+    // streams) while the clients still exist.
+    if (web_loop_token_ != 0) {
+        try {
+            shared_->web_driver.stop(worker_index_);
+        } catch (...) {
+        }
+    }
     // Never keep accepting after the reactor's event loop has ended, including
     // the fatal-error path that skips begin_shutdown().
     if (listener_.valid()) {
@@ -540,6 +548,9 @@ void Runtime::Impl::finalize() {
     for (const std::uint64_t token : tokens) {
         close_client(token, control::RelayCloseReason::shutdown);
     }
+    dead_pipes_.clear();
+    pipe_wakeups_.clear();
+    pipe_outputs_.clear();
     for (auto& [dc, pool] : me_pool_) {
         for (auto& me : pool.conns) {
             if (!me) continue;

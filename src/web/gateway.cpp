@@ -4,8 +4,11 @@
 // things are served locally: the bridge page for an authentic capability, the
 // carrier endpoints for an authentic token, and an uncacheable 404 for an
 // authentic credential used the wrong way. Everything else is passed to the
-// decoy site byte for byte. Each logical stream of a session is a socketpair
-// whose other end the core adopts as a raw obfuscated2 client.
+// decoy site byte for byte. The event loops run on the reactors' threads (loop
+// i on reactor i, Gateway::driver()), and each logical stream of a session is a
+// socketless raw obfuscated2 client of that reactor: bytes move between the
+// session and the core by calls (WebStream / WebStreamPort), never through a
+// socket.
 
 #include "mtdd/web_gateway.hpp"
 
@@ -16,7 +19,6 @@
 
 #include <arpa/inet.h>
 #include <fcntl.h>
-#include <pthread.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
@@ -49,7 +51,6 @@ constexpr std::uint64_t kWakeTag = 2;
 constexpr std::uint64_t kKindShift = 60;
 constexpr std::uint64_t kConnKind = 1;
 constexpr std::uint64_t kDecoyKind = 2;
-constexpr std::uint64_t kStreamKind = 3;
 constexpr std::uint64_t kIdMask = (1ULL << kKindShift) - 1;
 
 constexpr std::size_t kReadChunk = 64U * 1024U;
@@ -300,10 +301,36 @@ struct Loop {
         Clock::time_point last_io{};
     };
 
+    // The gateway's side of one logical stream; the core holds a reference
+    // until closed() or WebStream::close().
+    struct Port final : WebStreamPort {
+        Port(Loop& loop_in, SessionEntry& session_in, std::uint32_t id_in)
+            : loop(loop_in), session(session_in), id(id_in) {}
+        std::size_t room() override {
+            const std::size_t room = loop.downlink_room(session, id);
+            if (room == 0) starved = true;
+            return room;
+        }
+        void push(std::span<const std::uint8_t> data) override {
+            loop.push_downlink(session, id, data);
+            // The core keeps whatever did not fit: tell it when room comes.
+            if (loop.downlink_room(session, id) == 0) starved = true;
+        }
+        void want_input() override { loop.queue_pump(session); }
+        void closed() override {
+            stream = nullptr;
+            loop.stream_ended(session, id);
+        }
+
+        Loop& loop;
+        SessionEntry& session;
+        std::uint32_t id;
+        WebStream* stream{nullptr};
+        bool starved{false};  // the core found no room: tell it when there is
+    };
+
     struct StreamIo {
-        io::UniqueFd fd;
-        std::uint64_t key{0};
-        std::uint32_t armed{0};
+        std::unique_ptr<Port> port;
     };
 
     struct SessionEntry {
@@ -320,6 +347,7 @@ struct Loop {
         Conn* parked{nullptr};
         Clock::time_point last_seen{};
         bool closing{false};
+        bool pump_queued{false};
     };
 
     struct Capability {
@@ -396,32 +424,46 @@ struct Loop {
 
     // --- run loop -------------------------------------------------------------
 
-    void run() {
+    // Reactor `index` saw the loop's epoll readable: one non-blocking round.
+    void poll(Clock::time_point now) {
         std::array<epoll_event, 256> events{};
-        auto next_tick = Clock::now() + kTick;
-        while (!stopping.load(std::memory_order_relaxed)) {
-            const int count = ::epoll_wait(epoll.get(), events.data(), static_cast<int>(events.size()),
-                                           static_cast<int>(kTick.count()));
-            const auto now = Clock::now();
-            for (int i = 0; i < count; ++i) {
-                try {
-                    dispatch(events[static_cast<std::size_t>(i)].data.u64,
-                             events[static_cast<std::size_t>(i)].events, now);
-                } catch (const std::exception& error) {
-                    std::cerr << "mtdd: web gateway: " << error.what() << "\n";
-                }
+        const int count = ::epoll_wait(epoll.get(), events.data(), static_cast<int>(events.size()), 0);
+        for (int i = 0; i < count; ++i) {
+            try {
+                dispatch(events[static_cast<std::size_t>(i)].data.u64, events[static_cast<std::size_t>(i)].events,
+                         now);
+            } catch (const std::exception& error) {
+                std::cerr << "mtdd: web gateway: " << error.what() << "\n";
             }
-            if (now >= next_tick) {
-                housekeeping(now);
-                next_tick = now + kTick;
-            }
-            reap();
         }
-        // Shutdown: end every session and connection.
+    }
+
+    void tick(Clock::time_point now) {
+        if (now < next_tick) return;
+        next_tick = now + kTick;
+        housekeeping(now);
+    }
+
+    // The reactor ends: every session and connection with it.
+    void shutdown() {
+        if (shut) return;
+        {
+            const std::lock_guard lock{adopt_mutex};
+            shut = true;
+            adopted.clear();
+        }
         std::vector<std::string> tokens;
         for (const auto& [token, session] : sessions) tokens.push_back(token);
         for (const auto& token : tokens) close_session(token);
+        pending_pumps.clear();
+        ended_streams.clear();
+        for (auto& [id, conn] : conns) {
+            if (conn->state != Conn::State::closing) drop(*conn);
+        }
+        dead.clear();
         conns.clear();
+        live_sessions.store(0, std::memory_order_relaxed);
+        live_websocket.store(0, std::memory_order_relaxed);
     }
 
     void dispatch(std::uint64_t value, std::uint32_t events, Clock::time_point now) {
@@ -437,11 +479,6 @@ struct Loop {
         }
         const std::uint64_t kind = value >> kKindShift;
         const std::uint64_t id = value & kIdMask;
-        if (kind == kStreamKind) {
-            const auto found = stream_owner.find(id);
-            if (found != stream_owner.end()) on_stream(found->second.first, found->second.second, events);
-            return;
-        }
         const auto found = conns.find(id);
         if (found == conns.end()) return;
         Conn& conn = *found->second;
@@ -464,7 +501,7 @@ struct Loop {
     bool post(Adopted item) {
         {
             const std::lock_guard lock{adopt_mutex};
-            if (stopping.load(std::memory_order_relaxed) || adopted.size() >= 65536) return false;
+            if (shut || stopping.load(std::memory_order_relaxed) || adopted.size() >= 65536) return false;
             adopted.push_back(std::move(item));
         }
         const std::uint64_t one = 1;
@@ -1194,136 +1231,94 @@ struct Loop {
     // --- streams -----------------------------------------------------------------
 
     bool open_stream(SessionEntry& session, std::uint32_t id) {
-        int pair[2] = {-1, -1};
-        if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, pair) != 0) {
-            counters.stream_refused.fetch_add(1, std::memory_order_relaxed);
-            return false;
-        }
-        io::UniqueFd ours{pair[0]};
-        io::UniqueFd theirs{pair[1]};
-        if (!deps.inject ||
-            !deps.inject(std::move(theirs), io::Endpoint{session.peer_ip, session.peer_port}, session.user,
-                         session.mode)) {
-            counters.stream_refused.fetch_add(1, std::memory_order_relaxed);
-            return false;
-        }
         StreamIo stream;
-        stream.key = ++next_id;
-        stream.fd = std::move(ours);
-        add(stream.fd.get(), tag(kStreamKind, stream.key), EPOLLIN | EPOLLRDHUP);
-        stream.armed = EPOLLIN | EPOLLRDHUP;
-        stream_owner[stream.key] = {&session, id};
+        stream.port = std::make_unique<Port>(*this, session, id);
+        if (deps.open) {
+            stream.port->stream = deps.open(index, *stream.port, io::Endpoint{session.peer_ip, session.peer_port},
+                                            session.user, session.mode);
+        }
+        if (stream.port->stream == nullptr) {
+            counters.stream_refused.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
         session.streams.emplace(id, std::move(stream));
         counters.streams_live.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
 
+    // The session forgets the stream (client CLOSE, session end): the core
+    // ends it too.
     void drop_stream(SessionEntry& session, std::uint32_t id) {
         const auto found = session.streams.find(id);
         if (found == session.streams.end()) return;
-        stream_owner.erase(found->second.key);
-        (void)::epoll_ctl(epoll.get(), EPOLL_CTL_DEL, found->second.fd.get(), nullptr);
+        auto port = std::move(found->second.port);
         session.streams.erase(found);
         counters.streams_live.fetch_sub(1, std::memory_order_relaxed);
+        if (WebStream* stream = std::exchange(port->stream, nullptr)) stream->close();
     }
 
-    void on_stream(SessionEntry* session, std::uint32_t id, std::uint32_t events) {
-        const auto found = session->streams.find(id);
-        if (found == session->streams.end()) return;
-        bool ended = false;
-        if ((events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR)) != 0) ended = read_stream(*session, id);
-        if (!ended && (events & EPOLLOUT) != 0) ended = write_stream(*session, id);
-        if (ended) {
-            drop_stream(*session, id);
-            session->logic->backend_closed(id);
-        }
-        pump(*session);
+    // The core ended the stream (Port::closed): CLOSE goes to the client.
+    void stream_ended(SessionEntry& session, std::uint32_t id) {
+        ended_streams.emplace_back(session.token, id);
     }
 
-    // Client DATA straight to the stream socket while nothing is queued
-    // before it (no copy into the session); the rest is queued.
+    std::size_t downlink_room(SessionEntry& session, std::uint32_t id) const {
+        if (session.closing || !session.logic->live(id)) return 0;
+        return session.logic->downlink_room(id);
+    }
+
+    void push_downlink(SessionEntry& session, std::uint32_t id, std::span<const std::uint8_t> data) {
+        if (session.closing || data.empty()) return;
+        session.logic->push_downlink(id, data);
+        queue_pump(session);
+    }
+
+    void queue_pump(SessionEntry& session) {
+        if (session.pump_queued || session.closing) return;
+        session.pump_queued = true;
+        pending_pumps.push_back(session.token);
+    }
+
+    // Client DATA straight into the core while nothing is queued before it
+    // (no copy into the session); the rest is queued.
     std::size_t write_direct(SessionEntry& session, std::uint32_t id, std::span<const std::uint8_t> data) {
         const auto found = session.streams.find(id);
-        if (found == session.streams.end()) return 0;
-        std::size_t done = 0;
-        while (done < data.size()) {
-            const ssize_t sent = ::send(found->second.fd.get(), data.data() + done, data.size() - done,
-                                        MSG_NOSIGNAL | MSG_DONTWAIT);
-            if (sent > 0) {
-                done += static_cast<std::size_t>(sent);
-            } else if (sent < 0 && errno == EINTR) {
-                continue;
-            } else {
-                break;  // would block, or the backend failed (read_stream sees it)
-            }
-        }
-        return done;
+        if (found == session.streams.end() || found->second.port->stream == nullptr) return 0;
+        return found->second.port->stream->input(data);
     }
 
-    // True when the backend is gone.
-    bool read_stream(SessionEntry& session, std::uint32_t id) {
-        auto& stream = session.streams.at(id);
-        auto& buffer = scratch;
-        while (true) {
-            const std::size_t room = session.logic->downlink_room(id);
-            if (room == 0) return false;
-            const ssize_t got = ::recv(stream.fd.get(), buffer.data(), std::min(room, buffer.size()), 0);
-            if (got > 0) {
-                session.logic->push_downlink(id, std::span<const std::uint8_t>(buffer.data(),
-                                                                                static_cast<std::size_t>(got)));
-                continue;
-            }
-            if (got == 0) return true;
-            if (errno == EINTR) continue;
-            return errno != EAGAIN && errno != EWOULDBLOCK;
-        }
-    }
-
-    bool write_stream(SessionEntry& session, std::uint32_t id) {
-        auto& stream = session.streams.at(id);
-        while (true) {
+    // Queued client DATA into the core, as much as it takes now.
+    void write_stream(SessionEntry& session, std::uint32_t id) {
+        auto& port = *session.streams.at(id).port;
+        while (port.stream != nullptr) {
             const auto pending = session.logic->uplink(id);
-            if (pending.empty()) return false;
-            const ssize_t sent = ::send(stream.fd.get(), pending.data(), pending.size(), MSG_NOSIGNAL);
-            if (sent > 0) {
-                session.logic->uplink_written(id, static_cast<std::size_t>(sent));
-                continue;
-            }
-            if (sent < 0 && errno == EINTR) continue;
-            if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return false;
-            return true;
+            if (pending.empty()) return;
+            const std::size_t taken = port.stream->input(pending);
+            if (taken == 0) return;  // paused: want_input() follows
+            session.logic->uplink_written(id, taken);
         }
     }
 
-    // After any change: write pending uplink, re-arm stream reads, and move
-    // queued downlink to the carrier.
+    // After any change: move pending uplink into the core, let it send
+    // relay output that waited for room, and move queued downlink to the
+    // carrier.
     void pump(SessionEntry& session) {
         if (session.closing) return;
-        std::vector<std::uint32_t> ended;
         for (auto& [id, stream] : session.streams) {
-            if (!session.logic->uplink(id).empty() && write_stream(session, id)) {
-                ended.push_back(id);
-                continue;
-            }
-            std::uint32_t desired = EPOLLRDHUP;
-            if (session.logic->downlink_room(id) > 0) desired |= EPOLLIN;
-            if (!session.logic->uplink(id).empty()) desired |= EPOLLOUT;
-            set(stream.fd.get(), tag(kStreamKind, stream.key), stream.armed, desired);
+            if (stream.port->stream != nullptr && !session.logic->uplink(id).empty()) write_stream(session, id);
         }
-        for (const auto id : ended) {
-            drop_stream(session, id);
-            session.logic->backend_closed(id);
-        }
+        const std::string token = session.token;
         if (session.ws != nullptr) {
             Conn& conn = *session.ws;
             if (conn.ws_has_pending) ws_input(conn, Clock::now());
-            if (conn.state != Conn::State::websocket) return;
-            while (session.logic->has_downlink() && conn.out.size() - conn.out_offset < kWsOutLimit) {
-                const auto start = begin_ws_binary(conn.out);
-                session.logic->append_batch(conn.out);
-                finish_ws_binary(conn.out, start);
+            if (conn.state == Conn::State::websocket && conn.session == &session) {
+                while (session.logic->has_downlink() && conn.out.size() - conn.out_offset < kWsOutLimit) {
+                    const auto start = begin_ws_binary(conn.out);
+                    session.logic->append_batch(conn.out);
+                    finish_ws_binary(conn.out, start);
+                }
+                flush(conn);
             }
-            flush(conn);
         } else if (session.parked != nullptr && session.logic->has_downlink()) {
             Conn& conn = *session.parked;
             const auto down = session.logic->poll_down(conn.cursor);
@@ -1331,6 +1326,17 @@ struct Loop {
                 session.parked = nullptr;
                 conn.session = nullptr;
                 answer_down(conn, down);
+            }
+        }
+        // The carrier may have ended the session; otherwise the downlink just
+        // moved, so the core may send what waited for room.
+        const auto found = sessions.find(token);
+        if (found == sessions.end() || found->second.get() != &session || session.closing) return;
+        for (auto& [id, stream] : session.streams) {
+            Port& port = *stream.port;
+            if (port.starved && port.stream != nullptr && session.logic->downlink_room(id) > 0) {
+                port.starved = false;
+                port.stream->output_ready();
             }
         }
     }
@@ -1564,7 +1570,7 @@ struct Loop {
             }
             // Room again on the WebSocket: more downlink may follow.
             if (conn.state == Conn::State::websocket && conn.session && conn.session->logic->has_downlink()) {
-                pending_pumps.push_back(conn.session->token);
+                queue_pump(*conn.session);
             }
         }
         update(conn);
@@ -1605,11 +1611,30 @@ struct Loop {
     }
 
     void reap() {
-        for (const auto& token : pending_pumps) {
-            const auto found = sessions.find(token);
-            if (found != sessions.end()) pump(*found->second);
+        // A pump can queue more (the core answers at once): a few rounds.
+        for (int round = 0; round < 4 && (!pending_pumps.empty() || !ended_streams.empty()); ++round) {
+            std::vector<std::pair<std::string, std::uint32_t>> ended;
+            ended.swap(ended_streams);
+            for (const auto& [token, id] : ended) {
+                const auto found = sessions.find(token);
+                if (found == sessions.end()) continue;
+                SessionEntry& session = *found->second;
+                const auto stream = session.streams.find(id);
+                if (stream == session.streams.end()) continue;
+                session.streams.erase(stream);
+                counters.streams_live.fetch_sub(1, std::memory_order_relaxed);
+                session.logic->backend_closed(id);
+                queue_pump(session);
+            }
+            std::vector<std::string> tokens;
+            tokens.swap(pending_pumps);
+            for (const auto& token : tokens) {
+                const auto found = sessions.find(token);
+                if (found == sessions.end()) continue;
+                found->second->pump_queued = false;
+                pump(*found->second);
+            }
         }
-        pending_pumps.clear();
         for (const auto id : dead) conns.erase(id);
         dead.clear();
     }
@@ -1674,7 +1699,8 @@ struct Loop {
     io::UniqueFd epoll;
     io::UniqueFd wake;
     std::uint16_t bound_port{0};
-    std::thread thread;
+    Clock::time_point next_tick{};
+    bool shut{false};  // guarded by adopt_mutex for post()
     std::atomic<std::uint64_t> live_sessions{0};
     std::atomic<std::uint64_t> live_websocket{0};
     std::uint64_t next_id{16};
@@ -1682,7 +1708,7 @@ struct Loop {
     std::vector<std::uint64_t> dead;
     std::vector<std::string> pending_pumps;
     std::unordered_map<std::string, std::unique_ptr<SessionEntry>> sessions;
-    std::unordered_map<std::uint64_t, std::pair<SessionEntry*, std::uint32_t>> stream_owner;
+    std::vector<std::pair<std::string, std::uint32_t>> ended_streams;
     std::unordered_map<std::string, Bootstrap> bootstraps;
     std::shared_ptr<const control::UserSnapshot> users_snapshot;
     bool users_dirty{true};
@@ -1697,7 +1723,8 @@ struct Loop {
 
 struct Gateway::Impl {
     Impl(const Config& config, GatewayDeps deps) : shared(config, std::move(deps)) {
-        std::size_t count = config.workers != 0 ? config.workers : std::thread::hardware_concurrency();
+        std::size_t count = shared.deps.loops;
+        if (count == 0) count = config.workers != 0 ? config.workers : std::thread::hardware_concurrency();
         count = std::clamp<std::size_t>(count, 1, 64);
         std::uint16_t port = config.web.listen_port;
         for (std::size_t i = 0; i < count; ++i) {
@@ -1705,8 +1732,8 @@ struct Gateway::Impl {
             port = shared.loops.front()->bound_port;  // every loop on the first one's port
         }
     }
+    Loop* loop(std::size_t index) { return index < shared.loops.size() ? shared.loops[index].get() : nullptr; }
     Shared shared;
-    bool started{false};
 };
 
 Gateway::Gateway(const Config& config, GatewayDeps deps)
@@ -1714,31 +1741,32 @@ Gateway::Gateway(const Config& config, GatewayDeps deps)
 
 Gateway::~Gateway() { stop(); }
 
-void Gateway::start() {
-    if (impl_->started) return;
-    impl_->started = true;
-    for (auto& loop : impl_->shared.loops) {
-        loop->thread = std::thread([raw = loop.get()] {
-            const std::string name = "mtdd-web" + std::to_string(raw->index);
-            (void)::pthread_setname_np(::pthread_self(), name.c_str());
-            try {
-                raw->run();
-            } catch (const std::exception& error) {
-                std::cerr << "mtdd: web gateway loop stopped: " << error.what() << "\n";
-            }
-        });
-    }
+WebLoopDriver Gateway::driver() {
+    Impl* impl = impl_.get();
+    WebLoopDriver driver;
+    driver.fd = [impl](std::size_t index) {
+        Loop* loop = impl->loop(index);
+        return loop != nullptr ? loop->epoll.get() : -1;
+    };
+    driver.ready = [impl](std::size_t index) {
+        if (Loop* loop = impl->loop(index); loop != nullptr && !loop->shut) loop->poll(Clock::now());
+    };
+    driver.tick = [impl](std::size_t index) {
+        if (Loop* loop = impl->loop(index); loop != nullptr && !loop->shut) loop->tick(Clock::now());
+    };
+    driver.flush = [impl](std::size_t index) {
+        if (Loop* loop = impl->loop(index); loop != nullptr && !loop->shut) loop->reap();
+    };
+    driver.stop = [impl](std::size_t index) {
+        if (Loop* loop = impl->loop(index)) loop->shutdown();
+    };
+    return driver;
 }
 
 void Gateway::stop() noexcept {
-    if (!impl_ || impl_->shared.stopping.exchange(true)) return;
-    const std::uint64_t one = 1;
-    for (auto& loop : impl_->shared.loops) (void)::write(loop->wake.get(), &one, sizeof(one));
-    for (auto& loop : impl_->shared.loops) {
-        if (loop->thread.joinable()) loop->thread.join();
-    }
+    if (!impl_) return;
+    impl_->shared.stopping.store(true);
 }
-
 std::uint16_t Gateway::port() const noexcept { return impl_->shared.loops.front()->bound_port; }
 
 void Gateway::adopt(io::UniqueFd fd, io::Endpoint peer) {

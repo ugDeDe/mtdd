@@ -124,7 +124,19 @@ void Runtime::Impl::pump_client_out(Client& client) {
         }
         client.s2c_offset = 0;
     }
-    if (!client.out->empty()) {
+    if (!client.out->empty() && client.pipe) {
+        // A socketless WEB stream: as much as the client's credit allows
+        // goes straight into its session; the rest waits for output_ready().
+        auto& port = *client.pipe->port;
+        const std::size_t moved = client.out->drain_to(
+            [&port](std::span<const std::uint8_t> data) {
+                const std::size_t take = std::min(port.room(), data.size());
+                if (take != 0) port.push(data.first(take));
+                return take;
+            },
+            client.out->bytes());
+        if (moved > 0) touch(client, Clock::now());
+    } else if (!client.out->empty()) {
         const auto result = client.out->flush_to(client.fd.get(), detail::kWriteBatch);
         if (result.status == io::FlushStatus::error) {
             close_client(client.token, result.error == ETIMEDOUT
@@ -160,7 +172,16 @@ bool Runtime::Impl::finish_s2c_batch(Client& client, bool write_now) {
             return false;
         }
         std::span<const std::uint8_t> pending(client.s2c_batch);
-        if (write_now && client.out->empty() && client.s2c_offset >= client.s2c_wire.size()) {
+        if (write_now && client.out->empty() && client.s2c_offset >= client.s2c_wire.size() &&
+            client.pipe) {
+            auto& port = *client.pipe->port;
+            const std::size_t take = std::min(port.room(), pending.size());
+            if (take != 0) {
+                port.push(pending.first(take));
+                pending = pending.subspan(take);
+                touch(client, Clock::now());
+            }
+        } else if (write_now && client.out->empty() && client.s2c_offset >= client.s2c_wire.size()) {
             // Nothing queued ahead: send straight from the batch instead of
             // copying every byte into the queue first. Only the unsent tail
             // (EAGAIN/partial write) is queued, and EPOLLOUT covers it.
@@ -541,6 +562,12 @@ void Runtime::Impl::close_client(std::uint64_t token, bool record_pending_handsh
         (void)io::set_tcp_user_timeout(client.fd.get(), 0);
     }
     client.fd.close();
+    if (client.pipe) {
+        // The port hears about it at the end of this iteration; until then
+        // calls on the stream are no-ops.
+        client.pipe->dead = true;
+        dead_pipes_.push_back(std::move(client.pipe));
+    }
     if (client.ip_counted) decrement_client_unique_ip(client);
     release_pool_tag(client);
     refund_precharge(client);

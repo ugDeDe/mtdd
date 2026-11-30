@@ -1169,6 +1169,10 @@ struct SharedState {
     MaxAgeGate max_age;
     // Non-null when the native TLS front is active.
     std::unique_ptr<WebTlsFront> web_tls;
+    // The WEB gateway's loops, run by the reactors: written once, then
+    // web_driver_set (release); a reactor reads it only after seeing the flag.
+    WebLoopDriver web_driver;
+    std::atomic<bool> web_driver_set{false};
     // Wall clock (Unix seconds) when this process's replay cache started
     // empty. A hello signed before it may have been seen by a previous run.
     std::int64_t started_unix{std::chrono::duration_cast<std::chrono::seconds>(
@@ -1395,6 +1399,7 @@ private:
 } // namespace detail
 
 struct Runtime::Impl {
+    struct PipeStream;  // a socketless WEB stream (web_pipe.cpp)
     using Clock = std::chrono::steady_clock;
     using Time = Clock::time_point;
 
@@ -1422,6 +1427,8 @@ struct Runtime::Impl {
         wake,
         // Cross-thread hand-off queue (inbox_): WEB proxy logical streams.
         inbox,
+        // The WEB gateway's event loop run by this reactor (WebLoopDriver).
+        web_loop,
         signal,
         fallback_backend,
         direct_backend,
@@ -1659,6 +1666,9 @@ struct Runtime::Impl {
         bool web_stream{false};
         // Native TLS front handshake (Phase::tls_front).
         std::unique_ptr<detail::TlsFront> tls_front;
+        // A WEB stream without a socket (open_web_stream): bytes come and go
+        // through the gateway's port, fd stays invalid.
+        std::unique_ptr<PipeStream> pipe;
         // The user's own ad tag (UserPolicy::ad_tag) for RPC_PROXY_REQ; the
         // global one when unset. Reloaded with the user snapshot.
         bool has_ad_tag{false};
@@ -1961,6 +1971,22 @@ struct Runtime::Impl {
     };
     // Thread-safe. False once the reactor is stopping (the fd is closed).
     bool post_web_stream(WebStreamHandoff handoff);
+    // Socketless WEB streams (open_web_stream). Shared by start_web_stream:
+    // a client for `user` in `mode`, nullptr when refused.
+    // read_client()'s gate: false (with the pause recorded) when the client
+    // must not be read now.
+    bool client_may_read(Client& client, Time now);
+    Client* adopt_web_client(io::UniqueFd fd, const io::Endpoint& peer, const std::string& user,
+                             WebSecretMode mode, Time now);
+    WebStream* open_pipe_stream(WebStreamPort& port, const io::Endpoint& peer, const std::string& user,
+                                WebSecretMode mode);
+    std::size_t pipe_input(std::uint64_t token, std::span<const std::uint8_t> data);
+    void pipe_output(std::uint64_t token);
+    void pipe_close(std::uint64_t token);
+    // End of every reactor iteration: port notifications (want_input,
+    // closed) delivered outside any call from the gateway, then its flush.
+    void deliver_web_events();
+    void register_web_loop();
     // Native TLS front: a WEB host's ClientHello that FakeTLS did not
     // authenticate gets a real TLS session here instead of masking.
     bool native_tls_target(std::span<const std::uint8_t> hello) const;
@@ -2339,6 +2365,13 @@ struct Runtime::Impl {
     // is created in setup() and never replaced, so posting needs no lock on it.
     io::UniqueFd inbox_fd_;
     std::uint64_t inbox_token_{0};
+    std::uint64_t web_loop_token_{0};
+    std::uint32_t web_loop_events_{0};
+    // Socketless WEB streams: those to wake (input accepted again) and those
+    // ended by the core, kept until their port hears about it.
+    std::vector<std::uint64_t> pipe_wakeups_;
+    std::vector<std::uint64_t> pipe_outputs_;
+    std::vector<std::unique_ptr<PipeStream>> dead_pipes_;
     std::uint32_t inbox_events_{0};
     std::mutex inbox_mutex_;
     std::vector<WebStreamHandoff> inbox_;
@@ -2498,6 +2531,36 @@ struct Runtime::Impl {
 // Public facade state: resolves the configured worker count, owns N independent
 // reactors and the thread that drives each one. Defined here (not in the public
 // header) so Runtime::Impl stays a private implementation detail.
+// The core's side of a socketless WEB stream (Runtime::open_web_stream). Owned
+// by its Client; when the core ends the stream it moves to dead_pipes_ (calls
+// become no-ops) until the port has been told.
+struct Runtime::Impl::PipeStream final : WebStream {
+    PipeStream(Runtime::Impl& impl_in, std::uint64_t token_in, WebStreamPort& port_in)
+        : impl(&impl_in), token(token_in), port(&port_in) {}
+    std::size_t input(std::span<const std::uint8_t> data) override {
+        return dead ? 0 : impl->pipe_input(token, data);
+    }
+    void input_eof() override { close(); }
+    void output_ready() override {
+        if (!dead) impl->pipe_output(token);
+    }
+    void close() override {
+        if (dead) return;
+        closed_by_gateway = true;
+        impl->pipe_close(token);
+    }
+
+    Runtime::Impl* impl;
+    std::uint64_t token;
+    WebStreamPort* port;
+    bool dead{false};
+    bool closed_by_gateway{false};
+    // input() refused bytes: tell the port once the stream accepts again.
+    bool want_input{false};
+    // Queued output moves at the end of this reactor iteration.
+    bool output_queued{false};
+};
+
 struct Runtime::RuntimeState {
     RuntimeState(const Config& config, control::UserStore& users,
                  control::Statistics& statistics, MetadataProvider& metadata,
