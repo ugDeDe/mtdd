@@ -199,6 +199,7 @@ mtdd — установка и управление MTProto-прокси
   users reset-quota ИМЯ           Сбросить использованную квоту
   users audit [N]                 Последние N событий журнала аудита
   links [ИМЯ]                     Ссылки подключения (все или одного)
+  web                             WEB-прокси: хосты, транспорт, TLS, сессии и потоки
   shaping                         Медиа-шейпинг: правила, источник, живая нагрузка
   shaping set ПРАВИЛО ПОЛЕ ЗНАЧ.  Изменить без перезапуска: media_download|media_upload,
                                   user_kbps|total_kbps|burst_kib|dcs (dcs: -2,-4 или all)
@@ -243,7 +244,7 @@ EOF
 
 # Разбор аргументов: первый позиционный токен — подкоманда управления,
 # остальные позиционные — её аргументы; флаги принадлежат установщику.
-SUBCOMMANDS=" status service start stop restart logs users links shaping suspects rotate metrics host check-config update uninstall menu help "
+SUBCOMMANDS=" status service start stop restart logs users links web shaping suspects rotate metrics host check-config update uninstall menu help "
 positional=()
 while (($#)); do
     case $1 in
@@ -485,6 +486,19 @@ if dcs:
 ') || summary=
     if [[ -n $summary ]]; then
         printf '%s\n' "$summary"
+        local web_line
+        web_line=$(api GET /v1/web 2>/dev/null | python3 -c '
+import json, sys
+try:
+    web = json.load(sys.stdin)["data"]
+except Exception:
+    sys.exit(1)
+if web.get("enabled"):
+    stats = web.get("stats", {})
+    print("  WEB: {} · сессий {} · потоков {}".format(", ".join(web.get("hosts", [])),
+          stats.get("sessions_live", 0), stats.get("streams_live", 0)))
+' 2>/dev/null) || web_line=
+        [[ -n $web_line ]] && printf '%s\n' "$web_line"
         metrics_record "$status_json"
         kv 'Метрики' 'sudo mtdd-ctl metrics · --watch — живой режим с графиками'
         return 0
@@ -1231,6 +1245,48 @@ cmd_links() {
         print_user_link "$name" || rc=1
     done <<< "$names"
     return "$rc"
+}
+
+# WEB-прокси: настройки шлюза (/v1/config) и живые счётчики (/v1/web).
+cmd_web() {
+    local web config
+    section 'mtdd · WEB-прокси'
+    web=$(api GET /v1/web 2>/dev/null) || { err 'API не отвечает'; return 1; }
+    config=$(api GET /v1/config 2>/dev/null) || config='{}'
+    WEB_JSON=$web CONFIG_JSON=$config python3 - <<'PY' || { err 'Не удалось разобрать /v1/web'; return 1; }
+import json, os
+web = json.loads(os.environ["WEB_JSON"]).get("data", {})
+config = json.loads(os.environ["CONFIG_JSON"]).get("data", {}).get("config", {})
+settings = config.get("web", {}) if isinstance(config, dict) else {}
+if not web.get("enabled"):
+    print("  WEB-прокси выключен: раздел \"web\" в /etc/mtdd/config.json (docs/CONFIG.md, «WEB-прокси»)")
+    raise SystemExit(0)
+def row(key, value):
+    print("  {:<22} {}".format(key, value))
+hosts = ", ".join(web.get("hosts", [])) or "—"
+base = web.get("base_path") or ""
+row("Хосты", hosts + (" · путь /" + base + "/" if base else ""))
+row("Транспорт", {"websocket": "WebSocket (запасной — HTTPS)", "https": "HTTPS"}.get(web.get("carrier"), web.get("carrier", "?")))
+own_tls = bool(settings.get("tls_cert_path"))
+row("TLS", "свой, сессии в ядре (kTLS)" if own_tls else "фронт за маскировкой (Caddy)")
+row("Сайт-приманка", settings.get("decoy", "?"))
+tls_domain = config.get("tls_domain", "")
+if tls_domain and tls_domain.lower() in [h.lower() for h in web.get("hosts", [])]:
+    row("FakeTLS", "на том же домене — различим при активной проверке (дайте ee другой tls_domain)")
+elif tls_domain:
+    row("FakeTLS", "отдельный домен " + tls_domain)
+stats = web.get("stats", {})
+live = stats.get("sessions_live", 0)
+ws = stats.get("sessions_websocket", 0)
+print()
+row("Сессий", "{} (WebSocket {}, HTTPS {}) · всего создано {}".format(live, ws, max(live - ws, 0), stats.get("sessions_created", 0)))
+row("Потоков", "{} · отказов {}".format(stats.get("streams_live", 0), stats.get("stream_refused", 0)))
+row("Страниц моста", stats.get("bridge_pages", 0))
+row("Запросов к сайту", stats.get("decoy_requests", 0))
+row("Локальных 404", "{} (подлинная метка не по назначению)".format(stats.get("local_404", 0)))
+print()
+print("  Ссылки tg://webproxy — sudo mtdd-ctl links")
+PY
 }
 
 cmd_rotate() {
@@ -2528,14 +2584,15 @@ cmd_menu() {
     local choice host port
     while :; do
         if ((ui_color)); then printf '\033[H\033[2J' >/dev/tty; fi
-        banner 'управление прокси · MTProto / FakeTLS' >/dev/tty
+        banner 'управление прокси · MTProto / FakeTLS / WEB' >/dev/tty
         menu_frame 'Разделы' "$(service_badge)"
         menu_row 1 'Статус' 6 'Метрики · графики'
         menu_row 2 'Пользователи' 7 'Обновить бинарник'
         menu_row 3 'Ссылки' 8 'Публичный адрес'
         menu_row 4 'Журнал' 9 'Проверить конфигурацию'
         menu_row 5 'Перезапуск службы' 10 'Подозрительные адреса'
-        menu_row 11 'Медиа-шейпинг' 0 'Выход'
+        menu_row 11 'Медиа-шейпинг' 12 'WEB-прокси'
+        menu_row 0 'Выход'
         menu_footer
         printf '  %sРаздел — цифра · q — выход%s\n\n' "$dim" "$reset" >/dev/tty
         menu_read choice '  › ' || break
@@ -2551,6 +2608,9 @@ cmd_menu() {
                 menu_run cmd_suspects list
                 menu_pause ;;
             11) menu_shaping ;;
+            12)
+                menu_run cmd_web
+                menu_pause ;;
             4)
                 menu_run cmd_logs 50
                 menu_pause ;;
@@ -3238,6 +3298,7 @@ if [[ -n $command ]]; then
         logs) mg_require_root && mg_require_install && mg_require_tools && cmd_logs "${cargs[0]-}" ;;
         users) mg_require_root && mg_require_install && mg_require_tools && cmd_users "${cargs[@]}" ;;
         links) mg_require_root && mg_require_install && mg_require_tools && cmd_links "${cargs[@]}" ;;
+        web) mg_require_root && mg_require_install && mg_require_tools && cmd_web ;;
         shaping) mg_require_root && mg_require_install && mg_require_tools && cmd_shaping "${cargs[@]}" ;;
         suspects) mg_require_root && mg_require_install && mg_require_tools && cmd_suspects "${cargs[@]}" ;;
         rotate) mg_require_root && mg_require_install && mg_require_tools && cmd_rotate "${cargs[@]}" ;;
