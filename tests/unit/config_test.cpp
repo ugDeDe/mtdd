@@ -591,6 +591,27 @@ TEST(Config, WebRotationRangesDefaultOffAndValidate) {
     EXPECT_THROW(mtdd::Config::parse(inverted, "/work"), std::invalid_argument);
 }
 
+TEST(Config, WebPaddingAndCoalescingDefaultOffAndValidate) {
+    auto value = minimal_config();
+    value["web"] = {{"enabled", true}, {"decoy", "127.0.0.1:18081"}};
+    const auto off = mtdd::Config::parse(value, "/work");
+    EXPECT_EQ(off.web.pad_bucket_max, 0U);
+    EXPECT_EQ(off.web.coalesce.count(), 0);
+    value["web"]["pad_bucket_max_bytes"] = 4096;
+    value["web"]["coalesce_ms"] = 5;
+    const auto on = mtdd::Config::parse(value, "/work");
+    EXPECT_EQ(on.web.pad_bucket_max, 4096U);
+    EXPECT_EQ(on.web.coalesce.count(), 5);
+    EXPECT_EQ(on.public_view().at("web").at("coalesce_ms"), 5);
+    for (const auto& [key, number] : std::vector<std::pair<const char*, int>>{
+             {"pad_bucket_max_bytes", 64}, {"pad_bucket_max_bytes", 3000}, {"pad_bucket_max_bytes", 32768},
+             {"coalesce_ms", 51}}) {
+        auto broken = minimal_config();
+        broken["web"] = {{"enabled", true}, {"decoy", "127.0.0.1:18081"}, {key, number}};
+        EXPECT_THROW(mtdd::Config::parse(broken, "/work"), std::invalid_argument) << key << "=" << number;
+    }
+}
+
 TEST(Config, FallbackProxyProtocolNeedsAFixedTarget) {
     EXPECT_FALSE(mtdd::Config::parse(minimal_config(), "/work").fallback_proxy_protocol);
     auto value = minimal_config();

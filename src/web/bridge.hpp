@@ -21,6 +21,8 @@ struct BridgeOptions {
     // WebSocket rotation ranges (0 = off), see WebConfig.
     std::uint64_t rotate_kib_min{0}, rotate_kib_max{0};
     std::uint64_t rotate_seconds_min{0}, rotate_seconds_max{0};
+    std::uint64_t pad_bucket_max{0};  // 0 = no padding
+    std::uint64_t coalesce_ms{0};     // 0 = send at once
 };
 
 // `bootstrap`: base64url bootstrap token; `base`: "/" or "/<base_path>/";

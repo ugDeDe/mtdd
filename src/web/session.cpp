@@ -29,10 +29,25 @@ void put_be64(std::vector<std::uint8_t>& out, std::uint64_t v) {
     for (int shift = 56; shift >= 0; shift -= 8) out.push_back(static_cast<std::uint8_t>(v >> shift));
 }
 
+// Pads the message that starts at `start` (its pad field at start+at).
+void pad_message(std::vector<std::uint8_t>& out, std::size_t start, std::size_t at, std::size_t bucket_max) {
+    const std::size_t pad = padding_for(out.size() - start, bucket_max);
+    out[start + at] = static_cast<std::uint8_t>(pad >> 8);
+    out[start + at + 1] = static_cast<std::uint8_t>(pad);
+    out.resize(out.size() + pad, 0);
+}
+
 // A client may grant at most this much unspent credit; more is a broken peer.
 constexpr std::uint64_t kMaxSendCredit = 1ULL << 40;
 
 }  // namespace
+
+std::size_t padding_for(std::size_t length, std::size_t bucket_max) noexcept {
+    if (bucket_max == 0 || length >= bucket_max) return 0;
+    std::size_t bucket = kPadMinBucket;
+    while (bucket < length) bucket *= 2;
+    return std::min(bucket, bucket_max) - length;
+}
 
 Session::Session(SessionLimits limits, Hooks hooks) : limits_(limits), hooks_(std::move(hooks)) {}
 
@@ -285,15 +300,19 @@ bool Session::release_acked(std::uint64_t ack) {
 Session::Uplink Session::apply_message(std::span<const std::uint8_t> message) {
     if (message.empty()) return Uplink::fail;
     if (message[0] == kMessageAck) {
-        if (message.size() != kMessageAckBytes) return Uplink::fail;
+        if (message.size() < kMessageAckHeader) return Uplink::fail;
+        const std::size_t pad = (static_cast<std::size_t>(message[9]) << 8) | message[10];
+        if (message.size() != kMessageAckHeader + pad) return Uplink::fail;
         return release_acked(be64(message.subspan(1))) ? Uplink::ok : Uplink::fail;
     }
     if (message[0] != kMessageBatch || message.size() < kMessageBatchHeader) return Uplink::fail;
+    const std::size_t pad = (static_cast<std::size_t>(message[17]) << 8) | message[18];
+    if (message.size() < kMessageBatchHeader + pad) return Uplink::fail;
     const std::uint64_t seq = be64(message.subspan(1));
     if (!release_acked(be64(message.subspan(9)))) return Uplink::fail;
     if (seq <= last_up_seq_) return Uplink::ok;  // resent after a resume: applied already
     if (seq != last_up_seq_ + 1) return Uplink::fail;
-    const auto frames = message.subspan(kMessageBatchHeader);
+    const auto frames = message.subspan(kMessageBatchHeader, message.size() - kMessageBatchHeader - pad);
     const auto result = apply(frames);
     if (result == Uplink::ok) {
         last_up_seq_ = seq;
@@ -307,7 +326,10 @@ void Session::append_message(std::vector<std::uint8_t>& out) {
     out.push_back(kMessageBatch);
     put_be64(out, ++down_seq_);
     put_be64(out, last_up_seq_);
+    out.push_back(0);
+    out.push_back(0);
     build_batch_into(out);
+    pad_message(out, start, 17, limits_.pad_bucket_max);
     up_acked_sent_ = last_up_seq_;
     up_unacked_bytes_ = 0;
     Sent sent;
@@ -322,8 +344,12 @@ bool Session::ack_due(std::size_t min_bytes) const {
 }
 
 void Session::append_ack(std::vector<std::uint8_t>& out) {
+    const std::size_t start = out.size();
     out.push_back(kMessageAck);
     put_be64(out, last_up_seq_);
+    out.push_back(0);
+    out.push_back(0);
+    pad_message(out, start, 9, limits_.pad_bucket_max);
     up_acked_sent_ = last_up_seq_;
     up_unacked_bytes_ = 0;
 }

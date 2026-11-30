@@ -100,6 +100,16 @@ struct WebConfig {
     std::uint64_t rotate_kib_max{0};
     std::chrono::seconds rotate_seconds_min{0};
     std::chrono::seconds rotate_seconds_max{0};
+    // Carrier v2 padding: every message shorter than this grows to the next
+    // power of two from 128 bytes (both directions), so record sizes no
+    // longer follow MTProto message sizes. 0 (the default) = off; else
+    // 128..16384, a power of two.
+    std::size_t pad_bucket_max{0};
+    // Carrier v2 coalescing: a small downlink (or uplink, at the bridge)
+    // waits up to this long for more, so bursts of small messages leave as
+    // fewer, larger records. Adds that much latency to lone small messages.
+    // 0 (the default) = off, at most 50.
+    std::chrono::milliseconds coalesce{0};
 };
 
 struct ShapingConfig {

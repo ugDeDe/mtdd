@@ -23,6 +23,7 @@
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/timerfd.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -48,6 +49,7 @@ using Bytes = std::vector<std::uint8_t>;
 
 constexpr std::uint64_t kListenerTag = 1;
 constexpr std::uint64_t kWakeTag = 2;
+constexpr std::uint64_t kTimerTag = 3;  // coalescing deadlines
 constexpr std::uint64_t kKindShift = 60;
 constexpr std::uint64_t kConnKind = 1;
 constexpr std::uint64_t kDecoyKind = 2;
@@ -62,6 +64,8 @@ constexpr std::size_t kWsMaxMessage = 4U << 20;
 constexpr std::size_t kWsOutLimit = 2U << 20;
 // v2: a standalone uplink ACK once this much client data was applied.
 constexpr std::size_t kAckBytes = 256U * 1024U;
+// v2 coalescing (web.coalesce): a downlink below this waits for more.
+constexpr std::size_t kCoalesceBytes = 16U * 1024U;
 // Live bridge bootstraps (two minutes each): room for a mass reconnect of
 // tens of thousands of devices after a restart.
 constexpr std::size_t kMaxBootstraps = 65536;
@@ -363,6 +367,8 @@ struct Loop {
         // carrier_end says why the last one went, for the session end count.
         bool resumable{false};
         SessionEnd carrier_end{SessionEnd::ws_error};
+        // v2 coalescing: a small downlink waits until then (zero: not held).
+        Clock::time_point hold_until{};
         bool closing{false};
         bool pump_queued{false};
     };
@@ -415,6 +421,11 @@ struct Loop {
         if (!epoll || !wake) throw std::system_error(errno, std::generic_category(), "web gateway setup");
         add(listener.get(), kListenerTag, EPOLLIN);
         add(wake.get(), kWakeTag, EPOLLIN);
+        if (web.coalesce.count() > 0) {
+            timer.reset(::timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC));
+            if (!timer) throw std::system_error(errno, std::generic_category(), "web gateway timer");
+            add(timer.get(), kTimerTag, EPOLLIN);
+        }
     }
 
     // --- epoll ----------------------------------------------------------------
@@ -486,6 +497,12 @@ struct Loop {
     void dispatch(std::uint64_t value, std::uint32_t events, Clock::time_point now) {
         if (value == kListenerTag) {
             accept_conns(now);
+            return;
+        }
+        if (value == kTimerTag) {
+            std::uint64_t ignored = 0;
+            (void)::read(timer.get(), &ignored, sizeof(ignored));
+            release_holds(Clock::now());
             return;
         }
         if (value == kWakeTag) {
@@ -957,6 +974,8 @@ struct Loop {
         options.rotate_kib_max = web.rotate_kib_max;
         options.rotate_seconds_min = static_cast<std::uint64_t>(web.rotate_seconds_min.count());
         options.rotate_seconds_max = static_cast<std::uint64_t>(web.rotate_seconds_max.count());
+        options.pad_bucket_max = web.pad_bucket_max;
+        options.coalesce_ms = static_cast<std::uint64_t>(web.coalesce.count());
         const auto page = bridge_page(token, base, host, base64url(nonce_bytes), options);
         HttpResponse response;
         response.status = 200;
@@ -1058,6 +1077,7 @@ struct Loop {
             SessionLimits limits;
             limits.max_streams = web.max_streams_per_session;
             limits.batch_bytes = web.batch_bytes;
+            limits.pad_bucket_max = web.pad_bucket_max;
             SessionEntry* raw = session.get();
             session->logic = std::make_unique<Session>(
                 limits, Session::Hooks{[this, raw](std::uint32_t id) { return open_stream(*raw, id); },
@@ -1434,7 +1454,19 @@ struct Loop {
             if (conn.ws_has_pending) ws_input(conn, Clock::now());
             if (conn.state == Conn::State::websocket && conn.session == &session) {
                 bool sent = false;
-                while (session.logic->has_downlink() && conn.out.size() - conn.out_offset < kWsOutLimit) {
+                bool holding = false;
+                if (conn.v2 && web.coalesce.count() > 0 && session.logic->has_downlink() &&
+                    session.logic->downlink_pending() < kCoalesceBytes) {
+                    // Little to send: give it web.coalesce to grow.
+                    const auto now = Clock::now();
+                    if (session.hold_until == Clock::time_point{}) {
+                        session.hold_until = now + web.coalesce;
+                        hold(session);
+                    }
+                    holding = now < session.hold_until;
+                }
+                if (!holding) session.hold_until = {};
+                while (!holding && session.logic->has_downlink() && conn.out.size() - conn.out_offset < kWsOutLimit) {
                     const auto start = begin_ws_binary(conn.out);
                     if (conn.v2) {
                         session.logic->append_message(conn.out);
@@ -1476,6 +1508,31 @@ struct Loop {
                 port.stream->output_ready();
             }
         }
+    }
+
+    // Coalescing deadlines, in time order (they all wait web.coalesce).
+    void hold(const SessionEntry& session) {
+        holds.emplace_back(session.hold_until, session.token);
+        if (holds.size() == 1) arm_timer(Clock::now());
+    }
+
+    void arm_timer(Clock::time_point now) {
+        if (holds.empty()) return;
+        const auto wait = std::max<Clock::duration>(holds.front().first - now, std::chrono::microseconds(1));
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(wait).count();
+        itimerspec spec{};
+        spec.it_value.tv_sec = static_cast<time_t>(ns / 1'000'000'000);
+        spec.it_value.tv_nsec = static_cast<long>(ns % 1'000'000'000);
+        (void)::timerfd_settime(timer.get(), 0, &spec, nullptr);
+    }
+
+    void release_holds(Clock::time_point now) {
+        while (!holds.empty() && holds.front().first <= now) {
+            const auto found = sessions.find(holds.front().second);
+            if (found != sessions.end()) queue_pump(*found->second);
+            holds.pop_front();
+        }
+        arm_timer(now);
     }
 
     void close_session(const std::string& token, SessionEnd why) {
@@ -1860,6 +1917,8 @@ struct Loop {
     io::UniqueFd listener;
     io::UniqueFd epoll;
     io::UniqueFd wake;
+    io::UniqueFd timer;  // coalescing deadlines (web.coalesce only)
+    std::deque<std::pair<Clock::time_point, std::string>> holds;
     std::uint16_t bound_port{0};
     Clock::time_point next_tick{};
     bool shut{false};  // guarded by adopt_mutex for post()

@@ -25,7 +25,7 @@ namespace {
 
 constexpr std::string_view kScript = R"JS((()=>{'use strict';
 const S={token:null,closed:false,started:false,queue:[],queued:0,ws:null,upSeq:0,cursor:0,
- downSeq:0,ackedDown:0,recvSinceAck:0,sent:[],sentBytes:0,wsOpened:false,retryUntil:0,retryDelay:250,next:null,rotateAfter:0};
+ downSeq:0,ackedDown:0,recvSinceAck:0,sent:[],sentBytes:0,wsOpened:false,retryUntil:0,retryDelay:250,next:null,rotateAfter:0,holdUntil:0};
 const MAX_PAYLOAD=1048576,MAX_BATCH=1048576,MAX_QUEUED=32*1048576,MAX_SENT=16*1048576,ACK_BYTES=524288;
 const put64=(v,o,x)=>{v.setUint32(o,Math.floor(x/4294967296));v.setUint32(o+4,x>>>0);};
 const get64=(v,o)=>v.getUint32(o)*4294967296+v.getUint32(o+4);
@@ -132,6 +132,10 @@ const startHttps=()=>{
 // within 10 s, a new socket opens next to the current one (marked ".r") and
 // takes over once open; the server drops the old one at the upgrade.
 const draw=(lo,hi)=>lo+Math.random()*(hi-lo);
+// Padding (CFG.pad, 0 = off): a message shorter than CFG.pad grows to the
+// next power of two from 128. Coalescing (CFG.co ms, 0 = off): a small
+// uplink waits that long for more before it goes.
+const padFor=len=>{if(!CFG.pad||len>=CFG.pad)return 0;let b=128;while(b<len)b*=2;return Math.min(b,CFG.pad)-len;};
 const release=ack=>{
  if(ack>S.upSeq){fail();return;}
  while(S.sent.length&&S.sent[0].seq<=ack){S.sentBytes-=S.sent[0].buf.byteLength;S.sent.shift();}
@@ -156,8 +160,9 @@ const startWs=rotating=>{
  const sendAck=()=>{
   if(ackTimer){clearTimeout(ackTimer);ackTimer=null;}
   if(S.ws!==ws||!opened||S.ackedDown===S.downSeq)return;
-  const b=new ArrayBuffer(9),v=new DataView(b);v.setUint8(0,2);put64(v,1,S.downSeq);
-  S.ackedDown=S.downSeq;S.recvSinceAck=0;ws.send(b);io(9);
+  const pad=padFor(11),b=new ArrayBuffer(11+pad),v=new DataView(b);
+  v.setUint8(0,2);put64(v,1,S.downSeq);v.setUint16(9,pad);
+  S.ackedDown=S.downSeq;S.recvSinceAck=0;ws.send(b);io(b.byteLength);
  };
  const rotateDue=now=>{
   if(S.next||S.closed||now<S.rotateAfter||(bytes<limitBytes&&now-born<limitMs))return false;
@@ -185,15 +190,15 @@ const startWs=rotating=>{
  };
  ws.onmessage=ev=>{
   if(S.ws!==ws)return;
-  if(!(ev.data instanceof ArrayBuffer)||ev.data.byteLength<9){fail();return;}
+  if(!(ev.data instanceof ArrayBuffer)||ev.data.byteLength<11){fail();return;}
   lastRx=Date.now();io(ev.data.byteLength);
   const b=ev.data,v=new DataView(b),kind=v.getUint8(0);
-  if(kind===2){if(b.byteLength!==9){fail();return;}release(get64(v,1));return;}
-  if(kind!==1||b.byteLength<17){fail();return;}
-  const seq=get64(v,1);release(get64(v,9));
+  if(kind===2){if(b.byteLength!==11+v.getUint16(9)){fail();return;}release(get64(v,1));return;}
+  if(kind!==1||b.byteLength<19||b.byteLength<19+v.getUint16(17)){fail();return;}
+  const seq=get64(v,1),pad=v.getUint16(17);release(get64(v,9));
   if(S.closed||seq<=S.downSeq)return;
   if(seq!==S.downSeq+1){fail();return;}
-  S.downSeq=seq;toApp(b.slice(17));
+  S.downSeq=seq;toApp(b.slice(19,b.byteLength-pad));
   S.recvSinceAck+=b.byteLength;
   if(S.recvSinceAck>=ACK_BYTES)sendAck();else if(!ackTimer)ackTimer=setTimeout(sendAck,100);
  };
@@ -218,9 +223,15 @@ const startWs=rotating=>{
  };
  pump=()=>{
   if(S.ws!==ws||!opened)return;
+  // S.holdUntil: 0 idle, 1 holding, -1 the hold is over (set by its timer).
+  if(CFG.co&&S.queue.length&&S.queued<16384&&S.holdUntil!==-1){
+   if(!S.holdUntil){S.holdUntil=1;setTimeout(()=>{S.holdUntil=-1;pump();},CFG.co);}
+   return;
+  }
+  if(S.holdUntil===-1)S.holdUntil=0;  // a pending hold (1) stays: its timer ends it
   while(S.queue.length&&ws.bufferedAmount<8*1048576&&S.sentBytes<MAX_SENT){
-   const body=takeBatch(),buf=new ArrayBuffer(17+body.length),v=new DataView(buf);
-   v.setUint8(0,1);put64(v,1,++S.upSeq);put64(v,9,S.downSeq);new Uint8Array(buf,17).set(body);
+   const body=takeBatch(),pad=padFor(19+body.length),buf=new ArrayBuffer(19+body.length+pad),v=new DataView(buf);
+   v.setUint8(0,1);put64(v,1,++S.upSeq);put64(v,9,S.downSeq);v.setUint16(17,pad);new Uint8Array(buf,19).set(body);
    S.ackedDown=S.downSeq;S.recvSinceAck=0;
    S.sent.push({seq:S.upSeq,buf});S.sentBytes+=buf.byteLength;ws.send(buf);io(buf.byteLength);
   }
@@ -296,7 +307,8 @@ BridgePage bridge_page(std::string_view bootstrap, std::string_view base, std::s
     config.append(base);
     config += "\",poll:" + std::to_string(options.long_poll_seconds) + ",rot:[" +
               std::to_string(options.rotate_kib_min) + "," + std::to_string(options.rotate_kib_max) + "," +
-              std::to_string(options.rotate_seconds_min) + "," + std::to_string(options.rotate_seconds_max) + "]};";
+              std::to_string(options.rotate_seconds_min) + "," + std::to_string(options.rotate_seconds_max) +
+              "],pad:" + std::to_string(options.pad_bucket_max) + ",co:" + std::to_string(options.coalesce_ms) + "};";
     page.html = "<!doctype html><html><head><meta charset=\"utf-8\"><title></title></head><body><script nonce=\"";
     page.html.append(nonce);
     page.html += "\">";

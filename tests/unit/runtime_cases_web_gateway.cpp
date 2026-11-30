@@ -571,6 +571,8 @@ struct V2Message {
     std::uint64_t seq{0};
     std::uint64_t ack{0};
     Bytes frames;
+    std::size_t padding{0};
+    std::size_t size{0};  // the whole message
 };
 
 std::uint64_t rd64(const Bytes& b, std::size_t at) {
@@ -587,6 +589,8 @@ Bytes v2_batch(std::uint64_t seq, std::uint64_t ack, const Bytes& frames) {
     Bytes out{0x01};
     put64(out, seq);
     put64(out, ack);
+    out.push_back(0);  // no padding
+    out.push_back(0);
     append(out, frames);
     return out;
 }
@@ -625,14 +629,18 @@ bool read_v2(int fd, Bytes& carry, V2Message& out) {
         if (payload.empty()) return false;
         out = V2Message{};
         out.kind = payload[0];
-        if (out.kind == 0x02 && payload.size() == 9) {
+        if (out.kind == 0x02 && payload.size() >= 11) {
             out.ack = rd64(payload, 1);
-            return true;
+            out.padding = (static_cast<std::size_t>(payload[9]) << 8) | payload[10];
+            return payload.size() == 11 + out.padding;
         }
-        if (out.kind != 0x01 || payload.size() < 17) return false;
+        if (out.kind != 0x01 || payload.size() < 19) return false;
         out.seq = rd64(payload, 1);
         out.ack = rd64(payload, 9);
-        out.frames.assign(payload.begin() + 17, payload.end());
+        out.padding = (static_cast<std::size_t>(payload[17]) << 8) | payload[18];
+        if (payload.size() < 19 + out.padding) return false;
+        out.frames.assign(payload.begin() + 19, payload.end() - static_cast<std::ptrdiff_t>(out.padding));
+        out.size = payload.size();
         return true;
     }
 }
@@ -800,6 +808,50 @@ TEST(WebGateway, WebSocketV2RotationReplacesALiveSocket) {
     ::close(fd);
 }
 
+TEST(WebGateway, WebSocketV2PadsToBucketsAndCoalesces) {
+    Harness h([](mtdd::WebConfig& web) {
+        web.pad_bucket_max = 4096;
+        web.coalesce = 20ms;
+    });
+    Front front(h.gateway->port());
+    const auto bootstrap = h.bridge(front);
+    Response created;
+    const auto token = h.create(front, bootstrap, created);
+    ASSERT_FALSE(token.empty());
+    Bytes carry;
+    const int fd = open_v2(h.gateway->port(), token, 0, carry);
+    ASSERT_GE(fd, 0);
+    V2Message message;
+    ASSERT_TRUE(read_v2(fd, carry, message));
+    EXPECT_EQ(message.kind, 0x02);
+    EXPECT_EQ(message.padding, 128U - 11U) << "even the first ACK is a bucket";
+
+    StreamCrypto stream(2);
+    const Bytes payload(600, 0x6b);
+    Bytes frames = frame_bytes(FrameType::open, 5);
+    append(frames, frame_bytes(FrameType::data, 5, stream.first_bytes(payload)));
+    const auto sent = std::chrono::steady_clock::now();
+    ASSERT_TRUE(send_all(fd, ws_client_frame(0x2, v2_batch(1, 0, frames))));
+    Bytes echoed;
+    bool first = true;
+    for (bool done = false; !done;) {
+        ASSERT_TRUE(read_v2(fd, carry, message));
+        if (message.kind != 0x01) continue;
+        if (first) {
+            EXPECT_GE(std::chrono::steady_clock::now() - sent, 18ms) << "a small downlink waits web.coalesce";
+            first = false;
+        }
+        if (message.size < 4096) {
+            EXPECT_EQ(message.size & (message.size - 1), 0U) << message.size << " is not a bucket";
+        }
+        for (const auto& frame : frames_of(message.frames)) {
+            if (frame.type == FrameType::data && frame.stream == 5) done = stream.feed(frame.payload, echoed);
+        }
+    }
+    EXPECT_EQ(echoed, payload);
+    ::close(fd);
+}
+
 TEST(WebGateway, WebSocketV2SessionEndsWhenNoSocketReturns) {
     Harness h([](mtdd::WebConfig& web) { web.reconnect_grace = 1s; });
     Front front(h.gateway->port());
@@ -862,6 +914,10 @@ void run_bridge_under_node(const std::string& carrier, const std::string& bounda
             web.rotate_seconds_min = 1s;
             web.rotate_seconds_max = 1s;
         }
+        if (scenario == "shape") {
+            web.pad_bucket_max = 1024;
+            web.coalesce = 10ms;
+        }
     });
     Bytes dd{0xdd};
     const auto secret = secret_bytes();
@@ -893,6 +949,8 @@ void run_bridge_under_node(const std::string& carrier, const std::string& bounda
 TEST(WebGateway, BridgeScriptRunsEndToEndOverWebSocket) { run_bridge_under_node("websocket"); }
 
 TEST(WebGateway, BridgeScriptRunsEndToEndOverHttps) { run_bridge_under_node("https"); }
+
+TEST(WebGateway, BridgeScriptPadsAndCoalesces) { run_bridge_under_node("websocket", "webview", "shape"); }
 
 TEST(WebGateway, BridgeScriptRotatesItsWebSocket) { run_bridge_under_node("websocket", "webview", "rotate"); }
 

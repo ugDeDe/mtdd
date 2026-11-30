@@ -262,10 +262,22 @@ Bytes put64(std::uint8_t kind, std::uint64_t a) {
     return out;
 }
 
-Bytes v2_batch(std::uint64_t seq, std::uint64_t ack, const Bytes& body) {
+// ACK with `pad` padding bytes.
+Bytes v2_ack(std::uint64_t ack, std::uint16_t pad = 0) {
+    Bytes out = put64(kMessageAck, ack);
+    out.push_back(static_cast<std::uint8_t>(pad >> 8));
+    out.push_back(static_cast<std::uint8_t>(pad));
+    out.resize(out.size() + pad, 0x5a);
+    return out;
+}
+
+Bytes v2_batch(std::uint64_t seq, std::uint64_t ack, const Bytes& body, std::uint16_t pad = 0) {
     Bytes out = put64(kMessageBatch, seq);
     for (int shift = 56; shift >= 0; shift -= 8) out.push_back(static_cast<std::uint8_t>(ack >> shift));
+    out.push_back(static_cast<std::uint8_t>(pad >> 8));
+    out.push_back(static_cast<std::uint8_t>(pad));
     out.insert(out.end(), body.begin(), body.end());
+    out.resize(out.size() + pad, 0x5a);
     return out;
 }
 
@@ -296,7 +308,7 @@ TEST(WebSession, V2BatchesAreNumberedAndJournaledUntilAcknowledged) {
     const std::size_t room = h.session.downlink_room(1);
 
     // The journal holds downlink room until the client acknowledges.
-    ASSERT_EQ(h.session.apply_message(put64(kMessageAck, 1)), Session::Uplink::ok);
+    ASSERT_EQ(h.session.apply_message(v2_ack(1)), Session::Uplink::ok);
     EXPECT_EQ(h.session.journal_size(), 0U);
     EXPECT_EQ(h.session.journal_bytes(), 0U);
     EXPECT_GT(h.session.downlink_room(1), room);
@@ -317,9 +329,9 @@ TEST(WebSession, V2MalformedMessagesAndImpossibleAcksFail) {
     Harness h;
     EXPECT_EQ(h.session.apply_message({}), Session::Uplink::fail);
     EXPECT_EQ(h.session.apply_message(Bytes{0x03, 0}), Session::Uplink::fail);
-    EXPECT_EQ(h.session.apply_message(Bytes(8, 0x02)), Session::Uplink::fail);
-    EXPECT_EQ(h.session.apply_message(Bytes(16, 0x01)), Session::Uplink::fail);
-    EXPECT_EQ(h.session.apply_message(put64(kMessageAck, 1)), Session::Uplink::fail) << "nothing was sent";
+    EXPECT_EQ(h.session.apply_message(Bytes(10, 0x02)), Session::Uplink::fail);
+    EXPECT_EQ(h.session.apply_message(Bytes(18, 0x01)), Session::Uplink::fail);
+    EXPECT_EQ(h.session.apply_message(v2_ack(1)), Session::Uplink::fail) << "nothing was sent";
     EXPECT_EQ(h.session.apply_message(v2_batch(1, 4, {})), Session::Uplink::fail);
 }
 
@@ -332,9 +344,9 @@ TEST(WebSession, V2ResumeReplaysOnlyWhatTheClientLacks) {
         h.session.append_message(out);
     }
     ASSERT_EQ(h.session.journal_size(), 3U);
-    ASSERT_EQ(h.session.apply_message(put64(kMessageAck, 1)), Session::Uplink::ok);
+    ASSERT_EQ(h.session.apply_message(v2_ack(1)), Session::Uplink::ok);
     // A stale acknowledgment (from a resent batch) changes nothing.
-    ASSERT_EQ(h.session.apply_message(put64(kMessageAck, 0)), Session::Uplink::ok);
+    ASSERT_EQ(h.session.apply_message(v2_ack(0)), Session::Uplink::ok);
     EXPECT_EQ(h.session.journal_size(), 2U);
 
     EXPECT_FALSE(h.session.resume(0)) << "fewer batches than it acknowledged";
@@ -355,6 +367,51 @@ TEST(WebSession, V2UplinkRetryAppliesNothing) {
     EXPECT_EQ(h.session.apply_message(big), Session::Uplink::retry);
     EXPECT_EQ(h.session.last_up_seq(), 1U) << "a held batch is not acknowledged";
     EXPECT_FALSE(h.session.ack_due(0) && h.session.last_up_seq() == 2U);
+}
+
+TEST(WebSession, V2PaddingBuckets) {
+    EXPECT_EQ(padding_for(100, 0), 0U) << "off";
+    EXPECT_EQ(padding_for(19, 4096), 128U - 19U);
+    EXPECT_EQ(padding_for(128, 4096), 0U);
+    EXPECT_EQ(padding_for(129, 4096), 256U - 129U);
+    EXPECT_EQ(padding_for(3000, 4096), 4096U - 3000U);
+    EXPECT_EQ(padding_for(4096, 4096), 0U) << "at the cap: as is";
+    EXPECT_EQ(padding_for(70000, 4096), 0U);
+    EXPECT_EQ(padding_for(300, 256), 0U);
+}
+
+TEST(WebSession, V2PaddedMessagesBothWays) {
+    SessionLimits limits;
+    limits.pad_bucket_max = 1024;
+    Harness h(limits);
+    // Client padding is skipped; the frames before it apply.
+    ASSERT_EQ(h.session.apply_message(v2_batch(1, 0, frames({{FrameType::open, 1, {}},
+                                                              {FrameType::data, 1, Bytes(10, 7)}}),
+                                               77)),
+              Session::Uplink::ok);
+    EXPECT_EQ(h.session.uplink_pending(), 10U);
+    ASSERT_EQ(h.session.apply_message(v2_ack(0, 300)), Session::Uplink::ok);
+    Bytes cut = v2_batch(2, 0, {}, 20);
+    cut.resize(cut.size() - 1);  // padding longer than the message
+    EXPECT_EQ(h.session.apply_message(cut), Session::Uplink::fail);
+
+    // Ours: BATCH and ACK land on bucket sizes; big ones go as they are.
+    h.session.push_downlink(1, Bytes(200, 0x22));
+    Bytes out;
+    h.session.append_message(out);
+    EXPECT_EQ(out.size(), 256U);
+    const std::size_t pad = (static_cast<std::size_t>(out[17]) << 8) | out[18];
+    const auto parsed = parse_all(std::span<const std::uint8_t>(out).subspan(19, out.size() - 19 - pad));
+    ASSERT_EQ(parsed.size(), 1U);
+    EXPECT_EQ(parsed[0].type, FrameType::data);
+    EXPECT_EQ(parsed[0].payload.size(), 200U);
+    Bytes ack;
+    h.session.append_ack(ack);
+    EXPECT_EQ(ack.size(), 128U);
+    h.session.push_downlink(1, Bytes(5000, 0x33));
+    Bytes big;
+    h.session.append_message(big);
+    EXPECT_EQ(big.size(), 19U + 8U + 5000U) << "above the cap: no padding";
 }
 
 }  // namespace

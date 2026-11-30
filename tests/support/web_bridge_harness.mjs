@@ -9,6 +9,7 @@
 // the bridge's WebSocket after the first echo; a second message on the same
 // stream must then come back over the bridge's next WebSocket. `rotate`
 // (server rotates every second) waits past a rotation, then does the same.
+// `shape` (padding to 1024, 10 ms coalescing) checks the bridge's sizes.
 import crypto from 'node:crypto';
 
 const [port, capability, secretHex, payloadSize, boundary = 'webview', scenario = ''] = process.argv.slice(2);
@@ -47,11 +48,16 @@ globalThis.fetch = (url, init) => realFetch(origin + url, init);
 const RealWebSocket = globalThis.WebSocket;
 let carrier = 'https';
 const sockets = [];
+const sentSizes = [];
 globalThis.WebSocket = class extends RealWebSocket {
   constructor(url, protocols) {
     super(url.replace('wss://', 'ws://'), protocols);
     sockets.push(this);
     this.addEventListener('open', () => { carrier = 'websocket'; });
+  }
+  send(data) {
+    sentSizes.push(data.byteLength);
+    super.send(data);
   }
 };
 (0, eval)(match[1]);
@@ -134,6 +140,20 @@ const echo = async (expected) => {
   plain = plain.subarray(4 + length);
 };
 await echo(payload);
+if (scenario === 'shape') {
+  // A short message, then time for the bridge's ACK timer.
+  const tiny = crypto.randomBytes(40);
+  const next = Buffer.alloc(4 + tiny.length);
+  next.writeUInt32LE(tiny.length, 0);
+  tiny.copy(next, 4);
+  send(buffer(frame(0x02, 1, c2s.update(next))));
+  await echo(tiny);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  // The server pads to 1024: every bridge message below it is a bucket.
+  const small = sentSizes.filter((n) => n < 1024);
+  if (!small.length) fail('no small message to check');
+  if (!small.every((n) => n >= 128 && (n & (n - 1)) === 0)) fail('unpadded sizes ' + small.join(','));
+}
 if (scenario === 'resume') {
   if (carrier !== 'websocket' || sockets.length !== 1) fail('no WebSocket to lose');
   sockets[0].close();

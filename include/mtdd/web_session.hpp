@@ -31,13 +31,20 @@ struct SessionLimits {
     std::size_t batch_bytes{2U << 20};
     // Closed stream ids remembered so late frames of a close race are ignored.
     std::size_t tombstones{4096};
+    // v2 messages to the client are padded to buckets up to this (0 = off).
+    std::size_t pad_bucket_max{0};
 };
 
 // Carrier protocol v2 message kinds (WebSocket, bridge <-> server only).
 inline constexpr std::uint8_t kMessageBatch = 0x01;
 inline constexpr std::uint8_t kMessageAck = 0x02;
-inline constexpr std::size_t kMessageBatchHeader = 17;
-inline constexpr std::size_t kMessageAckBytes = 9;
+inline constexpr std::size_t kMessageBatchHeader = 19;  // kind, seq, ack, pad
+inline constexpr std::size_t kMessageAckHeader = 11;    // kind, ack, pad
+// Padding buckets: a message shorter than `bucket_max` grows to the next
+// power of two (at least kPadMinBucket, at most bucket_max); 0 = none.
+inline constexpr std::size_t kPadMinBucket = 128;
+inline constexpr std::size_t kPadMaxBucket = 16384;
+std::size_t padding_for(std::size_t length, std::size_t bucket_max) noexcept;
 
 class Session {
 public:
@@ -107,8 +114,9 @@ public:
     Down poll_down(std::uint64_t cursor);
 
     // --- resumable WebSocket (carrier protocol v2) --------------------------
-    // Each WebSocket message is BATCH (kind 0x01 | seq:u64 | ack:u64 | relay
-    // frames) or ACK (kind 0x02 | ack:u64), big-endian. `seq` numbers the
+    // Each WebSocket message is BATCH (kind 0x01 | seq:u64 | ack:u64 |
+    // pad:u16 | relay frames | pad bytes) or ACK (kind 0x02 | ack:u64 |
+    // pad:u16 | pad bytes), big-endian; padding is ignored. `seq` numbers the
     // sender's batches from 1; `ack` is the last batch received from the
     // peer. Unacknowledged downlink batches stay in a journal and count
     // against the downlink budget, so a new WebSocket of the session can

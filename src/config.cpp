@@ -428,7 +428,7 @@ void parse_web(const nlohmann::json& value, Config& config, const std::filesyste
         "enabled", "listen", "trusted_proxies", "hosts", "base_path", "carrier", "users", "decoy",
         "token_key_path", "tls_cert_path", "tls_key_path", "long_poll_seconds", "reconnect_grace_seconds", "batch_bytes",
         "max_sessions", "max_sessions_per_user", "max_streams_per_session", "rotate_kib_min", "rotate_kib_max",
-        "rotate_seconds_min", "rotate_seconds_max"};
+        "rotate_seconds_min", "rotate_seconds_max", "pad_bucket_max_bytes", "coalesce_ms"};
     for (const auto& [key, field] : value.items()) {
         (void)field;
         if (!allowed.contains(key)) throw std::invalid_argument("unknown web option: " + key);
@@ -493,6 +493,10 @@ void parse_web(const nlohmann::json& value, Config& config, const std::filesyste
     range("rotate_seconds_min", "rotate_seconds_max", 1, 86400, seconds_min, seconds_max);
     web.rotate_seconds_min = std::chrono::seconds(seconds_min);
     web.rotate_seconds_max = std::chrono::seconds(seconds_max);
+    web.pad_bucket_max = number(value, "pad_bucket_max_bytes", 0, 0, 16384);
+    if (web.pad_bucket_max != 0 && (web.pad_bucket_max < 128 || (web.pad_bucket_max & (web.pad_bucket_max - 1)) != 0))
+        throw std::invalid_argument("web.pad_bucket_max_bytes must be 0 or a power of two from 128 to 16384");
+    web.coalesce = std::chrono::milliseconds(number(value, "coalesce_ms", 0, 0, 50));
     if (!web.enabled) return;
     if (web.hosts.empty()) throw std::invalid_argument("web.hosts is required when tls_domain is not set");
     if (web.decoy_port == 0) throw std::invalid_argument("web.decoy is required: the site the WEB hosts serve");
@@ -937,7 +941,9 @@ nlohmann::json Config::public_view() const {
           {"rotate_kib_min", web.rotate_kib_min},
           {"rotate_kib_max", web.rotate_kib_max},
           {"rotate_seconds_min", web.rotate_seconds_min.count()},
-          {"rotate_seconds_max", web.rotate_seconds_max.count()}}},
+          {"rotate_seconds_max", web.rotate_seconds_max.count()},
+          {"pad_bucket_max_bytes", web.pad_bucket_max},
+          {"coalesce_ms", web.coalesce.count()}}},
         {"device_window_seconds", device_window.count()}};
 }
 
