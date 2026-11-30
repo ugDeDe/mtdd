@@ -24,8 +24,11 @@ namespace mtdd::web {
 namespace {
 
 constexpr std::string_view kScript = R"JS((()=>{'use strict';
-const S={token:null,closed:false,started:false,queue:[],queued:0,ws:null,upSeq:0,cursor:0};
-const MAX_PAYLOAD=1048576,MAX_BATCH=1048576,MAX_QUEUED=32*1048576;
+const S={token:null,closed:false,started:false,queue:[],queued:0,ws:null,upSeq:0,cursor:0,
+ downSeq:0,ackedDown:0,recvSinceAck:0,sent:[],sentBytes:0,wsOpened:false,retryUntil:0,retryDelay:250};
+const MAX_PAYLOAD=1048576,MAX_BATCH=1048576,MAX_QUEUED=32*1048576,MAX_SENT=16*1048576,ACK_BYTES=524288;
+const put64=(v,o,x)=>{v.setUint32(o,Math.floor(x/4294967296));v.setUint32(o+4,x>>>0);};
+const get64=(v,o)=>v.getUint32(o)*4294967296+v.getUint32(o+4);
 const OPTS={mode:'same-origin',credentials:'omit',cache:'no-store',redirect:'error',referrerPolicy:'no-referrer'};
 const api=p=>CFG.base+'api/v1/'+p;
 const app=()=>window.TelegramWebProxy;
@@ -118,27 +121,75 @@ const startHttps=()=>{
  })();
  pump();
 };
+// WebSocket, carrier protocol v2: BATCH 0x01|seq|ack|frames and ACK 0x02|ack
+// (u64, big-endian). Sent batches stay in S.sent until the server
+// acknowledges them; a lost WebSocket is replaced by a new one that names the
+// last batch received, the server replays the rest and skips what it already
+// applied of ours.
+const release=ack=>{
+ if(ack>S.upSeq){fail();return;}
+ while(S.sent.length&&S.sent[0].seq<=ack){S.sentBytes-=S.sent[0].buf.byteLength;S.sent.shift();}
+ pump();
+};
+const reconnect=()=>{
+ if(!S.retryUntil){S.retryUntil=Date.now()+60000;S.retryDelay=250;}
+ if(Date.now()>S.retryUntil){fail();return;}
+ const d=S.retryDelay;S.retryDelay=Math.min(S.retryDelay*2,4000);
+ setTimeout(()=>{if(!S.closed&&!S.ws)startWs();},d);
+};
 const startWs=()=>{
- let opened=false,ws;
- try{ws=new WebSocket('wss://'+location.host+api('ws'),['tproxy-v1.'+S.token]);}catch(e){startHttps();return;}
+ let opened=false,ws,ackTimer=null,watch=null,lastRx=0;
+ try{ws=new WebSocket('wss://'+location.host+api('ws'),['tproxy-v2.'+S.token+'.'+S.downSeq]);}
+ catch(e){if(S.wsOpened)reconnect();else startHttps();return;}
  ws.binaryType='arraybuffer';S.ws=ws;
  const timer=setTimeout(()=>{if(!opened){try{ws.close()}catch(e){}}},10000);
- ws.onopen=()=>{opened=true;clearTimeout(timer);pump();};
- ws.onmessage=ev=>{if(ev.data instanceof ArrayBuffer)toApp(ev.data);else fail();};
+ const sendAck=()=>{
+  if(ackTimer){clearTimeout(ackTimer);ackTimer=null;}
+  if(S.ws!==ws||!opened||S.ackedDown===S.downSeq)return;
+  const b=new ArrayBuffer(9),v=new DataView(b);v.setUint8(0,2);put64(v,1,S.downSeq);
+  S.ackedDown=S.downSeq;S.recvSinceAck=0;ws.send(b);
+ };
+ ws.onopen=()=>{
+  opened=true;S.wsOpened=true;S.retryUntil=0;clearTimeout(timer);lastRx=Date.now();
+  for(const m of S.sent)ws.send(m.buf);
+  // The server speaks at least every poll period: silence means a dead path.
+  watch=setInterval(()=>{if(Date.now()-lastRx>(2*CFG.poll+10)*1000){try{ws.close()}catch(e){}}},1000);
+  pump();
+ };
+ ws.onmessage=ev=>{
+  if(S.ws!==ws)return;
+  if(!(ev.data instanceof ArrayBuffer)||ev.data.byteLength<9){fail();return;}
+  lastRx=Date.now();
+  const b=ev.data,v=new DataView(b),kind=v.getUint8(0);
+  if(kind===2){if(b.byteLength!==9){fail();return;}release(get64(v,1));return;}
+  if(kind!==1||b.byteLength<17){fail();return;}
+  const seq=get64(v,1);release(get64(v,9));
+  if(S.closed||seq<=S.downSeq)return;
+  if(seq!==S.downSeq+1){fail();return;}
+  S.downSeq=seq;toApp(b.slice(17));
+  S.recvSinceAck+=b.byteLength;
+  if(S.recvSinceAck>=ACK_BYTES)sendAck();else if(!ackTimer)ackTimer=setTimeout(sendAck,100);
+ };
  ws.onerror=()=>{};
  ws.onclose=()=>{
-  clearTimeout(timer);
+  clearTimeout(timer);if(watch)clearInterval(watch);if(ackTimer)clearTimeout(ackTimer);
   if(S.ws!==ws)return;
   S.ws=null;
-  // A socket that never opened (a front or network without WebSocket):
-  // the same session continues over HTTPS.
-  if(!opened&&!S.closed){startHttps();return;}
-  fail();
+  if(S.closed)return;
+  // A first socket that never opened (a front or network without
+  // WebSocket): the same session continues over HTTPS.
+  if(!S.wsOpened){startHttps();return;}
+  reconnect();
  };
  pump=()=>{
   if(S.ws!==ws||!opened)return;
-  while(S.queue.length&&ws.bufferedAmount<8*1048576)ws.send(takeBatch());
-  if(S.queue.length)setTimeout(pump,50);
+  while(S.queue.length&&ws.bufferedAmount<8*1048576&&S.sentBytes<MAX_SENT){
+   const body=takeBatch(),buf=new ArrayBuffer(17+body.length),v=new DataView(buf);
+   v.setUint8(0,1);put64(v,1,++S.upSeq);put64(v,9,S.downSeq);new Uint8Array(buf,17).set(body);
+   S.ackedDown=S.downSeq;S.recvSinceAck=0;
+   S.sent.push({seq:S.upSeq,buf});S.sentBytes+=buf.byteLength;ws.send(buf);
+  }
+  if(S.queue.length&&S.sentBytes<MAX_SENT)setTimeout(pump,50);
  };
 };
 const create=async hello=>{

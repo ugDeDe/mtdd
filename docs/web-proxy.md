@@ -305,8 +305,13 @@ WINDOW, а `want_input()` приходит, когда ядро снова чи�
   сессия живёт.
 - `max_connections` и `max_devices` пользователя действуют на логические
   потоки так же, как на TCP-соединения.
-- Смерть сессии: нет запросов дольше `web.reconnect_grace_seconds` (HTTPS) или
-  потеря WebSocket → закрытие всех потоков с причиной `web_carrier_lost`.
+- Смерть сессии: нет запросов (HTTPS) или нового WebSocket (v2) дольше
+  `web.reconnect_grace_seconds`, потеря WebSocket v1, `DELETE /session` →
+  закрытие всех потоков с причиной `web_carrier_lost`. Счётчик
+  `mtdd_web_session_ends_total{reason}`: `ws_closed`, `ws_error`,
+  `ws_ping_timeout`, `ws_protocol`, `deleted`, `https_idle`, `revoked`,
+  `protocol_error`, `shutdown`. Сессия v2, не дождавшаяся нового WebSocket,
+  считается по тому, как ушёл её последний WebSocket.
 
 ### Транспорт https
 
@@ -324,8 +329,46 @@ WINDOW, а `want_input()` приходит, когда ядро снова чи�
 
 - `GET /ws` с `Sec-WebSocket-Protocol: tproxy-v1.<session-token>`, эхо того же
   протокола. Одно WebSocket на сессию, только binary, каждое сообщение — целые
-  кадры.
+  кадры. Потеря WebSocket заканчивает сессию.
 - Ping после простоя, закрытие после двух периодов без ответа.
+
+#### v2: подтверждения и возобновление
+
+Мост mtdd всегда говорит v2; v1 остаётся для совместимости. Слой живёт только
+между мостом и сервером: кадры приложения внутри `BATCH` побайтно те же.
+
+```text
+BATCH  0x01 | seq:u64 | ack:u64 | кадры relay
+ACK    0x02 | ack:u64
+```
+
+(big-endian; `0x03` зарезервирован под `PAD`.)
+
+- `seq` нумерует batch отправителя с 1, `ack` — последний полученный batch
+  собеседника. Подтверждения едут в каждом `BATCH`; отдельный `ACK` сервер
+  шлёт после 256 КиБ принятого без попутного downlink и по тику (250 мс),
+  мост — после 512 КиБ или через 100 мс.
+- Отправленное и не подтверждённое хранится у отправителя: у сервера —
+  журнал downlink, он входит в бюджет downlink сессии (4 МиБ), у моста — до
+  16 МиБ, дальше мост ждёт подтверждений.
+- `Sec-WebSocket-Protocol: tproxy-v2.<session-token>.<последний полученный seq>`.
+  Новый WebSocket v2 заменяет текущий. Сервер отпускает подтверждённое,
+  досылает журнал по порядку и сообщает `ACK` своей позиции uplink; мост
+  повторяет свои неподтверждённые batch, уже применённые сервер пропускает.
+  `ack` больше отправленного или меньше уже подтверждённого — сессия
+  заканчивается (`protocol_error`).
+- Потеря WebSocket v2 не трогает потоки: сессия ждёт новый WebSocket
+  `web.reconnect_grace_seconds`. Закрывающий кадр клиента означает то же.
+  Мост переподключается с паузой 250 мс…4 с в пределах 60 с.
+- Тишина: сервер шлёт `ACK` не реже раза в `web.long_poll_seconds`; мост,
+  не получивший ничего `2 × long_poll + 10` с, закрывает WebSocket и
+  переподключается. Сервер по-прежнему пингует молчащего клиента.
+- v1 к сессии v2 не подключается (404), v2 не вытесняет живой v1.
+- Метрики: `mtdd_web_ws_resumes_total`, причины в
+  `mtdd_web_session_ends_total` и `mtdd_web_local_404_reasons_total`
+  (`session_gone`, `bootstrap_spent`, `ws_taken`, `bad_request`, `leak`).
+- Не сделано: продолжение сессии v2 по `https` после потери WebSocket (мост
+  переходит на `https` только если первый WebSocket не открылся).
 
 ### Страница-мост
 
@@ -398,7 +441,7 @@ base path.
 | `web.decoy_upstream` | — (обязателен) | `http://127.0.0.1:PORT` сайта |
 | `web.token_key_path` | рядом с файлами состояния | Ключ подписи токенов (0600) |
 | `web.long_poll_seconds` | `25` | Удержание `/down` |
-| `web.reconnect_grace_seconds` | `120` | Жизнь сессии без запросов |
+| `web.reconnect_grace_seconds` | `120` | Жизнь сессии без запросов (`https`) или без WebSocket (v2) |
 | `web.batch_bytes` | `2097152` | Предел тела batch |
 | `web.max_sessions`, `web.max_sessions_per_user`, `web.max_streams_per_session` | — | Лимиты |
 | `fallback_proxy_protocol` | `false` | PROXY v2 к цели маскировки |

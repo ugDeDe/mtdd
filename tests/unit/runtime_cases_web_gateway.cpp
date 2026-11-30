@@ -173,6 +173,7 @@ public:
         const std::uint32_t length = rd32(plain_, 0);
         if (plain_.size() < 4 + length) return false;
         payload.assign(plain_.begin() + 4, plain_.begin() + 4 + static_cast<std::ptrdiff_t>(length));
+        plain_.erase(plain_.begin(), plain_.begin() + 4 + static_cast<std::ptrdiff_t>(length));
         return true;
     }
 
@@ -564,6 +565,201 @@ TEST(WebGateway, DisablingTheUserEndsItsSession) {
 
 namespace {
 
+// Carrier protocol v2 over a raw socket.
+struct V2Message {
+    std::uint8_t kind{0};
+    std::uint64_t seq{0};
+    std::uint64_t ack{0};
+    Bytes frames;
+};
+
+std::uint64_t rd64(const Bytes& b, std::size_t at) {
+    std::uint64_t v = 0;
+    for (std::size_t i = 0; i < 8; ++i) v = (v << 8) | b[at + i];
+    return v;
+}
+
+void put64(Bytes& out, std::uint64_t v) {
+    for (int shift = 56; shift >= 0; shift -= 8) out.push_back(static_cast<std::uint8_t>(v >> shift));
+}
+
+Bytes v2_batch(std::uint64_t seq, std::uint64_t ack, const Bytes& frames) {
+    Bytes out{0x01};
+    put64(out, seq);
+    put64(out, ack);
+    append(out, frames);
+    return out;
+}
+
+// Opens a v2 WebSocket naming the last downlink batch received; -1 unless 101.
+int open_v2(std::uint16_t port, const std::string& token, std::uint64_t ack, Bytes& carry, int* status = nullptr) {
+    const int fd = connect_loopback(port);
+    if (fd < 0) return -1;
+    const std::string protocol = "tproxy-v2." + token + "." + std::to_string(ack);
+    const std::string upgrade = std::string("GET /api/v1/ws HTTP/1.1\r\nHost: ") + kHost +
+                                "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
+                                "Sec-WebSocket-Protocol: " + protocol + "\r\n\r\n";
+    Response switched;
+    carry.clear();
+    if (!send_all(fd, text_of(upgrade)) || !read_response(fd, switched, carry)) {
+        ::close(fd);
+        return -1;
+    }
+    if (status) *status = switched.status;
+    if (switched.status != 101 || switched.headers["sec-websocket-protocol"] != protocol) {
+        ::close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+// The next carrier message (pings are skipped).
+bool read_v2(int fd, Bytes& carry, V2Message& out) {
+    for (;;) {
+        std::uint8_t opcode = 0;
+        Bytes payload;
+        if (!read_ws_frame(fd, carry, opcode, payload)) return false;
+        if (opcode != 0x2) continue;
+        if (payload.empty()) return false;
+        out = V2Message{};
+        out.kind = payload[0];
+        if (out.kind == 0x02 && payload.size() == 9) {
+            out.ack = rd64(payload, 1);
+            return true;
+        }
+        if (out.kind != 0x01 || payload.size() < 17) return false;
+        out.seq = rd64(payload, 1);
+        out.ack = rd64(payload, 9);
+        out.frames.assign(payload.begin() + 17, payload.end());
+        return true;
+    }
+}
+
+} // namespace
+
+TEST(WebGateway, WebSocketV2SessionOutlivesItsSocketAndResumes) {
+    Harness h([](mtdd::WebConfig& web) { web.reconnect_grace = 2s; });
+    Front front(h.gateway->port());
+    const auto bootstrap = h.bridge(front);
+    Response created;
+    const auto token = h.create(front, bootstrap, created);
+    ASSERT_FALSE(token.empty());
+
+    Bytes carry;
+    int fd = open_v2(h.gateway->port(), token, 0, carry);
+    ASSERT_GE(fd, 0);
+    V2Message message;
+    ASSERT_TRUE(read_v2(fd, carry, message));
+    EXPECT_EQ(message.kind, 0x02) << "the uplink position follows the upgrade";
+    EXPECT_EQ(message.ack, 0U);
+
+    StreamCrypto stream(2);
+    const Bytes first(1000, 0x6b);
+    Bytes frames = frame_bytes(FrameType::open, 5);
+    append(frames, frame_bytes(FrameType::data, 5, stream.first_bytes(first)));
+    const Bytes batch1 = v2_batch(1, 0, frames);
+    ASSERT_TRUE(send_all(fd, ws_client_frame(0x2, batch1)));
+    Bytes echoed;
+    std::uint64_t last_seq = 0;
+    for (bool done = false; !done;) {
+        ASSERT_TRUE(read_v2(fd, carry, message));
+        if (message.kind != 0x01) continue;
+        EXPECT_EQ(message.seq, last_seq + 1);
+        EXPECT_EQ(message.ack, 1U);
+        last_seq = message.seq;
+        for (const auto& frame : frames_of(message.frames)) {
+            if (frame.type == FrameType::data && frame.stream == 5) done = stream.feed(frame.payload, echoed);
+        }
+    }
+    EXPECT_EQ(echoed, first);
+
+    // The socket dies without acknowledging anything: the session and its
+    // stream stay.
+    ::close(fd);
+    std::this_thread::sleep_for(600ms);
+    EXPECT_EQ(h.gateway->counters().streams_live, 1U);
+    EXPECT_EQ(alice_stats(h.daemon).active_connections, 1U);
+
+    // A new socket that received nothing gets every batch again, in order.
+    fd = open_v2(h.gateway->port(), token, 0, carry);
+    ASSERT_GE(fd, 0);
+    for (std::uint64_t seq = 1; seq <= last_seq; ++seq) {
+        ASSERT_TRUE(read_v2(fd, carry, message));
+        EXPECT_EQ(message.kind, 0x01);
+        EXPECT_EQ(message.seq, seq);
+    }
+    ASSERT_TRUE(read_v2(fd, carry, message));
+    EXPECT_EQ(message.kind, 0x02);
+    EXPECT_EQ(message.ack, 1U);
+    EXPECT_EQ(h.gateway->counters().ws_resumes, 1U);
+
+    // The bridge resends its unacknowledged batch: applied already, skipped
+    // (a second OPEN of stream 5 would end the session).
+    ASSERT_TRUE(send_all(fd, ws_client_frame(0x2, batch1)));
+    const Bytes second(700, 0x3c);
+    ASSERT_TRUE(send_all(fd, ws_client_frame(0x2, v2_batch(2, last_seq, frame_bytes(FrameType::data, 5,
+                                                                                    stream.next_bytes(second))))));
+    echoed.clear();
+    for (bool done = false; !done;) {
+        ASSERT_TRUE(read_v2(fd, carry, message));
+        if (message.kind != 0x01) continue;
+        EXPECT_EQ(message.seq, last_seq + 1);
+        last_seq = message.seq;
+        for (const auto& frame : frames_of(message.frames)) {
+            if (frame.type == FrameType::data && frame.stream == 5) done = stream.feed(frame.payload, echoed);
+        }
+    }
+    EXPECT_EQ(echoed, second);
+
+    // A v1 socket never joins a v2 session.
+    Bytes other;
+    int status = 0;
+    const std::string v1 = std::string("GET /api/v1/ws HTTP/1.1\r\nHost: ") + kHost +
+                           "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                           "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
+                           "Sec-WebSocket-Protocol: tproxy-v1." + token + "\r\n\r\n";
+    const int v1fd = connect_loopback(h.gateway->port());
+    ASSERT_TRUE(send_all(v1fd, text_of(v1)));
+    Response refused;
+    ASSERT_TRUE(read_response(v1fd, refused, other));
+    EXPECT_EQ(refused.status, 404);
+    ::close(v1fd);
+    // An acknowledgment of batches never sent ends the session.
+    EXPECT_LT(open_v2(h.gateway->port(), token, last_seq + 5, other, &status), 0);
+    EXPECT_EQ(status, 404);
+    EXPECT_TRUE(wait_for([&] { return h.gateway->counters().streams_live == 0; }, 3000ms));
+    EXPECT_EQ(h.gateway->counters().session_ends[static_cast<std::size_t>(mtdd::web::SessionEnd::protocol_error)],
+              1U);
+    ::close(fd);
+}
+
+TEST(WebGateway, WebSocketV2SessionEndsWhenNoSocketReturns) {
+    Harness h([](mtdd::WebConfig& web) { web.reconnect_grace = 1s; });
+    Front front(h.gateway->port());
+    const auto bootstrap = h.bridge(front);
+    Response created;
+    const auto token = h.create(front, bootstrap, created);
+    ASSERT_FALSE(token.empty());
+    Bytes carry;
+    const int fd = open_v2(h.gateway->port(), token, 0, carry);
+    ASSERT_GE(fd, 0);
+    ::close(fd);
+    EXPECT_TRUE(wait_for(
+        [&] {
+            return h.gateway->counters().session_ends[static_cast<std::size_t>(mtdd::web::SessionEnd::ws_closed)] ==
+                   1;
+        },
+        5000ms))
+        << "the session ends after the grace, counted as its socket's end";
+    Bytes other;
+    int status = 0;
+    EXPECT_LT(open_v2(h.gateway->port(), token, 0, other, &status), 0);
+    EXPECT_EQ(status, 404);
+}
+
+namespace {
+
 std::string run_command(const std::string& command, int& status) {
     std::string output;
     FILE* pipe = ::popen(command.c_str(), "r");
@@ -583,7 +779,8 @@ std::uint16_t free_port() {
     return local ? local->port : 0;
 }
 
-void run_bridge_under_node(const std::string& carrier, const std::string& boundary = "webview") {
+void run_bridge_under_node(const std::string& carrier, const std::string& boundary = "webview",
+                           const std::string& scenario = "") {
     int status = 0;
     (void)run_command("node --version", status);
     if (status != 0) GTEST_SKIP() << "node is not installed";
@@ -603,11 +800,14 @@ void run_bridge_under_node(const std::string& carrier, const std::string& bounda
         std::filesystem::path(__FILE__).parent_path().parent_path() / "support" / "web_bridge_harness.mjs";
     const std::string output = run_command(
         "node " + harness.string() + " " + std::to_string(port) + " " + capability + " " +
-            std::string(kSecretHex) + " 70000 " + boundary + " 2>&1",
+            std::string(kSecretHex) + " 70000 " + boundary + " " + scenario + " 2>&1",
         status);
     EXPECT_EQ(status, 0) << output;
     EXPECT_NE(output.find("OK " + carrier), std::string::npos) << output;
     EXPECT_TRUE(h.dc.header_ok());
+    if (scenario == "resume") {
+        EXPECT_EQ(h.gateway->counters().ws_resumes, 1U);
+    }
     // {"t":"close"} from the app deletes the session.
     EXPECT_TRUE(wait_for([&] { return h.gateway->counters().sessions_live == 0; }, 3000ms));
     EXPECT_EQ(h.site.accepted(), 0U);
@@ -618,6 +818,10 @@ void run_bridge_under_node(const std::string& carrier, const std::string& bounda
 TEST(WebGateway, BridgeScriptRunsEndToEndOverWebSocket) { run_bridge_under_node("websocket"); }
 
 TEST(WebGateway, BridgeScriptRunsEndToEndOverHttps) { run_bridge_under_node("https"); }
+
+TEST(WebGateway, BridgeScriptResumesALostWebSocket) {
+    run_bridge_under_node("websocket", "webview", "resume");
+}
 
 TEST(WebGateway, BridgeScriptServesTheLoopbackParentBoundary) {
     run_bridge_under_node("websocket", "port");

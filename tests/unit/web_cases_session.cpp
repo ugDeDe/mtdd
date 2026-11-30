@@ -253,5 +253,109 @@ TEST(WebSession, BatchesRespectTheByteLimitAndCountUnackedRoom) {
     EXPECT_GT(h.session.downlink_room(1), 0U);
 }
 
+
+// --- carrier protocol v2 ------------------------------------------------------
+
+Bytes put64(std::uint8_t kind, std::uint64_t a) {
+    Bytes out{kind};
+    for (int shift = 56; shift >= 0; shift -= 8) out.push_back(static_cast<std::uint8_t>(a >> shift));
+    return out;
+}
+
+Bytes v2_batch(std::uint64_t seq, std::uint64_t ack, const Bytes& body) {
+    Bytes out = put64(kMessageBatch, seq);
+    for (int shift = 56; shift >= 0; shift -= 8) out.push_back(static_cast<std::uint8_t>(ack >> shift));
+    out.insert(out.end(), body.begin(), body.end());
+    return out;
+}
+
+std::uint64_t rd64(std::span<const std::uint8_t> b, std::size_t at) {
+    std::uint64_t v = 0;
+    for (std::size_t i = 0; i < 8; ++i) v = (v << 8) | b[at + i];
+    return v;
+}
+
+TEST(WebSession, V2BatchesAreNumberedAndJournaledUntilAcknowledged) {
+    SessionLimits limits;
+    limits.downlink_bytes = 1000;  // below kMaxRelayData, so the journal shows in the room
+    Harness h(limits);
+    ASSERT_EQ(h.session.apply_message(v2_batch(1, 0, frames({{FrameType::open, 1, {}}}))), Session::Uplink::ok);
+    EXPECT_TRUE(h.opened.count(1));
+    EXPECT_TRUE(h.session.ack_due(0));
+
+    h.session.push_downlink(1, Bytes(300, 0x22));
+    Bytes out{0xaa};  // appended after what is there
+    h.session.append_message(out);
+    ASSERT_GE(out.size(), 1 + kMessageBatchHeader);
+    EXPECT_EQ(out[1], kMessageBatch);
+    EXPECT_EQ(rd64(out, 2), 1U);   // seq
+    EXPECT_EQ(rd64(out, 10), 1U);  // acknowledges the client's batch 1
+    EXPECT_FALSE(h.session.ack_due(0)) << "the batch carried the acknowledgment";
+    ASSERT_EQ(h.session.journal_size(), 1U);
+    EXPECT_TRUE(std::equal(out.begin() + 1, out.end(), h.session.journal(0).begin(), h.session.journal(0).end()));
+    const std::size_t room = h.session.downlink_room(1);
+
+    // The journal holds downlink room until the client acknowledges.
+    ASSERT_EQ(h.session.apply_message(put64(kMessageAck, 1)), Session::Uplink::ok);
+    EXPECT_EQ(h.session.journal_size(), 0U);
+    EXPECT_EQ(h.session.journal_bytes(), 0U);
+    EXPECT_GT(h.session.downlink_room(1), room);
+}
+
+TEST(WebSession, V2ResentBatchesAreSkippedAndGapsFail) {
+    Harness h;
+    const Bytes first = v2_batch(1, 0, frames({{FrameType::open, 1, {}}, {FrameType::data, 1, Bytes(10, 1)}}));
+    ASSERT_EQ(h.session.apply_message(first), Session::Uplink::ok);
+    // A resume resends batch 1: no second OPEN (that would be fatal), no DATA.
+    ASSERT_EQ(h.session.apply_message(first), Session::Uplink::ok);
+    EXPECT_EQ(h.session.uplink_pending(), 10U);
+    EXPECT_EQ(h.session.last_up_seq(), 1U);
+    EXPECT_EQ(h.session.apply_message(v2_batch(3, 0, {})), Session::Uplink::fail) << "batch 2 is missing";
+}
+
+TEST(WebSession, V2MalformedMessagesAndImpossibleAcksFail) {
+    Harness h;
+    EXPECT_EQ(h.session.apply_message({}), Session::Uplink::fail);
+    EXPECT_EQ(h.session.apply_message(Bytes{0x03, 0}), Session::Uplink::fail);
+    EXPECT_EQ(h.session.apply_message(Bytes(8, 0x02)), Session::Uplink::fail);
+    EXPECT_EQ(h.session.apply_message(Bytes(16, 0x01)), Session::Uplink::fail);
+    EXPECT_EQ(h.session.apply_message(put64(kMessageAck, 1)), Session::Uplink::fail) << "nothing was sent";
+    EXPECT_EQ(h.session.apply_message(v2_batch(1, 4, {})), Session::Uplink::fail);
+}
+
+TEST(WebSession, V2ResumeReplaysOnlyWhatTheClientLacks) {
+    Harness h;
+    ASSERT_EQ(h.session.apply_message(v2_batch(1, 0, frames({{FrameType::open, 1, {}}}))), Session::Uplink::ok);
+    for (int i = 0; i < 3; ++i) {
+        h.session.push_downlink(1, Bytes(100, static_cast<std::uint8_t>(i)));
+        Bytes out;
+        h.session.append_message(out);
+    }
+    ASSERT_EQ(h.session.journal_size(), 3U);
+    ASSERT_EQ(h.session.apply_message(put64(kMessageAck, 1)), Session::Uplink::ok);
+    // A stale acknowledgment (from a resent batch) changes nothing.
+    ASSERT_EQ(h.session.apply_message(put64(kMessageAck, 0)), Session::Uplink::ok);
+    EXPECT_EQ(h.session.journal_size(), 2U);
+
+    EXPECT_FALSE(h.session.resume(0)) << "fewer batches than it acknowledged";
+    EXPECT_FALSE(h.session.resume(4)) << "a batch never sent";
+    ASSERT_TRUE(h.session.resume(2));
+    ASSERT_EQ(h.session.journal_size(), 1U);
+    EXPECT_EQ(rd64(h.session.journal(0), 1), 3U);
+    ASSERT_TRUE(h.session.resume(3));
+    EXPECT_EQ(h.session.journal_size(), 0U);
+}
+
+TEST(WebSession, V2UplinkRetryAppliesNothing) {
+    SessionLimits limits;
+    limits.uplink_bytes = 100;
+    Harness h(limits);
+    ASSERT_EQ(h.session.apply_message(v2_batch(1, 0, frames({{FrameType::open, 1, {}}}))), Session::Uplink::ok);
+    const Bytes big = v2_batch(2, 0, frames({{FrameType::data, 1, Bytes(200, 1)}}));
+    EXPECT_EQ(h.session.apply_message(big), Session::Uplink::retry);
+    EXPECT_EQ(h.session.last_up_seq(), 1U) << "a held batch is not acknowledged";
+    EXPECT_FALSE(h.session.ack_due(0) && h.session.last_up_seq() == 2U);
+}
+
 }  // namespace
 }  // namespace mtdd::web

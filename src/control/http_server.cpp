@@ -536,7 +536,14 @@ struct ControlServer::Impl {
                        {"streams_live", web->streams_live},
                        {"stream_refused", web->stream_refused},
                        {"decoy_requests", web->decoy_requests},
-                       {"local_404", web->local_404}};
+                       {"local_404", web->local_404},
+                       {"ws_resumes", web->ws_resumes}};
+      json ends = json::object();
+      for (const auto& [reason, count] : web->session_ends) ends[reason] = count;
+      data["stats"]["session_ends"] = std::move(ends);
+      json misses = json::object();
+      for (const auto& [reason, count] : web->local_404_reasons) misses[reason] = count;
+      data["stats"]["local_404_reasons"] = std::move(misses);
     }
     status = 200;
     send_json(request, status, json{{"data", std::move(data)}});

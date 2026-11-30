@@ -888,6 +888,7 @@ class Statistics {
     uint64_t stream_refused{0};     // OPENs the core or a limit refused
     uint64_t decoy_requests{0};     // requests passed to the site
     uint64_t local_404{0};          // authentic credentials used the wrong way
+    uint64_t ws_resumes{0};         // sessions continued on a new WebSocket
     // (reason, count): why sessions ended and why a 404 was local.
     std::vector<std::pair<std::string, uint64_t>> session_ends;
     std::vector<std::pair<std::string, uint64_t>> local_404_reasons;

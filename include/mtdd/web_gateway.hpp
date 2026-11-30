@@ -44,6 +44,8 @@ enum class SessionEnd : std::uint8_t {
     ws_protocol,      // a malformed WebSocket frame or message
     deleted,          // DELETE /session (the bridge ended it)
     https_idle,       // no HTTPS request within web.reconnect_grace
+                      // (a v2 session that got no new WebSocket in time counts
+                      // as the way its last WebSocket ended)
     revoked,          // the user was disabled, deleted or rotated
     protocol_error,   // bad relay frames, sequence or cursor
     shutdown,
@@ -76,6 +78,7 @@ struct GatewayCounters {
     std::uint64_t stream_refused{0};
     std::uint64_t native_tls{0};  // connections adopted from the native TLS front
     std::uint64_t handoffs{0};    // requests moved to the event loop owning their token
+    std::uint64_t ws_resumes{0};  // v2 sessions continued on a new WebSocket
     std::array<std::uint64_t, static_cast<std::size_t>(SessionEnd::count)> session_ends{};
     std::array<std::uint64_t, static_cast<std::size_t>(Miss::count)> misses{};
 };

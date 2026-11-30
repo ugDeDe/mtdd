@@ -3,12 +3,14 @@
 // one logical stream (obfuscated2, secure tag, DC 2) whose payload must come
 // back from the echo DC. Prints "OK <carrier>" and exits 0 on success.
 //
-// usage: node web_bridge_harness.mjs <port> <capability> <secret-hex> <payload-bytes> [webview|port]
+// usage: node web_bridge_harness.mjs <port> <capability> <secret-hex> <payload-bytes> [webview|port] [resume]
 // `port` plays Desktop's loopback parent page: a MessageChannel instead of
-// TelegramWebProxy, whole batches both ways, object controls.
+// TelegramWebProxy, whole batches both ways, object controls. `resume` closes
+// the bridge's WebSocket after the first echo; a second message on the same
+// stream must then come back over the bridge's next WebSocket.
 import crypto from 'node:crypto';
 
-const [port, capability, secretHex, payloadSize, boundary = 'webview'] = process.argv.slice(2);
+const [port, capability, secretHex, payloadSize, boundary = 'webview', scenario = ''] = process.argv.slice(2);
 const origin = `http://127.0.0.1:${port}`;
 const fail = (why) => { console.log('FAIL ' + why); process.exit(1); };
 setTimeout(() => fail('timeout'), 20000);
@@ -43,9 +45,11 @@ const realFetch = globalThis.fetch;
 globalThis.fetch = (url, init) => realFetch(origin + url, init);
 const RealWebSocket = globalThis.WebSocket;
 let carrier = 'https';
+const sockets = [];
 globalThis.WebSocket = class extends RealWebSocket {
   constructor(url, protocols) {
     super(url.replace('wss://', 'ws://'), protocols);
+    sockets.push(this);
     this.addEventListener('open', () => { carrier = 'websocket'; });
   }
 };
@@ -114,17 +118,32 @@ const up = Buffer.concat([frame(0x01, 1), frame(0x02, 1, Buffer.concat([initWire
 send(buffer(up));
 
 let plain = Buffer.alloc(0);
-for (;;) {
-  const value = await nextFrame();
-  const type = value[0];
-  const stream = value.readUInt32BE(0) & 0xffffff;
-  if (type === 0x03 && stream === 1) fail('stream closed');
-  if (type !== 0x02 || stream !== 1) continue;
-  plain = Buffer.concat([plain, s2c.update(value.subarray(8))]);
-  if (plain.length >= 4 && plain.length >= 4 + plain.readUInt32LE(0)) break;
+const echo = async (expected) => {
+  for (;;) {
+    if (plain.length >= 4 && plain.length >= 4 + plain.readUInt32LE(0)) break;
+    const value = await nextFrame();
+    const type = value[0];
+    const stream = value.readUInt32BE(0) & 0xffffff;
+    if (type === 0x03 && stream === 1) fail('stream closed');
+    if (type !== 0x02 || stream !== 1) continue;
+    plain = Buffer.concat([plain, s2c.update(value.subarray(8))]);
+  }
+  const length = plain.readUInt32LE(0);
+  if (!plain.subarray(4, 4 + length).equals(expected)) fail('echo mismatch');
+  plain = plain.subarray(4 + length);
+};
+await echo(payload);
+if (scenario === 'resume') {
+  if (carrier !== 'websocket' || sockets.length !== 1) fail('no WebSocket to lose');
+  sockets[0].close();
+  const again = crypto.randomBytes(4096);
+  const next = Buffer.alloc(4 + again.length);
+  next.writeUInt32LE(again.length, 0);
+  again.copy(next, 4);
+  send(buffer(frame(0x02, 1, c2s.update(next))));
+  await echo(again);
+  if (sockets.length < 2) fail('the bridge did not reconnect');
 }
-const length = plain.readUInt32LE(0);
-if (!plain.subarray(4, 4 + length).equals(payload)) fail('echo mismatch');
 const connected = posted.some((v) => (typeof v === 'string' ? v.includes('"connected"') : v && v.state === 'connected'));
 if (!connected) fail('no connected status');
 send(boundary === 'webview' ? JSON.stringify({ t: 'close' }) : { t: 'close' });

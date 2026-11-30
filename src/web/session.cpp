@@ -19,6 +19,16 @@ std::uint32_t be32(std::span<const std::uint8_t> b) noexcept {
            (static_cast<std::uint32_t>(b[2]) << 8) | b[3];
 }
 
+std::uint64_t be64(std::span<const std::uint8_t> b) noexcept {
+    std::uint64_t v = 0;
+    for (std::size_t i = 0; i < 8; ++i) v = (v << 8) | b[i];
+    return v;
+}
+
+void put_be64(std::vector<std::uint8_t>& out, std::uint64_t v) {
+    for (int shift = 56; shift >= 0; shift -= 8) out.push_back(static_cast<std::uint8_t>(v >> shift));
+}
+
 // A client may grant at most this much unspent credit; more is a broken peer.
 constexpr std::uint64_t kMaxSendCredit = 1ULL << 40;
 
@@ -194,7 +204,7 @@ void Session::uplink_written(std::uint32_t stream, std::size_t n) {
 std::size_t Session::downlink_room(std::uint32_t stream) const {
     const auto found = streams_.find(stream);
     if (found == streams_.end()) return 0;
-    const std::size_t queued = downlink_pending_ + (unacked_ ? unacked_->size() : 0);
+    const std::size_t queued = downlink_pending_ + (unacked_ ? unacked_->size() : 0) + journal_bytes_;
     if (queued >= limits_.downlink_bytes) return 0;
     return static_cast<std::size_t>(std::min<std::uint64_t>(
         {found->second.send_credit, limits_.downlink_bytes - queued, kMaxRelayData}));
@@ -259,6 +269,69 @@ Session::Down Session::poll_down(std::uint64_t cursor) {
     if (!has_downlink()) return Down{Down::Kind::wait, down_cursor_, {}};
     unacked_ = build_batch();
     return Down{Down::Kind::batch, down_cursor_ + 1, *unacked_};
+}
+
+bool Session::release_acked(std::uint64_t ack) {
+    if (ack > down_seq_) return false;  // acknowledges a batch never sent
+    if (ack <= down_acked_) return true;  // stale (a resent message's ack)
+    down_acked_ = ack;
+    while (!journal_.empty() && journal_.front().seq <= ack) {
+        journal_bytes_ -= journal_.front().bytes.size();
+        journal_.pop_front();
+    }
+    return true;
+}
+
+Session::Uplink Session::apply_message(std::span<const std::uint8_t> message) {
+    if (message.empty()) return Uplink::fail;
+    if (message[0] == kMessageAck) {
+        if (message.size() != kMessageAckBytes) return Uplink::fail;
+        return release_acked(be64(message.subspan(1))) ? Uplink::ok : Uplink::fail;
+    }
+    if (message[0] != kMessageBatch || message.size() < kMessageBatchHeader) return Uplink::fail;
+    const std::uint64_t seq = be64(message.subspan(1));
+    if (!release_acked(be64(message.subspan(9)))) return Uplink::fail;
+    if (seq <= last_up_seq_) return Uplink::ok;  // resent after a resume: applied already
+    if (seq != last_up_seq_ + 1) return Uplink::fail;
+    const auto frames = message.subspan(kMessageBatchHeader);
+    const auto result = apply(frames);
+    if (result == Uplink::ok) {
+        last_up_seq_ = seq;
+        up_unacked_bytes_ += message.size();
+    }
+    return result;
+}
+
+void Session::append_message(std::vector<std::uint8_t>& out) {
+    const std::size_t start = out.size();
+    out.push_back(kMessageBatch);
+    put_be64(out, ++down_seq_);
+    put_be64(out, last_up_seq_);
+    build_batch_into(out);
+    up_acked_sent_ = last_up_seq_;
+    up_unacked_bytes_ = 0;
+    Sent sent;
+    sent.seq = down_seq_;
+    sent.bytes.assign(out.begin() + static_cast<std::ptrdiff_t>(start), out.end());
+    journal_bytes_ += sent.bytes.size();
+    journal_.push_back(std::move(sent));
+}
+
+bool Session::ack_due(std::size_t min_bytes) const {
+    return last_up_seq_ > up_acked_sent_ && up_unacked_bytes_ >= min_bytes;
+}
+
+void Session::append_ack(std::vector<std::uint8_t>& out) {
+    out.push_back(kMessageAck);
+    put_be64(out, last_up_seq_);
+    up_acked_sent_ = last_up_seq_;
+    up_unacked_bytes_ = 0;
+}
+
+bool Session::resume(std::uint64_t client_ack) {
+    // The client cannot have fewer batches than it already acknowledged.
+    if (client_ack < down_acked_) return false;
+    return release_acked(client_ack);
 }
 
 void Session::close_all() {

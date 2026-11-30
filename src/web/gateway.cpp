@@ -60,6 +60,8 @@ constexpr std::size_t kMaxCreateBody = 64;
 constexpr std::size_t kSpliceBuffer = 256U * 1024U;
 constexpr std::size_t kWsMaxMessage = 4U << 20;
 constexpr std::size_t kWsOutLimit = 2U << 20;
+// v2: a standalone uplink ACK once this much client data was applied.
+constexpr std::size_t kAckBytes = 256U * 1024U;
 // Live bridge bootstraps (two minutes each): room for a mass reconnect of
 // tens of thousands of devices after a restart.
 constexpr std::size_t kMaxBootstraps = 65536;
@@ -184,6 +186,7 @@ struct AtomicCounters {
     std::atomic<std::uint64_t> stream_refused{0};
     std::atomic<std::uint64_t> native_tls{0};
     std::atomic<std::uint64_t> handoffs{0};
+    std::atomic<std::uint64_t> ws_resumes{0};
     std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(SessionEnd::count)> session_ends{};
     std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(Miss::count)> misses{};
 };
@@ -292,7 +295,11 @@ struct Loop {
         Bytes ws_pending;        // a message the session could not take yet
         bool ws_has_pending{false};
         Clock::time_point last_rx{};
+        Clock::time_point last_tx{};  // last carrier message (v2 heartbeat)
         bool ping_sent{false};
+        bool v2{false};               // resumable carrier protocol (tproxy-v2)
+        std::uint64_t ws_ack{0};      // v2: the client's last downlink batch
+        std::string ws_protocol;      // the subprotocol item to echo
         // Decoy splice.
         io::UniqueFd decoy;
         std::uint32_t decoy_armed{0};
@@ -350,6 +357,10 @@ struct Loop {
         Conn* ws{nullptr};
         Conn* parked{nullptr};
         Clock::time_point last_seen{};
+        // v2: the session outlives its WebSocket for web.reconnect_grace;
+        // carrier_end says why the last one went, for the session end count.
+        bool resumable{false};
+        SessionEnd carrier_end{SessionEnd::ws_error};
         bool closing{false};
         bool pump_queued{false};
     };
@@ -622,9 +633,8 @@ struct Loop {
         if (conn.read_eof && conn.state != Conn::State::decoy) {
             // The front finished sending; a parked or unfinished request has
             // nobody to answer.
-            if (conn.state == Conn::State::websocket && conn.session) {
-                close_session(conn.session->token, SessionEnd::ws_closed);
-            }
+            // A v1 session ends with its WebSocket; a v2 one waits (drop()).
+            if (conn.state == Conn::State::websocket) conn.end = SessionEnd::ws_closed;
             drop(conn);
             return;
         }
@@ -748,7 +758,22 @@ struct Loop {
                     while (!item.empty() && item.back() == ' ') item.remove_suffix(1);
                     if (item.substr(0, 10) == "tproxy-v1.") {
                         token = std::string(item.substr(10));
+                        conn.v2 = false;
+                        conn.ws_protocol = std::string(item);
                         break;
+                    }
+                    // tproxy-v2.<token>.<last downlink batch received>
+                    if (item.substr(0, 10) == "tproxy-v2." && item.size() > 10 + 43 + 1 && item[10 + 43] == '.') {
+                        const std::string_view digits = item.substr(10 + 43 + 1);
+                        std::uint64_t ack = 0;
+                        const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), ack);
+                        if (error == std::errc{} && end == digits.data() + digits.size() && digits.size() <= 20) {
+                            token = std::string(item.substr(10, 43));
+                            conn.v2 = true;
+                            conn.ws_ack = ack;
+                            conn.ws_protocol = std::string(item);
+                            break;
+                        }
                     }
                     if (comma == std::string_view::npos) break;
                     list.remove_prefix(comma + 1);
@@ -1149,25 +1174,66 @@ struct Loop {
         const std::string* key = request.header("sec-websocket-key");
         const std::string* version = request.header("sec-websocket-version");
         const std::string* upgrade_header = request.header("upgrade");
-        if (session == nullptr || session->ws != nullptr || key == nullptr || version == nullptr ||
-            *version != "13" || upgrade_header == nullptr || lower(*upgrade_header) != "websocket") {
+        if (session == nullptr || key == nullptr || version == nullptr || *version != "13" ||
+            upgrade_header == nullptr || lower(*upgrade_header) != "websocket") {
             local_404(conn, false);
             return;
+        }
+        // v1: one WebSocket per session, ever. v2: a new one replaces the
+        // current one (the client saw it die first); the versions never mix.
+        if (session->ws != nullptr && (!conn.v2 || !session->resumable)) {
+            local_404(conn, false, Miss::ws_taken);
+            return;
+        }
+        if (!conn.v2 && session->resumable) {
+            local_404(conn, false);
+            return;
+        }
+        if (conn.v2) {
+            if (!session->logic->resume(conn.ws_ack)) {
+                // The client claims batches it was never sent, or fewer than
+                // it acknowledged: nothing consistent to resume.
+                local_404(conn, false);
+                close_session(session->token, SessionEnd::protocol_error);
+                return;
+            }
+            if (session->ws != nullptr) {
+                Conn& old = *session->ws;
+                old.session = nullptr;
+                session->ws = nullptr;
+                drop(old);
+            }
+            if (session->resumable) counters.ws_resumes.fetch_add(1, std::memory_order_relaxed);
+            session->resumable = true;
         }
         HttpResponse response;
         response.status = 101;
         response.headers = {{"Upgrade", "websocket"},
                             {"Connection", "Upgrade"},
                             {"Sec-WebSocket-Accept", websocket_accept(*key)},
-                            {"Sec-WebSocket-Protocol", "tproxy-v1." + session->token}};
+                            {"Sec-WebSocket-Protocol", conn.ws_protocol}};
         const auto wire = response.serialize(true);
         conn.out.insert(conn.out.end(), wire.begin(), wire.end());
         conn.state = Conn::State::websocket;
         conn.ws.emplace(kWsMaxMessage);
         conn.session = session;
         conn.last_rx = now;
+        conn.last_tx = now;
         session->ws = &conn;
         session->last_seen = now;
+        if (conn.v2) {
+            // Everything the client has not acknowledged, in order, then
+            // where the uplink stands, so it can drop what was applied.
+            for (std::size_t i = 0; i < session->logic->journal_size(); ++i) {
+                const auto message = session->logic->journal(i);
+                const auto start = begin_ws_binary(conn.out);
+                conn.out.insert(conn.out.end(), message.begin(), message.end());
+                finish_ws_binary(conn.out, start);
+            }
+            const auto start = begin_ws_binary(conn.out);
+            session->logic->append_ack(conn.out);
+            finish_ws_binary(conn.out, start);
+        }
         flush(conn);
         if (!conn.in.empty()) ws_input(conn, now);
         pump(*session);
@@ -1182,7 +1248,8 @@ struct Loop {
             return;
         }
         if (conn.ws_has_pending) {
-            const auto result = session->logic->apply(conn.ws_pending);
+            const auto result = conn.v2 ? session->logic->apply_message(conn.ws_pending)
+                                        : session->logic->apply(conn.ws_pending);
             if (result == Session::Uplink::retry) return;  // still no room
             conn.ws_has_pending = false;
             conn.ws_pending.clear();
@@ -1210,12 +1277,18 @@ struct Loop {
                 continue;
             }
             if (message.opcode == WsOpcode::pong) continue;
+            if (message.opcode == WsOpcode::close && conn.v2) {
+                // v2: the session waits for the next WebSocket (or DELETE).
+                ws_detach(conn, SessionEnd::ws_closed);
+                return;
+            }
             if (message.opcode != WsOpcode::binary) {
                 ws_close(conn, message.opcode == WsOpcode::close ? 1000 : 1003,
                          message.opcode == WsOpcode::close ? SessionEnd::ws_closed : SessionEnd::ws_protocol);
                 return;
             }
-            const auto result = session->logic->apply(message.payload);
+            const auto result =
+                conn.v2 ? session->logic->apply_message(message.payload) : session->logic->apply(message.payload);
             if (result == Session::Uplink::fail) {
                 ws_close(conn, 1002, SessionEnd::protocol_error);
                 return;
@@ -1230,6 +1303,21 @@ struct Loop {
         }
         conn.in.erase(conn.in.begin(), conn.in.begin() + static_cast<std::ptrdiff_t>(pos));
         pump(*session);
+    }
+
+    // v2: answers the client's close and lets the session wait for a resume.
+    void ws_detach(Conn& conn, SessionEnd why) {
+        const std::array<std::uint8_t, 2> payload{0x03, 0xe8};  // 1000
+        append_ws_frame(conn.out, WsOpcode::close, payload);
+        conn.close_after_write = true;
+        if (SessionEntry* session = conn.session) {
+            conn.session = nullptr;
+            session->ws = nullptr;
+            session->carrier_end = why;
+            session->last_seen = Clock::now();
+        }
+        conn.state = Conn::State::closing;
+        flush(conn);
     }
 
     void ws_close(Conn& conn, std::uint16_t code, SessionEnd why) {
@@ -1331,11 +1419,27 @@ struct Loop {
             Conn& conn = *session.ws;
             if (conn.ws_has_pending) ws_input(conn, Clock::now());
             if (conn.state == Conn::State::websocket && conn.session == &session) {
+                bool sent = false;
                 while (session.logic->has_downlink() && conn.out.size() - conn.out_offset < kWsOutLimit) {
                     const auto start = begin_ws_binary(conn.out);
-                    session.logic->append_batch(conn.out);
+                    if (conn.v2) {
+                        session.logic->append_message(conn.out);
+                    } else {
+                        session.logic->append_batch(conn.out);
+                    }
                     finish_ws_binary(conn.out, start);
+                    sent = true;
                 }
+                // Uplink acknowledgments ride on downlink batches; a busy
+                // upload with no downlink gets a standalone ACK now and then
+                // (the tick acknowledges the rest).
+                if (conn.v2 && session.logic->ack_due(kAckBytes)) {
+                    const auto start = begin_ws_binary(conn.out);
+                    session.logic->append_ack(conn.out);
+                    finish_ws_binary(conn.out, start);
+                    sent = true;
+                }
+                if (sent) conn.last_tx = Clock::now();
                 flush(conn);
             }
         } else if (session.parked != nullptr && session.logic->has_downlink()) {
@@ -1615,7 +1719,13 @@ struct Loop {
             if (session->parked == &conn) session->parked = nullptr;
             if (session->ws == &conn) {
                 session->ws = nullptr;
-                close_session(session->token, conn.end);  // a WebSocket loss ends the session
+                if (session->resumable) {
+                    // v2: the bridge reconnects within web.reconnect_grace.
+                    session->carrier_end = conn.end;
+                    session->last_seen = Clock::now();
+                } else {
+                    close_session(session->token, conn.end);  // a v1 WebSocket loss ends the session
+                }
             }
         }
         if (conn.fd.valid()) {
@@ -1666,7 +1776,11 @@ struct Loop {
         for (auto& [token, session] : sessions) {
             if (session->ws == nullptr && now - session->last_seen > web.reconnect_grace) expired.push_back(token);
         }
-        for (const auto& token : expired) close_session(token, SessionEnd::https_idle);
+        for (const auto& token : expired) {
+            const auto found = sessions.find(token);
+            if (found == sessions.end()) continue;
+            close_session(token, found->second->resumable ? found->second->carrier_end : SessionEnd::https_idle);
+        }
         for (auto& [id, conn_ptr] : conns) {
             Conn& conn = *conn_ptr;
             if (conn.state == Conn::State::closing) continue;
@@ -1685,6 +1799,19 @@ struct Loop {
             if (conn.state == Conn::State::decoy && now - conn.last_io > kDecoyIdle) {
                 drop(conn);
                 continue;
+            }
+            if (conn.state == Conn::State::websocket && conn.v2 && conn.session != nullptr) {
+                // Owed acknowledgments, and a heartbeat the bridge's watchdog
+                // waits for: a silent WebSocket is a dead one to the bridge.
+                SessionEntry& session = *conn.session;
+                if (session.logic->ack_due(0) || now - conn.last_tx >= web.long_poll) {
+                    const auto start = begin_ws_binary(conn.out);
+                    session.logic->append_ack(conn.out);
+                    finish_ws_binary(conn.out, start);
+                    conn.last_tx = now;
+                    flush(conn);
+                    if (conn.state != Conn::State::websocket) continue;
+                }
             }
             if (conn.state == Conn::State::websocket) {
                 const auto idle = now - conn.last_rx;
@@ -1815,6 +1942,7 @@ GatewayCounters Gateway::counters() const {
     out.stream_refused = c.stream_refused.load(std::memory_order_relaxed);
     out.native_tls = c.native_tls.load(std::memory_order_relaxed);
     out.handoffs = c.handoffs.load(std::memory_order_relaxed);
+    out.ws_resumes = c.ws_resumes.load(std::memory_order_relaxed);
     for (std::size_t i = 0; i < out.session_ends.size(); ++i) {
         out.session_ends[i] = c.session_ends[i].load(std::memory_order_relaxed);
     }

@@ -33,6 +33,12 @@ struct SessionLimits {
     std::size_t tombstones{4096};
 };
 
+// Carrier protocol v2 message kinds (WebSocket, bridge <-> server only).
+inline constexpr std::uint8_t kMessageBatch = 0x01;
+inline constexpr std::uint8_t kMessageAck = 0x02;
+inline constexpr std::size_t kMessageBatchHeader = 17;
+inline constexpr std::size_t kMessageAckBytes = 9;
+
 class Session {
 public:
     // open(stream) creates the stream's backend; false refuses the stream
@@ -100,6 +106,34 @@ public:
     // session never issued.
     Down poll_down(std::uint64_t cursor);
 
+    // --- resumable WebSocket (carrier protocol v2) --------------------------
+    // Each WebSocket message is BATCH (kind 0x01 | seq:u64 | ack:u64 | relay
+    // frames) or ACK (kind 0x02 | ack:u64), big-endian. `seq` numbers the
+    // sender's batches from 1; `ack` is the last batch received from the
+    // peer. Unacknowledged downlink batches stay in a journal and count
+    // against the downlink budget, so a new WebSocket of the session can
+    // replay them (resume()); the bridge resends its own unacknowledged
+    // batches, and the ones already applied are skipped here.
+
+    // One client message. `retry`: nothing applied (hold it and call again);
+    // `fail`: the session must end.
+    Uplink apply_message(std::span<const std::uint8_t> message);
+    // The next BATCH (journaled) appended to `out`; call when has_downlink().
+    void append_message(std::vector<std::uint8_t>& out);
+    // An ACK of the uplink is owed: at least `min_bytes` of client batch
+    // bytes applied since the last acknowledgment (0: any).
+    bool ack_due(std::size_t min_bytes) const;
+    // A standalone ACK (always valid, also as a heartbeat).
+    void append_ack(std::vector<std::uint8_t>& out);
+    // A new WebSocket of the session: the client has every batch up to
+    // `client_ack`. False when that is impossible (the session must end);
+    // otherwise journal() holds what to send again, in order.
+    bool resume(std::uint64_t client_ack);
+    std::size_t journal_size() const { return journal_.size(); }
+    std::span<const std::uint8_t> journal(std::size_t i) const { return journal_[i].bytes; }
+    std::size_t journal_bytes() const { return journal_bytes_; }
+    std::uint64_t last_down_seq() const { return down_seq_; }
+
     // Ends every stream (hooks.closed for each).
     void close_all();
     std::size_t uplink_pending() const { return uplink_pending_; }
@@ -140,6 +174,18 @@ private:
     // HTTPS downlink: the unacknowledged batch and the cursor values around it.
     std::uint64_t down_cursor_{0};
     std::optional<std::vector<std::uint8_t>> unacked_;
+    // Resumable WebSocket: sent batches the client has not acknowledged.
+    struct Sent {
+        std::uint64_t seq{0};
+        std::vector<std::uint8_t> bytes;  // the whole message
+    };
+    bool release_acked(std::uint64_t ack);
+    std::deque<Sent> journal_;
+    std::size_t journal_bytes_{0};
+    std::uint64_t down_seq_{0};         // last BATCH sent
+    std::uint64_t down_acked_{0};       // highest ack from the client
+    std::uint64_t up_acked_sent_{0};    // last uplink seq we acknowledged
+    std::size_t up_unacked_bytes_{0};   // client batch bytes applied since then
 };
 
 }  // namespace mtdd::web
