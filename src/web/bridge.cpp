@@ -151,7 +151,7 @@ const startWs=rotating=>{
  let opened=false,ws,ackTimer=null,watch=null,lastRx=0,lastIo=0,born=0,bytes=0,dueAt=0;
  const limitBytes=CFG.rot[1]?draw(CFG.rot[0],CFG.rot[1])*1024:Infinity;
  const limitMs=CFG.rot[3]?draw(CFG.rot[2],CFG.rot[3])*1000:Infinity;
- try{ws=new WebSocket('wss://'+location.host+api('ws'),['tproxy-v2.'+S.token+'.'+S.downSeq+(rotating?'.r':'')]);}
+ try{ws=new WebSocket('wss://'+location.host+api('ws'),['tproxy-v2.'+S.token+'.'+S.downSeq+(rotating?'.r':''),'tproxy-gone']);}
  catch(e){if(rotating)return;if(S.wsOpened)reconnect();else startHttps();return;}
  ws.binaryType='arraybuffer';
  if(rotating)S.next=ws;else S.ws=ws;
@@ -177,7 +177,7 @@ const startWs=rotating=>{
    const old=S.ws;S.ws=ws;
    if(old){try{old.close()}catch(e){}}
   }
-  opened=true;S.wsOpened=true;S.retryUntil=0;clearTimeout(timer);
+  opened=true;S.wsOpened=true;clearTimeout(timer);
   born=lastIo=lastRx=Date.now();
   for(const m of S.sent){ws.send(m.buf);io(m.buf.byteLength);}
   // The server speaks at least every poll period: silence means a dead path.
@@ -191,7 +191,9 @@ const startWs=rotating=>{
  ws.onmessage=ev=>{
   if(S.ws!==ws)return;
   if(!(ev.data instanceof ArrayBuffer)||ev.data.byteLength<11){fail();return;}
-  lastRx=Date.now();io(ev.data.byteLength);
+  // The server's first message (not the open: a socket can open and close
+  // at once) proves the path: the retry budget starts over.
+  lastRx=Date.now();io(ev.data.byteLength);S.retryUntil=0;
   const b=ev.data,v=new DataView(b),kind=v.getUint8(0);
   if(kind===2){if(b.byteLength!==11+v.getUint16(9)){fail();return;}release(get64(v,1));return;}
   if(kind!==1||b.byteLength<19||b.byteLength<19+v.getUint16(17)){fail();return;}

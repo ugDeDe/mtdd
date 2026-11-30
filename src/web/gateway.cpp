@@ -305,6 +305,7 @@ struct Loop {
         bool v2{false};               // resumable carrier protocol (tproxy-v2)
         std::uint64_t ws_ack{0};      // v2: the client's last downlink batch
         bool ws_rotation{false};      // v2: a planned replacement (".r")
+        bool ws_knows_gone{false};    // the bridge offered "tproxy-gone" (close 4404)
         std::string ws_protocol;      // the subprotocol item to echo
         // Decoy splice.
         io::UniqueFd decoy;
@@ -802,6 +803,8 @@ struct Loop {
                     if (comma == std::string_view::npos) break;
                     list.remove_prefix(comma + 1);
                 }
+                // A bridge that handles close code 4404 offers this item too.
+                conn.ws_knows_gone = protocols->find("tproxy-gone") != std::string::npos;
             }
         } else if (const std::string* auth = request.header("authorization");
                    auth && auth->size() > 7 && auth->compare(0, 7, "Bearer ") == 0) {
@@ -839,7 +842,9 @@ struct Loop {
             conn.miss = Miss::session_gone;
             // A browser hides a refused upgrade's status, so a v2 bridge
             // learns of the end from a close code instead of retrying.
-            if (rest == "api/v1/ws" && conn.v2 && request.method == "GET") return kWsGone;
+            // Only a bridge that says it knows 4404 gets it: an older one
+            // would take the 101 for a working socket and retry at once.
+            if (rest == "api/v1/ws" && conn.v2 && conn.ws_knows_gone && request.method == "GET") return kWsGone;
             return kLocal404;
         }
         if (rest == "api/v1/up") return request.method == "POST" || request.method == "PUT" ? kUp : kLocal404;

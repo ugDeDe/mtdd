@@ -597,14 +597,15 @@ Bytes v2_batch(std::uint64_t seq, std::uint64_t ack, const Bytes& frames) {
 
 // Opens a v2 WebSocket naming the last downlink batch received; -1 unless 101.
 int open_v2(std::uint16_t port, const std::string& token, std::uint64_t ack, Bytes& carry, int* status = nullptr,
-            const std::string& suffix = "") {
+            const std::string& suffix = "", bool gone_aware = true) {
     const int fd = connect_loopback(port);
     if (fd < 0) return -1;
     const std::string protocol = "tproxy-v2." + token + "." + std::to_string(ack) + suffix;
+    const std::string offered = protocol + (gone_aware ? ", tproxy-gone" : "");
     const std::string upgrade = std::string("GET /api/v1/ws HTTP/1.1\r\nHost: ") + kHost +
                                 "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                                 "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
-                                "Sec-WebSocket-Protocol: " + protocol + "\r\n\r\n";
+                                "Sec-WebSocket-Protocol: " + offered + "\r\n\r\n";
     Response switched;
     carry.clear();
     if (!send_all(fd, text_of(upgrade)) || !read_response(fd, switched, carry)) {
@@ -929,6 +930,11 @@ TEST(WebGateway, WebSocketV2SessionEndsWhenNoSocketReturns) {
     EXPECT_EQ(payload, (Bytes{0x11, 0x34}));
     ::close(gone);
     EXPECT_EQ(h.gateway->counters().misses[static_cast<std::size_t>(mtdd::web::Miss::session_gone)], 1U);
+    // An older bridge (no "tproxy-gone") gets the plain 404: a 101 would
+    // look like a working socket to it and it would retry at once.
+    int status = 0;
+    EXPECT_LT(open_v2(h.gateway->port(), token, 0, other, &status, "", false), 0);
+    EXPECT_EQ(status, 404);
 }
 
 namespace {
