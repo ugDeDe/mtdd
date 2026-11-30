@@ -852,6 +852,53 @@ TEST(WebGateway, WebSocketV2PadsToBucketsAndCoalesces) {
     ::close(fd);
 }
 
+TEST(WebGateway, WebSocketV2RotationWithAStaleAckKeepsTheSession) {
+    Harness h;
+    Front front(h.gateway->port());
+    const auto bootstrap = h.bridge(front);
+    Response created;
+    const auto token = h.create(front, bootstrap, created);
+    ASSERT_FALSE(token.empty());
+    Bytes carry;
+    const int old_fd = open_v2(h.gateway->port(), token, 0, carry);
+    ASSERT_GE(old_fd, 0);
+    V2Message message;
+    ASSERT_TRUE(read_v2(old_fd, carry, message));
+    StreamCrypto stream(2);
+    Bytes frames = frame_bytes(FrameType::open, 3);
+    append(frames, frame_bytes(FrameType::data, 3, stream.first_bytes(Bytes(100, 1))));
+    ASSERT_TRUE(send_all(old_fd, ws_client_frame(0x2, v2_batch(1, 0, frames))));
+    Bytes echoed;
+    std::uint64_t last_seq = 0;
+    for (bool done = false; !done;) {
+        ASSERT_TRUE(read_v2(old_fd, carry, message));
+        if (message.kind != 0x01) continue;
+        last_seq = message.seq;
+        for (const auto& frame : frames_of(message.frames)) {
+            if (frame.type == FrameType::data && frame.stream == 3) done = stream.feed(frame.payload, echoed);
+        }
+    }
+    // The bridge acknowledges on the old socket after it named position 0
+    // for the replacement (seen live: the race of a rotation).
+    Bytes ack{0x02};
+    put64(ack, last_seq);
+    ack.push_back(0);
+    ack.push_back(0);
+    ASSERT_TRUE(send_all(old_fd, ws_client_frame(0x2, ack)));
+    std::this_thread::sleep_for(100ms);
+    Bytes next_carry;
+    int status = 0;
+    const int fd = open_v2(h.gateway->port(), token, 0, next_carry, &status, ".r");
+    ASSERT_GE(fd, 0) << "status " << status;
+    ASSERT_TRUE(read_v2(fd, next_carry, message));
+    EXPECT_EQ(message.kind, 0x02) << "nothing to replay: the old socket's ack stands";
+    EXPECT_EQ(h.gateway->counters().streams_live, 1U);
+    EXPECT_EQ(h.gateway->counters().session_ends[static_cast<std::size_t>(mtdd::web::SessionEnd::protocol_error)],
+              0U);
+    ::close(old_fd);
+    ::close(fd);
+}
+
 TEST(WebGateway, WebSocketV2SessionEndsWhenNoSocketReturns) {
     Harness h([](mtdd::WebConfig& web) { web.reconnect_grace = 1s; });
     Front front(h.gateway->port());
@@ -870,10 +917,18 @@ TEST(WebGateway, WebSocketV2SessionEndsWhenNoSocketReturns) {
         },
         5000ms))
         << "the session ends after the grace, counted as its socket's end";
+    // A browser cannot see a refused upgrade: the bridge learns of the end
+    // from close code 4404 and stops retrying.
     Bytes other;
-    int status = 0;
-    EXPECT_LT(open_v2(h.gateway->port(), token, 0, other, &status), 0);
-    EXPECT_EQ(status, 404);
+    const int gone = open_v2(h.gateway->port(), token, 0, other);
+    ASSERT_GE(gone, 0);
+    std::uint8_t opcode = 0;
+    Bytes payload;
+    ASSERT_TRUE(read_ws_frame(gone, other, opcode, payload));
+    EXPECT_EQ(opcode, 0x8);
+    EXPECT_EQ(payload, (Bytes{0x11, 0x34}));
+    ::close(gone);
+    EXPECT_EQ(h.gateway->counters().misses[static_cast<std::size_t>(mtdd::web::Miss::session_gone)], 1U);
 }
 
 namespace {

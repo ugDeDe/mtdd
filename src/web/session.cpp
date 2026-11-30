@@ -355,8 +355,9 @@ void Session::append_ack(std::vector<std::uint8_t>& out) {
 }
 
 bool Session::resume(std::uint64_t client_ack) {
-    // The client cannot have fewer batches than it already acknowledged.
-    if (client_ack < down_acked_) return false;
+    // An ack below one already received is stale, not a loss: a rotating
+    // bridge names its position when it opens the new socket and keeps
+    // receiving (and acknowledging) on the old one meanwhile.
     return release_acked(client_ack);
 }
 

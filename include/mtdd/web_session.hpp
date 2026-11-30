@@ -134,8 +134,9 @@ public:
     // A standalone ACK (always valid, also as a heartbeat).
     void append_ack(std::vector<std::uint8_t>& out);
     // A new WebSocket of the session: the client has every batch up to
-    // `client_ack`. False when that is impossible (the session must end);
-    // otherwise journal() holds what to send again, in order.
+    // `client_ack` (or up to a higher ack it sent before). False when it
+    // acknowledges a batch never sent (the session must end); otherwise
+    // journal() holds what to send again, in order.
     bool resume(std::uint64_t client_ack);
     std::size_t journal_size() const { return journal_.size(); }
     std::span<const std::uint8_t> journal(std::size_t i) const { return journal_[i].bytes; }

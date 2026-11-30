@@ -203,8 +203,10 @@ const startWs=rotating=>{
   if(S.recvSinceAck>=ACK_BYTES)sendAck();else if(!ackTimer)ackTimer=setTimeout(sendAck,100);
  };
  ws.onerror=()=>{};
- ws.onclose=()=>{
+ ws.onclose=ev=>{
   clearTimeout(timer);if(watch)clearInterval(watch);if(ackTimer)clearTimeout(ackTimer);
+  // 4404: the session has ended on the server; the app starts a new one.
+  if(ev&&ev.code===4404&&(S.ws===ws||S.next===ws)){if(S.next===ws)S.next=null;fail();return;}
   if(S.next===ws){
    // A replacement that never opened: the current socket carries on (the
    // next attempt waits for a new due time), or, if it is gone, reconnect.

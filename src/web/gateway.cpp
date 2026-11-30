@@ -393,6 +393,7 @@ struct Loop {
         kUp,
         kDown,
         kWs,
+        kWsGone,   // a v2 WebSocket for an ended session: 101, then close 4404
         kHandoff,  // a token of another loop: the connection moves there
     };
 
@@ -836,6 +837,9 @@ struct Loop {
         if (info->kind != TokenKind::session) return kLocal404;
         if (!sessions.count(token)) {
             conn.miss = Miss::session_gone;
+            // A browser hides a refused upgrade's status, so a v2 bridge
+            // learns of the end from a close code instead of retrying.
+            if (rest == "api/v1/ws" && conn.v2 && request.method == "GET") return kWsGone;
             return kLocal404;
         }
         if (rest == "api/v1/up") return request.method == "POST" || request.method == "PUT" ? kUp : kLocal404;
@@ -1022,6 +1026,7 @@ struct Loop {
             case kUp: uplink(conn, now); return;
             case kDown: downlink(conn, now); return;
             case kWs: upgrade(conn, now); return;
+            case kWsGone: ws_gone(conn); return;
             default: local_404(conn, false); return;
         }
     }
@@ -1222,8 +1227,8 @@ struct Loop {
         }
         if (conn.v2) {
             if (!session->logic->resume(conn.ws_ack)) {
-                // The client claims batches it was never sent, or fewer than
-                // it acknowledged: nothing consistent to resume.
+                // The client claims batches it was never sent: nothing
+                // consistent to resume.
                 local_404(conn, false);
                 close_session(session->token, SessionEnd::protocol_error);
                 return;
@@ -1271,6 +1276,35 @@ struct Loop {
         flush(conn);
         if (!conn.in.empty()) ws_input(conn, now);
         pump(*session);
+    }
+
+    // The session behind this v2 WebSocket has ended: accept the upgrade and
+    // close at once with 4404, which the bridge reports as a failed session.
+    void ws_gone(Conn& conn) {
+        const auto& request = conn.request;
+        const std::string* key = request.header("sec-websocket-key");
+        const std::string* version = request.header("sec-websocket-version");
+        const std::string* upgrade_header = request.header("upgrade");
+        if (key == nullptr || version == nullptr || *version != "13" || upgrade_header == nullptr ||
+            lower(*upgrade_header) != "websocket") {
+            local_404(conn, false, Miss::session_gone);
+            return;
+        }
+        counters.local_404.fetch_add(1, std::memory_order_relaxed);
+        counters.misses[static_cast<std::size_t>(Miss::session_gone)].fetch_add(1, std::memory_order_relaxed);
+        HttpResponse response;
+        response.status = 101;
+        response.headers = {{"Upgrade", "websocket"},
+                            {"Connection", "Upgrade"},
+                            {"Sec-WebSocket-Accept", websocket_accept(*key)},
+                            {"Sec-WebSocket-Protocol", conn.ws_protocol}};
+        const auto wire = response.serialize(true);
+        conn.out.insert(conn.out.end(), wire.begin(), wire.end());
+        const std::array<std::uint8_t, 2> gone{0x11, 0x34};  // 4404
+        append_ws_frame(conn.out, WsOpcode::close, gone);
+        conn.close_after_write = true;
+        conn.state = Conn::State::closing;
+        flush(conn);
     }
 
     // --- WebSocket carrier -------------------------------------------------------

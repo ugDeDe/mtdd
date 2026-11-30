@@ -349,8 +349,10 @@ TEST(WebSession, V2ResumeReplaysOnlyWhatTheClientLacks) {
     ASSERT_EQ(h.session.apply_message(v2_ack(0)), Session::Uplink::ok);
     EXPECT_EQ(h.session.journal_size(), 2U);
 
-    EXPECT_FALSE(h.session.resume(0)) << "fewer batches than it acknowledged";
     EXPECT_FALSE(h.session.resume(4)) << "a batch never sent";
+    // A stale position (a rotation opened before the last ack) keeps the ack.
+    ASSERT_TRUE(h.session.resume(0));
+    EXPECT_EQ(h.session.journal_size(), 2U);
     ASSERT_TRUE(h.session.resume(2));
     ASSERT_EQ(h.session.journal_size(), 1U);
     EXPECT_EQ(rd64(h.session.journal(0), 1), 3U);
