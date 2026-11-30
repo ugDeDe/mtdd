@@ -573,6 +573,15 @@ TEST(Config, ModesDefaultFromWebAndDecideItWhenGiven) {
     value["modes"] = {"ee"};
     EXPECT_FALSE(mtdd::Config::parse(value, "/work").web.enabled) << "and off";
 
+    // No FakeTLS, no FakeTLS domain needed; with ee it stays required.
+    auto web_only = minimal_config();
+    web_only.erase("tls_domain");
+    web_only["modes"] = {"web"};
+    web_only["web"] = {{"decoy", "127.0.0.1:18081"}, {"hosts", {"web.example.org"}}};
+    EXPECT_TRUE(mtdd::Config::parse(web_only, "/work").tls_domain.empty());
+    web_only["modes"] = {"ee", "web"};
+    EXPECT_THROW(mtdd::Config::parse(web_only, "/work"), std::invalid_argument);
+
     const std::vector<std::pair<nlohmann::json, nlohmann::json>> bad = {
         {nlohmann::json::array(), nullptr},
         {{"ee", "ee"}, nullptr},

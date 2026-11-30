@@ -148,10 +148,12 @@ struct TlsHarness {
     std::filesystem::path cert{certs.path() / "cert.pem"};
     std::filesystem::path key{certs.path() / "key.pem"};
     bool written = (write_certificate(cert, key), true);
+    std::uint8_t modes;
     Daemon daemon{1, true, [this](mtdd::Config& config) {
                       config.direct_fallback_enabled = true;
                       config.direct_fallback_dcs = {2};
-                      config.tls_domain = kTlsHost;
+                      config.modes = modes;
+                      config.tls_domain = (modes & mtdd::kModeEe) != 0 ? kTlsHost : "";
                       config.masking = true;
                       config.fallback_host = "127.0.0.1";
                       config.fallback_port = site.port();
@@ -166,7 +168,7 @@ struct TlsHarness {
     std::unique_ptr<mtdd::web::Gateway> gateway;
     bool active{false};
 
-    TlsHarness() {
+    explicit TlsHarness(std::uint8_t modes_in = mtdd::kModeEe | mtdd::kModeWeb) : modes(modes_in) {
         EXPECT_TRUE(daemon.services.add_user("alice", std::string(kSecretHex)));
         EXPECT_TRUE(wait_for([&] { return daemon.services.metadata->snapshot() != nullptr; }, 3s));
         mtdd::Config config = daemon.services.config;
@@ -249,6 +251,21 @@ TEST(WebTls, AcmeAndForeignNamesStillGoToMasking) {
     EXPECT_TRUE(wait_for([&] { return h.site.accepted() >= 2; }, 3000ms))
         << "ACME and foreign names must reach the masking target";
     EXPECT_EQ(h.gateway->counters().native_tls, 0U);
+}
+
+TEST(WebTls, WithoutFakeTlsEveryNameGetsTheWebCertificate) {
+    if (!mtdd::detail::ktls_supported()) GTEST_SKIP() << "kernel TLS unavailable (modprobe tls)";
+    TlsHarness h(mtdd::kModeWeb);
+    ASSERT_TRUE(h.active);
+    {
+        TlsClient other(h.daemon.port(), "other.example.org");
+        EXPECT_TRUE(other.connected()) << "no FakeTLS site to mask as: our own TLS answers";
+    }
+    {
+        TlsClient acme(h.daemon.port(), kTlsHost, "acme-tls/1");
+        EXPECT_FALSE(acme.connected()) << "ACME TLS-ALPN still belongs to the issuer behind masking";
+    }
+    EXPECT_GE(h.gateway->counters().native_tls, 1U);
 }
 
 TEST(WebTls, FakeTlsClientsAreUnaffected) {

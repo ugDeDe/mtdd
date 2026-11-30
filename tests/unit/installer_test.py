@@ -226,7 +226,7 @@ mount --bind "$MTDD_TEST_SANDBOX/bin" /usr/local/bin
 mount --bind "$MTDD_TEST_SANDBOX/run" /run
 script -q -e -c 'bash "$MTDD_TEST_INSTALLER" --branch dev --base-url "$MTDD_TEST_URL" --domain bob.example.org --ad-tag 00112233445566778899aabbccddeeff --port 14443 --user bob --public-host proxy.example.org --public-port 443' /dev/null
 python3 -c 'from pathlib import Path; [Path(p).unlink() for p in ("/etc/mtdd/config.json", "/etc/mtdd/credentials.env", "/var/lib/mtdd/users.json")]'
-printf 'dev\nexample.org\n00112233445566778899aabbccddeeff\n14443\nalice\n' |
+printf 'dev\nee\nexample.org\n00112233445566778899aabbccddeeff\n14443\nalice\n' |
   script -q -e -c 'bash "$MTDD_TEST_INSTALLER" --base-url "$MTDD_TEST_URL" --public-port 443' /dev/null
 '''
         result = subprocess.run(["unshare", "-Ur", "-m", "bash", "-c", command],
@@ -388,6 +388,132 @@ printf '0\n' | script -q -e -c 'bash "$MTDD_TEST_INSTALLER" menu' /dev/null
         self.assertIn("управление прокси", result.stdout)
         self.assertIn("Готово", result.stdout)
         self.assertNotIn("\x1b[", result.stdout)
+
+    def mode_sandbox(self, name, extra_commands=None):
+        binary_path = os.environ.get("MTDD_INSTALLER_INTEGRATION_BINARY")
+        if not binary_path or not shutil.which("unshare"):
+            self.skipTest("set MTDD_INSTALLER_INTEGRATION_BINARY and install unshare")
+        if subprocess.run(["unshare", "-Ur", "-m", "true"], capture_output=True).returncode:
+            self.skipTest("unprivileged mount namespaces unavailable")
+        binary = pathlib.Path(binary_path).resolve().read_bytes()
+        (self.branch / "mtdd-linux-x86_64").write_bytes(binary)
+        self.checksum(hashlib.sha256(binary).hexdigest())
+        sandbox = self.root / name
+        for sub in ("etc", "etc/sysctl.d", "varlib", "bin", "run/systemd/system", "commands"):
+            (sandbox / sub).mkdir(parents=True)
+        (sandbox / "etc/passwd").write_text(
+            "root:x:0:0:root:/root:/bin/sh\nmtdd:x:0:0:mtdd:/var/lib/mtdd:/usr/sbin/nologin\n")
+        (sandbox / "etc/group").write_text("root:x:0:\nmtdd:x:0:\n")
+        commands = {
+            "systemctl": "#!/bin/sh\nexit 0\n",
+            "curl": "#!/bin/sh\ncase \"$*\" in *api.ipify.org*) printf '8.8.8.8';; *) exec /usr/bin/curl \"$@\";; esac\n",
+        }
+        commands.update(extra_commands or {})
+        for command_name, content in commands.items():
+            command = sandbox / "commands" / command_name
+            command.write_text(content)
+            command.chmod(0o755)
+        env = os.environ.copy()
+        env.update(MTDD_TEST_SANDBOX=str(sandbox), MTDD_TEST_INSTALLER=str(INSTALLER),
+                   MTDD_TEST_URL=f"http://127.0.0.1:{self.server.server_port}",
+                   PATH=f"{sandbox / 'commands'}:/usr/bin:/bin", TERM="dumb")
+        return sandbox, env
+
+    def run_in_sandbox(self, env, body):
+        script = 'set -eu\nmount --bind "$MTDD_TEST_SANDBOX/etc" /etc\n' \
+                 'mount --bind "$MTDD_TEST_SANDBOX/varlib" /var/lib\n' \
+                 'mount --bind "$MTDD_TEST_SANDBOX/bin" /usr/local/bin\n' \
+                 'mount --bind "$MTDD_TEST_SANDBOX/run" /run\n' + body
+        return subprocess.run(["unshare", "-Ur", "-m", "bash", "-c", script],
+                              env=env, text=True, capture_output=True, timeout=60)
+
+    def test_install_with_ee_and_dd_and_an_own_secret(self):
+        sandbox, env = self.mode_sandbox("modes")
+        secret = "00112233445566778899AABBCCDDEEFF"
+        result = self.run_in_sandbox(env, f'''
+bash "$MTDD_TEST_INSTALLER" --repo example/mtdd --branch dev --base-url "$MTDD_TEST_URL" \\
+  --modes dd,ee --domain example.org --ad-tag 00112233445566778899aabbccddeeff \\
+  --port 14443 --user alice --secret {secret} --public-host proxy.example.org --public-port 443
+''')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        config = json.loads((sandbox / "etc/mtdd/config.json").read_text())
+        users = json.loads((sandbox / "varlib/mtdd/users.json").read_text())
+        self.assertEqual(config["modes"], ["ee", "dd"])
+        self.assertNotIn("web", config)
+        self.assertEqual(users["users"][0]["secret"], secret.lower())
+        self.assertIn("alice: https://t.me/proxy?server=proxy.example.org&port=443&secret=ee" + secret.lower(),
+                      result.stdout)
+        self.assertIn("alice · dd: https://t.me/proxy?server=proxy.example.org&port=443&secret=dd" + secret.lower(),
+                      result.stdout)
+
+    def test_install_with_web_sets_up_caddy_and_the_certificate(self):
+        sandbox, env = self.mode_sandbox("web", {
+            "caddy": "#!/bin/sh\nexit 0\n",
+            "modprobe": "#!/bin/sh\nexit 0\n",
+        })
+        cert_dir = sandbox / "varlib/caddy/.local/share/caddy/certificates/acme-v02.api.letsencrypt.org-directory/web.example.org"
+        cert_dir.mkdir(parents=True)
+        (cert_dir / "web.example.org.crt").write_text("CERT\n")
+        (cert_dir / "web.example.org.key").write_text("KEY\n")
+        (sandbox / "etc/caddy").mkdir()
+        (sandbox / "etc/caddy/Caddyfile").write_text(":80 {\n\troot * /usr/share/caddy\n\tfile_server\n}\n")
+        result = self.run_in_sandbox(env, '''
+bash "$MTDD_TEST_INSTALLER" --repo example/mtdd --branch dev --base-url "$MTDD_TEST_URL" \\
+  --modes web --web-domain Web.Example.ORG --ad-tag 00112233445566778899aabbccddeeff \\
+  --port 14443 --user alice --public-host 203.0.113.5 --public-port 443 --acme-email ops@example.org
+''')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        config = json.loads((sandbox / "etc/mtdd/config.json").read_text())
+        users = json.loads((sandbox / "varlib/mtdd/users.json").read_text())
+        self.assertEqual(config["modes"], ["web"])
+        self.assertNotIn("tls_domain", config, "no FakeTLS domain without ee")
+        self.assertEqual(config["web"]["hosts"], ["web.example.org"])
+        self.assertEqual(config["web"]["tls_cert_path"], "/etc/mtdd/web-tls/cert.pem")
+        self.assertEqual(config["web"]["pad_bucket_max_bytes"], 4096)
+        self.assertEqual((sandbox / "etc/mtdd/web-tls/cert.pem").read_text(), "CERT\n")
+        self.assertEqual((sandbox / "etc/mtdd/web-tls/key.pem").stat().st_mode & 0o777, 0o640)
+        caddyfile = (sandbox / "etc/caddy/Caddyfile").read_text()
+        self.assertIn("import /etc/caddy/mtdd.caddy", caddyfile)
+        self.assertNotIn("/usr/share/caddy", caddyfile, "the package default page is replaced")
+        snippet = (sandbox / "etc/caddy/mtdd.caddy").read_text()
+        self.assertIn("http://web.example.org {", snippet)
+        self.assertIn("https://web.example.org:18443 {", snippet)
+        self.assertIn("email ops@example.org", snippet)
+        self.assertIn("http://127.0.0.1:18081 {", snippet)
+        self.assertTrue((sandbox / "varlib/mtdd-site/index.html").exists())
+        self.assertEqual((sandbox / "etc/modules-load.d/mtdd-tls.conf").read_text(), "tls\n")
+        path_unit = (sandbox / "etc/systemd/system/mtdd-webcert-sync.path").read_text()
+        self.assertIn("web.example.org.crt", path_unit)
+        self.assertTrue((sandbox / "etc/systemd/system/mtdd-webcert-sync.timer").exists())
+        self.assertIn("alice · WEB: https://t.me/webproxy?server=web.example.org&secret=dd"
+                      + users["users"][0]["secret"], result.stdout)
+        self.assertNotIn("alice: https://t.me/proxy?", result.stdout, "no ee link without ee")
+
+        # Back to FakeTLS with a later --modes run: the web section stays, off.
+        again = self.run_in_sandbox(env, '''
+bash "$MTDD_TEST_INSTALLER" --repo example/mtdd --branch dev --base-url "$MTDD_TEST_URL" \\
+  --modes ee,web --domain ya.ru
+''')
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        config = json.loads((sandbox / "etc/mtdd/config.json").read_text())
+        self.assertEqual(config["modes"], ["ee", "web"])
+        self.assertEqual(config["tls_domain"], "ya.ru")
+        self.assertEqual(config["web"]["hosts"], ["web.example.org"], "the WEB domain comes from the config")
+
+    def test_web_requires_its_domain_and_port_443(self):
+        sandbox, env = self.mode_sandbox("webbad")
+        for args, text in (
+            ("--modes web", "--web-domain"),
+            ("--modes web --web-domain web.example.org --public-port 8443", "порту 443"),
+            ("--modes ee,quic --domain example.org", "Режимы"),
+        ):
+            result = self.run_in_sandbox(env, f'''
+bash "$MTDD_TEST_INSTALLER" --repo example/mtdd --branch dev --base-url "$MTDD_TEST_URL" \\
+  --ad-tag 00112233445566778899aabbccddeeff --port 14443 --public-host 203.0.113.5 {args}
+''')
+            self.assertNotEqual(result.returncode, 0, args)
+            self.assertIn(text, result.stdout + result.stderr, args)
+            self.assertFalse((sandbox / "etc/mtdd/config.json").exists(), args)
 
     def test_metrics_dashboard_renders_without_api(self):
         """The metrics renderer works from a status JSON snapshot alone."""
@@ -987,6 +1113,20 @@ class UserPolicyTest(PolicyShellCase):
         self.assertBody("note", "a" * 256, "a" * 256)
         self.assertRejected("note", "a" * 257, "256")
         self.assertRejected("note", "tab\there", "управляющие")
+
+    def test_modes_are_a_known_list_or_none(self):
+        self.assertBody("modes", "web, ee", ["ee", "web"])
+        self.assertBody("modes", "DD", ["dd"])
+        self.assertBody("modes", "none", None)
+        self.assertBody("modes", "all", None)
+        for bad in ("ee,ee", "tls", ",", "ee;web"):
+            self.assertRejected("modes", bad, "Режимы")
+
+    def test_normalize_modes(self):
+        result = self.sh('normalize_modes "web dd"')
+        self.assertEqual(result.stdout.strip(), "dd,web")
+        self.assertNotEqual(self.sh('normalize_modes "ee,ee"').returncode, 0)
+        self.assertNotEqual(self.sh('normalize_modes ""').returncode, 0)
 
     def test_unknown_field_is_rejected(self):
         self.assertRejected("enabled", "true", "Неизвестное поле")

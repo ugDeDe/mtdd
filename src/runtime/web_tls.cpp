@@ -50,13 +50,19 @@ bool Runtime::Impl::native_tls_target(std::span<const std::uint8_t> hello) const
         reassembled = protocol::reassemble_client_hello(hello);
         record = reassembled;
     }
+    // Without FakeTLS there is no other site to mask as: like a server with
+    // one site, any name (or none, a scan by address) gets the WEB host's
+    // certificate instead of a closed connection.
+    const bool web_only = (config_.modes & kModeEe) == 0;
     const auto sni = protocol::client_hello_sni(record);
-    if (!sni) return false;
-    std::string name = *sni;
-    std::transform(name.begin(), name.end(), name.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    if (!name.empty() && name.back() == '.') name.pop_back();
-    if (std::find(front->hosts.begin(), front->hosts.end(), name) == front->hosts.end()) return false;
+    if (!sni && !web_only) return false;
+    if (sni && !web_only) {
+        std::string name = *sni;
+        std::transform(name.begin(), name.end(), name.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (!name.empty() && name.back() == '.') name.pop_back();
+        if (std::find(front->hosts.begin(), front->hosts.end(), name) == front->hosts.end()) return false;
+    }
     // The ACME TLS-ALPN challenge belongs to the certificate issuer behind
     // masking.
     const auto fields = protocol::parse_client_hello_fields(record);

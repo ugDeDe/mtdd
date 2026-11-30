@@ -631,7 +631,14 @@ Config Config::parse(const nlohmann::json& value, const std::filesystem::path& b
     if (!config.me_nat_ip.empty() && (!numeric_ip(config.me_nat_ip) || wildcard(config.me_nat_ip)))
         throw std::invalid_argument("me_nat_ip must be a specific numeric IP address");
     config.tls_domain = text(value, "tls_domain", "");
-    if (!valid_domain(config.tls_domain)) throw std::invalid_argument("tls_domain must be a DNS hostname");
+    // Without "ee" among the modes there is no FakeTLS and no domain to mask.
+    bool fake_tls = true;
+    if (value.contains("modes") && value.at("modes").is_array()) {
+        fake_tls = std::any_of(value.at("modes").begin(), value.at("modes").end(),
+                               [](const nlohmann::json& mode) { return mode == "ee"; });
+    }
+    if ((fake_tls || !config.tls_domain.empty()) && !valid_domain(config.tls_domain))
+        throw std::invalid_argument("tls_domain must be a DNS hostname");
     // ad_tag is optional: absent (or an all-zero value) means the proxy runs
     // without a sponsored channel, and RPC_PROXY_REQ omits the tag block. When
     // present it must be 32 hexadecimal characters and not all zero.
