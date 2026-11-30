@@ -90,6 +90,16 @@ struct WebConfig {
     std::size_t max_sessions{0};
     std::size_t max_sessions_per_user{0};
     std::size_t max_streams_per_session{64};
+    // WebSocket rotation (carrier v2): the bridge replaces its WebSocket with
+    // a new one after a volume drawn from [min, max] KiB (both directions)
+    // or an age drawn from [min, max] seconds, whichever comes first, in a
+    // pause of the traffic when there is one. The new socket opens before
+    // the old one goes; nothing is lost or repeated for the app. max 0 (the
+    // default) = off; max defaults to min.
+    std::uint64_t rotate_kib_min{0};
+    std::uint64_t rotate_kib_max{0};
+    std::chrono::seconds rotate_seconds_min{0};
+    std::chrono::seconds rotate_seconds_max{0};
 };
 
 struct ShapingConfig {

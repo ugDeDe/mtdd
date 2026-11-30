@@ -7,7 +7,8 @@
 // `port` plays Desktop's loopback parent page: a MessageChannel instead of
 // TelegramWebProxy, whole batches both ways, object controls. `resume` closes
 // the bridge's WebSocket after the first echo; a second message on the same
-// stream must then come back over the bridge's next WebSocket.
+// stream must then come back over the bridge's next WebSocket. `rotate`
+// (server rotates every second) waits past a rotation, then does the same.
 import crypto from 'node:crypto';
 
 const [port, capability, secretHex, payloadSize, boundary = 'webview', scenario = ''] = process.argv.slice(2);
@@ -143,6 +144,20 @@ if (scenario === 'resume') {
   send(buffer(frame(0x02, 1, c2s.update(next))));
   await echo(again);
   if (sockets.length < 2) fail('the bridge did not reconnect');
+}
+if (scenario === 'rotate') {
+  await new Promise((resolve) => setTimeout(resolve, 2500));
+  if (sockets.length < 2) fail('no rotation');
+  if (!sockets.slice(1).every((s) => s.protocol.endsWith('.r'))) fail('a replacement not marked .r');
+  for (let i = 0; i < 3; ++i) {
+    const again = crypto.randomBytes(2048 + i);
+    const next = Buffer.alloc(4 + again.length);
+    next.writeUInt32LE(again.length, 0);
+    again.copy(next, 4);
+    send(buffer(frame(0x02, 1, c2s.update(next))));
+    await echo(again);
+    await new Promise((resolve) => setTimeout(resolve, 600));
+  }
 }
 const connected = posted.some((v) => (typeof v === 'string' ? v.includes('"connected"') : v && v.state === 'connected'));
 if (!connected) fail('no connected status');

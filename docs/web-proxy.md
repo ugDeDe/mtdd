@@ -364,6 +364,17 @@ ACK    0x02 | ack:u64
   не получивший ничего `2 × long_poll + 10` с, закрывает WebSocket и
   переподключается. Сервер по-прежнему пингует молчащего клиента.
 - v1 к сессии v2 не подключается (404), v2 не вытесняет живой v1.
+- **Ротация** (`web.rotate_kib_*`, `web.rotate_seconds_*`, по умолчанию
+  выключена). Каждому WebSocket мост тянет случайные порог объёма (в обе
+  стороны) и возраст из диапазонов. Перейдя порог, мост ждёт паузу трафика
+  ≥ 300 мс, но не дольше 10 с, и открывает новый WebSocket рядом с текущим
+  с подпротоколом `…<seq>.r`. Сервер на апгрейде закрывает старый, мост
+  переключается, как только новый открылся. Повторы за время переключения
+  отсекают `seq`/`ack`: приложение ничего не замечает. Не открылся — текущий
+  работает дальше, следующая попытка не раньше чем через 30 с. Плановые
+  замены считает `mtdd_web_ws_rotations_total`, обрывы —
+  `mtdd_web_ws_resumes_total`. Цель: не держать одно долгое соединение с
+  большим объёмом, по которому ТСПУ мог бы его выделить или придушить.
 - Метрики: `mtdd_web_ws_resumes_total`, причины в
   `mtdd_web_session_ends_total` и `mtdd_web_local_404_reasons_total`
   (`session_gone`, `bootstrap_spent`, `ws_taken`, `bad_request`, `leak`).
@@ -444,6 +455,7 @@ base path.
 | `web.reconnect_grace_seconds` | `120` | Жизнь сессии без запросов (`https`) или без WebSocket (v2) |
 | `web.batch_bytes` | `2097152` | Предел тела batch |
 | `web.max_sessions`, `web.max_sessions_per_user`, `web.max_streams_per_session` | — | Лимиты |
+| `web.rotate_kib_min/max`, `web.rotate_seconds_min/max` | `0` (выкл.) | Ротация WebSocket v2 по объёму и возрасту |
 | `fallback_proxy_protocol` | `false` | PROXY v2 к цели маскировки |
 
 ## Ссылки, API, метрики

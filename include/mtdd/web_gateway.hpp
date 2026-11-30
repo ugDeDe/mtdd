@@ -78,7 +78,8 @@ struct GatewayCounters {
     std::uint64_t stream_refused{0};
     std::uint64_t native_tls{0};  // connections adopted from the native TLS front
     std::uint64_t handoffs{0};    // requests moved to the event loop owning their token
-    std::uint64_t ws_resumes{0};  // v2 sessions continued on a new WebSocket
+    std::uint64_t ws_resumes{0};  // v2 sessions continued on a new WebSocket after a loss
+    std::uint64_t ws_rotations{0};  // v2 WebSockets replaced as planned (web.rotate_*)
     std::array<std::uint64_t, static_cast<std::size_t>(SessionEnd::count)> session_ends{};
     std::array<std::uint64_t, static_cast<std::size_t>(Miss::count)> misses{};
 };

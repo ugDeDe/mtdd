@@ -555,6 +555,42 @@ TEST(Config, WebIsOffByDefaultAndValidatedWhenEnabled) {
     }
 }
 
+TEST(Config, WebRotationRangesDefaultOffAndValidate) {
+    auto value = minimal_config();
+    value["web"] = {{"enabled", true}, {"decoy", "127.0.0.1:18081"}};
+    const auto off = mtdd::Config::parse(value, "/work");
+    EXPECT_EQ(off.web.rotate_kib_max, 0U);
+    EXPECT_EQ(off.web.rotate_seconds_max.count(), 0);
+
+    value["web"]["rotate_kib_min"] = 4096;
+    value["web"]["rotate_kib_max"] = 16384;
+    value["web"]["rotate_seconds_min"] = 300;
+    const auto on = mtdd::Config::parse(value, "/work");
+    EXPECT_EQ(on.web.rotate_kib_min, 4096U);
+    EXPECT_EQ(on.web.rotate_kib_max, 16384U);
+    EXPECT_EQ(on.web.rotate_seconds_min.count(), 300);
+    EXPECT_EQ(on.web.rotate_seconds_max.count(), 300) << "max defaults to min";
+    EXPECT_EQ(on.public_view().at("web").at("rotate_kib_max"), 16384U);
+
+    const std::vector<std::pair<const char*, nlohmann::json>> bad = {
+        {"rotate_kib_min", 32},                // below 64 KiB
+        {"rotate_kib_max", 1ULL << 30},        // above 16 GiB
+        {"rotate_seconds_min", 90000},         // above a day
+        {"rotate_seconds_min", -1},
+    };
+    for (const auto& [key, number] : bad) {
+        auto broken = minimal_config();
+        broken["web"] = {{"enabled", true}, {"decoy", "127.0.0.1:18081"}, {key, number}};
+        EXPECT_THROW(mtdd::Config::parse(broken, "/work"), std::invalid_argument) << key;
+    }
+    auto inverted = minimal_config();
+    inverted["web"] = {{"enabled", true}, {"decoy", "127.0.0.1:18081"}, {"rotate_seconds_min", 60},
+                       {"rotate_seconds_max", 30}};
+    EXPECT_THROW(mtdd::Config::parse(inverted, "/work"), std::invalid_argument);
+    inverted["web"]["rotate_seconds_max"] = 0;  // an explicit 0 under a minimum
+    EXPECT_THROW(mtdd::Config::parse(inverted, "/work"), std::invalid_argument);
+}
+
 TEST(Config, FallbackProxyProtocolNeedsAFixedTarget) {
     EXPECT_FALSE(mtdd::Config::parse(minimal_config(), "/work").fallback_proxy_protocol);
     auto value = minimal_config();

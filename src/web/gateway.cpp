@@ -187,6 +187,7 @@ struct AtomicCounters {
     std::atomic<std::uint64_t> native_tls{0};
     std::atomic<std::uint64_t> handoffs{0};
     std::atomic<std::uint64_t> ws_resumes{0};
+    std::atomic<std::uint64_t> ws_rotations{0};
     std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(SessionEnd::count)> session_ends{};
     std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(Miss::count)> misses{};
 };
@@ -299,6 +300,7 @@ struct Loop {
         bool ping_sent{false};
         bool v2{false};               // resumable carrier protocol (tproxy-v2)
         std::uint64_t ws_ack{0};      // v2: the client's last downlink batch
+        bool ws_rotation{false};      // v2: a planned replacement (".r")
         std::string ws_protocol;      // the subprotocol item to echo
         // Decoy splice.
         io::UniqueFd decoy;
@@ -762,15 +764,19 @@ struct Loop {
                         conn.ws_protocol = std::string(item);
                         break;
                     }
-                    // tproxy-v2.<token>.<last downlink batch received>
+                    // tproxy-v2.<token>.<last downlink batch received>[.r]
+                    // (".r": a planned rotation, not a lost socket)
                     if (item.substr(0, 10) == "tproxy-v2." && item.size() > 10 + 43 + 1 && item[10 + 43] == '.') {
-                        const std::string_view digits = item.substr(10 + 43 + 1);
+                        std::string_view digits = item.substr(10 + 43 + 1);
+                        const bool rotation = digits.size() > 2 && digits.substr(digits.size() - 2) == ".r";
+                        if (rotation) digits.remove_suffix(2);
                         std::uint64_t ack = 0;
                         const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), ack);
                         if (error == std::errc{} && end == digits.data() + digits.size() && digits.size() <= 20) {
                             token = std::string(item.substr(10, 43));
                             conn.v2 = true;
                             conn.ws_ack = ack;
+                            conn.ws_rotation = rotation;
                             conn.ws_protocol = std::string(item);
                             break;
                         }
@@ -945,8 +951,13 @@ struct Loop {
         shared.add_token(token);
         std::array<std::uint8_t, 18> nonce_bytes{};
         random(nonce_bytes);
-        const auto page = bridge_page(token, base, host, base64url(nonce_bytes),
-                                      static_cast<int>(web.long_poll.count()));
+        BridgeOptions options;
+        options.long_poll_seconds = static_cast<int>(web.long_poll.count());
+        options.rotate_kib_min = web.rotate_kib_min;
+        options.rotate_kib_max = web.rotate_kib_max;
+        options.rotate_seconds_min = static_cast<std::uint64_t>(web.rotate_seconds_min.count());
+        options.rotate_seconds_max = static_cast<std::uint64_t>(web.rotate_seconds_max.count());
+        const auto page = bridge_page(token, base, host, base64url(nonce_bytes), options);
         HttpResponse response;
         response.status = 200;
         response.headers = {
@@ -1203,7 +1214,10 @@ struct Loop {
                 session->ws = nullptr;
                 drop(old);
             }
-            if (session->resumable) counters.ws_resumes.fetch_add(1, std::memory_order_relaxed);
+            if (session->resumable) {
+                (conn.ws_rotation ? counters.ws_rotations : counters.ws_resumes)
+                    .fetch_add(1, std::memory_order_relaxed);
+            }
             session->resumable = true;
         }
         HttpResponse response;
@@ -1943,6 +1957,7 @@ GatewayCounters Gateway::counters() const {
     out.native_tls = c.native_tls.load(std::memory_order_relaxed);
     out.handoffs = c.handoffs.load(std::memory_order_relaxed);
     out.ws_resumes = c.ws_resumes.load(std::memory_order_relaxed);
+    out.ws_rotations = c.ws_rotations.load(std::memory_order_relaxed);
     for (std::size_t i = 0; i < out.session_ends.size(); ++i) {
         out.session_ends[i] = c.session_ends[i].load(std::memory_order_relaxed);
     }

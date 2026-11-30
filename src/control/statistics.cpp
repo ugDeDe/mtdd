@@ -1719,6 +1719,7 @@ std::string Statistics::prometheus_text() const {
     append_metric(out, "mtdd_web_decoy_requests_total", "", web->decoy_requests);
     append_metric(out, "mtdd_web_local_404_total", "", web->local_404);
     append_metric(out, "mtdd_web_ws_resumes_total", "", web->ws_resumes);
+    append_metric(out, "mtdd_web_ws_rotations_total", "", web->ws_rotations);
     for (const auto& [reason, count] : web->session_ends) {
       append_metric(out, "mtdd_web_session_ends_total", "reason=\"" + reason + "\"", count);
     }

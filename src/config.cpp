@@ -427,7 +427,8 @@ void parse_web(const nlohmann::json& value, Config& config, const std::filesyste
     const std::set<std::string> allowed{
         "enabled", "listen", "trusted_proxies", "hosts", "base_path", "carrier", "users", "decoy",
         "token_key_path", "tls_cert_path", "tls_key_path", "long_poll_seconds", "reconnect_grace_seconds", "batch_bytes",
-        "max_sessions", "max_sessions_per_user", "max_streams_per_session"};
+        "max_sessions", "max_sessions_per_user", "max_streams_per_session", "rotate_kib_min", "rotate_kib_max",
+        "rotate_seconds_min", "rotate_seconds_max"};
     for (const auto& [key, field] : value.items()) {
         (void)field;
         if (!allowed.contains(key)) throw std::invalid_argument("unknown web option: " + key);
@@ -477,6 +478,21 @@ void parse_web(const nlohmann::json& value, Config& config, const std::filesyste
     web.max_sessions = number(value, "max_sessions", 0, 0, 1000000);
     web.max_sessions_per_user = number(value, "max_sessions_per_user", 0, 0, 1000000);
     web.max_streams_per_session = number(value, "max_streams_per_session", 64, 1, 1024);
+    // A range whose max defaults to its min; 0 is off, otherwise at least `floor`.
+    const auto range = [&](const char* min_key, const char* max_key, std::uint64_t floor, std::uint64_t ceiling,
+                           std::uint64_t& min, std::uint64_t& max) {
+        min = number(value, min_key, 0, 0, ceiling);
+        max = number(value, max_key, min, 0, ceiling);
+        if ((min != 0 && min < floor) || (max != 0 && max < floor))
+            throw std::invalid_argument(std::string("web.") + min_key + " and " + max_key + " must be 0 or at least " +
+                                        std::to_string(floor));
+        if (min > max) throw std::invalid_argument(std::string("web.") + min_key + " must not exceed " + max_key);
+    };
+    range("rotate_kib_min", "rotate_kib_max", 64, 16ULL << 20, web.rotate_kib_min, web.rotate_kib_max);
+    std::uint64_t seconds_min = 0, seconds_max = 0;
+    range("rotate_seconds_min", "rotate_seconds_max", 1, 86400, seconds_min, seconds_max);
+    web.rotate_seconds_min = std::chrono::seconds(seconds_min);
+    web.rotate_seconds_max = std::chrono::seconds(seconds_max);
     if (!web.enabled) return;
     if (web.hosts.empty()) throw std::invalid_argument("web.hosts is required when tls_domain is not set");
     if (web.decoy_port == 0) throw std::invalid_argument("web.decoy is required: the site the WEB hosts serve");
@@ -917,7 +933,11 @@ nlohmann::json Config::public_view() const {
           {"batch_bytes", web.batch_bytes},
           {"max_sessions", web.max_sessions},
           {"max_sessions_per_user", web.max_sessions_per_user},
-          {"max_streams_per_session", web.max_streams_per_session}}},
+          {"max_streams_per_session", web.max_streams_per_session},
+          {"rotate_kib_min", web.rotate_kib_min},
+          {"rotate_kib_max", web.rotate_kib_max},
+          {"rotate_seconds_min", web.rotate_seconds_min.count()},
+          {"rotate_seconds_max", web.rotate_seconds_max.count()}}},
         {"device_window_seconds", device_window.count()}};
 }
 

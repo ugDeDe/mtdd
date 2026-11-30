@@ -25,7 +25,7 @@ namespace {
 
 constexpr std::string_view kScript = R"JS((()=>{'use strict';
 const S={token:null,closed:false,started:false,queue:[],queued:0,ws:null,upSeq:0,cursor:0,
- downSeq:0,ackedDown:0,recvSinceAck:0,sent:[],sentBytes:0,wsOpened:false,retryUntil:0,retryDelay:250};
+ downSeq:0,ackedDown:0,recvSinceAck:0,sent:[],sentBytes:0,wsOpened:false,retryUntil:0,retryDelay:250,next:null,rotateAfter:0};
 const MAX_PAYLOAD=1048576,MAX_BATCH=1048576,MAX_QUEUED=32*1048576,MAX_SENT=16*1048576,ACK_BYTES=524288;
 const put64=(v,o,x)=>{v.setUint32(o,Math.floor(x/4294967296));v.setUint32(o+4,x>>>0);};
 const get64=(v,o)=>v.getUint32(o)*4294967296+v.getUint32(o+4);
@@ -126,6 +126,12 @@ const startHttps=()=>{
 // acknowledges them; a lost WebSocket is replaced by a new one that names the
 // last batch received, the server replays the rest and skips what it already
 // applied of ours.
+//
+// Rotation (CFG.rot = [KiB min, max, seconds min, max], 0 = off): past a
+// volume or age drawn per socket, in a pause of the traffic if one comes
+// within 10 s, a new socket opens next to the current one (marked ".r") and
+// takes over once open; the server drops the old one at the upgrade.
+const draw=(lo,hi)=>lo+Math.random()*(hi-lo);
 const release=ack=>{
  if(ack>S.upSeq){fail();return;}
  while(S.sent.length&&S.sent[0].seq<=ack){S.sentBytes-=S.sent[0].buf.byteLength;S.sent.shift();}
@@ -137,29 +143,50 @@ const reconnect=()=>{
  const d=S.retryDelay;S.retryDelay=Math.min(S.retryDelay*2,4000);
  setTimeout(()=>{if(!S.closed&&!S.ws)startWs();},d);
 };
-const startWs=()=>{
- let opened=false,ws,ackTimer=null,watch=null,lastRx=0;
- try{ws=new WebSocket('wss://'+location.host+api('ws'),['tproxy-v2.'+S.token+'.'+S.downSeq]);}
- catch(e){if(S.wsOpened)reconnect();else startHttps();return;}
- ws.binaryType='arraybuffer';S.ws=ws;
+const startWs=rotating=>{
+ let opened=false,ws,ackTimer=null,watch=null,lastRx=0,lastIo=0,born=0,bytes=0,dueAt=0;
+ const limitBytes=CFG.rot[1]?draw(CFG.rot[0],CFG.rot[1])*1024:Infinity;
+ const limitMs=CFG.rot[3]?draw(CFG.rot[2],CFG.rot[3])*1000:Infinity;
+ try{ws=new WebSocket('wss://'+location.host+api('ws'),['tproxy-v2.'+S.token+'.'+S.downSeq+(rotating?'.r':'')]);}
+ catch(e){if(rotating)return;if(S.wsOpened)reconnect();else startHttps();return;}
+ ws.binaryType='arraybuffer';
+ if(rotating)S.next=ws;else S.ws=ws;
+ const io=n=>{bytes+=n;lastIo=Date.now();};
  const timer=setTimeout(()=>{if(!opened){try{ws.close()}catch(e){}}},10000);
  const sendAck=()=>{
   if(ackTimer){clearTimeout(ackTimer);ackTimer=null;}
   if(S.ws!==ws||!opened||S.ackedDown===S.downSeq)return;
   const b=new ArrayBuffer(9),v=new DataView(b);v.setUint8(0,2);put64(v,1,S.downSeq);
-  S.ackedDown=S.downSeq;S.recvSinceAck=0;ws.send(b);
+  S.ackedDown=S.downSeq;S.recvSinceAck=0;ws.send(b);io(9);
+ };
+ const rotateDue=now=>{
+  if(S.next||S.closed||now<S.rotateAfter||(bytes<limitBytes&&now-born<limitMs))return false;
+  if(!dueAt)dueAt=now;
+  // Prefer a pause; a busy socket still goes within 10 s.
+  return now-lastIo>=300||now-dueAt>=10000;
  };
  ws.onopen=()=>{
-  opened=true;S.wsOpened=true;S.retryUntil=0;clearTimeout(timer);lastRx=Date.now();
-  for(const m of S.sent)ws.send(m.buf);
+  if(rotating){
+   if(S.next!==ws||S.closed){try{ws.close()}catch(e){}return;}
+   S.next=null;
+   const old=S.ws;S.ws=ws;
+   if(old){try{old.close()}catch(e){}}
+  }
+  opened=true;S.wsOpened=true;S.retryUntil=0;clearTimeout(timer);
+  born=lastIo=lastRx=Date.now();
+  for(const m of S.sent){ws.send(m.buf);io(m.buf.byteLength);}
   // The server speaks at least every poll period: silence means a dead path.
-  watch=setInterval(()=>{if(Date.now()-lastRx>(2*CFG.poll+10)*1000){try{ws.close()}catch(e){}}},1000);
+  watch=setInterval(()=>{
+   const now=Date.now();
+   if(now-lastRx>(2*CFG.poll+10)*1000){try{ws.close()}catch(e){}return;}
+   if(S.ws===ws&&rotateDue(now))startWs(true);
+  },250);
   pump();
  };
  ws.onmessage=ev=>{
   if(S.ws!==ws)return;
   if(!(ev.data instanceof ArrayBuffer)||ev.data.byteLength<9){fail();return;}
-  lastRx=Date.now();
+  lastRx=Date.now();io(ev.data.byteLength);
   const b=ev.data,v=new DataView(b),kind=v.getUint8(0);
   if(kind===2){if(b.byteLength!==9){fail();return;}release(get64(v,1));return;}
   if(kind!==1||b.byteLength<17){fail();return;}
@@ -173,9 +200,17 @@ const startWs=()=>{
  ws.onerror=()=>{};
  ws.onclose=()=>{
   clearTimeout(timer);if(watch)clearInterval(watch);if(ackTimer)clearTimeout(ackTimer);
+  if(S.next===ws){
+   // A replacement that never opened: the current socket carries on (the
+   // next attempt waits for a new due time), or, if it is gone, reconnect.
+   S.next=null;S.rotateAfter=Date.now()+30000;
+   if(!S.ws&&!S.closed)reconnect();
+   return;
+  }
   if(S.ws!==ws)return;
   S.ws=null;
-  if(S.closed)return;
+  // A replacement is on its way: it takes over when it opens.
+  if(S.closed||S.next)return;
   // A first socket that never opened (a front or network without
   // WebSocket): the same session continues over HTTPS.
   if(!S.wsOpened){startHttps();return;}
@@ -187,7 +222,7 @@ const startWs=()=>{
    const body=takeBatch(),buf=new ArrayBuffer(17+body.length),v=new DataView(buf);
    v.setUint8(0,1);put64(v,1,++S.upSeq);put64(v,9,S.downSeq);new Uint8Array(buf,17).set(body);
    S.ackedDown=S.downSeq;S.recvSinceAck=0;
-   S.sent.push({seq:S.upSeq,buf});S.sentBytes+=buf.byteLength;ws.send(buf);
+   S.sent.push({seq:S.upSeq,buf});S.sentBytes+=buf.byteLength;ws.send(buf);io(buf.byteLength);
   }
   if(S.queue.length&&S.sentBytes<MAX_SENT)setTimeout(pump,50);
  };
@@ -251,7 +286,7 @@ addEventListener('message',ev=>{
 std::string_view bridge_script() { return kScript; }
 
 BridgePage bridge_page(std::string_view bootstrap, std::string_view base, std::string_view host,
-                       std::string_view nonce, int long_poll_seconds) {
+                       std::string_view nonce, const BridgeOptions& options) {
     BridgePage page;
     // Every value is base64url, a validated base path or a DNS name: nothing
     // needs escaping inside the JSON literal.
@@ -259,7 +294,9 @@ BridgePage bridge_page(std::string_view bootstrap, std::string_view base, std::s
     config.append(bootstrap);
     config += "\",base:\"";
     config.append(base);
-    config += "\",poll:" + std::to_string(long_poll_seconds) + "};";
+    config += "\",poll:" + std::to_string(options.long_poll_seconds) + ",rot:[" +
+              std::to_string(options.rotate_kib_min) + "," + std::to_string(options.rotate_kib_max) + "," +
+              std::to_string(options.rotate_seconds_min) + "," + std::to_string(options.rotate_seconds_max) + "]};";
     page.html = "<!doctype html><html><head><meta charset=\"utf-8\"><title></title></head><body><script nonce=\"";
     page.html.append(nonce);
     page.html += "\">";
