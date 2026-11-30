@@ -23,7 +23,8 @@ struct Harness {
                                   opened.insert(id);
                                   return true;
                               },
-                              [this](std::uint32_t id) { closed.push_back(id); }}) {}
+                              [this](std::uint32_t id) { closed.push_back(id); },
+                              {}}) {}
 };
 
 Bytes frames(std::initializer_list<std::tuple<FrameType, std::uint32_t, Bytes>> list) {

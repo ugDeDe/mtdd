@@ -37,6 +37,11 @@ std::vector<int> allowed_cpus() {
     return cpus;
 }
 
+// Thread name for top -H and /proc (15 characters at most).
+void name_current_thread(const std::string& name) noexcept {
+    (void)::pthread_setname_np(::pthread_self(), name.substr(0, 15).c_str());
+}
+
 // Best effort: a refused pin (container policy, CPU hot-unplug) only loses
 // the locality gain.
 void pin_current_thread(int cpu) noexcept {
@@ -282,6 +287,7 @@ void Runtime::RuntimeState::run_impl() {
             const int cpu = cpus.empty() ? -1 : cpus[index];
             threads.emplace_back([this, index, cpu, &record] {
                 if (cpu >= 0) pin_current_thread(cpu);
+                name_current_thread("mtdd-r" + std::to_string(index));
                 try {
                     reactors[index]->run();
                 } catch (...) {
@@ -300,6 +306,8 @@ void Runtime::RuntimeState::run_impl() {
         throw;
     }
     if (!cpus.empty()) pin_current_thread(cpus.front());
+    // Reactor 0 runs on the caller's thread (the main thread in production):
+    // it keeps the process name, so pidof and ps still find "mtdd".
     try {
         reactors.front()->run();
     } catch (...) {

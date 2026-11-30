@@ -106,8 +106,18 @@ Session::Uplink Session::apply(std::span<const std::uint8_t> batch) {
                 if (found == streams_.end()) break;
                 auto& stream = found->second;
                 stream.recv_credit -= frame.payload.size();
-                stream.up.insert(stream.up.end(), frame.payload.begin(), frame.payload.end());
-                uplink_pending_ += frame.payload.size();
+                std::span<const std::uint8_t> rest = frame.payload;
+                if (stream.up.size() == stream.up_offset && hooks_.write) {
+                    // Nothing queued before it: straight to the backend.
+                    const std::size_t sent = std::min(hooks_.write(frame.stream, rest), rest.size());
+                    if (sent != 0) {
+                        stream.recv_credit += sent;
+                        windows_due_[frame.stream] += static_cast<std::uint32_t>(sent);
+                        rest = rest.subspan(sent);
+                    }
+                }
+                stream.up.insert(stream.up.end(), rest.begin(), rest.end());
+                uplink_pending_ += rest.size();
                 break;
             }
             case FrameType::close: {
@@ -235,6 +245,8 @@ bool Session::has_downlink() const { return !down_.empty() || !windows_due_.empt
 
 std::vector<std::uint8_t> Session::take_batch() { return build_batch(); }
 
+void Session::append_batch(std::vector<std::uint8_t>& out) { build_batch_into(out); }
+
 Session::Down Session::poll_down(std::uint64_t cursor) {
     if (unacked_) {
         if (cursor == down_cursor_) return Down{Down::Kind::batch, down_cursor_ + 1, *unacked_};
@@ -291,18 +303,24 @@ void Session::flush_windows() {
 }
 
 std::vector<std::uint8_t> Session::build_batch() {
-    flush_windows();
     std::vector<std::uint8_t> batch;
+    build_batch_into(batch);
+    return batch;
+}
+
+void Session::build_batch_into(std::vector<std::uint8_t>& out) {
+    flush_windows();
+    const std::size_t start = out.size();
     std::size_t frames = 0;
     while (!down_.empty() && frames < kMaxFramesPerBatch) {
         const auto& next = down_.front().bytes;
-        if (!batch.empty() && batch.size() + next.size() > limits_.batch_bytes) break;
-        batch.insert(batch.end(), next.begin(), next.end());
+        const std::size_t size = out.size() - start;
+        if (size != 0 && size + next.size() > limits_.batch_bytes) break;
+        out.insert(out.end(), next.begin(), next.end());
         downlink_pending_ -= next.size();
         down_.pop_front();
         ++frames;
     }
-    return batch;
 }
 
 }  // namespace mtdd::web

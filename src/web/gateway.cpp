@@ -16,6 +16,7 @@
 
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
@@ -551,7 +552,7 @@ struct Loop {
     }
 
     void read_conn(Conn& conn, Clock::time_point now) {
-        std::array<std::uint8_t, kReadChunk> chunk{};
+        auto& chunk = scratch;
         while (conn.in.size() < kMaxConnBuffer) {
             const ssize_t got = ::recv(conn.fd.get(), chunk.data(), chunk.size(), 0);
             if (got > 0) {
@@ -969,7 +970,10 @@ struct Loop {
             SessionEntry* raw = session.get();
             session->logic = std::make_unique<Session>(
                 limits, Session::Hooks{[this, raw](std::uint32_t id) { return open_stream(*raw, id); },
-                                       [this, raw](std::uint32_t id) { drop_stream(*raw, id); }});
+                                       [this, raw](std::uint32_t id) { drop_stream(*raw, id); },
+                                       [this, raw](std::uint32_t id, std::span<const std::uint8_t> data) {
+                                           return write_direct(*raw, id, data);
+                                       }});
             bootstrap.session = session->token;
             shared.add_token(session->token);
             entry = raw;
@@ -1236,10 +1240,30 @@ struct Loop {
         pump(*session);
     }
 
+    // Client DATA straight to the stream socket while nothing is queued
+    // before it (no copy into the session); the rest is queued.
+    std::size_t write_direct(SessionEntry& session, std::uint32_t id, std::span<const std::uint8_t> data) {
+        const auto found = session.streams.find(id);
+        if (found == session.streams.end()) return 0;
+        std::size_t done = 0;
+        while (done < data.size()) {
+            const ssize_t sent = ::send(found->second.fd.get(), data.data() + done, data.size() - done,
+                                        MSG_NOSIGNAL | MSG_DONTWAIT);
+            if (sent > 0) {
+                done += static_cast<std::size_t>(sent);
+            } else if (sent < 0 && errno == EINTR) {
+                continue;
+            } else {
+                break;  // would block, or the backend failed (read_stream sees it)
+            }
+        }
+        return done;
+    }
+
     // True when the backend is gone.
     bool read_stream(SessionEntry& session, std::uint32_t id) {
         auto& stream = session.streams.at(id);
-        std::array<std::uint8_t, kMaxRelayData> buffer{};
+        auto& buffer = scratch;
         while (true) {
             const std::size_t room = session.logic->downlink_room(id);
             if (room == 0) return false;
@@ -1296,8 +1320,7 @@ struct Loop {
             if (conn.state != Conn::State::websocket) return;
             while (session.logic->has_downlink() && conn.out.size() - conn.out_offset < kWsOutLimit) {
                 const auto start = begin_ws_binary(conn.out);
-                const auto batch = session.logic->take_batch();
-                conn.out.insert(conn.out.end(), batch.begin(), batch.end());
+                session.logic->append_batch(conn.out);
                 finish_ws_binary(conn.out, start);
             }
             flush(conn);
@@ -1398,7 +1421,7 @@ struct Loop {
             conn.decoy_connecting = false;
         }
         if ((events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP)) != 0 && !conn.decoy_eof) {
-            std::array<std::uint8_t, kReadChunk> chunk{};
+            auto& chunk = scratch;
             while (conn.out.size() - conn.out_offset < kSpliceBuffer) {
                 const ssize_t got = ::recv(conn.decoy.get(), chunk.data(), chunk.size(), 0);
                 if (got > 0) {
@@ -1425,7 +1448,7 @@ struct Loop {
             return;
         }
         if ((events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP)) != 0 && !conn.read_eof) {
-            std::array<std::uint8_t, kReadChunk> chunk{};
+            auto& chunk = scratch;
             while (conn.to_decoy.size() - conn.to_decoy_offset < kSpliceBuffer) {
                 const ssize_t got = ::recv(conn.fd.get(), chunk.data(), chunk.size(), 0);
                 if (got > 0) {
@@ -1666,6 +1689,8 @@ struct Loop {
     std::unordered_map<std::string, Capability> capabilities;  // host "\n" capability
     std::unordered_map<std::string, std::uint64_t> user_generations;
     StringSet credential_strings;  // this host's capabilities (live tokens are in Shared)
+    // Receive scratch, never zeroed: every read fills only what it returns.
+    std::vector<std::uint8_t> scratch = std::vector<std::uint8_t>(std::max(kReadChunk, kMaxRelayData));
     std::mutex adopt_mutex;
     std::vector<Adopted> adopted;
 };
@@ -1694,6 +1719,8 @@ void Gateway::start() {
     impl_->started = true;
     for (auto& loop : impl_->shared.loops) {
         loop->thread = std::thread([raw = loop.get()] {
+            const std::string name = "mtdd-web" + std::to_string(raw->index);
+            (void)::pthread_setname_np(::pthread_self(), name.c_str());
             try {
                 raw->run();
             } catch (const std::exception& error) {

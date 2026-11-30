@@ -156,6 +156,14 @@ public:
         append(out, frame);
         return out;
     }
+    // One more transport message after the first.
+    Bytes next_bytes(const Bytes& payload) {
+        Bytes frame;
+        put32(frame, static_cast<std::uint32_t>(payload.size()));
+        append(frame, payload);
+        c2s_->apply(frame);
+        return frame;
+    }
     // Feeds relay DATA; true once one whole message is decoded into `payload`.
     bool feed(const Bytes& data, Bytes& payload) {
         Bytes plain = data;
@@ -417,10 +425,15 @@ Bytes ws_client_frame(std::uint8_t opcode, const Bytes& payload) {
     const std::array<std::uint8_t, 4> mask{9, 8, 7, 6};
     if (payload.size() < 126) {
         out.push_back(static_cast<std::uint8_t>(0x80 | payload.size()));
-    } else {
+    } else if (payload.size() <= 0xffff) {
         out.push_back(0x80 | 126);
         out.push_back(static_cast<std::uint8_t>(payload.size() >> 8));
         out.push_back(static_cast<std::uint8_t>(payload.size()));
+    } else {
+        out.push_back(0x80 | 127);
+        for (int shift = 56; shift >= 0; shift -= 8) {
+            out.push_back(static_cast<std::uint8_t>(static_cast<std::uint64_t>(payload.size()) >> shift));
+        }
     }
     out.insert(out.end(), mask.begin(), mask.end());
     for (std::size_t i = 0; i < payload.size(); ++i) out.push_back(payload[i] ^ mask[i & 3]);
@@ -692,4 +705,107 @@ TEST(WebGateway, SessionsWorkAcrossEventLoops) {
     }
     EXPECT_TRUE(wait_for([&] { return h.gateway->counters().sessions_live == 13; }, 2000ms));
     EXPECT_GT(h.gateway->counters().handoffs, 0U) << "no request crossed loops: the test proved nothing";
+}
+
+namespace {
+
+double task_cpu_seconds(const std::string& name_prefix) {
+    double total = 0;
+    for (const auto& entry : std::filesystem::directory_iterator("/proc/self/task")) {
+        std::ifstream comm(entry.path() / "comm");
+        std::string name;
+        std::getline(comm, name);
+        if (name.rfind(name_prefix, 0) != 0) continue;
+        total += thread_cpu_seconds(static_cast<pid_t>(std::stoi(entry.path().filename().string())));
+    }
+    return total;
+}
+
+}  // namespace
+
+// CPU per GiB of the WEB path (gateway loop + reactor) against a FakeTLS
+// client on the same core and fake DC. MTDD_BENCH=1 to run.
+TEST(WebGateway, BenchmarkWebPathCpuPerGiB) {
+    if (std::getenv("MTDD_BENCH") == nullptr) GTEST_SKIP() << "set MTDD_BENCH=1";
+    constexpr std::size_t kChunk = 64 * 1024;
+    constexpr std::size_t kTotal = 256U << 20;
+    Harness h;
+    Front front(h.gateway->port());
+    Response created;
+    const auto token = h.create(front, h.bridge(front), created);
+    ASSERT_FALSE(token.empty());
+    const int fd = connect_loopback(h.gateway->port());
+    const std::string upgrade = std::string("GET /api/v1/ws HTTP/1.1\r\nHost: ") + kHost +
+                                "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
+                                "Sec-WebSocket-Protocol: tproxy-v1." + token + "\r\n\r\n";
+    ASSERT_TRUE(send_all(fd, text_of(upgrade)));
+    Bytes carry;
+    Response switched;
+    ASSERT_TRUE(read_response(fd, switched, carry));
+    ASSERT_EQ(switched.status, 101);
+
+    StreamCrypto stream(9);
+    const Bytes payload(kChunk, 0x5a);
+    const double web0 = task_cpu_seconds("mtdd-web");
+    const double reactor0 = thread_cpu_seconds(h.daemon.worker_tid());
+    const auto started = std::chrono::steady_clock::now();
+    std::uint64_t credit = mtdd::web::kInitialCredit;
+    std::size_t sent = 0, received = 0, window_due = 0;
+    bool first = true;
+    while (received < kTotal) {
+        while (sent < kTotal && credit >= kChunk + 4 + (first ? 64 : 0)) {
+            Bytes batch;
+            if (first) append(batch, frame_bytes(FrameType::open, 1));
+            const Bytes data = first ? stream.first_bytes(payload) : stream.next_bytes(payload);
+            append(batch, frame_bytes(FrameType::data, 1, data));
+            ASSERT_TRUE(send_all(fd, ws_client_frame(0x2, batch)));
+            credit -= data.size();
+            sent += kChunk;
+            first = false;
+        }
+        std::uint8_t opcode = 0;
+        Bytes message;
+        ASSERT_TRUE(read_ws_frame(fd, carry, opcode, message));
+        for (const auto& frame : frames_of(message)) {
+            if (frame.type == FrameType::window) {
+                credit += (static_cast<std::uint32_t>(frame.payload[0]) << 24) |
+                          (static_cast<std::uint32_t>(frame.payload[1]) << 16) |
+                          (static_cast<std::uint32_t>(frame.payload[2]) << 8) | frame.payload[3];
+            } else if (frame.type == FrameType::data) {
+                received += frame.payload.size();
+                window_due += frame.payload.size();
+            }
+        }
+        if (window_due >= 512 * 1024) {
+            Bytes grant;
+            mtdd::web::append_window(grant, 1, static_cast<std::uint32_t>(window_due));
+            ASSERT_TRUE(send_all(fd, ws_client_frame(0x2, grant)));
+            window_due = 0;
+        }
+    }
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    const double web = task_cpu_seconds("mtdd-web") - web0;
+    const double reactor = thread_cpu_seconds(h.daemon.worker_tid()) - reactor0;
+    const double gib = 2.0 * static_cast<double>(kTotal) / (1U << 30);  // up + down
+    ::close(fd);
+    std::printf("WEB: gateway %.2f + reactor %.2f = %.2f CPU-s/GiB (%.0f MB/s)\n", web / gib,
+                reactor / gib, (web + reactor) / gib, gib * 1073.741824 / seconds);
+    // The fake DC serves one connection at a time: let the WEB one end.
+    ASSERT_TRUE(wait_for([&] { return h.gateway->counters().streams_live == 0; }, 5000ms));
+    std::this_thread::sleep_for(300ms);
+
+    // The same bytes over FakeTLS to the same fake DC.
+    TestClient client(h.daemon.port(), secret_bytes());
+    ASSERT_TRUE(client.valid());
+    ASSERT_TRUE(client.send_hello());
+    ASSERT_TRUE(client.start_obfuscation(2));
+    const double fake0 = thread_cpu_seconds(h.daemon.worker_tid());
+    for (std::size_t moved = 0; moved < kTotal; moved += kChunk) {
+        ASSERT_TRUE(client.send_message_chunked(payload, 16000));
+        Bytes echoed;
+        ASSERT_TRUE(client.read_message(echoed, 10000));
+    }
+    const double fake = thread_cpu_seconds(h.daemon.worker_tid()) - fake0;
+    std::printf("FakeTLS: reactor %.2f CPU-s/GiB\n", fake / gib);
 }

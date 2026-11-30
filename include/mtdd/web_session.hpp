@@ -38,9 +38,13 @@ public:
     // open(stream) creates the stream's backend; false refuses the stream
     // (CLOSE goes back, the session continues). closed(stream) drops the
     // backend after a client CLOSE or session end.
+    // write(stream, data): optional; writes client DATA straight to the
+    // stream's backend when nothing is queued before it and returns how much
+    // went out (the rest is queued). Credit is returned as for queued bytes.
     struct Hooks {
         std::function<bool(std::uint32_t)> open;
         std::function<void(std::uint32_t)> closed;
+        std::function<std::size_t(std::uint32_t, std::span<const std::uint8_t>)> write;
     };
 
     enum class Uplink { ok, retry, fail };
@@ -82,6 +86,8 @@ public:
     bool has_downlink() const;
     // WebSocket: the next batch of whole frames (empty when nothing queued).
     std::vector<std::uint8_t> take_batch();
+    // The same batch appended to `out` (no intermediate buffer).
+    void append_batch(std::vector<std::uint8_t>& out);
 
     struct Down {
         enum class Kind { batch, wait, bad } kind{Kind::wait};
@@ -118,6 +124,7 @@ private:
     void queue_frame(FrameType type, std::uint32_t stream, std::span<const std::uint8_t> payload);
     void flush_windows();
     std::vector<std::uint8_t> build_batch();
+    void build_batch_into(std::vector<std::uint8_t>& out);
 
     SessionLimits limits_;
     Hooks hooks_;
