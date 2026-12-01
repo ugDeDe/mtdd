@@ -328,7 +328,8 @@ WINDOW, а `want_input()` приходит, когда ядро снова чи�
   потоки так же, как на TCP-соединения.
 - Смерть сессии: нет запросов (HTTPS) или нового WebSocket (v2) дольше
   `web.reconnect_grace_seconds`, потеря WebSocket v1, `DELETE /session` →
-  закрытие всех потоков с причиной `web_carrier_lost`. Счётчик
+  закрытие всех потоков сессии; в `mtdd_relay_closes_total` они идут с
+  причиной `client_eof`, отдельной причины для WEB нет. Счётчик
   `mtdd_web_session_ends_total{reason}`: `ws_closed`, `ws_error`,
   `ws_ping_timeout`, `ws_protocol`, `deleted`, `https_idle`, `revoked`,
   `protocol_error`, `shutdown`. Сессия v2, не дождавшаяся нового WebSocket,
@@ -515,11 +516,14 @@ base path.
 - `GET /v1/users/{name}/links` дополняется WEB-ссылками для каждого хоста и
   режима; `install.sh` печатает их вместе с FakeTLS-ссылкой.
 - `GET /v1/web` (read): сессии, потоки, транспорты, отказы по причинам.
-- Метрики: `mtdd_web_sessions`, `mtdd_web_streams`,
-  `mtdd_web_requests_total{endpoint,result}`, `mtdd_web_decoy_requests_total`,
-  `mtdd_web_carrier_bytes_total{direction,carrier}`,
-  `mtdd_relay_closes_total{reason="web_carrier_lost"}`. Логические потоки
-  входят в существующие метрики клиентов и пользователей.
+- Метрики: `mtdd_web_bridge_pages_total`, `mtdd_web_sessions_created_total`,
+  `mtdd_web_sessions{carrier}`, `mtdd_web_streams`,
+  `mtdd_web_streams_refused_total`, `mtdd_web_ws_resumes_total`,
+  `mtdd_web_ws_rotations_total`, `mtdd_web_session_ends_total{reason}`,
+  `mtdd_web_decoy_requests_total`, `mtdd_web_local_404_total`,
+  `mtdd_web_local_404_reasons_total{reason}`; описание — в
+  [METRICS.md](METRICS.md#web-прокси). Логические потоки входят в
+  существующие метрики клиентов и пользователей.
 
 ## Что из существующего работает для WEB
 
@@ -529,7 +533,7 @@ base path.
 | Шардированные счётчики, очереди дедлайнов, бюджет реактора | работает |
 | Шейпинг медиа, лимиты скорости, `max_connections`, `max_devices` | работает; пауза c2s превращается в задержку WINDOW |
 | Уникальные IP, `watch`, подозрительные адреса | работает при доверенном `X-Forwarded-For` |
-| Причины закрытия, метрики relay | работает, плюс `web_carrier_lost` |
+| Причины закрытия, метрики relay | работает; потоки закрытой сессии считаются как `client_eof` |
 | s2c-записи под TLS 1.3, ServerHello mirror/delay, `hello_hold`, `hello_masking_timeout` | не применяется: внешний TLS — Caddy (этапы 2–3) или наш TLS-сервер (этап 4) |
 | JA4, TCP-отпечаток | не применяется к потокам; на этапе 4 — к настоящему ClientHello |
 | `s2c_padding_max_bytes` | 0 для WEB |

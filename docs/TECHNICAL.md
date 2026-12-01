@@ -624,11 +624,11 @@ RSS процесса ≈ буферы пересылки (учётная цел�
 `/v1/status` отдаёт сводные счётчики (активные соединения, принятые и
 отклонённые подключения, рукопожатия по результатам, аптайм) и срез по DC
 (`me_dcs`: соединения, готовые, переподключения). `/metrics` — формат
-Prometheus; полезные семейства:
+Prometheus; полный справочник — [METRICS.md](METRICS.md), полезные семейства:
 
 | Метрика | Смысл |
 | --- | --- |
-| `mtdd_me_pool_connections`, `mtdd_me_pool_ready`, `mtdd_me_pool_target` | Текущий, готовый и целевой размер пула ME по DC |
+| `mtdd_me_connections`, `mtdd_me_pool_ready`, `mtdd_me_pool_target` | Текущий, готовый и целевой размер пула ME по DC (`mtdd_me_pool_connections` — устаревший синоним первой) |
 | `mtdd_me_bound_clients` | Клиенты, привязанные к writer'ам DC |
 | `mtdd_me_scale_up_total`, `mtdd_me_scale_down_total` | События расширения и сокращения пула |
 | `mtdd_me_creation_failures_total` | Неудачи создания writer'ов (в т.ч. по бюджету) |
