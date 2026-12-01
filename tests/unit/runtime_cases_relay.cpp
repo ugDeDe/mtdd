@@ -1573,7 +1573,12 @@ TEST(Runtime, MediaTotalIsSharedPerUserBeforePerConnection) {
     ASSERT_TRUE(wait_for([&] { return daemon.services.stats.ready(); }, 4s));
     std::atomic<bool> stop{false};
     std::atomic<int> failures{0};
-    const auto fetch = [&](const A16& secret, std::uint8_t variant) {
+    // Counted by the clients as each answer arrives: the per-user payload
+    // counters are published in batches and lag by whole answers, which on a
+    // slow runner skews a few-second window.
+    std::atomic<std::uint64_t> alice_received{0};
+    std::atomic<std::uint64_t> bob_received{0};
+    const auto fetch = [&](const A16& secret, std::uint8_t variant, std::atomic<std::uint64_t>& received) {
         TestClient client(daemon.port(), secret);
         if (!client.valid() || !client.send_hello(0, variant) || !client.start_obfuscation(-2)) {
             failures.fetch_add(1);
@@ -1586,19 +1591,21 @@ TEST(Runtime, MediaTotalIsSharedPerUserBeforePerConnection) {
                 if (!stop.load()) failures.fetch_add(1);
                 return;
             }
+            received.fetch_add(response.size());
         }
     };
-    std::thread alice_one(fetch, secret_bytes(), 0);
-    std::thread alice_two(fetch, secret_bytes(), 1);
-    std::thread bob(fetch, bob_secret_bytes(), 2);
-    const auto alice_metrics = daemon.services.stats.user("alice");
-    const auto bob_metrics = daemon.services.stats.user("bob");
+    std::thread alice_one(fetch, secret_bytes(), 0, std::ref(alice_received));
+    std::thread alice_two(fetch, secret_bytes(), 1, std::ref(alice_received));
+    std::thread bob(fetch, bob_secret_bytes(), 2, std::ref(bob_received));
     std::this_thread::sleep_for(2000ms);  // past the bursts and the first split
-    const std::uint64_t alice0 = alice_metrics->payload_s2c_bytes();
-    const std::uint64_t bob0 = bob_metrics->payload_s2c_bytes();
-    std::this_thread::sleep_for(5000ms);
-    const auto alice_bytes = static_cast<double>(alice_metrics->payload_s2c_bytes() - alice0);
-    const auto bob_bytes = static_cast<double>(bob_metrics->payload_s2c_bytes() - bob0);
+    const std::uint64_t alice0 = alice_received.load();
+    const std::uint64_t bob0 = bob_received.load();
+    // About 30 answers of 128 KiB at the total: long enough that being one or
+    // two whole answers apart does not decide the ratio.
+    constexpr double kWindowSeconds = 8.0;
+    std::this_thread::sleep_for(8000ms);
+    const auto alice_bytes = static_cast<double>(alice_received.load() - alice0);
+    const auto bob_bytes = static_cast<double>(bob_received.load() - bob0);
     stop.store(true);
     alice_one.join();
     alice_two.join();
@@ -1609,7 +1616,7 @@ TEST(Runtime, MediaTotalIsSharedPerUserBeforePerConnection) {
     EXPECT_LT(alice_bytes / bob_bytes, 1.5) << "alice=" << alice_bytes << " bob=" << bob_bytes;
     EXPECT_GT(alice_bytes / bob_bytes, 0.6) << "alice=" << alice_bytes << " bob=" << bob_bytes;
     // Together they stay near the total (ME answers are whole, so allow slack).
-    EXPECT_LT((alice_bytes + bob_bytes) / 5.0, 500000.0 * 1.4);
+    EXPECT_LT((alice_bytes + bob_bytes) / kWindowSeconds, 500000.0 * 1.4);
 }
 
 TEST(Runtime, MediaShareUnusedByALightConnectionGoesToTheHeavyOne) {

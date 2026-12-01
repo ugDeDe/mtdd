@@ -10,6 +10,7 @@
 #include <openssl/x509.h>
 #include <poll.h>
 
+#include <cctype>
 #include <regex>
 
 // ---------------------------------------------------------------------------
@@ -105,6 +106,11 @@ public:
         std::string line;
         std::getline(lines, line);
         response = TlsResponse{};
+        // Not a status line (the echo site returns the request itself): no
+        // HTTP response to parse.
+        if (line.size() < 12 || line.compare(0, 5, "HTTP/") != 0 ||
+            !std::isdigit(static_cast<unsigned char>(line[9])))
+            return false;
         response.status = std::stoi(line.substr(9, 3));
         while (std::getline(lines, line)) {
             if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -231,9 +237,11 @@ TEST(WebTls, BridgeAndSessionThroughKernelTls) {
     EXPECT_EQ(gone.status, 204);
 
     // The site behind the gateway answers everything else, through kTLS too.
+    // The echo site sends the request back instead of a response, so only its
+    // arrival is checked.
     TlsResponse site;
-    ASSERT_TRUE(client.request("GET", "/robots.txt", {}, {}, site) || true);
-    EXPECT_GE(h.site.accepted(), 1U);
+    (void)client.request("GET", "/robots.txt", {}, {}, site);
+    EXPECT_TRUE(wait_for([&] { return h.site.accepted() >= 1; }, 3000ms));
 }
 
 TEST(WebTls, AcmeAndForeignNamesStillGoToMasking) {
@@ -260,12 +268,18 @@ TEST(WebTls, WithoutFakeTlsEveryNameGetsTheWebCertificate) {
     {
         TlsClient other(h.daemon.port(), "other.example.org");
         EXPECT_TRUE(other.connected()) << "no FakeTLS site to mask as: our own TLS answers";
+        // Stay connected and send a request, as a browser would: a client that
+        // hangs up right after the handshake may be gone before the hand-off.
+        // The echo site returns the request, so the reply is not parsed.
+        TlsResponse ignored;
+        (void)other.request("GET", "/", {}, {}, ignored);
+        // The front hands the socket to a gateway loop through a queue.
+        EXPECT_TRUE(wait_for([&] { return h.gateway->counters().native_tls >= 1; }, 3000ms));
     }
     {
         TlsClient acme(h.daemon.port(), kTlsHost, "acme-tls/1");
         EXPECT_FALSE(acme.connected()) << "ACME TLS-ALPN still belongs to the issuer behind masking";
     }
-    EXPECT_GE(h.gateway->counters().native_tls, 1U);
 }
 
 TEST(WebTls, FakeTlsClientsAreUnaffected) {
