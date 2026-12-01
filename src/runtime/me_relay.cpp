@@ -28,6 +28,7 @@ void Runtime::Impl::on_me_ready(MeConn& me, Time now) {
     me.candidate = 0;
     me.attempt = 0;
     deadlines_.erase(me.token);
+    note_me_dial_result(me, true, now);
     // Successor-first replacement: publish this generation as the serving one
     // BEFORE any victim starts draining. Readiness and client routing therefore
     // never observe a gap: the previous generation keeps taking clients and
@@ -152,6 +153,34 @@ bool Runtime::Impl::stage_me_bytes(MeConn& me, std::span<const std::uint8_t> byt
         return false;
     }
     return true;
+}
+
+Runtime::Impl::MeCloseStage Runtime::Impl::stage_me_close(MeConn& me,
+                                                           const detail::ConnId& conn_id,
+                                                           bool fail_after_encode_for_test) {
+    if (!me.session || me.state != MeConn::State::ready || !me.out) return MeCloseStage::skipped;
+    // encode_close() advances write_seq/CBC, so the frame size is admitted
+    // BEFORE encoding: a frame that cannot be staged is skipped instead of
+    // desynchronising the shared ME stream.
+    if (me.frame_bytes + detail::kEncodedCloseFrameBytes > me_frame_capacity()) {
+        return MeCloseStage::skipped;
+    }
+    me_close_buffer_.clear();
+    try {
+        if (me.session->encode_close(conn_id, me_close_buffer_) != protocol::Status::Ok) {
+            return MeCloseStage::skipped;
+        }
+    } catch (const std::exception&) {
+        return MeCloseStage::failed;  // seq/CBC may already have advanced
+    }
+    // Same FIFO as the requests: bytes join `out` behind everything encoded
+    // before them, so the ME sees the stream in encode order.
+    if (fail_after_encode_for_test || !stage_me_bytes(me, me_close_buffer_)) {
+        return MeCloseStage::failed;
+    }
+    reaccount(me);
+    schedule_me_flush(me);
+    return MeCloseStage::staged;
 }
 
 void Runtime::Impl::schedule_me_flush(MeConn& me) {
@@ -453,6 +482,19 @@ void Runtime::Impl::deliver_payload(MeConn& me, const detail::ConnId& id,
         return;
     }
     try {
+        if (client.pending_quick_ack) {
+            // Same open record as the answer below: the ack is never a record
+            // of its own (see Client::pending_quick_ack).
+            frame_buffer_.clear();
+            protocol::encode_quick_ack(client.tls->proto_tag(), *client.pending_quick_ack,
+                                       frame_buffer_);
+            client.pending_quick_ack.reset();
+            if (client.tls->send(frame_buffer_, client.s2c_batch, &client.s2c_open_record) !=
+                protocol::Status::Ok) {
+                defer_close(client.token);
+                return;
+            }
+        }
         // Fused transport framing + TLS record encoding: the intermediate
         // transport header/padding is written directly into the TLS record body
         // (byte-identical wire for the same random stream), so no separate
@@ -481,20 +523,20 @@ void Runtime::Impl::deliver_payload(MeConn& me, const detail::ConnId& id,
         detail::trim_scratch(wire_buffer_);
         reaccount_shared();
         return;
-    } catch (const std::exception&) {
-        // A malformed payload rejected by the shared framing layer is a
-        // session-level protocol fault, not a per-client failure.
-        defer_me_failure(me);
-        detail::trim_scratch(wire_buffer_);
-        reaccount_shared();
-        return;
     } catch (...) {
-        defer_me_failure(me);
+        // The ME frame was already decoded and accepted, and the shared
+        // session's cipher and sequence are untouched by this client's
+        // encoder. A payload that encoder rejects (empty, unaligned, too
+        // large) is a fault of this answer only: close that conn id and keep
+        // the shared writer and every other client multiplexed on it.
+        ++me.ans_dropped_other;
+        stats_.me_answer(worker_index_, me.dc, control::MeAnswerResult::dropped_other);
+        defer_close(client.token);
         detail::trim_scratch(wire_buffer_);
         reaccount_shared();
         return;
     }
-    client.metrics->add_payload(control::Direction::server_to_client, payload.size());
+    add_payload(client, control::Direction::server_to_client, payload.size());
     note_activity(client, payload.size());
     note_ip_payload(client, payload.size());
     // ME shares one socket across users, so s2c cannot be gated at the source.
@@ -503,6 +545,11 @@ void Runtime::Impl::deliver_payload(MeConn& me, const detail::ConnId& id,
     // downloads. A single answer can still exceed the rate momentarily.
     if (client.rate_down != 0) {
         charge_rate(client, control::Direction::server_to_client, payload.size(), now);
+        // An ME answer arrives whole: the request's advance has now paid for
+        // what it was for, and the unused rest goes back at once. Held for
+        // the next request instead, the rest of 128 KiB after a small photo
+        // would keep shared budgets overdrawn by every waiting connection.
+        refund_precharge(client);
     }
     client.awaiting_reply = false;
     ++me.ans_delivered;
@@ -530,28 +577,9 @@ void Runtime::Impl::deliver_quick_ack(MeConn& me, const detail::ConnId& id,
         // Ownership mismatch: never close another writer's logical connection.
         return;
     }
-    try {
-        frame_buffer_.clear();
-        protocol::encode_quick_ack(client.tls->proto_tag(), confirm, frame_buffer_);
-        // Same ordered stream as payload answers of this ME read.
-        if (client.tls->send(frame_buffer_, client.s2c_batch, &client.s2c_open_record) !=
-            protocol::Status::Ok) {
-            defer_close(client.token);
-            detail::trim_scratch(frame_buffer_);
-            return;
-        }
-        if (!client.in_s2c_batch) {
-            client.in_s2c_batch = true;
-            s2c_batch_tokens_.push_back(client.token);
-        }
-    } catch (const std::bad_alloc&) {
-        defer_close(client.token);
-    } catch (const std::exception&) {
-        defer_me_failure(me);
-    } catch (...) {
-        defer_me_failure(me);
-    }
-    detail::trim_scratch(frame_buffer_);
+    // Held until the next answer to this client (deliver_payload) so it is
+    // never a TLS record of its own.
+    client.pending_quick_ack = confirm;
 }
 
 void Runtime::Impl::MeSink::on_proxy_payload(const detail::ConnId& id,

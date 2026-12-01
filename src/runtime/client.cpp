@@ -1,4 +1,5 @@
 #include "internal.hpp"
+#include "random.hpp"
 
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -39,6 +40,25 @@ bool ascii_iequals(std::string_view left, std::string_view right) {
         if (lower(left[i]) != lower(right[i])) return false;
     }
     return true;
+}
+
+// Hello SNI as grouped for the key prefilter: ASCII lowercase, one trailing
+// dot dropped. Writes into `out` to reuse its storage.
+void normalize_sni(std::string_view name, std::string& out) {
+    if (!name.empty() && name.back() == '.') name.remove_suffix(1);
+    out.assign(name);
+    for (auto& c : out) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+}
+
+std::uint64_t user_name_hash(std::string_view name) noexcept {
+    std::uint64_t hash = 0xcbf29ce484222325ULL;
+    for (const char c : name) {
+        hash ^= static_cast<std::uint8_t>(c);
+        hash *= 0x100000001b3ULL;
+    }
+    return hash;
 }
 
 int hex_value(char value) {
@@ -213,7 +233,8 @@ void Runtime::Impl::accept_clients(Time now) {
 
 Runtime::Impl::Client* Runtime::Impl::make_client(io::UniqueFd fd, Time now,
                                                  control::RejectReason& failure,
-                                                 std::optional<io::Endpoint> accepted_peer) {
+                                                 std::optional<io::Endpoint> accepted_peer,
+                                                 bool web_stream) {
     if (!budget_allows(detail::kBudgetHeadroom + 8192)) {
         failure = control::RejectReason::buffer_budget;
         return nullptr;
@@ -230,7 +251,7 @@ Runtime::Impl::Client* Runtime::Impl::make_client(io::UniqueFd fd, Time now,
     }
     // With PROXY protocol only the configured fronts may connect: anyone else
     // could name an arbitrary client address in the header.
-    if (config_.proxy_protocol &&
+    if (config_.proxy_protocol && !web_stream &&
         std::none_of(proxy_allow_.begin(), proxy_allow_.end(), [&](const detail::WatchNet& net) {
             return detail::watch_net_contains(net, *protocol_peer);
         })) {
@@ -264,9 +285,10 @@ Runtime::Impl::Client* Runtime::Impl::make_client(io::UniqueFd fd, Time now,
     // (setup()) and inherited by every accepted socket: no per-connection
     // setsockopt calls on the accept path.
     owned->peer = *protocol_peer;
+    owned->web_stream = web_stream;
     // Behind a PROXY-protocol front the saved SYN is the front's, not the
-    // client's: no TCP fingerprint then.
-    if (config_.fingerprint && !config_.proxy_protocol) {
+    // client's: no TCP fingerprint then (nor on a WEB stream's socketpair).
+    if (config_.fingerprint && !config_.proxy_protocol && !web_stream) {
         std::array<std::uint8_t, 128> syn{};
         socklen_t length = sizeof(syn);
         if (::getsockopt(owned->fd.get(), IPPROTO_TCP, TCP_SAVED_SYN, syn.data(), &length) == 0) {
@@ -274,11 +296,14 @@ Runtime::Impl::Client* Runtime::Impl::make_client(io::UniqueFd fd, Time now,
         }
     }
     owned->accepted_at = now;
-    owned->phase = config_.proxy_protocol ? Client::Phase::proxy_header : Client::Phase::tls_hello;
+    // A WEB stream has no ClientHello: its obfuscated2 init is the first byte.
+    owned->phase = web_stream             ? Client::Phase::tls_handshake
+                   : config_.proxy_protocol ? Client::Phase::proxy_header
+                                            : Client::Phase::tls_hello;
     owned->out.emplace(config_.connection_queue_bytes);
     owned->last_activity = now;
     owned->handshake_pending = true;
-    owned->hello.reserve(512);
+    if (!web_stream) owned->hello.reserve(512);
 
     std::uint64_t token = 0;
     Client* raw = owned.get();
@@ -296,10 +321,23 @@ Runtime::Impl::Client* Runtime::Impl::make_client(io::UniqueFd fd, Time now,
     ++handshake_count_;
     handshake_reserved = false;
     try {
-        deadlines_.set(token, now + config_.handshake_timeout);
+        const auto hold = config_.proxy_protocol || web_stream ? std::chrono::milliseconds{0}
+                                                               : hello_hold_delay();
+        if (web_stream) {
+            // Nothing to mask: a stream that never completes its init closes
+            // at handshake_timeout.
+            raw->deadline_kind = Client::DeadlineKind::handshake;
+            deadlines_.set(token, now + config_.handshake_timeout);
+        } else if (hold.count() > 0) {
+            raw->hello_hold = true;
+            raw->deadline_kind = Client::DeadlineKind::hello_hold;
+            deadlines_.set(token, now + hold);
+        } else {
+            arm_hello_deadlines(*raw, now);
+        }
         reaccount(*raw);
         update_client_interest(*raw);
-        if (!config_.proxy_protocol) admit_client_peer(*raw, now);
+        if (!config_.proxy_protocol || web_stream) admit_client_peer(*raw, now);
     } catch (...) {
         // close_client() is safe here: handshake accounting is still pending and
         // no user metrics have been attached yet.
@@ -307,6 +345,47 @@ Runtime::Impl::Client* Runtime::Impl::make_client(io::UniqueFd fd, Time now,
         throw;
     }
     return raw;
+}
+
+void Runtime::Impl::arm_hello_deadlines(Client& client, Time now) {
+    client.deadline_kind = Client::DeadlineKind::handshake;
+    deadlines_.set(client.token, now + config_.handshake_timeout);
+    if (masking_enabled() && config_.hello_masking_timeout.count() > 0 &&
+        config_.hello_masking_timeout < config_.handshake_timeout) {
+        client.deadline_kind = Client::DeadlineKind::hello_masking;
+        deadlines_.set(client.token, now + config_.hello_masking_timeout);
+    }
+}
+
+std::chrono::milliseconds Runtime::Impl::hello_hold_delay() {
+    const auto low = config_.hello_hold_min.count();
+    const auto high = config_.hello_hold_max.count();
+    if (high <= 0) return std::chrono::milliseconds{0};
+    if (high <= low) return config_.hello_hold_max;
+    const auto span = static_cast<std::uint64_t>(high - low) + 1U;
+    return std::chrono::milliseconds(
+        low + static_cast<std::chrono::milliseconds::rep>(detail::random_u32(random_) % span));
+}
+
+void Runtime::Impl::release_hello_hold(Client& client, Time now) {
+    client.hello_hold = false;
+    // The listener's minimal receive buffer (and the window clamp it set at
+    // the handshake) were inherited; lift both so the window opens. With
+    // window scale 0 the advertised window cannot exceed 64 KiB anyway.
+    const int rcvbuf = 128 * 1024;
+    const int clamp = 65535;
+    (void)::setsockopt(client.fd.get(), SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+    (void)::setsockopt(client.fd.get(), IPPROTO_TCP, TCP_WINDOW_CLAMP, &clamp, sizeof(clamp));
+    if (client.watched) {
+        watch_log(client, "hello_hold",
+                  "held_ms=" + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                  now - client.accepted_at)
+                                                  .count()));
+    }
+    arm_hello_deadlines(client, now);
+    // Level-triggered: bytes queued during the pause raise EPOLLIN at once,
+    // and reading them sends the window update.
+    update_client_interest(client);
 }
 
 void Runtime::Impl::admit_client_peer(Client& client, Time now) {
@@ -317,7 +396,7 @@ void Runtime::Impl::admit_client_peer(Client& client, Time now) {
         }
     }
     bool repeat_visit = false;
-    if (config_.suspects && !client.front_peer) {
+    if (config_.suspects && !client.front_peer && !client.web_stream) {
         const auto seen = shared_->suspects.accept(client.peer, now);
         if (seen.known && config_.suspect_watch_score != 0 &&
             seen.score >= static_cast<double>(config_.suspect_watch_score) &&
@@ -375,10 +454,16 @@ void Runtime::Impl::handle_client(Client& client, std::uint32_t events, Time now
     }
 }
 
-void Runtime::Impl::read_client(Client& client, Time now) {
-    if (client.draining || client.budget_paused || client.read_eof || client.close_requested) return;
-    if (client.c2s_backpressured) return;  // resumed by flush_direct()/pump_c2s()
-    if (client.rate_pause_c2s) return;  // resumed by process_rate_resumes()
+bool Runtime::Impl::client_may_read(Client& client, Time now) {
+    if (client.draining || client.budget_paused || client.read_eof || client.close_requested) return false;
+    if (!client.held_server_hello.empty()) return false;  // released by its deadline
+    if (client.hello_hold) return false;  // released by its deadline
+    if (client.c2s_backpressured) return false;  // resumed by flush_direct()/pump_c2s()
+    if (client.rate_pause_c2s) return false;  // resumed by process_rate_resumes()
+    if (client.phase == Client::Phase::relay && client.rate_up != 0 &&
+        rate_gate(client, control::Direction::client_to_server, now)) {
+        return false;
+    }
     if (!budget_allows(detail::kClientReadReservation)) {
         client.budget_paused = true;
         if (client.phase != Client::Phase::relay) client.handshake_budget_stalled = true;
@@ -386,8 +471,13 @@ void Runtime::Impl::read_client(Client& client, Time now) {
         stats_.add_backpressure(control::Direction::client_to_server);
         note_budget_refusal(control::BudgetRefusal::client_read);
         update_client_interest(client);
-        return;
+        return false;
     }
+    return true;
+}
+
+void Runtime::Impl::read_client(Client& client, Time now) {
+    if (!client_may_read(client, now)) return;
     const std::uint64_t token = client.token;
     std::size_t total = 0;
     while (total < detail::kReadBatch) {
@@ -401,6 +491,10 @@ void Runtime::Impl::read_client(Client& client, Time now) {
                         ? std::min(limit, scan.want)
                         : 0;
             if (limit == 0) break;
+        } else if (client.phase == Client::Phase::tls_front) {
+            // Never past the end of a record: when the handshake completes
+            // no client byte may be left outside the kernel's record layer.
+            limit = std::min(limit, detail::tls_record_want(client.hello));
         } else if (client.phase == Client::Phase::tls_hello) {
             // Read only up to the end of the current record header or body:
             // no byte after the ClientHello (one or more records) lands in
@@ -409,6 +503,12 @@ void Runtime::Impl::read_client(Client& client, Time now) {
             limit = scan.status == protocol::HelloStatus::NeedMoreData
                         ? std::min(limit, scan.want)
                         : 0;
+            // Mode dd: not TLS, so up to the end of the obfuscated2 header.
+            if (scan.status == protocol::HelloStatus::NotTls && (config_.modes & kModeDd) != 0 &&
+                client.hello.size() < protocol::kObfuscationHandshakeSize) {
+                limit = std::min(detail::kReadBatch - total,
+                                 protocol::kObfuscationHandshakeSize - client.hello.size());
+            }
             if (limit == 0) break;
         }
         if (limit > read_buffer_.size()) limit = read_buffer_.size();
@@ -421,6 +521,8 @@ void Runtime::Impl::read_client(Client& client, Time now) {
                                  now);
             if (clients_.find(token) == clients_.end()) return;
             if (client.phase == Client::Phase::fallback) return;
+            // The ServerHello is held back: read nothing past the ClientHello.
+            if (!client.held_server_hello.empty()) break;
             // Leave the rest in the kernel once the upstream queue is full.
             if (client.rate_pause_c2s || client.c2s_backpressured) break;
             // A short read drained the socket. The listener is level-triggered
@@ -457,6 +559,11 @@ void Runtime::Impl::consume_client_bytes(Client& client,
         classify_client_hello(client, now);
         return;
     }
+    if (client.phase == Client::Phase::tls_front) {
+        client.hello.insert(client.hello.end(), wire.begin(), wire.end());
+        feed_tls_front(client, now);
+        return;
+    }
     feed_client_tls(client, wire, now);
 }
 
@@ -491,6 +598,14 @@ void Runtime::Impl::consume_proxy_header(Client& client, Time now) {
 
 void Runtime::Impl::classify_client_hello(Client& client, Time now) {
     const auto scan = protocol::scan_client_hello(client.hello);
+    if (scan.status == protocol::HelloStatus::NotTls && (config_.modes & kModeDd) != 0) {
+        // Mode dd: a plain obfuscated2 client sends its 64-byte header at once.
+        if (client.hello.size() < protocol::kObfuscationHandshakeSize) {
+            reaccount(client);
+            return;
+        }
+        if (accept_raw_client(client, now)) return;
+    }
     if (scan.status == protocol::HelloStatus::NotTls ||
         scan.status == protocol::HelloStatus::Invalid) {
         // Not a ClientHello, split or not. Masking gets the bytes exactly
@@ -583,12 +698,19 @@ void Runtime::Impl::process_client_hello(Client& client, Time now) {
             // The same signed random again, outside the window: a stale replay
             // (older than the replay cache), refused like an in-window one.
             if (client.watched) watch_log(client, "auth", "result=replay");
+            record_ja4(client, record, control::Ja4Outcome::replay);
             suspect(client, control::SuspectSignal::junk);
             shared_->replay_rejected_per_worker[worker_index_].fetch_add(
                 1, std::memory_order_relaxed);
             refuse_replay(control::RejectReason::auth_failed);
             return;
         }
+        // JA4 after the HMAC outcome is known, never before: a failed hello
+        // is fingerprinted only within the sampling budget (record_ja4).
+        record_ja4(client, record,
+                   clock_skew              ? control::Ja4Outcome::clock_skew
+                   : hello_last_throttled_ ? control::Ja4Outcome::throttled
+                                           : control::Ja4Outcome::unauthenticated);
         if (clock_skew) {
             // The secret matched, only the client clock is off: a mis-clocked
             // user, not a guess. Counted by skew, never scored as suspect.
@@ -600,8 +722,9 @@ void Runtime::Impl::process_client_hello(Client& client, Time now) {
         } else if (client.watched) {
             watch_log(client, "auth", "result=bad_secret");
         }
-        if (config_.suspects && !clock_skew) {
-            // E: someone who knows our domain but not a valid secret.
+        if (config_.suspects && !clock_skew && !web_host_hello(record)) {
+            // E: someone who knows our domain but not a valid secret. (A WEB
+            // host's ordinary TLS clients are the WEB proxy's users.)
             const auto sni = protocol::client_hello_sni(record);
             const bool ours = sni && !domain_for_sni(*sni).empty();
             if (config_.fingerprint) {
@@ -621,6 +744,7 @@ void Runtime::Impl::process_client_hello(Client& client, Time now) {
     // Shadow ban: a known checker gets what any unauthenticated visitor gets
     // (the real site), so its list marks this proxy dead. No RST, no refusal.
     if (suspect_shadow_ban(client, now)) {
+        record_ja4(client, record, control::Ja4Outcome::unauthenticated);
         if (masking_enabled()) {
             start_fallback(client, original, now, record);
             return;
@@ -630,32 +754,40 @@ void Runtime::Impl::process_client_hello(Client& client, Time now) {
         return;
     }
 
-    // Replay is checked on the authenticated canonical HMAC before any
-    // ServerHello bytes are produced or the ClientHello reaches FakeTLS. The
-    // cache is shared by all reactors, so a hello observed by one reactor is
-    // rejected by every other one.
-    const auto outcome = shared_->replay.insert(info.canonical_hmac, now);
-    stats_.set_replay_cache_entries(worker_index_, shared_->replay.size());
-    if (client.watched && outcome != detail::ReplayCache::Outcome::accepted) {
-        watch_log(client, "auth", "result=replay");
-    }
-    if (outcome == detail::ReplayCache::Outcome::duplicate) {
-        suspect(client, control::SuspectSignal::junk);
-    }
-    if (outcome == detail::ReplayCache::Outcome::duplicate) {
+    // The replay cache starts empty on every start: a hello signed before
+    // this process started (still inside the clock-skew window right after a
+    // restart) may be a capture replayed against the fresh cache. It gets the
+    // real site, like any replay. Only hellos from the skew window before the
+    // start are affected, i.e. at most the first client_clock_skew_seconds of
+    // uptime, and a client then simply reconnects.
+    if (config_.client_clock_skew_seconds != 0 &&
+        static_cast<std::int64_t>(info.timestamp) < shared_->started_unix) {
+        if (client.watched) watch_log(client, "auth", "result=replay_before_start");
+        record_ja4(client, record, control::Ja4Outcome::replay);
         shared_->replay_rejected_per_worker[worker_index_].fetch_add(
             1, std::memory_order_relaxed);
         refuse_replay(control::RejectReason::auth_failed);
         return;
     }
-    if (outcome == detail::ReplayCache::Outcome::saturated) {
-        // The bounded cache never evicts a live entry. New unique handshakes are
-        // rejected at capacity and reported as replay (documented limitation).
+    // Replay is checked on the authenticated canonical HMAC before any
+    // ServerHello bytes are produced or the ClientHello reaches FakeTLS. The
+    // cache is shared by all reactors, so a hello observed by one reactor is
+    // rejected by every other one.
+    // A full bucket evicts its soonest-expiring entry instead of refusing the
+    // handshake, so a flood of valid hellos cannot lock other users out.
+    const auto outcome = shared_->replay.insert(info.canonical_hmac, now);
+    if (outcome == detail::ReplayCache::Outcome::evicted) stats_.replay_cache_evicted();
+    if (outcome == detail::ReplayCache::Outcome::duplicate) {
+        if (client.watched) watch_log(client, "auth", "result=replay");
+        record_ja4(client, record, control::Ja4Outcome::replay);
+        suspect(client, control::SuspectSignal::junk);
         shared_->replay_rejected_per_worker[worker_index_].fetch_add(
             1, std::memory_order_relaxed);
-        refuse_replay(control::RejectReason::overload);
+        refuse_replay(control::RejectReason::auth_failed);
         return;
     }
+    note_hello_success(client, *user);
+    record_ja4(client, record, control::Ja4Outcome::authenticated);
 
     if (client.phase != Client::Phase::tls_hello) return;
     if (config_.fingerprint) {
@@ -673,87 +805,471 @@ void Runtime::Impl::process_client_hello(Client& client, Time now) {
         watch_log(client, "auth", "result=ok user=" + user->name +
                                       " platform=" + detail::platform_name(client.platform));
     }
-    client.generation = user->generation;
-    client.metrics = stats_.user(user->name);
+    if (!admit_user(client, *user, now)) return;
+    begin_client_tls(client, *user, std::move(info), record, now);
+    if (clients_.find(token) != clients_.end()) reaccount(client);
+}
+
+bool Runtime::Impl::accept_raw_client(Client& client, Time now) {
+    const auto snapshot = users_snapshot_ ? users_snapshot_ : users_.snapshot();
+    if (!snapshot) return false;
+    if (hello_keys_snapshot_ != snapshot) rebuild_hello_keys(snapshot);
+    if (raw_keys_.empty()) return false;
+    const std::span<const std::uint8_t> header(client.hello.data(), protocol::kObfuscationHandshakeSize);
+    // key = SHA-256(header[8..40] || secret), iv = header[40..56]; the
+    // decrypted bytes 56..60 carry the transport tag, dd for this mode.
+    std::array<std::uint8_t, 48> material{};
+    std::copy_n(header.begin() + 8, 32, material.begin());
+    const RawKey* match = nullptr;
+    for (const auto& key : raw_keys_) {
+        std::copy(key.secret.begin(), key.secret.end(), material.begin() + 32);
+        auto aes_key = protocol::crypto::sha256(material);
+        std::array<std::uint8_t, protocol::kObfuscationHandshakeSize> plain{};
+        std::copy(header.begin(), header.end(), plain.begin());
+        protocol::crypto::AesCtr(aes_key, header.subspan<40, 16>()).apply(plain);
+        protocol::crypto::secure_zero(aes_key);
+        const bool secure = plain[56] == 0xdd && plain[57] == 0xdd && plain[58] == 0xdd && plain[59] == 0xdd;
+        protocol::crypto::secure_zero(plain);
+        if (secure) {
+            match = &key;
+            break;
+        }
+    }
+    protocol::crypto::secure_zero(material);
+    if (match == nullptr) return false;
+    const control::UserRecord& user = *match->user;
+    if (client.watched) watch_log(client, "auth", "result=ok dd user=" + user.name);
+
+    // The random part of the header is single-use, as a FakeTLS hello is: a
+    // captured header replayed gets what any stranger gets.
+    const auto digest = protocol::crypto::sha256(header.subspan(8, 48));
+    const auto outcome = shared_->replay.insert(digest, now);
+    if (outcome == detail::ReplayCache::Outcome::evicted) stats_.replay_cache_evicted();
+    if (outcome == detail::ReplayCache::Outcome::duplicate) {
+        if (client.watched) watch_log(client, "auth", "result=replay dd");
+        shared_->replay_rejected_per_worker[worker_index_].fetch_add(1, std::memory_order_relaxed);
+        if (!masking_enabled()) {
+            reject_close(client, control::RejectReason::auth_failed, control::HandshakeResult::replay);
+            return true;
+        }
+        record_handshake(client, control::HandshakeResult::replay);
+        stats_.connection_rejected(control::RejectReason::auth_failed);
+        const auto original = std::move(client.hello);
+        client.hello.clear();
+        start_fallback(client, original, now, original);
+        return true;
+    }
+    note_hello_success(client, user);
+    client.user_name = user.name;
+    client.auth_at = now;
+    client.canary = user.policy.canary;
+    if (client.canary) suspect(client, control::SuspectSignal::canary, {});
+    const std::uint64_t token = client.token;
+    if (!admit_user(client, user, now)) return true;
+    protocol::FakeTlsConnection::Config tls_config;
+    tls_config.secret = match->secret;
+    tls_config.random = random_;
+    tls_config.raw_obfuscation = true;
+    tls_config.allow_intermediate = false;
+    tls_config.max_pending_plaintext = detail::kReadBatch + 2U * protocol::kFakeTlsMaxRecordBody;
+    tls_config.secure_max_padding = config_.s2c_padding_max_bytes;
+    client.tls.emplace(std::move(tls_config));
+    if (!admit_user_ip(client, user)) return true;
+    if (clients_.find(token) == clients_.end()) return true;
+    client.phase = Client::Phase::tls_handshake;
+    std::vector<std::uint8_t> bytes = std::move(client.hello);
+    client.hello.clear();
+    feed_client_tls(client, bytes, now);
+    if (clients_.find(token) == clients_.end()) return true;
+    update_client_interest(client);
+    reaccount(client);
+    return true;
+}
+
+bool Runtime::Impl::admit_user(Client& client, const control::UserRecord& user, Time now) {
+    (void)now;
+    client.generation = user.generation;
+    client.metrics = stats_.user(user.name);
     if (!client.metrics) {
         reject_close(client, control::RejectReason::overload,
                      control::HandshakeResult::failure);
-        return;
+        return false;
     }
     // Policy gates run after auth and replay, before any slot is reserved, so a
     // rejected user never holds a connection slot.
-    if (user->policy.expires_at && *user->policy.expires_at <= unix_now()) {
+    if (user.policy.expires_at && *user.policy.expires_at <= unix_now()) {
         reject_close(client, control::RejectReason::user_expired,
                      control::HandshakeResult::failure);
-        return;
+        return false;
     }
-    if (user->policy.data_quota_bytes &&
-        client.metrics->quota_used_bytes() >= *user->policy.data_quota_bytes) {
+    // Live connections' batched payload (detail::PayloadBatch) is not yet in
+    // this total; it trails by at most one flush per connection.
+    if (user.policy.data_quota_bytes &&
+        client.metrics->quota_used_bytes() >= *user.policy.data_quota_bytes) {
         reject_close(client, control::RejectReason::user_quota_exceeded,
                      control::HandshakeResult::failure);
-        return;
+        return false;
     }
     // Reserve the per-user connection slot atomically: checking the count and
     // then opening would let two reactors both pass at the limit. On any later
     // failure close_client() rolls the reservation back because
     // metrics_counted is already true.
-    if (user->max_connections) {
-        if (!client.metrics->try_connection_open(*user->max_connections)) {
+    if (user.max_connections) {
+        if (!client.metrics->try_connection_open(*user.max_connections)) {
             reject_close(client, control::RejectReason::user_connection_limit,
                          control::HandshakeResult::failure);
-            return;
+            return false;
         }
     } else {
         client.metrics->connection_opened();
     }
     client.metrics_counted = true;
-    load_client_rates(client, *user);
-    begin_client_tls(client, *user, std::move(info), record, now);
-    if (clients_.find(token) != clients_.end()) reaccount(client);
+    load_client_rates(client, user);
+    return true;
+}
+
+bool Runtime::Impl::admit_user_ip(Client& client, const control::UserRecord& user) {
+    const auto ip_result = count_client_unique_ip(client, user.policy.max_unique_ips);
+    if (ip_result != IpCountResult::ok) {
+        reject_close(client,
+                     ip_result == IpCountResult::limit ? control::RejectReason::user_ip_limit
+                                                       : control::RejectReason::overload,
+                     control::HandshakeResult::failure);
+        return false;
+    }
+    refresh_ip_history();
+    stats_.observe_ip_history(client.ip_key);
+    stats_.pool().observe(client.user_name, client.ip_key, false);
+    note_ip_payload(client, 0);  // unique_ip_min_bytes == 0: active at handshake
+    return true;
+}
+
+bool Runtime::Impl::post_web_stream(WebStreamHandoff handoff) {
+    {
+        const std::lock_guard lock{inbox_mutex_};
+        // Bounded: a reactor that stopped draining must not queue without end.
+        if (inbox_closed_ || inbox_.size() >= detail::kWebInboxLimit) return false;
+        inbox_.push_back(std::move(handoff));
+    }
+    const std::uint64_t one = 1;
+    ssize_t written = 0;
+    do {
+        written = ::write(inbox_fd_.get(), &one, sizeof(one));
+    } while (written < 0 && errno == EINTR);
+    return true;
+}
+
+void Runtime::Impl::drain_inbox(Time now) {
+    std::vector<WebStreamHandoff> batch;
+    {
+        const std::lock_guard lock{inbox_mutex_};
+        batch.swap(inbox_);
+    }
+    for (auto& handoff : batch) {
+        try {
+            start_web_stream(std::move(handoff), now);
+        } catch (const std::exception&) {
+            // The descriptor is closed with the hand-off; the stream reconnects.
+        }
+    }
+}
+
+void Runtime::Impl::start_web_stream(WebStreamHandoff handoff, Time now) {
+    (void)adopt_web_client(std::move(handoff.fd), handoff.peer, handoff.user, handoff.mode, now);
+}
+
+Runtime::Impl::Client* Runtime::Impl::adopt_web_client(io::UniqueFd fd, const io::Endpoint& peer,
+                                                       const std::string& user_name, WebSecretMode mode,
+                                                       Time now) {
+    if (stopping_) return nullptr;
+    if (!shared_->try_connection(config_.max_connections)) {
+        stats_.connection_rejected(control::RejectReason::overload);
+        return nullptr;
+    }
+    stats_.connection_accepted();
+    Client* client = nullptr;
+    try {
+        control::RejectReason failure = control::RejectReason::overload;
+        client = make_client(std::move(fd), now, failure, peer, true);
+        if (client == nullptr) {
+            stats_.connection_rejected(failure);
+            stats_.connection_closed();
+            shared_->release_connection();
+            return nullptr;
+        }
+        client->connection_counted = true;
+    } catch (...) {
+        stats_.connection_closed();
+        shared_->release_connection();
+        throw;
+    }
+    const std::uint64_t token = client->token;
+    const auto snapshot = users_snapshot_ ? users_snapshot_ : users_.snapshot();
+    const control::UserRecord* user = snapshot ? snapshot->find(user_name) : nullptr;
+    std::array<std::uint8_t, 16> secret{};
+    // Streams come only from the gateway, which runs only with WEB on: the
+    // user's own modes are what is left to check.
+    if (user == nullptr || !user->enabled ||
+        (user->policy.modes != 0 && (user->policy.modes & kModeWeb) == 0) ||
+        !parse_user_secret(user->secret_hex, secret)) {
+        if (client->watched) watch_log(*client, "auth", "result=web_unknown_user");
+        reject_close(*client, control::RejectReason::auth_failed,
+                     control::HandshakeResult::failure);
+        return nullptr;
+    }
+    client->user_name = user->name;
+    client->auth_at = now;
+    if (client->watched) {
+        watch_log(*client, "auth",
+                  std::string("result=ok web=") +
+                      (mode == WebSecretMode::dd ? "dd" : "plain") + " user=" + user->name);
+    }
+    if (!admit_user(*client, *user, now)) {
+        protocol::crypto::secure_zero(secret);
+        return nullptr;
+    }
+    protocol::FakeTlsConnection::Config tls_config;
+    tls_config.secret = secret;
+    protocol::crypto::secure_zero(secret);
+    tls_config.random = random_;
+    tls_config.raw_obfuscation = true;
+    tls_config.allow_intermediate = mode == WebSecretMode::plain;
+    tls_config.max_pending_plaintext = detail::kReadBatch + 2U * protocol::kFakeTlsMaxRecordBody;
+    // Nobody but the WEB client sees this stream, so random padding would only
+    // cost bytes: 0 is a valid secure padding length.
+    tls_config.secure_max_padding = 0;
+    client->tls.emplace(std::move(tls_config));
+    if (!admit_user_ip(*client, *user)) return nullptr;
+    if (clients_.find(token) == clients_.end()) return nullptr;
+    update_client_interest(*client);
+    reaccount(*client);
+    return client;
+}
+
+void Runtime::Impl::rebuild_hello_keys(
+    const std::shared_ptr<const control::UserSnapshot>& snapshot) {
+    // Parse and pre-key every enabled secret once per user snapshot, not once
+    // per user for every ClientHello, and group the keys by the SNI they can
+    // authenticate on.
+    hello_keys_.clear();
+    hello_key_ptrs_.clear();
+    hello_key_users_.clear();
+    hello_key_domain_.clear();
+    hello_key_name_.clear();
+    hello_key_dup_first_.clear();
+    hello_key_dup_next_.clear();
+    hello_domain_keys_.clear();
+    hello_any_domain_keys_.clear();
+    hello_key_by_name_.clear();
+    for (auto& key : raw_keys_) protocol::crypto::secure_zero(key.secret);
+    raw_keys_.clear();
+    hello_keys_snapshot_.reset();
+    hello_keys_.reserve(snapshot->users.size());
+    std::vector<std::pair<std::array<std::uint8_t, 16>, std::uint32_t>> secrets;
+    secrets.reserve(snapshot->users.size());
+    for (const auto& candidate : snapshot->users) {
+        if (!candidate.enabled) continue;
+        std::array<std::uint8_t, 16> secret{};
+        if (!parse_user_secret(candidate.secret_hex, secret)) continue;
+        // Modes: the server's, narrowed by the user's own list.
+        const std::uint8_t modes = user_modes(config_.modes, candidate.policy.modes);
+        if ((modes & kModeDd) != 0) raw_keys_.push_back(RawKey{secret, &candidate});
+        if ((modes & kModeEe) == 0) {
+            protocol::crypto::secure_zero(secret);
+            continue;
+        }
+        const auto index = static_cast<std::uint32_t>(hello_keys_.size());
+        hello_keys_.emplace_back(secret);
+        secrets.emplace_back(secret, index);
+        protocol::crypto::secure_zero(secret);
+        hello_key_users_.push_back(&candidate);
+        // A user with a personal tls_domain authenticates only on that SNI;
+        // the others on the global one (any SNI when none is configured).
+        std::string domain;
+        normalize_sni(candidate.policy.tls_domain.empty() ? config_.tls_domain
+                                                          : candidate.policy.tls_domain,
+                      domain);
+        if (domain.empty()) {
+            hello_any_domain_keys_.push_back(index);
+        } else {
+            hello_domain_keys_[domain].push_back(index);
+        }
+        hello_key_domain_.push_back(std::move(domain));
+        const std::uint64_t name = user_name_hash(candidate.name);
+        hello_key_name_.push_back(name);
+        hello_key_by_name_.emplace(name, index);
+    }
+    for (const auto& key : hello_keys_) hello_key_ptrs_.push_back(&key);
+    // Duplicate secrets: identical keys give identical HMACs, so whichever
+    // copy matched, the winner is the first in snapshot order that may use
+    // the hello's SNI (as when every key was tried in snapshot order).
+    const std::size_t count = hello_keys_.size();
+    hello_key_dup_first_.resize(count);
+    hello_key_dup_next_.assign(count, UINT32_MAX);
+    std::stable_sort(secrets.begin(), secrets.end(),
+                     [](const auto& left, const auto& right) { return left.first < right.first; });
+    for (std::size_t i = 0; i < secrets.size(); ++i) {
+        const bool same = i > 0 && secrets[i].first == secrets[i - 1].first;
+        hello_key_dup_first_[secrets[i].second] =
+            same ? hello_key_dup_first_[secrets[i - 1].second] : secrets[i].second;
+        if (same) hello_key_dup_next_[secrets[i - 1].second] = secrets[i].second;
+    }
+    for (auto& [secret, index] : secrets) protocol::crypto::secure_zero(secret);
+    hello_key_mark_.assign(count, 0);
+    hello_mark_generation_ = 0;
+    hello_candidates_.reserve(count);
+    hello_candidate_index_.reserve(count);
+    hello_keys_snapshot_ = snapshot;
+}
+
+void Runtime::Impl::note_hello_success(const Client& client, const control::UserRecord& user) {
+    const detail::IpKey ip = detail::hello_ip_key(client.peer);
+    const std::uint64_t name = user_name_hash(user.name);
+    hello_ip_hints_.upsert(ip).user = name;
+    hello_prefix_hints_.upsert(detail::hello_prefix_key(ip)).user = name;
+}
+
+namespace {
+
+std::uint64_t throttle_window(std::chrono::steady_clock::time_point now) noexcept {
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count() /
+        detail::kHelloThrottleWindow.count());
+}
+
+}  // namespace
+
+bool Runtime::Impl::hello_throttled(const Client& client, Time now) {
+    const auto* entry = hello_failures_.find(detail::hello_ip_key(client.peer));
+    if (entry == nullptr) return false;
+    const std::uint64_t window = throttle_window(now);
+    if (entry->window + 1 < window || entry->window > window) return false;
+    const std::int64_t span = detail::kHelloThrottleWindow.count();
+    const std::int64_t into =
+        std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count() % span;
+    // Sliding estimate: this window's count plus the share of the previous
+    // window that still overlaps the last kHelloThrottleWindow.
+    const std::uint64_t current = entry->window == window ? entry->current : 0;
+    const std::uint64_t previous = entry->window == window ? entry->previous : entry->current;
+    const std::uint64_t estimate =
+        current + previous * static_cast<std::uint64_t>(span - into) / static_cast<std::uint64_t>(span);
+    return estimate >= detail::kHelloThrottleFailures;
+}
+
+void Runtime::Impl::note_hello_failure(const Client& client, Time now) {
+    auto& entry = hello_failures_.upsert(detail::hello_ip_key(client.peer));
+    const std::uint64_t window = throttle_window(now);
+    if (entry.window != window) {
+        entry.previous = entry.window + 1 == window ? entry.current : 0;
+        entry.current = 0;
+        entry.window = window;
+    }
+    if (entry.current < UINT32_MAX) ++entry.current;
 }
 
 bool Runtime::Impl::authenticate_hello(Client& client, std::span<const std::uint8_t> record,
                                        Time now, protocol::ClientHelloInfo& info,
                                        const control::UserRecord*& user,
                                        std::optional<std::int64_t>& clock_skew) {
-    (void)client;
-    (void)now;
+    hello_last_throttled_ = false;
     const auto snapshot = users_snapshot_ ? users_snapshot_ : users_.snapshot();
     if (!snapshot) return false;
-    if (hello_keys_snapshot_ != snapshot) {
-        // Parse and pre-key every enabled secret once per user snapshot, not
-        // once per user for every ClientHello. Order (and therefore which user
-        // wins a duplicate secret) is the snapshot order, as before.
-        hello_keys_.clear();
-        hello_key_ptrs_.clear();
-        hello_key_users_.clear();
-        hello_keys_snapshot_.reset();
-        hello_keys_.reserve(snapshot->users.size());
-        for (const auto& candidate : snapshot->users) {
-            if (!candidate.enabled) continue;
-            std::array<std::uint8_t, 16> secret{};
-            if (!parse_user_secret(candidate.secret_hex, secret)) continue;
-            hello_keys_.emplace_back(secret);
-            protocol::crypto::secure_zero(secret);
-            hello_key_users_.push_back(&candidate);
+    if (hello_keys_snapshot_ != snapshot) rebuild_hello_keys(snapshot);
+
+    // Only keys whose user may authenticate on the hello's SNI are tried: a
+    // foreign or missing SNI costs no HMAC. Keys hinted for the client's
+    // address and prefix go first; an address over the failed-probe threshold
+    // gets those only, so a scanner sharing a CGNAT address with a user can
+    // neither burn reactor CPU nor lock that user out.
+    struct Selection {
+        const Client& client;
+        bool throttled;
+        bool selected;
+    } selection{client, hello_throttled(client, now), false};
+    hello_last_throttled_ = selection.throttled;
+    const auto allowed = [this](std::uint32_t index) {
+        return hello_key_domain_[index].empty() || hello_key_domain_[index] == hello_sni_;
+    };
+    // Two pointers: fits std::function's local storage, no allocation.
+    const protocol::HelloKeySelector select = [this, &selection](std::string_view server_name) {
+        const auto allowed_here = [this](std::uint32_t index) {
+            return hello_key_domain_[index].empty() || hello_key_domain_[index] == hello_sni_;
+        };
+        selection.selected = true;
+        normalize_sni(server_name, hello_sni_);
+        hello_candidates_.clear();
+        hello_candidate_index_.clear();
+        if (++hello_mark_generation_ == 0) {
+            std::fill(hello_key_mark_.begin(), hello_key_mark_.end(), 0U);
+            hello_mark_generation_ = 1;
         }
-        for (const auto& key : hello_keys_) hello_key_ptrs_.push_back(&key);
-        hello_keys_snapshot_ = snapshot;
-    }
+        const auto add = [&](std::uint32_t index) {
+            if (hello_key_mark_[index] == hello_mark_generation_) return;
+            hello_key_mark_[index] = hello_mark_generation_;
+            hello_candidates_.push_back(&hello_keys_[index]);
+            hello_candidate_index_.push_back(index);
+        };
+        const detail::IpKey ip = detail::hello_ip_key(selection.client.peer);
+        for (const auto* hint : {hello_ip_hints_.find(ip),
+                                 hello_prefix_hints_.find(detail::hello_prefix_key(ip))}) {
+            if (hint == nullptr) continue;
+            const auto found = hello_key_by_name_.find(hint->user);
+            if (found != hello_key_by_name_.end() && allowed_here(found->second)) {
+                add(found->second);
+            }
+        }
+        if (selection.throttled) {
+            stats_.hello_throttled();
+        } else {
+            // The SNI group and the any-SNI keys, merged in snapshot order.
+            static const std::vector<std::uint32_t> kNone;
+            const auto group = hello_sni_.empty() ? hello_domain_keys_.end()
+                                                  : hello_domain_keys_.find(hello_sni_);
+            const auto& named = group == hello_domain_keys_.end() ? kNone : group->second;
+            std::size_t left = 0;
+            std::size_t right = 0;
+            while (left < named.size() || right < hello_any_domain_keys_.size()) {
+                if (right >= hello_any_domain_keys_.size() ||
+                    (left < named.size() && named[left] < hello_any_domain_keys_[right])) {
+                    add(named[left++]);
+                } else {
+                    add(hello_any_domain_keys_[right++]);
+                }
+            }
+        }
+        return std::span<const protocol::crypto::HmacSha256Key* const>(hello_candidates_);
+    };
+
     protocol::ClientHelloInfo found;
     std::size_t matched = 0;
     const std::int64_t now_unix = unix_now();
-    const auto status = protocol::validate_client_hello(record, hello_key_ptrs_, now_unix,
-                                                        120, found, matched);
-    if (status == protocol::HelloStatus::ClockSkew && matched < hello_key_users_.size()) {
+    const auto status = protocol::validate_client_hello(
+        record, select, now_unix, config_.client_clock_skew_seconds, found, matched);
+    const bool authenticated = (status == protocol::HelloStatus::Ok ||
+                                status == protocol::HelloStatus::ClockSkew) &&
+                               matched < hello_candidate_index_.size();
+    if (selection.selected) {
+        stats_.hello_hmac_attempts(authenticated ? matched + 1 : hello_candidates_.size());
+    }
+    if (status == protocol::HelloStatus::Unauthenticated &&
+        (!hello_candidates_.empty() || selection.throttled)) {
+        // Every candidate missed (or the address is already throttled): a
+        // guess. A foreign SNI that cost nothing is not counted.
+        note_hello_failure(client, now);
+    }
+    if (!authenticated) return false;
+    // Resolve a duplicate secret to the first user, in snapshot order, that
+    // may use this SNI (the matched key itself qualifies, so this ends).
+    std::uint32_t index = hello_key_dup_first_[hello_candidate_index_[matched]];
+    while (!allowed(index)) index = hello_key_dup_next_[index];
+    const control::UserRecord* matched_user = hello_key_users_[index];
+    if (status == protocol::HelloStatus::ClockSkew) {
         clock_skew = now_unix - static_cast<std::int64_t>(found.timestamp);
-        user = hello_key_users_[matched];
+        user = matched_user;
         return false;
     }
-    if (status != protocol::HelloStatus::Ok || matched >= hello_key_users_.size()) return false;
-    // A user with a personal tls_domain authenticates only on that SNI; the
-    // others on the global one (when configured).
-    const control::UserRecord* matched_user = hello_key_users_[matched];
+    // The prefilter ignores a trailing dot; the SNI itself must still equal
+    // the expected domain, as FakeTlsConnection checks it again.
     const std::string& expected_sni = matched_user->policy.tls_domain.empty()
                                           ? config_.tls_domain
                                           : matched_user->policy.tls_domain;
@@ -771,14 +1287,34 @@ void Runtime::Impl::begin_client_tls(Client& client, const control::UserRecord& 
     protocol::FakeTlsConnection::Config tls_config;
     tls_config.secret = info.secret;
     tls_config.random = random_;
-    tls_config.skew_seconds = 120;
+    tls_config.skew_seconds = config_.client_clock_skew_seconds;
     tls_config.max_client_hello = protocol::kFakeTlsMaxClientHello;
     tls_config.max_record_body = protocol::kFakeTlsMaxRecordBody;
     tls_config.max_pending_plaintext = detail::kReadBatch + 2U * protocol::kFakeTlsMaxRecordBody;
+    tls_config.secure_max_padding = config_.s2c_padding_max_bytes;
     if (!user.policy.tls_domain.empty()) {
         tls_config.expected_server_name = user.policy.tls_domain;
     } else if (!config_.tls_domain.empty()) {
         tls_config.expected_server_name = config_.tls_domain;
+    }
+    // The real server of the user's domain sized this flight and chose this
+    // suite, extension order and group (measured off the reactor); unmeasured,
+    // the protocol layer draws a fallback length and echoes the client.
+    std::optional<detail::ServerTiming> server_timing;
+    if (tls_config.expected_server_name && masking_dns_) {
+        if (const auto profile = masking_dns_->server_profile(*tls_config.expected_server_name)) {
+            server_timing = profile->timing;
+            auto& options = tls_config.server_hello;
+            options.app_data_min = profile->min - detail::kServerFlightJitter;
+            options.app_data_max = profile->max + detail::kServerFlightJitter;
+            options.cipher = profile->cipher;
+            options.key_share_first = profile->key_share_first;
+            options.decline_pq = profile->decline_pq;
+        }
+    }
+    if (!x25519_pool_.empty()) {
+        tls_config.server_hello.x25519_public = x25519_pool_.back();
+        x25519_pool_.pop_back();
     }
     client.tls.emplace(std::move(tls_config));
 
@@ -790,30 +1326,79 @@ void Runtime::Impl::begin_client_tls(Client& client, const control::UserRecord& 
                      control::HandshakeResult::failure);
         return;
     }
-    if (!push_client_wire(client, wire_buffer_)) {
+    // A real server answers after its own key exchange and signature; with
+    // server_hello_delay_* (or the processing time measured on the real
+    // server, server_hello_delay_auto) the flight is held (and the client not
+    // read) until the per-client server_hello_delay deadline releases it.
+    const auto choice = server_hello_delay(server_timing);
+    const auto delay = choice.delay;
+    if (delay.count() > 0) {
+        client.held_server_hello.assign(wire_buffer_.begin(), wire_buffer_.end());
+    } else if (!push_client_wire(client, wire_buffer_)) {
         stats_.add_backpressure(control::Direction::server_to_client);
         reject_close(client, control::RejectReason::overload,
                      control::HandshakeResult::failure);
         return;
     }
-    const auto ip_result = count_client_unique_ip(client, user.policy.max_unique_ips);
-    if (ip_result != IpCountResult::ok) {
-        reject_close(client,
-                     ip_result == IpCountResult::limit ? control::RejectReason::user_ip_limit
-                                                       : control::RejectReason::overload,
-                     control::HandshakeResult::failure);
-        return;
-    }
-    refresh_ip_history();
-    stats_.observe_ip_history(client.ip_key);
-    note_ip_payload(client, 0);  // unique_ip_min_bytes == 0: active at handshake
+    if (!admit_user_ip(client, user)) return;
     client.phase = Client::Phase::tls_handshake;
-    client.deadline_kind = Client::DeadlineKind::handshake;
-    deadlines_.set(client.token, now + config_.handshake_timeout);
+    // Counted once the hello is certain to go out (held or already queued).
+    if (choice.automatic) stats_.server_hello_auto_delay(delay);
+    if (!client.held_server_hello.empty()) {
+        client.deadline_kind = Client::DeadlineKind::server_hello_delay;
+        deadlines_.set(client.token, now + delay);
+        if (client.watched) {
+            watch_log(client, "server_hello",
+                      choice.automatic
+                          ? "delay_us=" + std::to_string(delay.count()) + " auto=1"
+                          : "delay_ms=" +
+                                std::to_string(
+                                    std::chrono::duration_cast<std::chrono::milliseconds>(delay)
+                                        .count()));
+        }
+    } else {
+        client.deadline_kind = Client::DeadlineKind::handshake;
+        deadlines_.set(client.token, now + config_.handshake_timeout);
+    }
     update_client_interest(client);
     detail::trim_buffer(wire_buffer_);
     detail::trim_buffer(plain_buffer_);
     reaccount(client);
+}
+
+detail::ServerHelloDelayChoice Runtime::Impl::server_hello_delay(
+    const std::optional<detail::ServerTiming>& timing) {
+    const bool manual = config_.server_hello_delay_max.count() > 0 ||
+                        config_.server_hello_delay_min.count() > 0;
+    const bool varies = manual ? config_.server_hello_delay_min != config_.server_hello_delay_max
+                               : config_.server_hello_delay_auto && timing &&
+                                     timing->high > timing->low;
+    std::uint32_t value = 0;
+    if (varies) {
+        std::array<std::uint8_t, 4> draw{};
+        random_(draw);
+        value = (static_cast<std::uint32_t>(draw[0]) << 24) |
+                (static_cast<std::uint32_t>(draw[1]) << 16) |
+                (static_cast<std::uint32_t>(draw[2]) << 8) | draw[3];
+    }
+    return detail::pick_server_hello_delay(config_, timing, value);
+}
+
+void Runtime::Impl::release_server_hello(Client& client, Time now) {
+    std::vector<std::uint8_t> wire;
+    wire.swap(client.held_server_hello);
+    if (!push_client_wire(client, wire)) {
+        stats_.add_backpressure(control::Direction::server_to_client);
+        reaccount(client);
+        reject_close(client, control::RejectReason::overload,
+                     control::HandshakeResult::failure);
+        return;
+    }
+    client.deadline_kind = Client::DeadlineKind::handshake;
+    deadlines_.set(client.token, now + config_.handshake_timeout);
+    reaccount(client);
+    // Writes now and re-arms EPOLLIN (the held hello no longer blocks it).
+    pump_client_out(client);
 }
 
 void Runtime::Impl::feed_client_tls(Client& client, std::span<const std::uint8_t> wire, Time now) {
@@ -872,8 +1457,7 @@ void Runtime::Impl::feed_client_tls(Client& client, std::span<const std::uint8_t
             return;
         }
         if (client.metrics) {
-            client.metrics->add_payload(control::Direction::client_to_server,
-                                        plain_buffer_.size());
+            add_payload(client, control::Direction::client_to_server, plain_buffer_.size());
             note_ip_payload(client, plain_buffer_.size());
             note_activity(client, plain_buffer_.size());
             if (client.rate_up != 0) {
@@ -894,7 +1478,21 @@ void Runtime::Impl::feed_client_tls(Client& client, std::span<const std::uint8_t
         return;
     }
     if (!plain_buffer_.empty() && client.phase == Client::Phase::relay) {
-        std::vector<protocol::TransportDecoder::Message> messages;
+        // Reused per-reactor scratch: no vector allocation per read event.
+        // Every exit (including the early closes below) empties it, so payloads
+        // that were not moved into client.c2s are never retained; a burst of
+        // tiny frames that grew it is released instead of pinned.
+        auto& messages = decoded_messages_;
+        struct MessagesReset {
+            std::vector<protocol::TransportDecoder::Message>& messages;
+            ~MessagesReset() {
+                messages.clear();
+                if (messages.capacity() > detail::kMessageScratchRetain) {
+                    std::vector<protocol::TransportDecoder::Message>().swap(messages);
+                }
+            }
+        } messages_reset{messages};
+        messages.clear();
         const auto decoded = client.decoder->feed(plain_buffer_, messages);
         if (decoded == protocol::Status::ProtocolError) {
             close_client(token);
@@ -945,8 +1543,7 @@ void Runtime::Impl::feed_client_tls(Client& client, std::span<const std::uint8_t
                 close_client(token);
                 return;
             }
-            client.metrics->add_payload(control::Direction::client_to_server,
-                                        message.data.size());
+            add_payload(client, control::Direction::client_to_server, message.data.size());
             note_ip_payload(client, message.data.size());
             note_activity(client, message.data.size());
             if (client.rate_up != 0) {
@@ -971,7 +1568,7 @@ void Runtime::Impl::feed_client_tls(Client& client, std::span<const std::uint8_t
 void Runtime::Impl::client_tls_ready(Client& client, Time now) {
     const auto tag = client.tls->proto_tag();
     const std::int16_t dc = client.tls->dc_id();
-    client.media = dc < 0;
+    assign_media_classes(client, dc);
     // Devices are counted per signed DC: a device holds one current auth key
     // per DC, and Android uses a separate temporary key for media DCs.
     client.device_dc = dc;
@@ -983,13 +1580,31 @@ void Runtime::Impl::client_tls_ready(Client& client, Time now) {
                       " route=" + (direct_route_enabled(dc) ? "direct" : "me"));
     }
     // The share was first computed at authentication, before the DC (and so
-    // the media class) was known.
-    if (client.media) recompute_rate_share(client);
-    if (tag != protocol::ProtoTag::Secure || dc == 0) {
+    // the media classes) was known.
+    if (client.media[0] || client.media[1]) recompute_rate_share(client);
+    // FakeTLS only ever yields secure; a WEB stream in `plain` mode may also
+    // use intermediate (the protocol layer enforced the secret mode).
+    const bool tag_ok = tag == protocol::ProtoTag::Secure ||
+                        (client.web_stream && tag == protocol::ProtoTag::Intermediate);
+    if (!tag_ok || dc == 0) {
         reject_close(client, control::RejectReason::auth_failed,
                      client.handshake_pending ? std::optional{control::HandshakeResult::failure}
                                               : std::nullopt);
         return;
+    }
+    if (client.web_stream) {
+        // A WEB stream has no ClientHello HMAC: its obfuscated2 init is the
+        // replay key, in the same process-wide cache.
+        const auto outcome = shared_->replay.insert(client.tls->replay_key(), now);
+        if (outcome == detail::ReplayCache::Outcome::evicted) stats_.replay_cache_evicted();
+        if (outcome == detail::ReplayCache::Outcome::duplicate) {
+            if (client.watched) watch_log(client, "auth", "result=replay");
+            shared_->replay_rejected_per_worker[worker_index_].fetch_add(
+                1, std::memory_order_relaxed);
+            reject_close(client, control::RejectReason::auth_failed,
+                         control::HandshakeResult::replay);
+            return;
+        }
     }
     if (direct_route_enabled(dc)) {
         // Success is recorded only once the upstream connect is established
@@ -1007,6 +1622,7 @@ void Runtime::Impl::client_tls_ready(Client& client, Time now) {
             telemetry.relay_with_hello_capacity.fetch_add(1, std::memory_order_relaxed);
         }
         client.phase = Client::Phase::relay;
+        client.max_age_at = draw_max_age(now);
         schedule_client_deadline(client, now);
         update_client_interest(client);
         reaccount(client);
@@ -1015,8 +1631,7 @@ void Runtime::Impl::client_tls_ready(Client& client, Time now) {
     std::size_t decoder_limit = config_.max_frame_bytes;
     if (decoder_limit > detail::kDecoderHeadroom) decoder_limit -= detail::kDecoderHeadroom;
     try {
-        client.decoder.emplace(protocol::TransportDecoder::Config{
-            protocol::ProtoTag::Secure, decoder_limit});
+        client.decoder.emplace(protocol::TransportDecoder::Config{tag, decoder_limit});
     } catch (const std::exception&) {
         reject_close(client, control::RejectReason::invalid_request,
                      client.handshake_pending ? std::optional{control::HandshakeResult::failure}
@@ -1049,6 +1664,7 @@ void Runtime::Impl::client_tls_ready(Client& client, Time now) {
         telemetry.relay_with_hello_capacity.fetch_add(1, std::memory_order_relaxed);
     }
     client.phase = Client::Phase::relay;
+    client.max_age_at = draw_max_age(now);
     schedule_client_deadline(client, now);
     update_client_interest(client);
     reaccount(client);

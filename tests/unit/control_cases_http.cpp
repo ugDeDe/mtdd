@@ -28,6 +28,111 @@ TEST(HttpAuthTest, AllRoutesRequireBearerTokenAndDoNotMutate) {
   EXPECT_EQ(h.store().snapshot()->revision, 0u);
 }
 
+TEST(HttpLinksTest, WebLinksForAllowedUsersAndBasePath) {
+  HttpOptions options;
+  options.public_host = "proxy.example.org";
+  options.public_port = 443;
+  options.tls_domain = "proxy.example.org";
+  options.web_hosts = {"proxy.example.org"};
+  options.web_users = {"alice"};
+  options.modes = mtdd::kModeEe | mtdd::kModeWeb;
+  Harness h(StoreOptions{}, options);
+  ASSERT_EQ(h.req("POST", "/v1/users", R"({"name":"alice","secret":"8561944064fc730cbfa4473562d8ec59"})").status, 201);
+  ASSERT_EQ(h.req("POST", "/v1/users", R"({"name":"bob","secret":"00112233445566778899aabbccddeeff"})").status, 201);
+  const auto alice = parse_json(h.req("GET", "/v1/users/alice/links"))["data"]["links"];
+  ASSERT_EQ(alice["web"].size(), 1U);
+  EXPECT_EQ(alice["web"][0]["native"],
+            "tg://webproxy?server=proxy.example.org&secret=dd8561944064fc730cbfa4473562d8ec59");
+  EXPECT_EQ(alice["web"][0]["telegram"],
+            "https://t.me/webproxy?server=proxy.example.org&secret=dd8561944064fc730cbfa4473562d8ec59");
+  EXPECT_FALSE(parse_json(h.req("GET", "/v1/users/bob/links"))["data"]["links"].contains("web"))
+      << "web.users limits WEB to the listed users";
+
+  HttpOptions pathed = options;
+  pathed.web_base_path = "phcf2vfe7zgbrslg";
+  pathed.web_users.clear();
+  Harness p(StoreOptions{}, pathed);
+  ASSERT_EQ(p.req("POST", "/v1/users", R"({"name":"alice","secret":"8561944064fc730cbfa4473562d8ec59"})").status, 201);
+  const auto web = parse_json(p.req("GET", "/v1/users/alice/links"))["data"]["links"]["web"][0];
+  // base64url(0x70 || 0xdd || secret): the marked dd secret under a base path.
+  EXPECT_EQ(web["native"], "tg://webproxy?server=proxy.example.org%2Fphcf2vfe7zgbrslg&secret=cN2FYZRAZPxzDL-kRzVi2OxZ");
+}
+
+TEST(HttpLinksTest, LinksFollowServerAndUserModes) {
+  HttpOptions options;
+  options.public_host = "proxy.example.org";
+  options.public_port = 443;
+  options.tls_domain = "example.org";
+  options.web_hosts = {"web.example.org"};
+  options.modes = mtdd::kModeAll;
+  Harness h(StoreOptions{}, options);
+  ASSERT_EQ(h.req("POST", "/v1/users", R"({"name":"alice","secret":"00112233445566778899aabbccddeeff"})").status, 201);
+  auto links = parse_json(h.req("GET", "/v1/users/alice/links"))["data"]["links"];
+  EXPECT_EQ(links["ee"]["native"],
+            "tg://proxy?server=proxy.example.org&port=443&secret=ee00112233445566778899aabbccddeeff6578616d706c652e6f7267");
+  EXPECT_EQ(links["telegram"], links["ee"]["telegram"]) << "the top level repeats ee for older readers";
+  EXPECT_EQ(links["dd"]["native"], "tg://proxy?server=proxy.example.org&port=443&secret=dd00112233445566778899aabbccddeeff");
+  EXPECT_EQ(links["dd"]["telegram"],
+            "https://t.me/proxy?server=proxy.example.org&port=443&secret=dd00112233445566778899aabbccddeeff");
+  EXPECT_EQ(links["web"][0]["native"], "tg://webproxy?server=web.example.org&secret=dd00112233445566778899aabbccddeeff");
+
+  // The user's own modes narrow the server's.
+  ASSERT_EQ(h.req("PATCH", "/v1/users/alice", R"({"modes":["web"]})").status, 200);
+  const auto user = parse_json(h.req("GET", "/v1/users/alice"))["data"]["user"];
+  EXPECT_EQ(user["modes"], nlohmann::json::array({"web"}));
+  links = parse_json(h.req("GET", "/v1/users/alice/links"))["data"]["links"];
+  EXPECT_FALSE(links.contains("ee"));
+  EXPECT_FALSE(links.contains("telegram"));
+  EXPECT_FALSE(links.contains("dd"));
+  EXPECT_EQ(links["web"].size(), 1U);
+  for (const char* bad : {R"({"modes":[]})", R"({"modes":["ee","ee"]})", R"({"modes":["quic"]})",
+                          R"({"modes":"ee"})"}) {
+    EXPECT_EQ(h.req("PATCH", "/v1/users/alice", bad).status, 400) << bad;
+  }
+  ASSERT_EQ(h.req("PATCH", "/v1/users/alice", R"({"modes":null})").status, 200);
+  EXPECT_TRUE(parse_json(h.req("GET", "/v1/users/alice/links"))["data"]["links"].contains("dd"));
+  ASSERT_EQ(h.req("POST", "/v1/users", R"({"name":"bob","modes":["dd"]})").status, 201);
+  links = parse_json(h.req("GET", "/v1/users/bob/links"))["data"]["links"];
+  EXPECT_TRUE(links.contains("dd"));
+  EXPECT_FALSE(links.contains("ee"));
+  EXPECT_FALSE(links.contains("web"));
+
+  // A server mode left out of "modes" gives no link, whatever the user's list.
+  HttpOptions ee_only = options;
+  ee_only.modes = mtdd::kModeEe;
+  Harness e(StoreOptions{}, ee_only);
+  ASSERT_EQ(e.req("POST", "/v1/users", R"({"name":"carol","modes":["ee","dd"]})").status, 201);
+  links = parse_json(e.req("GET", "/v1/users/carol/links"))["data"]["links"];
+  EXPECT_TRUE(links.contains("ee"));
+  EXPECT_FALSE(links.contains("dd"));
+  EXPECT_FALSE(links.contains("web"));
+}
+
+TEST(HttpWebTest, ReportsGatewayStateWhenItRuns) {
+  HttpOptions options;
+  options.web_hosts = {"proxy.example.org"};
+  options.web_carrier = "websocket";
+  Harness h(StoreOptions{}, options);
+  auto off = parse_json(h.req("GET", "/v1/web"))["data"];
+  EXPECT_FALSE(off["enabled"]);
+  mtdd::control::Statistics::WebStats stats;
+  stats.sessions_live = 3;
+  stats.sessions_websocket = 2;
+  stats.decoy_requests = 7;
+  h.stats().set_web_lister([stats] { return stats; });
+  const auto on = parse_json(h.req("GET", "/v1/web"))["data"];
+  EXPECT_TRUE(on["enabled"]);
+  EXPECT_EQ(on["hosts"][0], "proxy.example.org");
+  EXPECT_EQ(on["stats"]["sessions_live"], 3);
+  EXPECT_EQ(h.req("POST", "/v1/web").status, 405);
+  const auto metrics = h.stats().prometheus_text();
+  EXPECT_NE(metrics.find("mtdd_web_sessions{carrier=\"websocket\"} 2"), std::string::npos);
+  EXPECT_NE(metrics.find("mtdd_web_sessions{carrier=\"https\"} 1"), std::string::npos);
+  EXPECT_NE(metrics.find("mtdd_web_decoy_requests_total 7"), std::string::npos);
+  h.stats().set_web_lister(nullptr);
+  EXPECT_EQ(h.stats().prometheus_text().find("mtdd_web_"), std::string::npos);
+}
+
 TEST(HttpLinksTest, ReturnsProtectedLinksAndTracksRotations) {
   HttpOptions options;
   options.public_host = "2001:db8::1";

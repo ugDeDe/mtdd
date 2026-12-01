@@ -30,6 +30,53 @@ std::uint64_t number(const nlohmann::json& value, const char* key, std::uint64_t
     return result;
 }
 
+MediaShapingRule parse_shaping_rule(const nlohmann::json& value, const std::string& name,
+                                    const MediaShapingRule& base) {
+    const std::string prefix = "shaping." + name + ".";
+    if (!value.is_object()) throw std::invalid_argument("shaping." + name + " must be an object");
+    for (const auto& [key, ignored] : value.items()) {
+        (void)ignored;
+        if (key != "user_kbps" && key != "total_kbps" && key != "burst_kib" && key != "dcs")
+            throw std::invalid_argument("unknown configuration option: " + prefix + key);
+    }
+    MediaShapingRule rule = base;
+    try {
+        rule.user_kbps = number(value, "user_kbps", base.user_kbps, 0, kMaxShapingRateKbps);
+        rule.total_kbps = number(value, "total_kbps", base.total_kbps, 0, kMaxShapingRateKbps);
+        rule.burst_kib = number(value, "burst_kib", base.burst_kib, 0, kMaxShapingBurstKib);
+    } catch (const std::invalid_argument& error) {
+        throw std::invalid_argument(prefix + error.what());
+    }
+    if (rule.burst_kib != 0 && rule.burst_kib < kMinShapingBurstKib)
+        throw std::invalid_argument(prefix + "burst_kib must be 0 or at least " +
+                                    std::to_string(kMinShapingBurstKib));
+    if (value.contains("dcs")) {
+        const auto& dcs = value.at("dcs");
+        if (!dcs.is_array()) throw std::invalid_argument(prefix + "dcs must be an array");
+        rule.dcs.clear();
+        std::set<std::int16_t> seen;
+        for (const auto& field : dcs) {
+            if (!field.is_number_integer())
+                throw std::invalid_argument(prefix + "dcs entries must be integers");
+            const auto raw = field.get<std::int64_t>();
+            if (raw < -5 || raw > -1)
+                throw std::invalid_argument(prefix + "dcs supports only media DCs -1..-5");
+            const auto dc = static_cast<std::int16_t>(raw);
+            if (!seen.insert(dc).second)
+                throw std::invalid_argument(prefix + "dcs contains a duplicate DC");
+            rule.dcs.push_back(dc);
+        }
+    }
+    return rule;
+}
+
+nlohmann::json shaping_rule_view(const MediaShapingRule& rule) {
+    return {{"user_kbps", rule.user_kbps},
+            {"total_kbps", rule.total_kbps},
+            {"burst_kib", rule.burst_kib},
+            {"dcs", rule.dcs}};
+}
+
 std::string text(const nlohmann::json& value, const char* key, const std::string& fallback) {
     if (!value.contains(key)) return fallback;
     if (!value.at(key).is_string()) throw std::invalid_argument(std::string(key) + " must be a string");
@@ -337,21 +384,156 @@ std::uint64_t default_global_buffer_bytes(std::uint64_t memory_bytes) {
     return std::clamp<std::uint64_t>(memory_bytes / 4, 64ULL << 20, kMaxGlobalBufferBytes);
 }
 
+namespace {
+
+bool web_base_path(const std::string& path) {
+    if (path.empty()) return true;
+    if (path.size() > 128) return false;
+    bool start = true;
+    for (const char c : path) {
+        const bool alnum = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+        if (c == '/') {
+            if (start) return false;
+            start = true;
+        } else if (start) {
+            if (!alnum) return false;
+            start = false;
+        } else if (!alnum && c != '_' && c != '-') {
+            return false;
+        }
+    }
+    return !start;
+}
+
+std::vector<std::string> string_list(const nlohmann::json& value, const char* key, std::size_t limit) {
+    std::vector<std::string> out;
+    if (!value.contains(key)) return out;
+    const auto& field = value.at(key);
+    if (!field.is_array() || field.size() > limit) {
+        throw std::invalid_argument(std::string("web.") + key + " must be an array of at most " +
+                                    std::to_string(limit) + " strings");
+    }
+    for (const auto& entry : field) {
+        if (!entry.is_string() || entry.get<std::string>().empty() || entry.get<std::string>().size() > 253) {
+            throw std::invalid_argument(std::string("web.") + key + " entries must be non-empty strings");
+        }
+        out.push_back(entry.get<std::string>());
+    }
+    return out;
+}
+
+// `forced`: whether "modes" turns WEB on (it then decides; a contrary
+// web.enabled is an error).
+void parse_web(const nlohmann::json& value, Config& config, const std::filesystem::path& base,
+               std::optional<bool> forced) {
+    if (!value.is_object()) throw std::invalid_argument("web must be an object");
+    const std::set<std::string> allowed{
+        "enabled", "listen", "trusted_proxies", "hosts", "base_path", "carrier", "users", "decoy",
+        "token_key_path", "tls_cert_path", "tls_key_path", "long_poll_seconds", "reconnect_grace_seconds", "batch_bytes",
+        "max_sessions", "max_sessions_per_user", "max_streams_per_session", "rotate_kib_min", "rotate_kib_max",
+        "rotate_seconds_min", "rotate_seconds_max", "pad_bucket_max_bytes", "coalesce_ms"};
+    for (const auto& [key, field] : value.items()) {
+        (void)field;
+        if (!allowed.contains(key)) throw std::invalid_argument("unknown web option: " + key);
+    }
+    auto& web = config.web;
+    web.enabled = boolean(value, "enabled", forced.value_or(false));
+    if (forced && web.enabled != *forced)
+        throw std::invalid_argument(*forced ? "modes has \"web\" but web.enabled is false"
+                                            : "web.enabled is true but modes has no \"web\"");
+    if (value.contains("listen")) {
+        if (!split_address(text(value, "listen", ""), web.listen_host, web.listen_port))
+            throw std::invalid_argument("web.listen must be IPv4:port or [IPv6]:port");
+    }
+    if (!loopback(web.listen_host))
+        throw std::invalid_argument("web.listen must be a loopback address: only the TLS front may reach it");
+    web.trusted_proxies = networks(value, "trusted_proxies", web.trusted_proxies);
+    web.hosts = string_list(value, "hosts", 16);
+    for (auto& host : web.hosts) {
+        std::transform(host.begin(), host.end(), host.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (!valid_domain(host)) throw std::invalid_argument("web.hosts entries must be DNS hostnames");
+    }
+    if (web.hosts.empty() && !config.tls_domain.empty()) {
+        std::string host = config.tls_domain;
+        std::transform(host.begin(), host.end(), host.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        web.hosts.push_back(std::move(host));
+    }
+    web.base_path = value.contains("base_path") ? text(value, "base_path", "") : "";
+    if (!web_base_path(web.base_path))
+        throw std::invalid_argument("web.base_path must be '/'-separated [A-Za-z0-9][A-Za-z0-9_-]* segments");
+    web.carrier = text(value, "carrier", web.carrier);
+    if (web.carrier != "websocket" && web.carrier != "https")
+        throw std::invalid_argument("web.carrier must be \"websocket\" or \"https\"");
+    web.users = string_list(value, "users", 4096);
+    if (value.contains("decoy")) {
+        if (!split_address(text(value, "decoy", ""), web.decoy_host, web.decoy_port))
+            throw std::invalid_argument("web.decoy must be IPv4:port or [IPv6]:port");
+    }
+    web.token_key_path = value.contains("token_key_path")
+                             ? resolve(base, text(value, "token_key_path", ""))
+                             : config.users_path.parent_path() / "web-token.key";
+    if (value.contains("tls_cert_path")) web.tls_cert_path = resolve(base, text(value, "tls_cert_path", ""));
+    if (value.contains("tls_key_path")) web.tls_key_path = resolve(base, text(value, "tls_key_path", ""));
+    if (web.tls_cert_path.empty() != web.tls_key_path.empty())
+        throw std::invalid_argument("web.tls_cert_path and web.tls_key_path go together");
+    web.long_poll = std::chrono::seconds(number(value, "long_poll_seconds", 25, 5, 60));
+    web.reconnect_grace = std::chrono::seconds(number(value, "reconnect_grace_seconds", 120, 10, 3600));
+    web.batch_bytes = number(value, "batch_bytes", 2U << 20, 64U * 1024U, 2U << 20);
+    web.max_sessions = number(value, "max_sessions", 0, 0, 1000000);
+    web.max_sessions_per_user = number(value, "max_sessions_per_user", 0, 0, 1000000);
+    web.max_streams_per_session = number(value, "max_streams_per_session", 64, 1, 1024);
+    // A range whose max defaults to its min; 0 is off, otherwise at least `floor`.
+    const auto range = [&](const char* min_key, const char* max_key, std::uint64_t floor, std::uint64_t ceiling,
+                           std::uint64_t& min, std::uint64_t& max) {
+        min = number(value, min_key, 0, 0, ceiling);
+        max = number(value, max_key, min, 0, ceiling);
+        if ((min != 0 && min < floor) || (max != 0 && max < floor))
+            throw std::invalid_argument(std::string("web.") + min_key + " and " + max_key + " must be 0 or at least " +
+                                        std::to_string(floor));
+        if (min > max) throw std::invalid_argument(std::string("web.") + min_key + " must not exceed " + max_key);
+    };
+    range("rotate_kib_min", "rotate_kib_max", 64, 16ULL << 20, web.rotate_kib_min, web.rotate_kib_max);
+    std::uint64_t seconds_min = 0, seconds_max = 0;
+    range("rotate_seconds_min", "rotate_seconds_max", 1, 86400, seconds_min, seconds_max);
+    web.rotate_seconds_min = std::chrono::seconds(seconds_min);
+    web.rotate_seconds_max = std::chrono::seconds(seconds_max);
+    web.pad_bucket_max = number(value, "pad_bucket_max_bytes", 0, 0, 16384);
+    if (web.pad_bucket_max != 0 && (web.pad_bucket_max < 128 || (web.pad_bucket_max & (web.pad_bucket_max - 1)) != 0))
+        throw std::invalid_argument("web.pad_bucket_max_bytes must be 0 or a power of two from 128 to 16384");
+    web.coalesce = std::chrono::milliseconds(number(value, "coalesce_ms", 0, 0, 50));
+    if (!web.enabled) return;
+    if (web.hosts.empty()) throw std::invalid_argument("web.hosts is required when tls_domain is not set");
+    if (web.decoy_port == 0) throw std::invalid_argument("web.decoy is required: the site the WEB hosts serve");
+    for (const std::uint16_t taken : {config.proxy_port, config.control_port, config.metrics_port}) {
+        if (taken != 0 && taken == web.listen_port && loopback(config.proxy_host))
+            throw std::invalid_argument("web.listen must not reuse another listener's port");
+    }
+    if (web.decoy_port == web.listen_port && web.decoy_host == web.listen_host)
+        throw std::invalid_argument("web.decoy must not point at web.listen");
+}
+
+} // namespace
+
 Config Config::parse(const nlohmann::json& value, const std::filesystem::path& base) {
     if (!value.is_object()) throw std::invalid_argument("configuration must be a JSON object");
     const std::set<std::string> allowed{
         "proxy_host", "proxy_port", "public_host", "public_port", "control_host", "control_port", "allow_remote_control",
         "api_token_env", "tls_domain", "ad_tag", "users_path", "me_config_path", "me_secret_path",
         "workers", "max_connections", "max_handshakes", "max_frame_bytes", "connection_queue_bytes",
-        "global_buffer_bytes", "handshake_timeout_seconds", "idle_timeout_seconds", "shutdown_timeout_seconds",
-        "metadata_refresh_seconds", "fallback_host", "fallback_port", "masking", "unique_ip_stats_path", "usage_state_path",
+        "global_buffer_bytes", "handshake_timeout_seconds", "client_clock_skew_seconds", "idle_timeout_seconds", "shutdown_timeout_seconds",
+        "server_hello_delay_min_ms", "server_hello_delay_max_ms", "server_hello_delay_auto",
+        "s2c_padding_max_bytes", "hello_masking_timeout_ms", "hello_hold_min_ms", "hello_hold_max_ms", "relay_max_age_min_seconds",
+        "relay_max_age_max_seconds", "relay_max_age_idle_seconds", "metadata_refresh_seconds", "fallback_host", "fallback_port", "fallback_proxy_protocol", "masking", "unique_ip_stats_path", "usage_state_path",
         "direct_fallback_enabled", "direct_fallback_dcs", "me_connections_per_dc",
         "me_clients_per_writer", "client_keepalive_seconds", "client_ack_timeout_seconds",
         "media_user_rate_kbps", "media_total_rate_kbps", "device_window_seconds", "watch_ips",
         "suspects", "fingerprint", "cpu_affinity", "suspect_watch_score", "suspect_ban_score", "suspect_ttl_hours",
         "api_read_token_env", "control_allow",
         "metrics_host", "metrics_port", "metrics_token_env", "metrics_allow", "unique_ip_min_bytes",
-        "proxy_protocol", "proxy_protocol_allow", "upstreams", "masking_scope", "me_nat_ip"};
+        "proxy_protocol", "proxy_protocol_allow", "upstreams", "masking_scope", "me_nat_ip",
+        "me_connections_per_dc_total", "me_ipv6", "me_config_v6_path", "shaping", "web", "modes"};
     for (const auto& [key, ignored] : value.items()) {
         (void)ignored;
         if (!allowed.contains(key)) throw std::invalid_argument("unknown configuration option: " + key);
@@ -385,6 +567,11 @@ Config Config::parse(const nlohmann::json& value, const std::filesystem::path& b
     }
     config.fallback_port = static_cast<std::uint16_t>(number(value, "fallback_port", 0, 0, 65535));
     config.masking = boolean(value, "masking", config.masking);
+    config.fallback_proxy_protocol = boolean(value, "fallback_proxy_protocol", false);
+    // Only a fixed local target can expect the header; the real site of
+    // tls_domain would see garbage before the ClientHello.
+    if (config.fallback_proxy_protocol && config.fallback_port == 0)
+        throw std::invalid_argument("fallback_proxy_protocol requires fallback_port");
     if (config.fallback_port != 0 &&
         (config.fallback_port == config.proxy_port || config.fallback_port == config.control_port))
         throw std::invalid_argument("fallback port must differ from proxy and control ports");
@@ -444,7 +631,14 @@ Config Config::parse(const nlohmann::json& value, const std::filesystem::path& b
     if (!config.me_nat_ip.empty() && (!numeric_ip(config.me_nat_ip) || wildcard(config.me_nat_ip)))
         throw std::invalid_argument("me_nat_ip must be a specific numeric IP address");
     config.tls_domain = text(value, "tls_domain", "");
-    if (!valid_domain(config.tls_domain)) throw std::invalid_argument("tls_domain must be a DNS hostname");
+    // Without "ee" among the modes there is no FakeTLS and no domain to mask.
+    bool fake_tls = true;
+    if (value.contains("modes") && value.at("modes").is_array()) {
+        fake_tls = std::any_of(value.at("modes").begin(), value.at("modes").end(),
+                               [](const nlohmann::json& mode) { return mode == "ee"; });
+    }
+    if ((fake_tls || !config.tls_domain.empty()) && !valid_domain(config.tls_domain))
+        throw std::invalid_argument("tls_domain must be a DNS hostname");
     // ad_tag is optional: absent (or an all-zero value) means the proxy runs
     // without a sponsored channel, and RPC_PROXY_REQ omits the tag block. When
     // present it must be 32 hexadecimal characters and not all zero.
@@ -462,12 +656,26 @@ Config Config::parse(const nlohmann::json& value, const std::filesystem::path& b
     if (value.contains("me_secret_path")) config.me_secret_path = resolve(base, text(value, "me_secret_path", ""));
     if (config.me_config_path.empty() != config.me_secret_path.empty())
         throw std::invalid_argument("me_config_path and me_secret_path must be provided together");
+    const auto me_ipv6 = text(value, "me_ipv6", "auto");
+    if (me_ipv6 == "auto") {
+        config.me_ipv6 = Config::MeIpv6::automatic;
+    } else if (me_ipv6 == "on") {
+        config.me_ipv6 = Config::MeIpv6::on;
+    } else if (me_ipv6 == "off") {
+        config.me_ipv6 = Config::MeIpv6::off;
+    } else {
+        throw std::invalid_argument("me_ipv6 must be \"auto\", \"on\" or \"off\"");
+    }
+    if (value.contains("me_config_v6_path")) config.me_config_v6_path = resolve(base, text(value, "me_config_v6_path", ""));
+    if (!config.me_config_v6_path.empty() && config.me_ipv6 == Config::MeIpv6::off)
+        throw std::invalid_argument("me_config_v6_path requires me_ipv6 \"auto\" or \"on\"");
     config.unique_ip_min_bytes = number(value, "unique_ip_min_bytes", config.unique_ip_min_bytes, 0, 1ULL << 40);
     if (value.contains("unique_ip_stats_path")) {
         config.unique_ip_stats_path = resolve(base, text(value, "unique_ip_stats_path", ""));
         if (config.unique_ip_stats_path == config.users_path ||
             config.unique_ip_stats_path == config.me_config_path ||
-            config.unique_ip_stats_path == config.me_secret_path)
+            config.unique_ip_stats_path == config.me_secret_path ||
+            (!config.me_config_v6_path.empty() && config.unique_ip_stats_path == config.me_config_v6_path))
             throw std::invalid_argument("unique IP statistics must use a separate file");
     }
     if (value.contains("usage_state_path")) {
@@ -475,12 +683,16 @@ Config Config::parse(const nlohmann::json& value, const std::filesystem::path& b
         if (config.usage_state_path == config.users_path ||
             config.usage_state_path == config.me_config_path ||
             config.usage_state_path == config.me_secret_path ||
+            (!config.me_config_v6_path.empty() && config.usage_state_path == config.me_config_v6_path) ||
             (!config.usage_state_path.empty() && config.usage_state_path == config.unique_ip_stats_path))
             throw std::invalid_argument("usage state must use a separate file");
     }
     config.workers = static_cast<std::uint32_t>(number(value, "workers", 0, 0, 256));
     config.me_connections_per_dc = static_cast<std::uint32_t>(
         number(value, "me_connections_per_dc", config.me_connections_per_dc, 1, 24));
+    // 0 (the default) keeps the per-reactor limit as the only bound.
+    config.me_connections_per_dc_total = static_cast<std::uint32_t>(
+        number(value, "me_connections_per_dc_total", 0, 0, 1024));
     config.me_clients_per_writer = static_cast<std::uint32_t>(
         number(value, "me_clients_per_writer", config.me_clients_per_writer, 1, 1000000));
     if (value.contains("max_connections")) {
@@ -517,13 +729,57 @@ Config Config::parse(const nlohmann::json& value, const std::filesystem::path& b
             "needs at least 2*max_frame_bytes + 2*connection_queue_bytes + 64 KiB; "
             "reduce workers or raise global_buffer_bytes");
     config.handshake_timeout = std::chrono::seconds(number(value, "handshake_timeout_seconds", 15, 1, 120));
+    config.client_clock_skew_seconds =
+        static_cast<std::uint32_t>(number(value, "client_clock_skew_seconds", 120, 0, 86400));
+    // A minimum alone is a fixed delay (the maximum defaults to it).
+    const auto max_delay = static_cast<std::uint64_t>(Config::kMaxServerHelloDelay.count());
+    const auto delay_min = number(value, "server_hello_delay_min_ms", 0, 0, max_delay);
+    config.server_hello_delay_min = std::chrono::milliseconds(delay_min);
+    config.server_hello_delay_max = std::chrono::milliseconds(
+        number(value, "server_hello_delay_max_ms", delay_min, 0, max_delay));
+    if (config.server_hello_delay_min > config.server_hello_delay_max)
+        throw std::invalid_argument("server_hello_delay_min_ms must not exceed server_hello_delay_max_ms");
+    config.server_hello_delay_auto = boolean(value, "server_hello_delay_auto", true);
+    config.s2c_padding_max_bytes = static_cast<std::uint32_t>(
+        number(value, "s2c_padding_max_bytes", config.s2c_padding_max_bytes, 0, 15));
+    config.hello_masking_timeout = std::chrono::milliseconds(
+        number(value, "hello_masking_timeout_ms", config.hello_masking_timeout.count(), 0, 60000));
+    const auto max_hold = static_cast<std::uint64_t>(Config::kMaxHelloHold.count());
+    const auto hold_min = number(value, "hello_hold_min_ms", 0, 0, max_hold);
+    config.hello_hold_min = std::chrono::milliseconds(hold_min);
+    config.hello_hold_max =
+        std::chrono::milliseconds(number(value, "hello_hold_max_ms", hold_min, 0, max_hold));
+    if (config.hello_hold_min > config.hello_hold_max)
+        throw std::invalid_argument("hello_hold_min_ms must not exceed hello_hold_max_ms");
+    // Behind a PROXY-protocol front the accepted socket is the front's: its
+    // window does not reach the client.
+    if (config.proxy_protocol && config.hello_hold_max.count() > 0)
+        throw std::invalid_argument("hello_hold_*_ms cannot be used with proxy_protocol");
+    const auto age_min = number(value, "relay_max_age_min_seconds", 0, 0, 7 * 86400);
+    config.relay_max_age_min = std::chrono::seconds(age_min);
+    config.relay_max_age_max = std::chrono::seconds(
+        number(value, "relay_max_age_max_seconds", age_min, 0, 7 * 86400));
+    if (config.relay_max_age_min > config.relay_max_age_max)
+        throw std::invalid_argument("relay_max_age_min_seconds must not exceed relay_max_age_max_seconds");
+    config.relay_max_age_idle = std::chrono::seconds(
+        number(value, "relay_max_age_idle_seconds", config.relay_max_age_idle.count(), 1, 3600));
     config.idle_timeout = std::chrono::seconds(number(value, "idle_timeout_seconds", 1800, 30, 86400));
     config.shutdown_timeout = std::chrono::seconds(number(value, "shutdown_timeout_seconds", 10, 1, 120));
     config.metadata_refresh = std::chrono::seconds(number(value, "metadata_refresh_seconds", 3600, 60, 86400));
     config.client_keepalive = std::chrono::seconds(number(value, "client_keepalive_seconds", 60, 0, 7200));
     config.client_ack_timeout = std::chrono::seconds(number(value, "client_ack_timeout_seconds", 90, 0, 3600));
-    config.media_user_rate_kbps = static_cast<std::uint64_t>(number(value, "media_user_rate_kbps", 0, 0, 100000000));
-    config.media_total_rate_kbps = static_cast<std::uint64_t>(number(value, "media_total_rate_kbps", 0, 0, 100000000));
+    if (value.contains("shaping")) config.shaping = parse_shaping(value.at("shaping"));
+    // Legacy keys: the download rule without burst or DC selection.
+    if (value.contains("media_user_rate_kbps") || value.contains("media_total_rate_kbps")) {
+        if (value.contains("shaping") && value.at("shaping").contains("media_download"))
+            throw std::invalid_argument(
+                "media_user_rate_kbps/media_total_rate_kbps and shaping.media_download are "
+                "mutually exclusive; use shaping.media_download");
+        config.shaping.media_download.user_kbps =
+            number(value, "media_user_rate_kbps", 0, 0, kMaxShapingRateKbps);
+        config.shaping.media_download.total_kbps =
+            number(value, "media_total_rate_kbps", 0, 0, kMaxShapingRateKbps);
+    }
     config.device_window = std::chrono::seconds(number(value, "device_window_seconds", 900, 60, 86400));
     if (config.client_ack_timeout.count() != 0 && config.client_ack_timeout.count() < 10)
         throw std::invalid_argument("client_ack_timeout_seconds must be 0 or at least 10");
@@ -549,6 +805,35 @@ Config Config::parse(const nlohmann::json& value, const std::filesystem::path& b
             config.direct_fallback_dcs.push_back(dc);
         }
     }
+    std::optional<bool> web_forced;
+    if (value.contains("modes")) {
+        const auto& list = value.at("modes");
+        std::vector<std::string> names;
+        bool strings = list.is_array();
+        if (strings) {
+            for (const auto& item : list) {
+                if (!item.is_string()) {
+                    strings = false;
+                    break;
+                }
+                names.push_back(item.get<std::string>());
+            }
+        }
+        const auto modes = strings ? parse_mode_names(names) : std::nullopt;
+        if (!modes) throw std::invalid_argument("modes must be a non-empty list of \"ee\", \"dd\" and \"web\"");
+        config.modes = *modes;
+        web_forced = (config.modes & kModeWeb) != 0;
+        if (*web_forced && !value.contains("web"))
+            throw std::invalid_argument("modes has \"web\": add the web section (decoy, hosts)");
+    }
+    if (value.contains("web")) {
+        parse_web(value.at("web"), config, base, web_forced);
+    } else {
+        config.web.token_key_path = config.users_path.parent_path() / "web-token.key";
+    }
+    if (!web_forced) {
+        config.modes = static_cast<std::uint8_t>(kModeEe | (config.web.enabled ? kModeWeb : 0));
+    }
     return config;
 }
 
@@ -568,6 +853,26 @@ Config Config::load(const std::filesystem::path& path) {
         throw std::invalid_argument("invalid JSON configuration");
     }
 }
+ShapingConfig parse_shaping(const nlohmann::json& value, const ShapingConfig& base) {
+    if (!value.is_object()) throw std::invalid_argument("shaping must be an object");
+    ShapingConfig shaping = base;
+    for (const auto& [key, rule] : value.items()) {
+        if (key == "media_download") {
+            shaping.media_download = parse_shaping_rule(rule, key, base.media_download);
+        } else if (key == "media_upload") {
+            shaping.media_upload = parse_shaping_rule(rule, key, base.media_upload);
+        } else {
+            throw std::invalid_argument("unknown configuration option: shaping." + key);
+        }
+    }
+    return shaping;
+}
+
+nlohmann::json shaping_view(const ShapingConfig& shaping) {
+    return {{"media_download", shaping_rule_view(shaping.media_download)},
+            {"media_upload", shaping_rule_view(shaping.media_upload)}};
+}
+
 nlohmann::json Config::public_view() const {
     nlohmann::json dcs = nlohmann::json::array();
     for (const auto dc : direct_fallback_dcs) dcs.push_back(dc);
@@ -606,7 +911,9 @@ nlohmann::json Config::public_view() const {
         {"metrics_token_env", metrics_token_env},
         {"fallback_host", fallback_host},
         {"fallback_port", fallback_port},
+        {"fallback_proxy_protocol", fallback_proxy_protocol},
         {"masking", masking},
+        {"modes", mode_names(modes)},
         {"tls_domain", tls_domain},
         {"ad_tag_set", std::any_of(ad_tag.begin(), ad_tag.end(), [](auto b) { return b != 0; })},
         {"users_path", users_path.string()},
@@ -615,15 +922,29 @@ nlohmann::json Config::public_view() const {
         {"unique_ip_min_bytes", unique_ip_min_bytes},
         {"me_config_path", me_config_path.string()},
         {"me_secret_path", me_secret_path.string()},
+        {"me_ipv6", me_ipv6 == MeIpv6::off ? "off" : me_ipv6 == MeIpv6::on ? "on" : "auto"},
+        {"me_config_v6_path", me_config_v6_path.string()},
         {"workers", workers},
         {"max_connections", max_connections},
         {"me_connections_per_dc", me_connections_per_dc},
+        {"me_connections_per_dc_total", me_connections_per_dc_total},
         {"me_clients_per_writer", me_clients_per_writer},
         {"max_handshakes", max_handshakes},
         {"max_frame_bytes", max_frame_bytes},
         {"connection_queue_bytes", connection_queue_bytes},
         {"global_buffer_bytes", global_buffer_bytes},
         {"handshake_timeout_seconds", handshake_timeout.count()},
+        {"client_clock_skew_seconds", client_clock_skew_seconds},
+        {"server_hello_delay_min_ms", server_hello_delay_min.count()},
+        {"server_hello_delay_max_ms", server_hello_delay_max.count()},
+        {"server_hello_delay_auto", server_hello_delay_auto},
+        {"s2c_padding_max_bytes", s2c_padding_max_bytes},
+        {"hello_masking_timeout_ms", hello_masking_timeout.count()},
+        {"hello_hold_min_ms", hello_hold_min.count()},
+        {"hello_hold_max_ms", hello_hold_max.count()},
+        {"relay_max_age_min_seconds", relay_max_age_min.count()},
+        {"relay_max_age_max_seconds", relay_max_age_max.count()},
+        {"relay_max_age_idle_seconds", relay_max_age_idle.count()},
         {"idle_timeout_seconds", idle_timeout.count()},
         {"shutdown_timeout_seconds", shutdown_timeout.count()},
         {"metadata_refresh_seconds", metadata_refresh.count()},
@@ -631,7 +952,37 @@ nlohmann::json Config::public_view() const {
         {"direct_fallback_dcs", std::move(dcs)},
         {"upstreams", std::move(upstream_views)},
         {"masking_scope", masking_scope},
-        {"me_nat_ip", me_nat_ip}};
+        {"me_nat_ip", me_nat_ip},
+        {"shaping", shaping_view(shaping)},
+        {"web",
+         {{"enabled", web.enabled},
+          {"listen", (web.listen_host.find(':') != std::string::npos ? "[" + web.listen_host + "]"
+                                                                     : web.listen_host) +
+                         ":" + std::to_string(web.listen_port)},
+          {"trusted_proxies", web.trusted_proxies},
+          {"hosts", web.hosts},
+          {"base_path", web.base_path},
+          {"carrier", web.carrier},
+          {"users", web.users},
+          {"decoy", (web.decoy_host.find(':') != std::string::npos ? "[" + web.decoy_host + "]"
+                                                                   : web.decoy_host) +
+                        ":" + std::to_string(web.decoy_port)},
+          {"token_key_path", web.token_key_path.string()},
+          {"tls_cert_path", web.tls_cert_path.string()},
+          {"tls_key_path", web.tls_key_path.string()},
+          {"long_poll_seconds", web.long_poll.count()},
+          {"reconnect_grace_seconds", web.reconnect_grace.count()},
+          {"batch_bytes", web.batch_bytes},
+          {"max_sessions", web.max_sessions},
+          {"max_sessions_per_user", web.max_sessions_per_user},
+          {"max_streams_per_session", web.max_streams_per_session},
+          {"rotate_kib_min", web.rotate_kib_min},
+          {"rotate_kib_max", web.rotate_kib_max},
+          {"rotate_seconds_min", web.rotate_seconds_min.count()},
+          {"rotate_seconds_max", web.rotate_seconds_max.count()},
+          {"pad_bucket_max_bytes", web.pad_bucket_max},
+          {"coalesce_ms", web.coalesce.count()}}},
+        {"device_window_seconds", device_window.count()}};
 }
 
 nlohmann::json Config::security_posture() const {

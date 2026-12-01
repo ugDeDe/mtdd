@@ -11,6 +11,7 @@
 #include "mtdd/metadata.hpp"
 #include "mtdd/protocol.hpp"
 #include "mtdd/runtime.hpp"
+#include "tls_front.hpp"
 #include "mtdd/runtime_support.hpp"
 
 #include <algorithm>
@@ -22,6 +23,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -46,6 +48,9 @@ namespace detail {
 // larger than 4 KiB, so a 32 KiB batch is used instead of a 4 KiB recv. It is
 // still bounded, which keeps one event from monopolising the worker.
 inline constexpr std::size_t kReadBatch = 32U * 1024U;
+// WEB stream hand-offs a reactor may hold before draining its inbox; beyond
+// that Runtime::inject_web_stream() refuses (the WEB session closes the stream).
+inline constexpr std::size_t kWebInboxLimit = 4096;
 // One ME read event: a ME socket multiplexes hundreds of clients, so a larger
 // batch means fewer recv() calls and more answers coalesced into each
 // client's TLS record and send (flush_s2c_batches). The read buffer is sized
@@ -69,10 +74,74 @@ inline constexpr std::chrono::seconds kFallbackResolveTtl{300};
 inline constexpr std::chrono::seconds kMaskingResolveRetryMin{5};
 inline constexpr std::chrono::seconds kMaskingResolveRetryMax{60};
 inline constexpr std::chrono::seconds kMaskingResolvePoll{1};
+// Server-flight probes of every masked tls_domain (see measure_server_flight),
+// run by the same background thread. The first probe of a domain waits
+// kServerFlightProbeDelayMin plus up to kServerFlightProbeJitter; success is
+// refreshed after kServerFlightRefresh plus up to kServerFlightProbeJitter;
+// failure retries after kServerFlightRetryMin, doubling up to
+// kServerFlightRetryMax, while the last good measurement stays in use. Each
+// probe is kServerFlightSamples sequential handshakes, each bounded by
+// kServerFlightProbeTimeout.
+inline constexpr std::chrono::seconds kServerFlightProbeDelayMin{30};
+inline constexpr std::chrono::seconds kServerFlightProbeJitter{60};
+inline constexpr std::chrono::hours kServerFlightRefresh{6};
+inline constexpr std::chrono::seconds kServerFlightRetryMin{60};
+inline constexpr std::chrono::hours kServerFlightRetryMax{1};
+inline constexpr std::size_t kServerFlightSamples = 5;
+inline constexpr std::chrono::seconds kServerFlightProbeTimeout{5};
+// Each FakeTLS hello widens the measured range by this many bytes either way
+// (uniform per hello): a stable server otherwise yields one exact length per
+// domain, and real flights already vary by a byte or two (ECDSA signature
+// DER encoding; MTProxy jitters its measurement by -1..+1 likewise).
+inline constexpr std::size_t kServerFlightJitter = 2;
+// Per-reactor pool of pre-generated X25519 ServerHello key shares. One key
+// costs one X25519 scalar multiplication (~25 us); housekeeping tops the pool
+// up by at most kX25519PoolRefill keys per tick, so a handshake burst is
+// served from the pool and an empty pool falls back to generating inline.
+inline constexpr std::size_t kX25519PoolSize = 32;
+inline constexpr std::size_t kX25519PoolRefill = 8;
 inline constexpr std::size_t kIdleRetainedBytes = 64U * 1024U;
 // A client's coalesced ME answers are handed to its queue once they reach this
 // size even before the ME read ends, bounding the per-read staging copy.
 inline constexpr std::size_t kS2cBatchFlushBytes = 128U * 1024U;
+// Per-connection payload bytes are added to the process-wide per-user counters
+// (control::UserMetrics) in batches of this size, by the 1 Hz client pass and
+// on close, instead of one shared atomic write per frame.
+inline constexpr std::uint64_t kPayloadFlushBytes = 64U * 1024U;
+// Decoded client messages of one read event (Runtime::Impl::decoded_messages_)
+// keep at most this many slots between events.
+inline constexpr std::size_t kMessageScratchRetain = 1024;
+
+// Payload bytes a connection moved but has not yet added to its user's shared
+// UserMetrics counters. With one public secret every reactor writes the same
+// per-user atomics, so a per-frame fetch_add bounced one cache line between all
+// reactors on every frame. Totals read from UserMetrics (stats snapshots, the
+// API, quota checks, usage_state checkpoints) therefore lag the wire by at most
+// kPayloadFlushBytes per live connection or one 1 Hz pass, whichever is first;
+// a closed connection's bytes are always fully counted (close_client flushes).
+struct PayloadBatch {
+    std::uint64_t c2s{0};
+    std::uint64_t s2c{0};
+
+    // Adds `bytes`; true when the batch reached kPayloadFlushBytes and should
+    // be flushed now.
+    bool add(control::Direction direction, std::uint64_t bytes) noexcept {
+        (direction == control::Direction::client_to_server ? c2s : s2c) += bytes;
+        return c2s + s2c >= kPayloadFlushBytes;
+    }
+    bool empty() const noexcept { return c2s == 0 && s2c == 0; }
+    // Moves the pending bytes to `metrics` and zeroes the batch, so a second
+    // flush (e.g. the 1 Hz pass followed by close) never counts them twice.
+    // Without metrics the bytes are dropped, as before batching.
+    void flush(control::UserMetrics* metrics) noexcept {
+        if (metrics != nullptr) {
+            if (c2s != 0) metrics->add_payload(control::Direction::client_to_server, c2s);
+            if (s2c != 0) metrics->add_payload(control::Direction::server_to_client, s2c);
+        }
+        c2s = 0;
+        s2c = 0;
+    }
+};
 
 // Releases a worker scratch buffer that grew for one large frame.
 inline void trim_buffer(std::vector<std::uint8_t>& buffer) {
@@ -114,25 +183,48 @@ inline constexpr std::size_t kMePendingBatch = 4;
 // reached over several ticks, and a synchronously failing endpoint cannot turn
 // one call into a connect storm.
 inline constexpr std::size_t kMeDialBatch = 4;
+// After the process-wide writer cap refused a dial, the pool does not ask
+// again (and does not count another refusal) for this long: client attaches
+// and housekeeping ticks would otherwise retry on every event.
+inline constexpr std::chrono::seconds kMeCapRetry{1};
+// Address-family fallback of ME dials (Config::me_ipv6): this many
+// consecutive failed attempts of the preferred family move new dials of the
+// DC to the other family for kMeFamilyFallbackWindow; then the preferred
+// family is tried again.
+inline constexpr unsigned kMeFamilyFailover = 3;
+inline constexpr std::chrono::seconds kMeFamilyFallbackWindow{300};
 // TCP_USER_TIMEOUT for ME sockets (milliseconds).
 inline constexpr unsigned kMeUserTimeoutMs = 30000;
 
 // Bound for configured reactors. Fixed-size statistic arrays use the same cap.
 inline constexpr std::size_t kMaxWorkers = 256;
 
-// Replay cache: bounded global set of authenticated canonical ClientHello
-// HMACs, retained for the FakeTLS timestamp horizon. One instance is shared by
-// every reactor, so insert/evict/size synchronize on an internal mutex; the
-// lock is taken once per handshake, never per relayed packet. The capacity is
-// sized as kReplayRetention * a sustained authenticated-hello rate, because a
-// saturated cache rejects every new unique handshake with reason="overload"
-// (documented fail-closed behaviour) and is therefore a second overload cliff
-// independent of the relay-buffer budget. 524288 covers ~2180 authenticated
-// hellos/s for the full 240 s window (the live node admitted ~890/s at peak)
-// and costs memory only as entries actually arrive (roughly 130 B/entry at
-// saturation).
-inline constexpr std::chrono::seconds kReplayRetention{240};
-inline constexpr std::size_t kReplayCapacity = 524288;
+// Replay cache: fixed-size global set of authenticated canonical ClientHello
+// HMACs, retained for the FakeTLS timestamp horizon (2 x client clock skew +
+// 30 s, see replay_retention_for_skew). One instance is shared by every
+// reactor; it is sharded, so concurrent handshakes rarely meet on a lock, and
+// the lock is taken once per handshake, never per relayed packet. A full
+// bucket evicts the entry that expires soonest (counted in
+// mtdd_replay_cache_evicted_total) instead of refusing the handshake: a flood
+// of valid hellos from someone holding a public secret cannot lock everybody
+// out. The capacity covers ~2900 authenticated hellos/s for the default 270 s
+// retention (the live node admitted ~890/s at peak); entries still expiring
+// soonest are the oldest, which are the least useful to a replay.
+// Memory at the default capacity, allocated once (calloc, so pages are
+// committed only as buckets are touched): 786432 slots x 20 B (16-byte key +
+// 4-byte expiry) = 15 MiB, plus 256 x 64 B shard locks = 16 KiB.
+inline constexpr std::chrono::seconds kReplayRetention{270};  // default skew 120 s
+// client_clock_skew_seconds == 0: no timestamp horizon; capacity eviction
+// bounds the memory.
+inline constexpr std::chrono::seconds kReplayRetentionNoSkew{3600};
+inline constexpr std::size_t kReplayCapacity = 786432;
+inline constexpr std::size_t kReplayBucketSlots = 8;
+inline constexpr std::size_t kReplayShards = 256;
+
+constexpr std::chrono::seconds replay_retention_for_skew(std::uint32_t skew_seconds) noexcept {
+    return skew_seconds == 0 ? kReplayRetentionNoSkew
+                             : std::chrono::seconds(2LL * skew_seconds + 30);
+}
 // Test-only: replay-cache capacity for SharedState objects built afterwards.
 // Production never installs one, so kReplayCapacity is used unchanged; tests
 // must not send half a million hellos to reach saturation.
@@ -238,16 +330,142 @@ struct MaskingResolveHooks {
     std::function<std::optional<std::string>(const std::string&)> resolve;
     std::chrono::milliseconds refresh{kFallbackResolveTtl};
     std::uint16_t port{0};
+    // Replaces the startup delay before the first server-flight probe of each
+    // domain (kServerFlightProbeDelayMin plus jitter).
+    std::optional<std::chrono::milliseconds> probe_delay;
 };
 void set_masking_resolve_hooks_for_test(std::optional<MaskingResolveHooks> hooks);
+
+// What FakeTLS can mirror of one TLS 1.3 ServerHello handshake message
+// (type 2, 24-bit length, body), parsed from the raw bytes so the extension
+// order is the server's own.
+struct ServerHelloFacts {
+    bool retry{false};       // a HelloRetryRequest (RFC 8446 special random)
+    std::uint16_t cipher{0};
+    std::uint16_t group{0};  // key_share: selected group (HRR: requested one)
+    std::vector<std::uint16_t> extensions;  // types in wire order
+};
+// nullopt for anything that is not one well-formed ServerHello message.
+std::optional<ServerHelloFacts> parse_server_hello(std::span<const std::uint8_t> message);
+
+// Observes the server's handshake messages in order and keeps the final
+// ServerHello: a HelloRetryRequest is noted and never taken for it.
+struct ServerHelloCapture {
+    std::optional<ServerHelloFacts> hello;
+    bool retried{false};
+    void observe(std::span<const std::uint8_t> message);
+};
+
+// The group a server answers when offered X25519MLKEM768 and X25519 shares:
+// unknown when the probe could not offer X25519MLKEM768 (OpenSSL without it).
+enum class PqAnswer : std::uint8_t { unknown, pq, classical };
+
+// What one probe handshake learned about the real server.
+struct ServerProbe {
+    // Encrypted first flight as one record body (see measure_server_flight).
+    std::size_t flight{0};
+    // ApplicationData records that flight came in. FakeTLS can only ever send
+    // one (every client reads exactly one); more is visible to an active
+    // check comparing the proxy with the real server.
+    std::size_t records{0};
+    // From its final ServerHello; 0 / empty when it could not be parsed.
+    std::uint16_t cipher{0};  // chosen from 1301:1302:1303 offered in that order
+    std::uint16_t group{0};
+    std::vector<std::uint16_t> extensions;
+    bool key_share_first{false};  // key_share(51) before supported_versions(43)
+    PqAnswer pq{PqAnswer::unknown};
+    bool retried{false};  // the server sent a HelloRetryRequest first
+    // Timing of this handshake: TCP connect start -> connected, and the last
+    // ClientHello fully written -> first byte of the answer to it (the
+    // ServerHello; after a HelloRetryRequest, the answer to the second
+    // ClientHello). `processing` is server_processing_time() of the two.
+    std::chrono::microseconds connect_rtt{0};
+    std::optional<std::chrono::microseconds> hello_latency;
+    std::optional<std::chrono::microseconds> processing;
+};
+
+// The real server's own processing time before its ServerHello: the
+// ClientHello -> ServerHello latency already contains one network round trip,
+// which the TCP connect measured; the rest is the server's work (key
+// exchange, certificate selection, signature). Clamped at 0, as a noisy RTT
+// can exceed the latency.
+std::chrono::microseconds server_processing_time(std::chrono::microseconds connect_rtt,
+                                                 std::chrono::microseconds hello_latency);
+
+// Summary of the recent processing-time samples of one domain.
+struct ServerTiming {
+    std::chrono::microseconds low{0};     // p25
+    std::chrono::microseconds median{0};  // p50
+    std::chrono::microseconds high{0};    // p75
+    std::size_t samples{0};
+};
+
+// The last kCapacity processing-time samples of one domain (oldest replaced
+// first); quantiles interpolate linearly between the sorted samples.
+class ServerTimingHistory {
+public:
+    static constexpr std::size_t kCapacity = 8;
+    void add(std::chrono::microseconds sample) noexcept;
+    std::size_t size() const noexcept { return size_; }
+    // nullopt while empty.
+    std::optional<ServerTiming> summary() const;
+
+private:
+    std::array<std::chrono::microseconds, kCapacity> samples_{};
+    std::size_t next_{0};
+    std::size_t size_{0};
+};
+
+// How long one FakeTLS ServerHello is held. Manual bounds above 0 win: a
+// uniform millisecond draw from [server_hello_delay_min, _max]. Otherwise,
+// with server_hello_delay_auto and a measured `timing`, a uniform microsecond
+// draw from its [low, high], both capped at Config::kMaxAutoServerHelloDelay
+// (`automatic` is then set, also when the draw is 0). Otherwise no delay.
+// `draw` is a uniform 32-bit random value.
+struct ServerHelloDelayChoice {
+    std::chrono::microseconds delay{0};
+    bool automatic{false};
+};
+ServerHelloDelayChoice pick_server_hello_delay(const Config& config,
+                                               const std::optional<ServerTiming>& timing,
+                                               std::uint32_t draw) noexcept;
+
+// One bounded TLS 1.3 handshake with address:port (SNI `server_name`) that
+// offers what the Telegram client offers where it shapes the answer: the
+// browser ALPN list, the suites TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384,
+// TLS_CHACHA20_POLY1305_SHA256 in that order, and key shares for
+// X25519MLKEM768 and X25519 (supported groups also P-256, P-384). Without
+// X25519MLKEM768 in the linked OpenSSL (or with `offer_pq` false) only the
+// classical groups are offered and the PQ answer stays unknown.
+// The flight is the ApplicationData records the server sends between
+// ServerHello and its Finished, expressed as the body length of the one
+// record that would carry the same bytes (sum of the bodies plus the headers
+// of all records but one), capped at kServerFlightMax. nullopt on any
+// failure, a non-TLS-1.3 answer, a flight below kServerFlightMin, after
+// `timeout`, or as soon as `cancelled` returns true. Sends close_notify and
+// nothing else after the handshake. Blocking: resolver thread (and tests)
+// only, never a reactor.
+std::optional<ServerProbe> probe_server(const std::string& address, std::uint16_t port,
+                                        const std::string& server_name,
+                                        std::chrono::milliseconds timeout,
+                                        const std::function<bool()>& cancelled = {},
+                                        bool offer_pq = true);
+// probe_server(...)->flight.
+std::optional<std::size_t> measure_server_flight(const std::string& address, std::uint16_t port,
+                                                 const std::string& server_name,
+                                                 std::chrono::milliseconds timeout,
+                                                 const std::function<bool()>& cancelled = {});
 
 // Masking-target DNS: one helper thread per runtime, shared by all reactors.
 // It keeps the configured names (fallback_host when it is a hostname,
 // otherwise tls_domain and every personal tls_domain of the current user
 // snapshot) resolved in a keyed cache and refreshes them in the background.
 // Reactors only call address(), a short locked map lookup; the lock is never
-// held across a lookup. Owned by Runtime::RuntimeState, which starts it before
-// the reactors run and stops it when they finish.
+// held across a lookup. The same thread probes the real server of every
+// automatically masked domain (tls_domain and personal ones, at its cached
+// address or the test endpoint override) for server_profile(). Owned by
+// Runtime::RuntimeState, which starts it before the reactors run and stops it
+// when they finish.
 class MaskingResolver {
 public:
     MaskingResolver(const Config& config, control::UserStore& users);
@@ -257,11 +475,39 @@ public:
 
     // No thread when no configured target is a hostname.
     void start();
-    // Waits for at most the one lookup in flight. Idempotent.
+    // Native TLS front: the WEB hosts' real server is mtdd itself, so their
+    // flight is measured on 127.0.0.1:`port` (this process). Call before
+    // start().
+    void set_self_probe(std::vector<std::string> hosts, std::uint16_t port);
+    // Waits for at most the one lookup in flight (a probe in flight is
+    // cancelled within a poll slice). Idempotent.
     void stop() noexcept;
     // Cached address of `host`, or empty (then the thread is woken to pick up
     // a newly configured name). Never blocks on DNS.
     std::string address(std::string_view host);
+
+    // The last successful probe of `domain`, or nullopt while unmeasured: the
+    // inclusive range of the real server's encrypted first-flight size over
+    // its samples, and the ServerHello choices of its first sample (a
+    // load-balanced origin may mix stacks; any one observed answer is a real
+    // one). A short locked lookup; never blocks on I/O.
+    struct ServerProfile {
+        std::size_t min{0};
+        std::size_t max{0};
+        std::uint16_t cipher{0};  // 0: not measured
+        bool key_share_first{false};
+        // Answers a classical group although X25519MLKEM768 is offered
+        // (FakeTLS then answers X25519, its only classical shape).
+        bool decline_pq{false};
+        // Most ApplicationData records any sample's flight came in (0: unknown).
+        std::size_t flight_records{0};
+        // Processing time over the domain's last ServerTimingHistory samples
+        // (successful probes only); nullopt until one probe succeeded.
+        std::optional<ServerTiming> timing;
+    };
+    std::optional<ServerProfile> server_profile(std::string_view domain);
+    // Every probed domain with a measurement, for metrics.
+    std::vector<std::pair<std::string, ServerProfile>> server_profiles();
 
 private:
     using Clock = std::chrono::steady_clock;
@@ -270,10 +516,30 @@ private:
         Clock::time_point next_attempt;
         std::chrono::milliseconds backoff;
     };
+    struct Probe {
+        Clock::time_point next_attempt;
+        std::chrono::milliseconds backoff;
+        std::optional<ServerProfile> profile;  // last good measurement
+        ServerTimingHistory timing;            // successful probes only
+        // Flight record count already reported in the journal (0: none yet).
+        std::size_t warned_records{0};
+    };
+    struct Names {
+        std::vector<std::string> resolve;
+        std::vector<std::string> probe;
+    };
     bool needed() const;
     void run();
     // Thread only: the configured names, or nullopt when unchanged.
-    std::optional<std::vector<std::string>> configured_names();
+    std::optional<Names> configured_names();
+    // Thread only: kServerFlightSamples handshakes; nullopt if any fails.
+    // `processing` receives the processing time of each handshake.
+    std::optional<ServerProfile> probe_profile(const std::string& address, std::uint16_t port,
+                                               const std::string& name,
+                                               std::vector<std::chrono::microseconds>& processing);
+    // Thread only, `lock` held on entry and on return (released while the
+    // due probe of `name` runs); reschedules it.
+    void run_probe(std::unique_lock<std::mutex>& lock, const std::string& name);
 
     control::UserStore& users_;
     const std::string tls_domain_;
@@ -283,6 +549,10 @@ private:
     std::function<std::optional<std::string>(const std::string&)> resolve_;
     std::chrono::milliseconds refresh_{kFallbackResolveTtl};
     std::chrono::milliseconds retry_min_{kMaskingResolveRetryMin};
+    std::optional<std::chrono::milliseconds> probe_delay_;
+    std::uint16_t probe_port_{443};
+    std::vector<std::string> self_hosts_;
+    std::uint16_t self_port_{0};
     // configured_names() state (thread only).
     std::shared_ptr<const control::UserSnapshot> names_snapshot_;
     bool names_overridden_{false};
@@ -291,8 +561,10 @@ private:
     std::mutex mutex_;
     std::condition_variable wake_;
     std::unordered_map<std::string, Entry> entries_;  // guarded by mutex_
+    std::unordered_map<std::string, Probe> probes_;   // guarded by mutex_
     bool kicked_{false};                              // guarded by mutex_
     bool stop_{false};                                // guarded by mutex_
+    std::atomic<bool> cancel_{false};                 // stop_ for a probe in flight
     std::thread thread_;
 };
 
@@ -435,8 +707,106 @@ struct ConnIdHash {
     }
 };
 
-// Bounded authenticated-ClientHello replay set. Saturation never evicts a live
-// entry: new unique handshakes are rejected until entries age out.
+// ClientHello admission state kept per reactor (no locks). With SO_REUSEPORT
+// the kernel may spread one address over several reactors, so each of them
+// learns hints and counts failures on its own; the bounds are per reactor.
+inline constexpr std::size_t kHelloHintEntries = 4096;
+inline constexpr std::size_t kHelloFailureEntries = 4096;
+// An address with this many failed authentications (every candidate key
+// missed) in the sliding window is throttled: its hellos are tried against the
+// keys hinted for that address and prefix only.
+inline constexpr std::uint32_t kHelloThrottleFailures = 16;
+inline constexpr std::chrono::seconds kHelloThrottleWindow{60};
+
+// Hint keys: the address itself, and its /24 (IPv4) or /56 (IPv6) prefix.
+IpKey hello_ip_key(const protocol::Endpoint& peer) noexcept;
+IpKey hello_prefix_key(const IpKey& ip) noexcept;
+
+// Fixed-capacity IpKey -> Value map: 4-way set-associative, the least
+// recently written way of a full set is replaced. Storage is allocated on the
+// first write. The set index is a keyed mix, so remote addresses cannot aim at
+// one set to push out a chosen entry. Single-threaded.
+template <typename Value>
+class BoundedIpMap {
+public:
+    static constexpr std::size_t kWays = 4;
+
+    explicit BoundedIpMap(std::size_t capacity = 4096, std::uint64_t seed = 0) noexcept
+        : sets_(std::max<std::size_t>(1, capacity / kWays)), seed_(seed) {}
+
+    void set_seed(std::uint64_t seed) noexcept { seed_ = seed; }
+
+    Value* find(const IpKey& key) noexcept {
+        if (slots_.empty()) return nullptr;
+        Slot* set = &slots_[set_of(key) * kWays];
+        for (std::size_t way = 0; way < kWays; ++way) {
+            if (set[way].stamp != 0 && set[way].key == key) return &set[way].value;
+        }
+        return nullptr;
+    }
+    // The entry for `key`, created value-initialized when absent.
+    Value& upsert(const IpKey& key) {
+        if (slots_.empty()) slots_.resize(sets_ * kWays);
+        Slot* set = &slots_[set_of(key) * kWays];
+        Slot* victim = &set[0];
+        for (std::size_t way = 0; way < kWays; ++way) {
+            Slot& slot = set[way];
+            if (slot.stamp != 0 && slot.key == key) {
+                slot.stamp = ++clock_;
+                return slot.value;
+            }
+            if (victim->stamp != 0 && (slot.stamp == 0 || slot.stamp < victim->stamp)) {
+                victim = &slot;
+            }
+        }
+        if (victim->stamp == 0) ++size_;
+        victim->key = key;
+        victim->stamp = ++clock_;
+        victim->value = Value{};
+        return victim->value;
+    }
+    std::size_t size() const noexcept { return size_; }
+    std::size_t capacity() const noexcept { return sets_ * kWays; }
+
+private:
+    struct Slot {
+        IpKey key{};
+        std::uint64_t stamp{0};  // 0 = empty; else last write order
+        Value value{};
+    };
+    std::size_t set_of(const IpKey& key) const noexcept {
+        std::uint64_t hash = seed_ ^ 0x9e3779b97f4a7c15ULL;
+        for (const auto byte : key) {
+            hash ^= byte;
+            hash *= 0x100000001b3ULL;
+        }
+        hash ^= hash >> 29;
+        hash *= 0xbf58476d1ce4e5b9ULL;
+        hash ^= hash >> 32;
+        return static_cast<std::size_t>(hash % sets_);
+    }
+
+    std::size_t sets_;
+    std::uint64_t seed_;
+    std::uint64_t clock_{0};
+    std::size_t size_{0};
+    std::vector<Slot> slots_;
+};
+
+// The user that last authenticated from an address (hash of its name: user
+// indices change with every snapshot, and a collision only reorders keys).
+struct HelloHint {
+    std::uint64_t user{0};
+};
+// Failed authentications of one address, in fixed windows of
+// kHelloThrottleWindow; the previous window decays linearly.
+struct HelloFailures {
+    std::uint64_t window{0};
+    std::uint32_t current{0};
+    std::uint32_t previous{0};
+};
+
+// FNV-1a over a 32-byte digest (SkewSeenCache).
 struct ReplayHash {
     std::size_t operator()(const std::array<std::uint8_t, 32>& key) const noexcept {
         std::uint64_t hash = 0xcbf29ce484222325ULL;
@@ -448,30 +818,61 @@ struct ReplayHash {
     }
 };
 
+// Sharded set-associative replay set (see kReplayCapacity). Each bucket holds
+// kReplayBucketSlots slots of {first 16 bytes of the canonical HMAC, expiry
+// tick in seconds}; an empty or expired slot is free. The bucket is chosen by
+// a per-process keyed mix of HMAC bytes 16..23, so a client cannot aim its
+// hellos at a victim's bucket. `duplicate` is exact for every key still held.
 class ReplayCache {
 public:
-    enum class Outcome : std::uint8_t { accepted, duplicate, saturated };
+    // evicted: accepted, after dropping the live entry that expires soonest.
+    enum class Outcome : std::uint8_t { accepted, evicted, duplicate };
 
-    explicit ReplayCache(std::size_t capacity = kReplayCapacity) noexcept
-        : capacity_(capacity) {}
+    explicit ReplayCache(std::size_t capacity = kReplayCapacity);
+    ~ReplayCache();
+    ReplayCache(const ReplayCache&) = delete;
+    ReplayCache& operator=(const ReplayCache&) = delete;
 
     Outcome insert(const std::array<std::uint8_t, 32>& key,
                    std::chrono::steady_clock::time_point now);
+    // Frees expired slots of the next slice of buckets (a full pass every
+    // kReplayShards calls), so size() follows retention without a full scan.
     void evict(std::chrono::steady_clock::time_point now);
+    // Occupied slots, expired ones included until reused or swept.
     std::size_t size() const noexcept;
-    std::size_t capacity() const noexcept { return capacity_; }
-    bool empty() const noexcept;
+    std::size_t capacity() const noexcept { return buckets_ * kReplayBucketSlots; }
+    bool empty() const noexcept { return size() == 0; }
+    // Live entries dropped to make room since construction.
+    std::uint64_t evicted() const noexcept { return evicted_.load(std::memory_order_relaxed); }
+    // Applies to entries inserted afterwards.
+    void set_retention(std::chrono::seconds retention) noexcept;
+    std::chrono::seconds retention() const noexcept {
+        return std::chrono::seconds(retention_.load(std::memory_order_relaxed));
+    }
 
 private:
-    void evict_locked(std::chrono::steady_clock::time_point now);
+    struct Bucket {
+        std::array<std::uint32_t, kReplayBucketSlots> expiry;  // 0 = never used
+        std::array<std::array<std::uint8_t, 16>, kReplayBucketSlots> keys;
+    };
+    struct alignas(64) Shard {
+        std::mutex mutex;
+        std::atomic<std::uint32_t> used{0};
+    };
 
-    std::size_t capacity_;
-    mutable std::mutex mutex_;
-    std::unordered_map<std::array<std::uint8_t, 32>, std::chrono::steady_clock::time_point,
-                       ReplayHash>
-        entries_;
-    std::deque<std::pair<std::array<std::uint8_t, 32>, std::chrono::steady_clock::time_point>>
-        order_;
+    std::uint32_t tick(std::chrono::steady_clock::time_point now) const noexcept;
+    std::size_t bucket_of(const std::array<std::uint8_t, 32>& key) const noexcept;
+    Shard& shard_of(std::size_t bucket) const noexcept { return shards_[bucket % shard_count_]; }
+
+    std::size_t buckets_;
+    std::size_t shard_count_;
+    std::uint64_t seed_;
+    std::chrono::steady_clock::time_point base_;
+    Bucket* table_{nullptr};
+    std::unique_ptr<Shard[]> shards_;
+    std::atomic<std::uint32_t> retention_{static_cast<std::uint32_t>(kReplayRetention.count())};
+    std::atomic<std::uint64_t> evicted_{0};
+    std::atomic<std::size_t> sweep_cursor_{0};
 };
 
 // Public ClientHello digests (record bytes 11..43) of valid-secret hellos
@@ -538,6 +939,7 @@ public:
         TlsTemplate tls{TlsTemplate::other};
         std::string_view user;
         std::string_view sni;
+        std::string_view ja4;
     };
     struct Recorded {
         double score{0};
@@ -599,6 +1001,7 @@ private:
         TlsTemplate tls{TlsTemplate::other};
         std::string user;
         std::string sni;
+        std::string ja4;
     };
     struct Shard {
         std::mutex mutex;
@@ -675,24 +1078,36 @@ private:
                                              0x9e3779b97f4a7c15ULL));
         }
     };
+    // Idle keys (no open connection) of one user on one DC, least recently
+    // seen first: a key is appended when its last connection closes, so the
+    // list is ordered by Entry::last up to the clock skew between reactors.
+    using IdleList = std::list<Key>;
     struct Entry {
         std::uint32_t open{0};
         Clock::time_point last{};
         protocol::Endpoint peer{};
         Platform platform{Platform::undefined};
+        IdleList::iterator idle{};  // valid only while open == 0
     };
     using Keys = std::unordered_map<Key, Entry, KeyHash>;
+    struct PerDc {
+        Count count;
+        IdleList idle;
+    };
     // Keys of one user plus per-DC counts kept incrementally: admit/release
     // run on every connection and must not scan all keys of the user (a
-    // shared pool user holds tens of thousands of them). Expired idle keys
-    // are dropped by the periodic prune() (and list()); between prunes the
-    // "recent" count may still include keys expired since the last pass.
+    // shared pool user holds tens of thousands of them). Expiry pops only the
+    // expired head of each idle list, so prune(), list() and admit() at the
+    // limit cost O(expired keys), never O(keys), under the shared mutex.
+    // Between prunes the "recent" count may still include keys expired since
+    // the last pass.
     struct UserKeys {
         Keys keys;
-        std::unordered_map<std::int16_t, Count> per_dc;
+        std::unordered_map<std::int16_t, PerDc> per_dc;
     };
-    static void account(UserKeys& user, std::int16_t dc, const Entry& entry, bool add);
     static void erase_key(UserKeys& user, Keys::iterator it);
+    static void expire(UserKeys& user, PerDc& dc, Clock::time_point now,
+                       std::chrono::seconds window);
     static Count total(const UserKeys& user);
     static Count prune_locked(UserKeys& user, Clock::time_point now, std::chrono::seconds window);
 
@@ -703,6 +1118,47 @@ private:
 // State shared by all reactors. Hot-path relay traffic never touches this
 // object; only admission (connection/handshake reservation, replay cache,
 // unique-IP accounting) and shutdown coordination do.
+// Process-wide spacing of max-age closes per client address: one close per
+// address, then that address waits until the caller's drawn `until`, so a
+// device's sessions are retired one at a time across all reactors.
+inline constexpr std::chrono::seconds kMaxAgeSpacingMin{30};
+inline constexpr std::chrono::seconds kMaxAgeSpacingMax{90};
+class MaxAgeGate {
+public:
+    using Clock = std::chrono::steady_clock;
+    // True when `ip` may retire a session now; it is then held until `until`.
+    bool try_take(const IpKey& ip, Clock::time_point now, Clock::time_point until) {
+        const std::lock_guard lock{mutex_};
+        auto [it, inserted] = next_.try_emplace(ip, until);
+        if (!inserted) {
+            if (now < it->second) return false;
+            it->second = until;
+        }
+        return true;
+    }
+    void prune(Clock::time_point now) {
+        const std::lock_guard lock{mutex_};
+        for (auto it = next_.begin(); it != next_.end();) {
+            it = now >= it->second ? next_.erase(it) : std::next(it);
+        }
+    }
+    std::size_t size() const {
+        const std::lock_guard lock{mutex_};
+        return next_.size();
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::unordered_map<IpKey, Clock::time_point, IpKeyHash> next_;
+};
+
+// Native TLS front (stage 4): shared by every reactor, set before run().
+struct WebTlsFront {
+    std::unique_ptr<TlsContextHolder> contexts;
+    std::vector<std::string> hosts;  // lowercase
+    Runtime::WebTlsSink sink;
+};
+
 struct SharedState {
     SharedState(std::size_t worker_count, std::size_t budget_per_worker)
         : workers(worker_count == 0 ? 1 : worker_count),
@@ -710,26 +1166,100 @@ struct SharedState {
           replay(replay_capacity()) {}
 
     std::atomic<bool> stop{false};
+    MaxAgeGate max_age;
+    // Non-null when the native TLS front is active.
+    std::unique_ptr<WebTlsFront> web_tls;
+    // The WEB gateway's loops, run by the reactors: written once, then
+    // web_driver_set (release); a reactor reads it only after seeing the flag.
+    WebLoopDriver web_driver;
+    std::atomic<bool> web_driver_set{false};
+    // Wall clock (Unix seconds) when this process's replay cache started
+    // empty. A hello signed before it may have been seen by a previous run.
+    std::int64_t started_unix{std::chrono::duration_cast<std::chrono::seconds>(
+                                  std::chrono::system_clock::now().time_since_epoch())
+                                  .count()};
     // Live-reloadable ME pool tunables (Runtime::set_tunables). Reactors pick
     // them up on their housekeeping tick when the generation changes.
     std::atomic<std::uint32_t> me_clients_per_writer{0};
     std::atomic<std::uint32_t> me_connections_per_dc{0};
     std::atomic<std::uint64_t> tunables_generation{0};
+    // Process-wide ME writer cap per signed DC (Config::
+    // me_connections_per_dc_total, 0 = none). Read at every non-floor dial,
+    // so a reload applies to the next dial without a generation.
+    std::atomic<std::uint32_t> me_connections_per_dc_total{0};
+    // Live ME writer slots per signed DC across every reactor. A pool member
+    // holds its slot (MeWriterSlot) from creation until it leaves the pool,
+    // whatever the path (retire, rollback, finalize). The map only grows (one
+    // node per DC ever served) and nodes never move, so a reactor resolves
+    // the counter once under the mutex and then uses the atomic lock-free.
+    std::atomic<std::uint64_t>& me_writer_counter(std::int16_t dc) {
+        const std::lock_guard lock{me_writers_mutex};
+        return me_writers[dc];
+    }
+    std::uint64_t me_writers_of(std::int16_t dc) {
+        const std::lock_guard lock{me_writers_mutex};
+        const auto found = me_writers.find(dc);
+        return found == me_writers.end() ? 0 : found->second.load(std::memory_order_relaxed);
+    }
+    // Takes one slot: a floor slot (cap 0) always succeeds, a capped one only
+    // while fewer than `cap` slots are held process-wide.
+    static bool reserve_me_writer(std::atomic<std::uint64_t>& counter,
+                                  std::uint64_t cap) noexcept {
+        if (cap == 0) {
+            counter.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+        return reserve_below(counter, cap);
+    }
     // Live ad-tag override (Runtime::set_ad_tag). The value is read under the
     // mutex only when the generation changed, never per relayed packet.
     std::mutex ad_tag_mutex;
     std::array<std::uint8_t, 16> ad_tag{};
     std::atomic<std::uint64_t> ad_tag_generation{0};
-    // Media shaping (signed DC < 0, server-to-client bytes), bytes/s; 0 = off.
-    // A limit is split evenly over the currently active media connections
-    // (per user, and process-wide for the total cap).
-    std::atomic<std::uint64_t> media_user_rate{0};
-    std::atomic<std::uint64_t> media_total_rate{0};
-    std::atomic<std::int64_t> active_media_total{0};
-    std::atomic<std::uint64_t> active_media_generation{0};
-    void set_media_rates(std::uint64_t user_rate, std::uint64_t total_rate) noexcept {
-        media_user_rate.store(user_rate, std::memory_order_relaxed);
-        media_total_rate.store(total_rate, std::memory_order_relaxed);
+    // Media shaping classes (Config::shaping), indexed by media_class():
+    // [0] = media_upload (client -> Telegram), [1] = media_download.
+    // Rates and burst are bytes/s and bytes, 0 = off/default. The total rate
+    // is split evenly over the users active in the class (active_users), and
+    // each user's part over that user's active connections in the class.
+    struct MediaShaping {
+        std::atomic<std::uint64_t> user_rate{0};
+        std::atomic<std::uint64_t> total_rate{0};
+        std::atomic<std::uint64_t> burst{0};
+        // Bit (-dc - 1) for each selected media DC -1..-5; 0 = all media DCs.
+        std::atomic<std::uint32_t> dc_mask{0};
+        std::atomic<std::int64_t> active_users{0};
+        // Users with a heavy connection in the class, and the last-second
+        // payload of the class's light connections (work-conserving split).
+        std::atomic<std::int64_t> heavy_users{0};
+        std::atomic<std::int64_t> light_bytes{0};
+        // The class's process-wide budget (total_rate): every byte of every
+        // connection in the class is charged here, so connection churn or
+        // pipelined requests cannot multiply the total.
+        control::SharedRateBucket total_bucket;
+        // Bumped when active_users or the rule changes, so connections in the
+        // class recompute their share before the next charge.
+        std::atomic<std::uint64_t> generation{0};
+        bool selects(std::int16_t dc) const noexcept {
+            if (dc >= 0) return false;
+            const std::uint32_t mask = dc_mask.load(std::memory_order_relaxed);
+            if (mask == 0) return true;
+            return dc >= -5 && (mask & (1U << static_cast<unsigned>(-dc - 1))) != 0;
+        }
+    };
+    std::array<MediaShaping, 2> media;
+    void set_shaping(const ShapingConfig& shaping) noexcept {
+        const auto apply = [](MediaShaping& target, const MediaShapingRule& rule) {
+            std::uint32_t mask = 0;
+            for (const auto dc : rule.dcs) mask |= 1U << static_cast<unsigned>(-dc - 1);
+            // kbit/s -> bytes/s, KiB -> bytes.
+            target.user_rate.store(rule.user_kbps * 125U, std::memory_order_relaxed);
+            target.total_rate.store(rule.total_kbps * 125U, std::memory_order_relaxed);
+            target.burst.store(rule.burst_kib * 1024U, std::memory_order_relaxed);
+            target.dc_mask.store(mask, std::memory_order_relaxed);
+            target.generation.fetch_add(1, std::memory_order_relaxed);
+        };
+        apply(media[0], shaping.media_upload);
+        apply(media[1], shaping.media_download);
     }
     // SIGHUP handler installed before run(); invoked on the signal reactor.
     std::function<void()> reload_hook;
@@ -799,6 +1329,9 @@ struct SharedState {
     void stop_all() noexcept;
 
 private:
+    std::mutex me_writers_mutex;
+    std::map<std::int16_t, std::atomic<std::uint64_t>> me_writers;
+
     static bool reserve_below(std::atomic<std::uint64_t>& counter,
                               std::uint64_t limit) noexcept {
         std::uint64_t current = counter.load(std::memory_order_relaxed);
@@ -813,12 +1346,60 @@ private:
     }
 };
 
+// SharedState of a reactor constructed without one (a single-reactor
+// embedding or a unit test): the shared limits come from `config`.
+std::shared_ptr<SharedState> standalone_shared_state(const Config& config);
+
+// One process-wide ME writer slot (SharedState::me_writer_counter), owned by
+// the pool member it was taken for. Destruction releases it, so every path a
+// member leaves its pool by (retire, failed creation, finalize, reactor
+// destruction) returns the slot exactly once. The statistics mirror moves by
+// the same +1/-1, which keeps the exported gauge exact under concurrency.
+class MeWriterSlot {
+public:
+    MeWriterSlot() = default;
+    MeWriterSlot(std::atomic<std::uint64_t>& counter, control::Statistics& stats,
+                 std::int16_t dc) noexcept
+        : counter_(&counter), stats_(&stats), dc_(dc) {
+        stats_->me_writer_slot(dc_, true);
+    }
+    ~MeWriterSlot() { release(); }
+    MeWriterSlot(const MeWriterSlot&) = delete;
+    MeWriterSlot& operator=(const MeWriterSlot&) = delete;
+    MeWriterSlot(MeWriterSlot&& other) noexcept
+        : counter_(std::exchange(other.counter_, nullptr)),
+          stats_(std::exchange(other.stats_, nullptr)), dc_(other.dc_) {}
+    MeWriterSlot& operator=(MeWriterSlot&& other) noexcept {
+        if (this != &other) {
+            release();
+            counter_ = std::exchange(other.counter_, nullptr);
+            stats_ = std::exchange(other.stats_, nullptr);
+            dc_ = other.dc_;
+        }
+        return *this;
+    }
+    bool held() const noexcept { return counter_ != nullptr; }
+    void release() noexcept {
+        if (counter_ == nullptr) return;
+        counter_->fetch_sub(1, std::memory_order_relaxed);
+        if (stats_ != nullptr) stats_->me_writer_slot(dc_, false);
+        counter_ = nullptr;
+        stats_ = nullptr;
+    }
+
+private:
+    std::atomic<std::uint64_t>* counter_{nullptr};
+    control::Statistics* stats_{nullptr};
+    std::int16_t dc_{0};
+};
+
 // Per-worker acceptance counters are part of SharedState; tests read them
 // through Runtime::accepted_clients_per_worker()/replay_rejections_per_worker().
 
 } // namespace detail
 
 struct Runtime::Impl {
+    struct PipeStream;  // a socketless WEB stream (web_pipe.cpp)
     using Clock = std::chrono::steady_clock;
     using Time = Clock::time_point;
 
@@ -844,6 +1425,10 @@ struct Runtime::Impl {
         me,
         listener,
         wake,
+        // Cross-thread hand-off queue (inbox_): WEB proxy logical streams.
+        inbox,
+        // The WEB gateway's event loop run by this reactor (WebLoopDriver).
+        web_loop,
         signal,
         fallback_backend,
         direct_backend,
@@ -863,14 +1448,22 @@ struct Runtime::Impl {
     struct Client {
         // proxy_header: Config::proxy_protocol is on and the PROXY header has
         // not been read yet; `peer` is still the front's socket address.
-        enum class Phase : std::uint8_t { proxy_header, tls_hello, tls_handshake, relay, fallback };
+        // tls_front: a WEB host's real TLS handshake run by mtdd (stage 4).
+        enum class Phase : std::uint8_t { proxy_header, tls_hello, tls_handshake, relay, fallback, tls_front };
         enum class Route : std::uint8_t { me, direct };
         enum class DeadlineKind : std::uint8_t {
             handshake,
             wait_me,
             idle,
             fallback_connect,
-            fallback_idle
+            fallback_idle,
+            // held_server_hello is released when it fires (server_hello_delay_*)
+            server_hello_delay,
+            // ClientHello still incomplete at hello_masking_timeout: masking
+            hello_masking,
+            // hello_hold_*: the socket is left unread (zero window) until this
+            // fires; then the window opens and the handshake deadlines start.
+            hello_hold
         };
 
         std::uint64_t token{};
@@ -884,18 +1477,35 @@ struct Runtime::Impl {
         std::optional<protocol::TransportDecoder> decoder;
         std::optional<io::ByteQueue> out;
         std::vector<std::uint8_t> s2c_wire; // ordered TLS wire not yet queued
+        // The FakeTLS ServerHello flight while server_hello_delay_* holds it
+        // back. Non-empty only then; the client is not read meanwhile, so no
+        // byte of its can be answered before this is sent.
+        std::vector<std::uint8_t> held_server_hello;
         // ME answers for this client decoded during the current ME read,
         // coalesced into open TLS records and written once per read by
         // flush_s2c_batches(). Empty outside read_me().
         std::vector<std::uint8_t> s2c_batch;
         std::size_t s2c_open_record{protocol::FakeTlsConnection::kNoOpenRecord};
         bool in_s2c_batch{false};
+        // Latest RPC_SIMPLE_ACK confirm not yet sent. A quick ack is never
+        // written on its own: alone it would be a TLS record with a 4-byte
+        // body, which real TLS (>= 17 bytes of AEAD overhead) never sends. It
+        // rides in front of the next answer to this client instead; a newer
+        // ack replaces an unsent one. Quick acks are an optional hint to the
+        // client, so a late or dropped one costs nothing.
+        std::optional<std::array<std::uint8_t, 4>> pending_quick_ack;
         std::size_t s2c_offset{0};
         std::deque<protocol::TransportDecoder::Message> c2s;
         std::size_t c2s_capacity{0}; // allocated bytes of c2s message vectors
         std::string user_name;
+        // JA4 of the ClientHello (empty: not computed or unparseable). Filled
+        // lazily by client_ja4(), only for hellos that are recorded.
+        std::string ja4;
+        bool ja4_done{false};
         std::uint64_t generation{0};
         std::shared_ptr<control::UserMetrics> metrics;
+        // Payload not yet added to `metrics` (see detail::PayloadBatch).
+        detail::PayloadBatch payload_pending;
         detail::ConnId conn_id{};
         MeConn* me{nullptr};
         DeadlineKind deadline_kind{DeadlineKind::handshake};
@@ -905,6 +1515,8 @@ struct Runtime::Impl {
         bool connection_counted{false};
         bool metrics_counted{false};
         bool handshake_pending{false};
+        // Unread on purpose until its hello_hold deadline (hello_hold_*_ms).
+        bool hello_hold{false};
         bool draining{false};
         bool budget_paused{false};
         // Set when the budget paused this client's reads before its handshake
@@ -922,8 +1534,16 @@ struct Runtime::Impl {
         // share in bytes/s (0 = unlimited); the hot path is one branch.
         std::uint64_t rate_up{0};
         std::uint64_t rate_down{0};
+        // GCRA tolerance of the current share, bytes; 0 = the default (one
+        // second of the share, at least 64 KiB). Set by a media burst_kib.
+        std::uint64_t burst_up{0};
+        std::uint64_t burst_down{0};
         std::uint64_t policy_up{0};    // user's configured total, bytes/s
         std::uint64_t policy_down{0};
+        // Personal media limits (UserPolicy::media_rate_limit_*), indexed like
+        // SharedState::media: bytes/s, 0 = exempt; only when media_policy_set.
+        std::array<std::uint64_t, 2> media_policy{};
+        std::array<bool, 2> media_policy_set{};
         std::int64_t rate_tat_up{0};   // GCRA theoretical arrival time, ns
         std::int64_t rate_tat_down{0};
         // Payload bytes moved since the last 1 Hz pass. A limited connection
@@ -931,9 +1551,25 @@ struct Runtime::Impl {
         // by the 1 Hz pass after a silent second, or on close.
         std::uint64_t window_bytes{0};
         bool counted_active{false};
-        // Generations the current share was computed for (user, media total).
+        // Work-conserving split, per direction ([0] = up, [1] = down): bytes
+        // charged against a limited direction and whether it was paused since
+        // the last 1 Hz pass, and this connection's published contribution
+        // (heavy = held at its share; light = last-second payload otherwise).
+        std::array<std::uint64_t, 2> rate_window{};
+        std::array<bool, 2> rate_window_paused{};
+        // The current pause of that direction is the connection's own share
+        // (not only a shared budget): it makes the connection heavy.
+        std::array<bool, 2> rate_pause_own{};
+        std::array<bool, 2> demand_heavy{};
+        std::array<std::int64_t, 2> demand_light{};
+        // Advance charge for media requests sent to the Middle-End whose
+        // answers have not arrived yet (bytes, already charged to the shared
+        // download budgets); answers consume it first, the rest is refunded.
+        std::uint64_t precharge_down{0};
+        // Generations the current share was computed for (user, and each
+        // media class).
         std::uint64_t share_generation{0};
-        std::uint64_t share_media_generation{0};
+        std::array<std::uint64_t, 2> share_media_generation{};
         // While set, reading from the source of that direction is disabled
         // (EPOLLIN removed); process_rate_resumes() re-arms it.
         bool rate_pause_c2s{false};
@@ -1011,8 +1647,10 @@ struct Runtime::Impl {
         // published once by close_client() for authenticated sessions.
         control::RelayCloseReason close_reason{control::RelayCloseReason::other};
         bool close_reason_set{false};
-        // Signed DC < 0 (file/photo/video downloads): subject to media limits.
-        bool media{false};
+        // Media shaping classes this connection belongs to, fixed when its DC
+        // is known (signed DC < 0 selected by the rule's dcs), indexed like
+        // SharedState::media. Active counts are kept by these flags.
+        std::array<bool, 2> media{};
         // Device accounting (max_devices): the first non-zero auth_key_id the
         // connection presents, registered once in SharedState::devices.
         std::uint64_t auth_key_id{0};
@@ -1022,14 +1660,29 @@ struct Runtime::Impl {
         // PROXY protocol LOCAL/UNKNOWN: `peer` is the front itself, not a
         // client, so it is never scored as a suspect.
         bool front_peer{false};
+        // A WEB proxy logical stream (Runtime::inject_web_stream): raw
+        // obfuscated2 without FakeTLS, user fixed by the WEB session, peer
+        // taken from the trusted front. Never masked, never a suspect.
+        bool web_stream{false};
+        // Native TLS front handshake (Phase::tls_front).
+        std::unique_ptr<detail::TlsFront> tls_front;
+        // A WEB stream without a socket (open_web_stream): bytes come and go
+        // through the gateway's port, fd stays invalid.
+        std::unique_ptr<PipeStream> pipe;
         // The user's own ad tag (UserPolicy::ad_tag) for RPC_PROXY_REQ; the
         // global one when unset. Reloaded with the user snapshot.
         bool has_ad_tag{false};
         protocol::AdTag ad_tag{};
+        // Pool profile tag (control::PoolProfile::acquire): drawn once per
+        // connection, it replaces the user's own tag. generation 0 = none.
+        std::uint32_t pool_slot{0};
+        std::uint64_t pool_generation{0};
+        std::array<std::uint8_t, 16> pool_tag{};
         // Suspect detection (suspects.cpp): connection timeline and what the
         // first MTProto frames looked like.
         Time accepted_at{};
         Time auth_at{};            // FakeTLS authenticated, Time{} otherwise
+        Time max_age_at{};         // relay_max_age_*: drawn lifetime end, Time{} = none
         bool canary{false};        // authenticated as a bait user
         std::uint8_t zero_key_frames{0};  // frames with auth_key_id 0 (key exchange)
         bool saw_req_dh{false};    // key exchange went past req_pq
@@ -1157,6 +1810,11 @@ struct Runtime::Impl {
         bool draining{false};
         bool scale_draining{false};
         Time draining_deadline{};
+        // Address family of the current/last dial attempt (me_ipv6 failover).
+        bool dialed_v6{false};
+        // Process-wide writer slot (me_connections_per_dc_total). Released
+        // when this object is destroyed, i.e. when it leaves the pool.
+        detail::MeWriterSlot slot;
     };
 
     struct DcPool {
@@ -1197,6 +1855,13 @@ struct Runtime::Impl {
         // rotates (see fold_me_counters).
         std::uint64_t rx_bytes{0};
         std::uint64_t tx_bytes{0};
+        // Process-wide writer cap: no further capped dial is attempted (or
+        // counted as refused) before this time.
+        Time cap_retry_at{};
+        // me_ipv6 failover: consecutive failed dials of the preferred family,
+        // and while now < family_fallback_until new dials use the other one.
+        unsigned family_failures{0};
+        Time family_fallback_until{};
         // unique_ptr keeps MeConn addresses stable across vector growth: open
         // epoll targets, sink callbacks and Client::me all store raw pointers.
         std::vector<std::unique_ptr<MeConn>> conns;
@@ -1271,6 +1936,8 @@ struct Runtime::Impl {
     void load_client_rates(Client& client, const control::UserRecord& user);
     // Client::ad_tag from UserPolicy::ad_tag (live: called again on reload).
     void load_client_ad_tag(Client& client, const control::UserRecord& user) noexcept;
+    void load_client_own_ad_tag(Client& client, const control::UserRecord& user) noexcept;
+    void release_pool_tag(Client& client) noexcept;
     void charge_rate(Client& client, control::Direction direction, std::uint64_t bytes,
                      Time now);
     void process_rate_resumes(Time now);
@@ -1287,8 +1954,55 @@ struct Runtime::Impl {
     void accept_clients(Time now);
     // `peer` is the address accept4() returned; nullopt falls back to
     // getpeername().
+    // `web_stream`: a WEB proxy logical stream (start_web_stream), adopted
+    // past the ClientHello stage.
     Client* make_client(io::UniqueFd fd, Time now, control::RejectReason& failure,
-                        std::optional<io::Endpoint> peer = std::nullopt);
+                        std::optional<io::Endpoint> peer = std::nullopt,
+                        bool web_stream = false);
+
+    // WEB proxy logical streams (Runtime::inject_web_stream). The hand-off is
+    // posted from any thread into this reactor's inbox and adopted on the
+    // reactor thread; a refused or late hand-off closes its descriptor.
+    struct WebStreamHandoff {
+        io::UniqueFd fd;
+        io::Endpoint peer;
+        std::string user;
+        WebSecretMode mode{WebSecretMode::dd};
+    };
+    // Thread-safe. False once the reactor is stopping (the fd is closed).
+    bool post_web_stream(WebStreamHandoff handoff);
+    // Socketless WEB streams (open_web_stream). Shared by start_web_stream:
+    // a client for `user` in `mode`, nullptr when refused.
+    // read_client()'s gate: false (with the pause recorded) when the client
+    // must not be read now.
+    bool client_may_read(Client& client, Time now);
+    Client* adopt_web_client(io::UniqueFd fd, const io::Endpoint& peer, const std::string& user,
+                             WebSecretMode mode, Time now);
+    WebStream* open_pipe_stream(WebStreamPort& port, const io::Endpoint& peer, const std::string& user,
+                                WebSecretMode mode);
+    std::size_t pipe_input(std::uint64_t token, std::span<const std::uint8_t> data);
+    void pipe_output(std::uint64_t token);
+    void pipe_close(std::uint64_t token);
+    // End of every reactor iteration: port notifications (want_input,
+    // closed) delivered outside any call from the gateway, then its flush.
+    void deliver_web_events();
+    void register_web_loop();
+    // Native TLS front: a WEB host's ClientHello that FakeTLS did not
+    // authenticate gets a real TLS session here instead of masking.
+    bool native_tls_target(std::span<const std::uint8_t> hello) const;
+    // SNI of this (single-record) ClientHello is a WEB host.
+    bool web_host_hello(std::span<const std::uint8_t> record) const;
+    bool start_tls_front(Client& client, std::span<const std::uint8_t> records, Time now);
+    void feed_tls_front(Client& client, Time now);
+    void finish_tls_front(Client& client);
+    void drain_inbox(Time now);
+    void start_web_stream(WebStreamHandoff handoff, Time now);
+    // Admission shared by FakeTLS and WEB streams after the user is known:
+    // expiry, data quota, per-user connection slot, rates. False = rejected
+    // and closed.
+    bool admit_user(Client& client, const control::UserRecord& user, Time now);
+    // Unique-IP and IP-history accounting once the handshake reply is out.
+    bool admit_user_ip(Client& client, const control::UserRecord& user);
     // Client object pool. acquire_client() returns a default-constructed,
     // fully reset Client; recycle_client() returns one after close_client has
     // removed every external reference, and is noexcept.
@@ -1319,11 +2033,32 @@ struct Runtime::Impl {
                             Time now, protocol::ClientHelloInfo& info,
                             const control::UserRecord*& user,
                             std::optional<std::int64_t>& clock_skew);
+    void rebuild_hello_keys(const std::shared_ptr<const control::UserSnapshot>& snapshot);
+    // Plain obfuscated2 (mode dd) on the listener: the 64-byte header of
+    // client.hello against every user allowed dd. True when the connection
+    // was taken (accepted, or refused as a replay); false: not ours.
+    bool accept_raw_client(Client& client, Time now);
+    // Hints the user to the client's address and prefix (after replay check).
+    void note_hello_success(const Client& client, const control::UserRecord& user);
+    // True when the client's address is over the failed-probe threshold.
+    bool hello_throttled(const Client& client, Time now);
+    void note_hello_failure(const Client& client, Time now);
     void begin_client_tls(Client& client, const control::UserRecord& user,
                           protocol::ClientHelloInfo&& info, std::span<const std::uint8_t> record,
                           Time now);
     void feed_client_tls(Client& client, std::span<const std::uint8_t> wire, Time now);
     void client_tls_ready(Client& client, Time now);
+    // pick_server_hello_delay() with a fresh random draw (none when no delay
+    // is possible).
+    detail::ServerHelloDelayChoice server_hello_delay(
+        const std::optional<detail::ServerTiming>& timing);
+    // The server_hello_delay deadline: sends the held ServerHello and starts
+    // the handshake deadline.
+    void release_server_hello(Client& client, Time now);
+    // hello_hold_*_ms: per-connection pause, and its end (window reopened).
+    std::chrono::milliseconds hello_hold_delay();
+    void release_hello_hold(Client& client, Time now);
+    void arm_hello_deadlines(Client& client, Time now);
     void pump_client_out(Client& client);
     bool push_client_wire(Client& client, std::span<const std::uint8_t> wire,
                           bool rearm_interest = true);
@@ -1354,25 +2089,80 @@ struct Runtime::Impl {
     // client.watched first; nothing here runs for other connections.
     void watch_accept(Client& client, Time now);
     void watch_log(const Client& client, std::string_view event, std::string_view detail);
-    void watch_hello(const Client& client, std::span<const std::uint8_t> record);
+    void watch_hello(Client& client, std::span<const std::uint8_t> record);
     void watch_frame(Client& client, std::span<const std::uint8_t> payload, std::size_t length);
     void watch_close(const Client& client);
     // Records a suspect signal for this connection's address (suspects.cpp).
     void suspect(Client& client, control::SuspectSignal signal, std::string_view sni = {});
+    // JA4 fingerprint of the client's ClientHello (ja4.cpp), computed at most
+    // once per connection. record_ja4() adds it to the process-wide table;
+    // failed outcomes are sampled (Ja4Table::sample_failed) unless the JA4 is
+    // already known, so the HMAC-free reject path pays nothing past budget.
+    const std::string& client_ja4(Client& client, std::span<const std::uint8_t> record);
+    void record_ja4(Client& client, std::span<const std::uint8_t> record,
+                    control::Ja4Outcome outcome);
     void suspect_first_bytes(Client& client);
     void suspect_close(Client& client, Time now);
     bool suspect_shadow_ban(Client& client, Time now);
     Time next_suspect_prune_{};
+    Time next_max_age_sweep_{};
+    std::vector<std::uint64_t> max_age_due_;
+    Time next_max_age_prune_{};
+    // relay_max_age_*: draw a relay session's lifetime end (Time{} when off),
+    // and close idle sessions past theirs, one per client address at a time.
+    Time draw_max_age(Time now);
+    void retire_aged_clients(Time now);
     // Fair-share rate limits: recompute this connection's share, and publish
     // this reactor's active-connection counts (1 Hz, from the gauge pass).
     void recompute_rate_share(Client& client) noexcept;
     bool rate_limited(const Client& client) const noexcept;
+    bool rate_share_stale(const Client& client) const noexcept;
+    // Shared budgets a direction of this connection is charged to: the
+    // user's own (rate_limit_*), the user's media class and the class total.
+    struct SharedLimit {
+        control::SharedRateBucket* bucket{nullptr};
+        std::uint64_t rate{0};
+        std::uint64_t tolerance{0};
+    };
+    std::size_t shared_limits(Client& client, std::size_t direction,
+                              std::array<SharedLimit, 3>& out) noexcept;
+    std::int64_t shared_resume(Client& client, std::size_t direction, std::int64_t now_ns) noexcept;
+    // Pauses a direction until `resume_ns` (steady clock) unless already paused.
+    // `own`: the connection's own share is overdrawn (not only a shared
+    // budget); only that makes it heavy in the work-conserving split.
+    void pause_rate(Client& client, bool up, std::int64_t resume_ns, bool own) noexcept;
+    // Before a limited direction moves more data: pause it while its share
+    // or a shared budget is overdrawn. Returns true when paused.
+    bool rate_gate(Client& client, control::Direction direction, Time now) noexcept;
+    // ME route: charge the shared download budgets for one forwarded media
+    // request in advance. Returns true when that overdrew them (paused).
+    bool precharge_media_request(Client& client, Time now) noexcept;
+    void refund_precharge(Client& client) noexcept;
+    // 1 Hz: classify each limited direction as heavy or light from the last
+    // second and publish the change to the user's and the media counters.
+    void update_rate_demand(Client& client) noexcept;
+    void set_rate_demand(Client& client, std::size_t direction, bool heavy,
+                         std::int64_t light) noexcept;
+    // 1 Hz on reactor 0: publish the media shaping classes to statistics.
+    void publish_shaping_state() noexcept;
+    // Media shaping classes of a connection to signed DC `dc`.
+    void assign_media_classes(Client& client, std::int16_t dc) noexcept;
     void set_counted_active(Client& client, bool active) noexcept;
     // Hot path: one add, plus one shared increment when a limited connection
     // becomes active.
     void note_activity(Client& client, std::size_t bytes) noexcept {
         client.window_bytes += bytes;
         if (!client.counted_active && rate_limited(client)) set_counted_active(client, true);
+    }
+    // Hot path: per-user payload accounting, batched per connection. Shared
+    // UserMetrics counters are written once per kPayloadFlushBytes, by the 1 Hz
+    // client pass (before sweep_user_policy) and by close_client.
+    static void add_payload(Client& client, control::Direction direction,
+                            std::uint64_t bytes) noexcept {
+        if (client.payload_pending.add(direction, bytes)) flush_payload(client);
+    }
+    static void flush_payload(Client& client) noexcept {
+        client.payload_pending.flush(client.metrics.get());
     }
     void reject_close(Client& client, control::RejectReason reason,
                       std::optional<control::HandshakeResult> handshake);
@@ -1402,6 +2192,7 @@ struct Runtime::Impl {
     }
     void qualify_client_unique_ip(Client& client);
     void refresh_ip_history();
+    void seed_pool_history();
     void defer_close(std::uint64_t token);
     void defer_close_conn(const detail::ConnId& id);
     bool fallback_enabled() const noexcept;
@@ -1453,10 +2244,15 @@ struct Runtime::Impl {
     // mirrors. Called exactly once, when the connection leaves the pool: a
     // failed connection keeps its slot (and its byte mirror) across retries.
     void fold_me_counters(MeConn& me) noexcept;
+    // Ends the running budget pause of `me` (budget_paused_at), folding its
+    // duration into budget_pause_max_ms. `resumed`: the read was re-armed on
+    // the same socket (counted in budget_resumes); otherwise the socket failed
+    // or retired. budget_paused itself is left to the caller.
+    void end_me_budget_pause(MeConn& me, Time now, bool resumed) noexcept;
     void reap_me_pool(Time now);
     void evict_slow_me_writers(Time now);
     void scale_me_pool(std::int16_t dc, Time now);
-    void retire_me(MeConn& me);
+    void retire_me(MeConn& me, Time now);
     // Successor-first metadata replacement: build the new generation, keep the
     // working generation serving until the successor is ready, and only then
     // drain the older one.
@@ -1468,6 +2264,11 @@ struct Runtime::Impl {
     // instead of leaving the node not-ready while it relays traffic.
     bool restore_me_serving_generation();
     bool me_candidates(std::int16_t dc, std::vector<MeEndpoint>& out) const;
+    // The endpoints a new dial of `dc` uses: me_candidates() narrowed to one
+    // address family by Config::me_ipv6 and the pool's failover state.
+    bool me_dial_candidates(std::int16_t dc, Time now, std::vector<MeEndpoint>& out);
+    // Feeds the me_ipv6 failover with the outcome of one dial attempt.
+    void note_me_dial_result(MeConn& me, bool success, Time now);
     void connect_me(MeConn& me, Time now);
     void on_me_connected(MeConn& me, Time now);
     void fail_me(MeConn& me, Time now);
@@ -1483,6 +2284,14 @@ struct Runtime::Impl {
     // Encoded client request bytes into `out` (overflow into `frames`)
     // without a socket write; false on an allocation failure.
     bool stage_me_bytes(MeConn& me, std::span<const std::uint8_t> bytes);
+    // RPC_CLOSE_CONN for one logical connection, staged like a request and
+    // written by flush_pending_me(): a burst of closes on one ME socket costs
+    // one sendmsg, not one each. `skipped`: nothing was encoded (no room for
+    // the frame, or the session is not ready); `failed`: seq/CBC advanced but
+    // the frame was lost, so the shared session must be failed.
+    enum class MeCloseStage : std::uint8_t { staged, skipped, failed };
+    MeCloseStage stage_me_close(MeConn& me, const detail::ConnId& conn_id,
+                                bool fail_after_encode_for_test = false);
     void schedule_me_flush(MeConn& me);
     void flush_pending_me(Time now);
     void pump_me_ready_queue(MeConn& me, Time now);
@@ -1542,6 +2351,9 @@ struct Runtime::Impl {
     bool reuse_port_{false};
     bool signal_owner_{true};
     protocol::RandomFn random_;
+    // Pre-generated ServerHello X25519 public keys (kX25519PoolSize), topped
+    // up by housekeeping; each is used for exactly one handshake.
+    std::vector<std::array<std::uint8_t, 32>> x25519_pool_;
 
     io::UniqueFd epoll_;
     io::UniqueFd wake_;
@@ -1553,6 +2365,21 @@ struct Runtime::Impl {
     std::uint32_t listener_events_{0};
     std::uint32_t wake_events_{0};
     std::uint32_t signal_events_{0};
+    // WEB stream hand-offs from other threads (post_web_stream). The eventfd
+    // is created in setup() and never replaced, so posting needs no lock on it.
+    io::UniqueFd inbox_fd_;
+    std::uint64_t inbox_token_{0};
+    std::uint64_t web_loop_token_{0};
+    std::uint32_t web_loop_events_{0};
+    // Socketless WEB streams: those to wake (input accepted again) and those
+    // ended by the core, kept until their port hears about it.
+    std::vector<std::uint64_t> pipe_wakeups_;
+    std::vector<std::uint64_t> pipe_outputs_;
+    std::vector<std::unique_ptr<PipeStream>> dead_pipes_;
+    std::uint32_t inbox_events_{0};
+    std::mutex inbox_mutex_;
+    std::vector<WebStreamHandoff> inbox_;
+    bool inbox_closed_{false};
 
     std::unordered_map<std::uint64_t, Target> targets_;
     std::unordered_map<std::uint64_t, std::unique_ptr<Client>> clients_;
@@ -1591,6 +2418,35 @@ struct Runtime::Impl {
     std::vector<protocol::crypto::HmacSha256Key> hello_keys_;
     std::vector<const protocol::crypto::HmacSha256Key*> hello_key_ptrs_;
     std::vector<const control::UserRecord*> hello_key_users_;
+    // Per key: the expected SNI (lowercase, no trailing dot; empty = any),
+    // the user name hash (hints), and the duplicate-secret chain in snapshot
+    // order (first key with this secret, next key with it or npos).
+    std::vector<std::string> hello_key_domain_;
+    std::vector<std::uint64_t> hello_key_name_;
+    std::vector<std::uint32_t> hello_key_dup_first_;
+    std::vector<std::uint32_t> hello_key_dup_next_;
+    // Keys by expected SNI, and keys accepting any SNI, in snapshot order.
+    std::unordered_map<std::string, std::vector<std::uint32_t>> hello_domain_keys_;
+    std::vector<std::uint32_t> hello_any_domain_keys_;
+    std::unordered_map<std::uint64_t, std::uint32_t> hello_key_by_name_;
+    // Mode dd: the secret of every enabled user allowed it (same snapshot).
+    struct RawKey {
+        std::array<std::uint8_t, 16> secret{};
+        const control::UserRecord* user{nullptr};
+    };
+    std::vector<RawKey> raw_keys_;
+    // Candidates of the hello being authenticated (reused, no allocation).
+    std::vector<const protocol::crypto::HmacSha256Key*> hello_candidates_;
+    std::vector<std::uint32_t> hello_candidate_index_;
+    std::vector<std::uint32_t> hello_key_mark_;
+    std::uint32_t hello_mark_generation_{0};
+    std::string hello_sni_;
+    // The last authenticate_hello() ran for a throttled address.
+    bool hello_last_throttled_{false};
+    // Admission hints and failed-probe throttle (see kHelloHintEntries).
+    detail::BoundedIpMap<detail::HelloHint> hello_ip_hints_{detail::kHelloHintEntries};
+    detail::BoundedIpMap<detail::HelloHint> hello_prefix_hints_{detail::kHelloHintEntries};
+    detail::BoundedIpMap<detail::HelloFailures> hello_failures_{detail::kHelloFailureEntries};
     // Distinct personal tls_domain values of domains_snapshot_ (users with a
     // personal FakeTLS domain). Rebuilt on snapshot change; masking and the
     // suspect "ours" test accept any configured domain, not only the global.
@@ -1611,8 +2467,14 @@ struct Runtime::Impl {
     std::vector<std::uint8_t> frame_buffer_;
     std::vector<std::uint8_t> wire_buffer_;
     std::vector<std::uint8_t> to_me_buffer_;
+    // Reused output of the client TransportDecoder (feed_client_tls); empty
+    // between read events.
+    std::vector<protocol::TransportDecoder::Message> decoded_messages_;
     // Reused output of encode_client_message (no allocation per request).
     std::vector<std::uint8_t> me_encode_buffer_;
+    // Reused output of encode_close (separate: a close can happen while
+    // me_encode_buffer_ still holds a request being staged).
+    std::vector<std::uint8_t> me_close_buffer_;
     // ME connections with staged, not yet written requests (by token: a
     // connection can be retired mid-iteration).
     std::vector<std::uint64_t> me_flush_tokens_;
@@ -1679,6 +2541,36 @@ struct Runtime::Impl {
 // Public facade state: resolves the configured worker count, owns N independent
 // reactors and the thread that drives each one. Defined here (not in the public
 // header) so Runtime::Impl stays a private implementation detail.
+// The core's side of a socketless WEB stream (Runtime::open_web_stream). Owned
+// by its Client; when the core ends the stream it moves to dead_pipes_ (calls
+// become no-ops) until the port has been told.
+struct Runtime::Impl::PipeStream final : WebStream {
+    PipeStream(Runtime::Impl& impl_in, std::uint64_t token_in, WebStreamPort& port_in)
+        : impl(&impl_in), token(token_in), port(&port_in) {}
+    std::size_t input(std::span<const std::uint8_t> data) override {
+        return dead ? 0 : impl->pipe_input(token, data);
+    }
+    void input_eof() override { close(); }
+    void output_ready() override {
+        if (!dead) impl->pipe_output(token);
+    }
+    void close() override {
+        if (dead) return;
+        closed_by_gateway = true;
+        impl->pipe_close(token);
+    }
+
+    Runtime::Impl* impl;
+    std::uint64_t token;
+    WebStreamPort* port;
+    bool dead{false};
+    bool closed_by_gateway{false};
+    // input() refused bytes: tell the port once the stream accepts again.
+    bool want_input{false};
+    // Queued output moves at the end of this reactor iteration.
+    bool output_queued{false};
+};
+
 struct Runtime::RuntimeState {
     RuntimeState(const Config& config, control::UserStore& users,
                  control::Statistics& statistics, MetadataProvider& metadata,
@@ -1695,9 +2587,15 @@ struct Runtime::RuntimeState {
     std::vector<std::uint64_t> accepted_clients_per_worker() const;
     std::vector<std::uint64_t> replay_rejections_per_worker() const;
     void set_tunables(std::uint32_t me_clients_per_writer, std::uint32_t me_connections_per_dc);
-    void set_media_limits(std::uint64_t user_kbps, std::uint64_t total_kbps) noexcept;
+    void set_me_writer_cap(std::uint32_t me_connections_per_dc_total);
+    void set_shaping(const ShapingConfig& shaping) noexcept;
     void set_ad_tag(const std::array<std::uint8_t, 16>& tag);
     void on_reload(std::function<void()> hook);
+    bool inject_web_stream(io::UniqueFd fd, io::Endpoint peer, std::string user,
+                           WebSecretMode mode);
+    bool set_web_tls_sink(Runtime::WebTlsSink sink);
+    // Round-robin reactor choice for WEB stream hand-offs.
+    std::atomic<std::size_t> next_web_reactor{0};
 
 private:
     void run_impl();

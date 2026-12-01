@@ -20,7 +20,7 @@ namespace {
 constexpr size_t kRejectReasonCount = 13;
 constexpr size_t kHandshakeResultCount = 4;
 constexpr size_t kBufferStateCount = 3;
-constexpr size_t kApiRouteCount = 21;
+constexpr size_t kApiRouteCount = 26;
 constexpr size_t kApiMethodCount = 5;
 constexpr size_t kApiStatusCount = 14;
 constexpr size_t kMeSlotCount = 13;  // -203, -5..-1, 1..5, 203, other
@@ -44,6 +44,11 @@ constexpr std::array<const char*, kClockSkewBuckets> kClockSkewBucketLabels = {
     "le_300s", "le_600s", "le_1200s", "gt_1200s"};
 constexpr std::array<uint64_t, kClockSkewBuckets - 1> kClockSkewBucketLimits = {300, 600, 1200};
 
+constexpr std::array<const char*, kAutoDelayBuckets> kAutoDelayBucketLabels = {
+    "le_1ms", "le_5ms", "le_10ms", "le_25ms", "le_50ms", "le_100ms"};
+constexpr std::array<int64_t, kAutoDelayBuckets - 1> kAutoDelayBucketLimitsUs = {
+    1000, 5000, 10000, 25000, 50000};
+
 constexpr std::array<const char*, kBufferStateCount> kBufferLabels = {
     "queued", "pending_write", "relay"};
 
@@ -54,7 +59,7 @@ constexpr std::array<const char*, kApiRouteCount> kApiRouteLabels = {
     "/v1/stats/summary", "/v1/stats/me", "/v1/stats/users", "/v1/events",
     "/v1/users/{name}/enable", "/v1/users/{name}/disable",
     "/v1/users/{name}/reset-quota", "/v1/users/{name}/devices", "/v1/suspects",
-    "/v1/ad-tag"};
+    "/v1/ad-tag", "/v1/ja4", "/v1/shaping", "/v1/pool", "/v1/pool/hll", "/v1/web"};
 
 constexpr std::array<const char*, kApiMethodCount> kApiMethodLabels = {
     "GET", "POST", "PATCH", "DELETE", "OTHER"};
@@ -131,6 +136,11 @@ size_t route_index(ApiRoute route) {
     case ApiRoute::user_devices: return 18;
     case ApiRoute::suspects: return 19;
     case ApiRoute::ad_tag: return 20;
+    case ApiRoute::ja4: return 21;
+    case ApiRoute::shaping: return 22;
+    case ApiRoute::pool: return 23;
+    case ApiRoute::pool_hll: return 24;
+    case ApiRoute::web: return 25;
   }
   return 7;
 }
@@ -281,21 +291,25 @@ int64_t UserMetrics::quota_reset_at() const noexcept {
 }
 
 namespace {
-constexpr uint64_t kRateMinBurstBytes = 64 * 1024;
-constexpr int64_t kRateMaxCostNs = 1'000'000'000'000'000;  // ~11.5 days
-
-int64_t rate_ns_for(uint64_t bytes, uint64_t rate) noexcept {
-  const long double ns = static_cast<long double>(bytes) * 1e9L /
-                         static_cast<long double>(rate);
-  if (ns >= static_cast<long double>(kRateMaxCostNs)) return kRateMaxCostNs;
-  return static_cast<int64_t>(ns);
+std::size_t media_index(Direction direction) noexcept {
+  return direction == Direction::client_to_server ? 0 : 1;
 }
 }  // namespace
 
-void UserMetrics::add_active_connections(int64_t all, int64_t media) noexcept {
-  if (all != 0) active_rate_conns_.fetch_add(all, std::memory_order_relaxed);
-  if (media != 0) active_media_conns_.fetch_add(media, std::memory_order_relaxed);
-  if (all != 0 || media != 0) active_generation_.fetch_add(1, std::memory_order_relaxed);
+void UserMetrics::add_active_connections(int64_t delta) noexcept {
+  if (delta == 0) return;
+  active_rate_conns_.fetch_add(delta, std::memory_order_relaxed);
+  active_generation_.fetch_add(1, std::memory_order_relaxed);
+}
+int UserMetrics::add_active_media(Direction direction, int64_t delta) noexcept {
+  if (delta == 0) return 0;
+  const int64_t before =
+      active_media_conns_[media_index(direction)].fetch_add(delta, std::memory_order_relaxed);
+  active_generation_.fetch_add(1, std::memory_order_relaxed);
+  const int64_t after = before + delta;
+  if (before <= 0 && after > 0) return 1;
+  if (before > 0 && after <= 0) return -1;
+  return 0;
 }
 uint64_t UserMetrics::active_generation() const noexcept {
   return active_generation_.load(std::memory_order_relaxed);
@@ -303,37 +317,83 @@ uint64_t UserMetrics::active_generation() const noexcept {
 int64_t UserMetrics::active_rate_connections() const noexcept {
   return active_rate_conns_.load(std::memory_order_relaxed);
 }
-int64_t UserMetrics::active_media_connections() const noexcept {
-  return active_media_conns_.load(std::memory_order_relaxed);
+int64_t UserMetrics::active_media_connections(Direction direction) const noexcept {
+  return active_media_conns_[media_index(direction)].load(std::memory_order_relaxed);
 }
-uint64_t UserMetrics::rate_burst_bytes(uint64_t rate_bytes_per_sec) noexcept {
-  return std::max(rate_bytes_per_sec, kRateMinBurstBytes);
+int UserMetrics::add_heavy_connections(RateClass rate_class, int64_t delta) noexcept {
+  if (delta == 0) return 0;
+  const int64_t before = heavy_conns_[static_cast<size_t>(rate_class)].fetch_add(
+      delta, std::memory_order_relaxed);
+  active_generation_.fetch_add(1, std::memory_order_relaxed);
+  const int64_t after = before + delta;
+  if (before <= 0 && after > 0) return 1;
+  if (before > 0 && after <= 0) return -1;
+  return 0;
 }
-int64_t UserMetrics::rate_consume(Direction direction, uint64_t bytes,
-                                  uint64_t rate_bytes_per_sec,
-                                  int64_t now_ns) noexcept {
-  if (rate_bytes_per_sec == 0) return 0;
-  auto& tat = rate_tat_[direction == Direction::client_to_server ? 0 : 1];
-  const int64_t cost = rate_ns_for(bytes, rate_bytes_per_sec);
-  int64_t current = tat.load(std::memory_order_relaxed);
+void UserMetrics::add_light_bytes(RateClass rate_class, int64_t delta) noexcept {
+  if (delta != 0) {
+    light_bytes_[static_cast<size_t>(rate_class)].fetch_add(delta, std::memory_order_relaxed);
+  }
+}
+int64_t UserMetrics::heavy_connections(RateClass rate_class) const noexcept {
+  return heavy_conns_[static_cast<size_t>(rate_class)].load(std::memory_order_relaxed);
+}
+int64_t UserMetrics::light_bytes(RateClass rate_class) const noexcept {
+  return light_bytes_[static_cast<size_t>(rate_class)].load(std::memory_order_relaxed);
+}
+void UserMetrics::set_rate_share(Direction direction, uint64_t bytes_per_sec) noexcept {
+  rate_share_[media_index(direction)].store(bytes_per_sec, std::memory_order_relaxed);
+}
+uint64_t UserMetrics::rate_share(Direction direction) const noexcept {
+  return rate_share_[media_index(direction)].load(std::memory_order_relaxed);
+}
+SharedRateBucket& UserMetrics::rate_bucket(RateClass rate_class) noexcept {
+  return rate_buckets_[static_cast<size_t>(rate_class)];
+}
+
+namespace {
+constexpr int64_t kSharedRateMaxCostNs = 1'000'000'000'000'000;  // ~11.5 days
+// A shared budget is never more than this far past its tolerance in debt:
+// whatever overshoots (one read or one pre-paid request per connection that
+// was admitted at the same instant, by many connections at once) is forgiven
+// instead of freezing every connection of the budget for its repayment.
+constexpr int64_t kSharedRateMaxDebtNs = 1'000'000'000;
+
+int64_t shared_rate_ns(uint64_t bytes, uint64_t rate) noexcept {
+  const long double ns = static_cast<long double>(bytes) * 1e9L /
+                         static_cast<long double>(rate);
+  if (ns >= static_cast<long double>(kSharedRateMaxCostNs)) return kSharedRateMaxCostNs;
+  return static_cast<int64_t>(ns);
+}
+}  // namespace
+
+int64_t SharedRateBucket::charge(uint64_t bytes, uint64_t rate, uint64_t tolerance_bytes,
+                                 int64_t now_ns) noexcept {
+  if (rate == 0) return 0;
+  const int64_t cost = shared_rate_ns(bytes, rate);
+  const int64_t tolerance = shared_rate_ns(tolerance_bytes, rate);
+  const int64_t ceiling = now_ns + tolerance + kSharedRateMaxDebtNs;
+  int64_t current = tat_.load(std::memory_order_relaxed);
   int64_t next = 0;
   do {
-    next = std::max(current, now_ns) + cost;
-  } while (!tat.compare_exchange_weak(current, next, std::memory_order_relaxed,
-                                      std::memory_order_relaxed));
-  const int64_t resume =
-      next - rate_ns_for(rate_burst_bytes(rate_bytes_per_sec), rate_bytes_per_sec);
+    next = std::min(std::max(current, now_ns) + cost, std::max(current, ceiling));
+  } while (!tat_.compare_exchange_weak(current, next, std::memory_order_relaxed,
+                                       std::memory_order_relaxed));
+  const int64_t resume = next - tolerance;
   return resume > now_ns ? resume : 0;
 }
-int64_t UserMetrics::rate_resume_at(Direction direction, uint64_t rate_bytes_per_sec,
+
+int64_t SharedRateBucket::resume_at(uint64_t rate, uint64_t tolerance_bytes,
                                     int64_t now_ns) const noexcept {
-  if (rate_bytes_per_sec == 0) return 0;
-  const int64_t tat =
-      rate_tat_[direction == Direction::client_to_server ? 0 : 1].load(
-          std::memory_order_relaxed);
+  if (rate == 0) return 0;
   const int64_t resume =
-      tat - rate_ns_for(rate_burst_bytes(rate_bytes_per_sec), rate_bytes_per_sec);
+      tat_.load(std::memory_order_relaxed) - shared_rate_ns(tolerance_bytes, rate);
   return resume > now_ns ? resume : 0;
+}
+
+void SharedRateBucket::refund(uint64_t bytes, uint64_t rate) noexcept {
+  if (rate == 0 || bytes == 0) return;
+  tat_.fetch_sub(shared_rate_ns(bytes, rate), std::memory_order_relaxed);
 }
 uint64_t UserMetrics::active_connections() const noexcept {
   return active_.load(std::memory_order_relaxed);
@@ -401,6 +461,11 @@ struct Statistics::Impl {
     std::atomic<uint64_t> scale_up{0};
     std::atomic<uint64_t> scale_down{0};
     std::atomic<uint64_t> creation_failures{0};
+    // Process-wide (slot 0 only): writer slots, cap refusals, family
+    // fallbacks. Slots move by +1/-1 from their single owner.
+    std::atomic<uint64_t> writer_slots{0};
+    std::atomic<uint64_t> writer_cap_refusals{0};
+    std::atomic<uint64_t> family_fallbacks{0};
     // Keepalive: per-reactor DC gauge plus process-lifetime counters.
     std::atomic<uint64_t> ping_sent{0};
     std::atomic<uint64_t> ping_pong{0};
@@ -510,7 +575,10 @@ struct Statistics::Impl {
   mutable std::mutex build_mutex;
   mutable std::mutex device_mutex;
   Statistics::DeviceLister device_lister;
+  Statistics::WebLister web_lister;
   Statistics::SuspectLister suspect_lister;
+  Ja4Table ja4;
+  Statistics::ServerTimingLister server_timing_lister;
   std::array<std::atomic<uint64_t>, kSuspectSignals> suspect_events{};
   std::atomic<uint64_t> suspect_shadow_bans{0};
   std::string build_version;
@@ -529,14 +597,23 @@ struct Statistics::Impl {
   std::atomic<uint64_t> backpressure_s2c{0};
   std::array<std::atomic<uint64_t>, kBudgetRefusalKinds> budget_refusals{};
   std::array<std::atomic<uint64_t>, 2 * kClockSkewBuckets> hello_clock_skew{};
+  std::array<std::atomic<uint64_t>, kAutoDelayBuckets> auto_delay{};
+  std::atomic<uint64_t> auto_delay_us{0};
   std::array<std::atomic<uint64_t>, kRelayCloseReasons> relay_closes{};
   std::atomic<uint64_t> media_throttled{0};
+  std::atomic<uint64_t> media_upload_throttled{0};
+  mutable std::mutex shaping_mutex;
+  std::array<ShapingClassSnapshot, 2> shaping{};
+  std::atomic<uint64_t> hello_throttled{0};
+  std::atomic<uint64_t> hello_hmac_attempts{0};
+  std::atomic<uint64_t> replay_evicted{0};
   std::array<std::atomic<uint64_t>, kApiRouteCount * kApiMethodCount * kApiStatusCount>
       api_cells;
   std::atomic<uint64_t> api_total{0};
   std::array<std::atomic<uint64_t>, kRejectReasonCount> rejected_by_reason;
   std::array<std::atomic<uint64_t>, kHandshakeResultCount> handshakes;
   std::unique_ptr<IpHistory> ip_history;
+  PoolProfiles pool;
   std::atomic<uint64_t> ip_history_failures{0};
 };
 
@@ -586,6 +663,17 @@ void Statistics::set_device_lister(DeviceLister lister) {
   impl_->device_lister = std::move(lister);
 }
 
+void Statistics::set_web_lister(WebLister lister) {
+  std::lock_guard<std::mutex> lock(impl_->device_mutex);
+  impl_->web_lister = std::move(lister);
+}
+
+std::optional<Statistics::WebStats> Statistics::web_stats() const {
+  std::lock_guard<std::mutex> lock(impl_->device_mutex);
+  if (!impl_->web_lister) return std::nullopt;
+  return impl_->web_lister();
+}
+
 std::vector<Statistics::DeviceInfo> Statistics::devices(const std::string& user) const {
   std::lock_guard<std::mutex> lock(impl_->device_mutex);
   if (!impl_->device_lister) return {};
@@ -601,6 +689,20 @@ std::vector<Statistics::SuspectInfo> Statistics::suspects() const {
   std::lock_guard<std::mutex> lock(impl_->device_mutex);
   if (!impl_->suspect_lister) return {};
   return impl_->suspect_lister();
+}
+
+Ja4Table& Statistics::ja4() noexcept { return impl_->ja4; }
+const Ja4Table& Statistics::ja4() const noexcept { return impl_->ja4; }
+
+void Statistics::set_server_timing_lister(ServerTimingLister lister) {
+  std::lock_guard<std::mutex> lock(impl_->device_mutex);
+  impl_->server_timing_lister = std::move(lister);
+}
+
+std::vector<Statistics::ServerTimingInfo> Statistics::server_timings() const {
+  std::lock_guard<std::mutex> lock(impl_->device_mutex);
+  if (!impl_->server_timing_lister) return {};
+  return impl_->server_timing_lister();
 }
 
 void Statistics::suspect_event(SuspectSignal signal) noexcept {
@@ -676,6 +778,8 @@ void Statistics::set_qualified_unique_ips(uint64_t value) noexcept {
 void Statistics::set_unique_ip_min_bytes(uint64_t value) noexcept {
   impl_->unique_ip_min_bytes.store(value, std::memory_order_relaxed);
 }
+
+PoolProfiles& Statistics::pool() noexcept { return impl_->pool; }
 
 void Statistics::enable_ip_history(std::string path) {
   if (impl_->ip_history) {
@@ -769,6 +873,23 @@ void Statistics::set_client_pool(std::size_t worker, uint64_t pooled,
 void Statistics::media_throttled() noexcept {
   impl_->media_throttled.fetch_add(1, std::memory_order_relaxed);
 }
+void Statistics::media_upload_throttled() noexcept {
+  impl_->media_upload_throttled.fetch_add(1, std::memory_order_relaxed);
+}
+void Statistics::set_shaping_class(size_t index, const ShapingClassSnapshot& value) noexcept {
+  if (index >= impl_->shaping.size()) return;
+  std::lock_guard<std::mutex> lock(impl_->shaping_mutex);
+  impl_->shaping[index] = value;
+}
+void Statistics::hello_throttled() noexcept {
+  impl_->hello_throttled.fetch_add(1, std::memory_order_relaxed);
+}
+void Statistics::hello_hmac_attempts(uint64_t count) noexcept {
+  if (count != 0) impl_->hello_hmac_attempts.fetch_add(count, std::memory_order_relaxed);
+}
+void Statistics::replay_cache_evicted() noexcept {
+  impl_->replay_evicted.fetch_add(1, std::memory_order_relaxed);
+}
 
 void Statistics::relay_closed(RelayCloseReason reason) noexcept {
   const auto index = static_cast<std::size_t>(reason);
@@ -798,6 +919,15 @@ void Statistics::hello_clock_skew(int64_t skew_seconds) noexcept {
   }
   impl_->hello_clock_skew[side * kClockSkewBuckets + bucket].fetch_add(
       1, std::memory_order_relaxed);
+}
+void Statistics::server_hello_auto_delay(std::chrono::microseconds delay) noexcept {
+  const int64_t us = std::max<int64_t>(delay.count(), 0);
+  size_t bucket = 0;
+  while (bucket < kAutoDelayBucketLimitsUs.size() && us > kAutoDelayBucketLimitsUs[bucket]) {
+    ++bucket;
+  }
+  impl_->auto_delay[bucket].fetch_add(1, std::memory_order_relaxed);
+  impl_->auto_delay_us.fetch_add(static_cast<uint64_t>(us), std::memory_order_relaxed);
 }
 void Statistics::set_replay_cache_entries(uint64_t entries) noexcept {
   set_replay_cache_entries(0, entries);
@@ -1061,6 +1191,22 @@ void Statistics::me_pool_scaling(std::size_t worker, int dc, uint64_t target,
   slot.scale_down.store(down, std::memory_order_relaxed);
   slot.creation_failures.store(failures, std::memory_order_relaxed);
 }
+void Statistics::me_writer_slot(int dc, bool acquired) noexcept {
+  auto& slots = impl_->gauges[0].me[me_slot(dc)].writer_slots;
+  if (acquired) {
+    slots.fetch_add(1, std::memory_order_relaxed);
+  } else {
+    slots.fetch_sub(1, std::memory_order_relaxed);
+  }
+}
+void Statistics::me_writer_cap_refused(int dc) noexcept {
+  impl_->gauges[0].me[me_slot(dc)].writer_cap_refusals.fetch_add(
+      1, std::memory_order_relaxed);
+}
+void Statistics::me_family_fallback(int dc) noexcept {
+  impl_->gauges[0].me[me_slot(dc)].family_fallbacks.fetch_add(
+      1, std::memory_order_relaxed);
+}
 void Statistics::me_ping_sent(int dc) noexcept {
   impl_->gauges[0].me[me_slot(dc)].ping_sent.fetch_add(1, std::memory_order_relaxed);
 }
@@ -1150,6 +1296,11 @@ StatisticsSnapshot Statistics::snapshot() const {
               std::memory_order_relaxed);
     }
   }
+  for (size_t bucket = 0; bucket < kAutoDelayBuckets; ++bucket) {
+    out.server_hello_auto_delay_total[kAutoDelayBucketLabels[bucket]] =
+        impl_->auto_delay[bucket].load(std::memory_order_relaxed);
+  }
+  out.server_hello_auto_delay_us_total = impl_->auto_delay_us.load(std::memory_order_relaxed);
   {
     std::lock_guard<std::mutex> lock(impl_->users_mutex);
     for (const auto& [name, metrics] : impl_->users) {
@@ -1163,6 +1314,14 @@ StatisticsSnapshot Statistics::snapshot() const {
       entry.payload_s2c_bytes = metrics->payload_s2c_bytes();
       entry.quota_used_bytes = metrics->quota_used_bytes();
       entry.quota_reset_at = metrics->quota_reset_at();
+      entry.rate_active_connections =
+          std::max<int64_t>(metrics->active_rate_connections(), 0);
+      using RateClass = UserMetrics::RateClass;
+      entry.rate_heavy_connections = {
+          std::max<int64_t>(metrics->heavy_connections(RateClass::up), 0),
+          std::max<int64_t>(metrics->heavy_connections(RateClass::down), 0)};
+      entry.rate_share_bytes_per_sec = {metrics->rate_share(Direction::client_to_server),
+                                        metrics->rate_share(Direction::server_to_client)};
       out.users.emplace(name, entry);
     }
   }
@@ -1254,7 +1413,16 @@ StatisticsSnapshot Statistics::snapshot() const {
   }
   out.suspect_shadow_bans_total = impl_->suspect_shadow_bans.load(std::memory_order_relaxed);
   out.media_throttled_total = impl_->media_throttled.load(std::memory_order_relaxed);
+  out.media_upload_throttled_total =
+      impl_->media_upload_throttled.load(std::memory_order_relaxed);
+  {
+    std::lock_guard<std::mutex> lock(impl_->shaping_mutex);
+    out.shaping = impl_->shaping;
+  }
   out.replay_cache_entries = replay_entries;
+  out.replay_cache_evicted_total = impl_->replay_evicted.load(std::memory_order_relaxed);
+  out.hello_throttled_total = impl_->hello_throttled.load(std::memory_order_relaxed);
+  out.hello_hmac_attempts_total = impl_->hello_hmac_attempts.load(std::memory_order_relaxed);
   out.api_requests_total = impl_->api_total.load(std::memory_order_relaxed);
   out.me_pending_buffer_bytes = me_pending_bytes;
   out.buffer_budget_used = buffer_budget_used;
@@ -1290,6 +1458,11 @@ StatisticsSnapshot Statistics::snapshot() const {
       entry.scale_up_total += slot.scale_up.load(std::memory_order_relaxed);
       entry.scale_down_total += slot.scale_down.load(std::memory_order_relaxed);
       entry.creation_failures_total += slot.creation_failures.load(std::memory_order_relaxed);
+      entry.writer_slots += slot.writer_slots.load(std::memory_order_relaxed);
+      entry.writer_cap_refusals_total +=
+          slot.writer_cap_refusals.load(std::memory_order_relaxed);
+      entry.family_fallbacks_total +=
+          slot.family_fallbacks.load(std::memory_order_relaxed);
       // Only reactors whose pool currently has a ready member contribute to
       // the DC RTT mean: an emptied pool keeps its last value for diagnostics
       // but must not dilute the aggregate.
@@ -1457,6 +1630,26 @@ std::string Statistics::prometheus_text() const {
                     value);
     }
   }
+  for (const auto& [bucket, value] : snapshot.server_hello_auto_delay_total) {
+    append_metric(out, "mtdd_server_hello_auto_delay_total",
+                  "delay=\"" + escape_label(bucket) + "\"", value);
+  }
+  append_metric(out, "mtdd_server_hello_auto_delay_us_total", "",
+                snapshot.server_hello_auto_delay_us_total);
+  for (const auto& entry : server_timings()) {
+    const std::string domain = "domain=\"" + escape_label(entry.domain) + "\"";
+    if (entry.flight_records != 0) {
+      append_metric(out, "mtdd_masking_server_flight_records", domain, entry.flight_records);
+    }
+    if (entry.samples == 0) continue;
+    append_metric(out, "mtdd_masking_server_processing_us", domain + ",quantile=\"0.25\"",
+                  entry.low_us);
+    append_metric(out, "mtdd_masking_server_processing_us", domain + ",quantile=\"0.5\"",
+                  entry.median_us);
+    append_metric(out, "mtdd_masking_server_processing_us", domain + ",quantile=\"0.75\"",
+                  entry.high_us);
+    append_metric(out, "mtdd_masking_server_processing_samples", domain, entry.samples);
+  }
   out << "# HELP mtdd_user_quota_used_bytes Payload bytes (c2s+s2c) counted "
          "against the user's data quota since the last quota reset.\n";
   out << "# TYPE mtdd_user_quota_used_bytes gauge\n";
@@ -1475,6 +1668,19 @@ std::string Statistics::prometheus_text() const {
                   metrics.unique_ips_active);
     append_metric(out, "mtdd_user_devices", label, metrics.devices);
     append_metric(out, "mtdd_user_devices_connected", label, metrics.devices_connected);
+    // Rate shaping gauges only for users with an active limited connection.
+    if (metrics.rate_active_connections > 0) {
+      append_metric(out, "mtdd_user_rate_active_connections", label,
+                    static_cast<uint64_t>(metrics.rate_active_connections));
+      append_metric(out, "mtdd_user_rate_heavy_connections", label + ",direction=\"c2s\"",
+                    static_cast<uint64_t>(metrics.rate_heavy_connections[0]));
+      append_metric(out, "mtdd_user_rate_heavy_connections", label + ",direction=\"s2c\"",
+                    static_cast<uint64_t>(metrics.rate_heavy_connections[1]));
+      append_metric(out, "mtdd_user_rate_share_bytes_per_second",
+                    label + ",direction=\"c2s\"", metrics.rate_share_bytes_per_sec[0]);
+      append_metric(out, "mtdd_user_rate_share_bytes_per_second",
+                    label + ",direction=\"s2c\"", metrics.rate_share_bytes_per_sec[1]);
+    }
     append_metric(out, "mtdd_user_payload_bytes_received_total",
                   label + ",direction=\"c2s\"", metrics.payload_c2s_bytes);
     append_metric(out, "mtdd_user_payload_bytes_received_total",
@@ -1489,7 +1695,7 @@ std::string Statistics::prometheus_text() const {
     static constexpr std::array<const char*, kRelayCloseReasons> kNames{
         "other",   "client_eof",   "client_error", "client_timeout", "idle_timeout",
         "me_lost", "backpressure", "remote_close", "revoked",        "shutdown",
-        "device_limit"};
+        "device_limit", "max_age"};
     for (std::size_t index = 0; index < kRelayCloseReasons; ++index) {
       append_metric(out, "mtdd_relay_closes_total",
                     std::string("reason=\"") + kNames[index] + "\"",
@@ -1502,6 +1708,30 @@ std::string Statistics::prometheus_text() const {
                   snapshot.suspect_events_total[index]);
   }
   append_metric(out, "mtdd_suspect_shadow_bans_total", "", snapshot.suspect_shadow_bans_total);
+  if (const auto web = web_stats()) {
+    append_metric(out, "mtdd_web_bridge_pages_total", "", web->bridge_pages);
+    append_metric(out, "mtdd_web_sessions_created_total", "", web->sessions_created);
+    append_metric(out, "mtdd_web_sessions", "carrier=\"websocket\"", web->sessions_websocket);
+    append_metric(out, "mtdd_web_sessions", "carrier=\"https\"",
+                  web->sessions_live - std::min(web->sessions_live, web->sessions_websocket));
+    append_metric(out, "mtdd_web_streams", "", web->streams_live);
+    append_metric(out, "mtdd_web_streams_refused_total", "", web->stream_refused);
+    append_metric(out, "mtdd_web_decoy_requests_total", "", web->decoy_requests);
+    append_metric(out, "mtdd_web_local_404_total", "", web->local_404);
+    append_metric(out, "mtdd_web_ws_resumes_total", "", web->ws_resumes);
+    append_metric(out, "mtdd_web_ws_rotations_total", "", web->ws_rotations);
+    for (const auto& [reason, count] : web->session_ends) {
+      append_metric(out, "mtdd_web_session_ends_total", "reason=\"" + reason + "\"", count);
+    }
+    for (const auto& [reason, count] : web->local_404_reasons) {
+      append_metric(out, "mtdd_web_local_404_reasons_total", "reason=\"" + reason + "\"", count);
+    }
+  }
+  // JA4 fingerprints stay in GET /v1/ja4: only aggregates here, never a
+  // fingerprint label (a scanner can mint unlimited distinct values).
+  append_metric(out, "mtdd_ja4_fingerprints", "", impl_->ja4.size());
+  append_metric(out, "mtdd_ja4_evictions_total", "", impl_->ja4.evictions());
+  append_metric(out, "mtdd_ja4_unsampled_total", "", impl_->ja4.unsampled());
   {
     // Current suspects grouped by how many distinct signals they matched.
     std::array<uint64_t, kSuspectSignals + 1> by_matches{};
@@ -1514,6 +1744,51 @@ std::string Statistics::prometheus_text() const {
   }
 
   append_metric(out, "mtdd_media_throttled_total", "", snapshot.media_throttled_total);
+  append_metric(out, "mtdd_media_upload_throttled_total", "",
+                snapshot.media_upload_throttled_total);
+  {
+    static constexpr std::array<std::string_view, 2> kShapingClasses{
+        "class=\"media_upload\"", "class=\"media_download\""};
+    out << "# HELP mtdd_shaping_limit_bytes_per_second Configured media shaping "
+           "rate per class and scope (user, total), bytes/s; 0 = unlimited.\n";
+    out << "# TYPE mtdd_shaping_limit_bytes_per_second gauge\n";
+    for (size_t index = 0; index < snapshot.shaping.size(); ++index) {
+      const auto& entry = snapshot.shaping[index];
+      const std::string label(kShapingClasses[index]);
+      append_metric(out, "mtdd_shaping_limit_bytes_per_second", label + ",scope=\"user\"",
+                    entry.user_rate_bytes_per_sec);
+      append_metric(out, "mtdd_shaping_limit_bytes_per_second", label + ",scope=\"total\"",
+                    entry.total_rate_bytes_per_sec);
+    }
+    out << "# HELP mtdd_shaping_burst_bytes Media shaping burst per class; "
+           "0 = one second of the share.\n";
+    out << "# TYPE mtdd_shaping_burst_bytes gauge\n";
+    for (size_t index = 0; index < snapshot.shaping.size(); ++index) {
+      append_metric(out, "mtdd_shaping_burst_bytes", kShapingClasses[index],
+                    snapshot.shaping[index].burst_bytes);
+    }
+    out << "# HELP mtdd_shaping_active_users Users with an active rate-limited "
+           "connection in the media shaping class.\n";
+    out << "# TYPE mtdd_shaping_active_users gauge\n";
+    for (size_t index = 0; index < snapshot.shaping.size(); ++index) {
+      append_metric(out, "mtdd_shaping_active_users", kShapingClasses[index],
+                    static_cast<uint64_t>(snapshot.shaping[index].active_users));
+    }
+    out << "# HELP mtdd_shaping_heavy_users Users with a connection held at its "
+           "share in the media shaping class.\n";
+    out << "# TYPE mtdd_shaping_heavy_users gauge\n";
+    for (size_t index = 0; index < snapshot.shaping.size(); ++index) {
+      append_metric(out, "mtdd_shaping_heavy_users", kShapingClasses[index],
+                    static_cast<uint64_t>(snapshot.shaping[index].heavy_users));
+    }
+    out << "# HELP mtdd_shaping_light_bytes_per_second Last-second payload of the "
+           "class's connections below their share (left over for heavy ones).\n";
+    out << "# TYPE mtdd_shaping_light_bytes_per_second gauge\n";
+    for (size_t index = 0; index < snapshot.shaping.size(); ++index) {
+      append_metric(out, "mtdd_shaping_light_bytes_per_second", kShapingClasses[index],
+                    snapshot.shaping[index].light_bytes_per_sec);
+    }
+  }
   if (snapshot.backpressure_c2s_total != 0) {
     append_metric(out, "mtdd_backpressure_events_total", "direction=\"c2s\"",
                   snapshot.backpressure_c2s_total);
@@ -1528,6 +1803,10 @@ std::string Statistics::prometheus_text() const {
   }
   append_metric(out, "mtdd_replay_cache_entries",
                 "", snapshot.replay_cache_entries);
+  append_metric(out, "mtdd_replay_cache_evicted_total", "", snapshot.replay_cache_evicted_total);
+  append_metric(out, "mtdd_handshake_throttled_total", "", snapshot.hello_throttled_total);
+  append_metric(out, "mtdd_handshake_hmac_attempts_total", "",
+                snapshot.hello_hmac_attempts_total);
 
   for (size_t r = 0; r < kApiRouteCount; ++r) {
     for (size_t m = 0; m < kApiMethodCount; ++m) {
@@ -1572,6 +1851,15 @@ std::string Statistics::prometheus_text() const {
     append_metric(out, "mtdd_me_scale_up_total", dc_label, me.scale_up_total);
     append_metric(out, "mtdd_me_scale_down_total", dc_label, me.scale_down_total);
     append_metric(out, "mtdd_me_creation_failures_total", dc_label, me.creation_failures_total);
+    // Process-wide writer slots the me_connections_per_dc_total cap counts,
+    // and the dials it refused (at most one per pool per second).
+    append_metric(out, "mtdd_me_writer_slots", dc_label, me.writer_slots);
+    append_metric(out, "mtdd_me_writer_cap_refusals_total", dc_label,
+                  me.writer_cap_refusals_total);
+    if (me.family_fallbacks_total != 0) {
+      append_metric(out, "mtdd_me_family_fallbacks_total", dc_label,
+                    me.family_fallbacks_total);
+    }
     if (me.pings_sent_total != 0) {
       append_metric(out, "mtdd_me_pings_total",
                     dc_label + ",result=\"sent\"", me.pings_sent_total);

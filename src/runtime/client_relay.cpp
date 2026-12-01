@@ -124,7 +124,19 @@ void Runtime::Impl::pump_client_out(Client& client) {
         }
         client.s2c_offset = 0;
     }
-    if (!client.out->empty()) {
+    if (!client.out->empty() && client.pipe) {
+        // A socketless WEB stream: as much as the client's credit allows
+        // goes straight into its session; the rest waits for output_ready().
+        auto& port = *client.pipe->port;
+        const std::size_t moved = client.out->drain_to(
+            [&port](std::span<const std::uint8_t> data) {
+                const std::size_t take = std::min(port.room(), data.size());
+                if (take != 0) port.push(data.first(take));
+                return take;
+            },
+            client.out->bytes());
+        if (moved > 0) touch(client, Clock::now());
+    } else if (!client.out->empty()) {
         const auto result = client.out->flush_to(client.fd.get(), detail::kWriteBatch);
         if (result.status == io::FlushStatus::error) {
             close_client(client.token, result.error == ETIMEDOUT
@@ -160,7 +172,16 @@ bool Runtime::Impl::finish_s2c_batch(Client& client, bool write_now) {
             return false;
         }
         std::span<const std::uint8_t> pending(client.s2c_batch);
-        if (write_now && client.out->empty() && client.s2c_offset >= client.s2c_wire.size()) {
+        if (write_now && client.out->empty() && client.s2c_offset >= client.s2c_wire.size() &&
+            client.pipe) {
+            auto& port = *client.pipe->port;
+            const std::size_t take = std::min(port.room(), pending.size());
+            if (take != 0) {
+                port.push(pending.first(take));
+                pending = pending.subspan(take);
+                touch(client, Clock::now());
+            }
+        } else if (write_now && client.out->empty() && client.s2c_offset >= client.s2c_wire.size()) {
             // Nothing queued ahead: send straight from the batch instead of
             // copying every byte into the queue first. Only the unsent tail
             // (EAGAIN/partial write) is queued, and EPOLLOUT covers it.
@@ -245,10 +266,13 @@ void Runtime::Impl::pump_c2s(Client& client, Time now) {
         return;
     }
     if (client.c2s.empty() || client.me == nullptr) return;
-    // Rate limit (per-connection share): hold the client's next requests while
-    // its download share is overdrawn. Downloads are request-driven, so answers
-    // slow down without any data being buffered here.
+    // Rate limit: hold the client's next requests while its download share or
+    // a shared download budget is overdrawn. Downloads are request-driven, so
+    // answers slow down without any data being buffered here.
     if (client.rate_pause_s2c) return;
+    if (client.rate_down != 0 && rate_gate(client, control::Direction::server_to_client, now)) {
+        return;
+    }
     MeConn& me = *client.me;
     if (me.state != MeConn::State::ready || me.session == nullptr) return;
     const std::uint64_t token = client.token;
@@ -272,7 +296,7 @@ void Runtime::Impl::pump_c2s(Client& client, Time now) {
             // reactor iteration instead of one per request).
             me_encode_buffer_.clear();
             const auto status = me.session->encode_client_message(
-                client.conn_id, message.data, client.peer, protocol::ProtoTag::Secure,
+                client.conn_id, message.data, client.peer, client.tls->proto_tag(),
                 message.quick_ack, me_encode_buffer_,
                 client.has_ad_tag ? &client.ad_tag : nullptr);
             if (status != protocol::Status::Ok) {
@@ -301,6 +325,9 @@ void Runtime::Impl::pump_c2s(Client& client, Time now) {
         reaccount(me);
         schedule_me_flush(me);
         if (clients_.find(token) == clients_.end()) return;
+        // A media request pre-pays its answer; once that overdraws a shared
+        // budget, the rest waits (pause_rate set rate_pause_s2c).
+        if (precharge_media_request(client, now)) break;
     }
     // A rare large request must not pin a multi-megabyte scratch buffer.
     if (me_encode_buffer_.capacity() > detail::kScratchShrinkBytes) {
@@ -373,8 +400,37 @@ void Runtime::Impl::schedule_client_deadline(Client& client, Time now) {
 
 void Runtime::Impl::on_client_deadline(Client& client, Time now) {
     const std::uint64_t token = client.token;
+    if (client.deadline_kind == Client::DeadlineKind::server_hello_delay) {
+        release_server_hello(client, now);
+        return;
+    }
+    if (client.deadline_kind == Client::DeadlineKind::hello_hold) {
+        release_hello_hold(client, now);
+        return;
+    }
     if (client.deadline_kind == Client::DeadlineKind::fallback_idle) {
         on_fallback_deadline(client, now);
+        return;
+    }
+    if (client.deadline_kind == Client::DeadlineKind::hello_masking) {
+        if (client.phase == Client::Phase::tls_hello && masking_enabled()) {
+            // A silent or partial ClientHello: hand what arrived to the real
+            // site, whose own timeouts and close the visitor then sees. A
+            // fixed close by the proxy itself would set it apart from that
+            // site.
+            if (client.watched) {
+                watch_log(client, "masking",
+                          "reason=hello_timeout bytes=" + std::to_string(client.hello.size()));
+            }
+            const auto partial = std::move(client.hello);
+            client.hello.clear();
+            (void)start_fallback(client, partial, now, partial);
+            return;
+        }
+        // Still reading a PROXY header (or masking switched off): the
+        // ordinary handshake deadline from accept.
+        client.deadline_kind = Client::DeadlineKind::handshake;
+        deadlines_.set(client.token, client.accepted_at + config_.handshake_timeout);
         return;
     }
     if (client.deadline_kind == Client::DeadlineKind::handshake) {
@@ -400,10 +456,15 @@ void Runtime::Impl::on_client_deadline(Client& client, Time now) {
         return;
     }
     const auto idle = config_.idle_timeout;
-    if (now - client.last_activity >= idle) {
-        close_client(token, control::RelayCloseReason::idle_timeout);
-    } else {
+    if (now - client.last_activity < idle) {
         deadlines_.set(token, client.last_activity + idle);
+    } else if (client.rate_pause_c2s || client.rate_pause_s2c) {
+        // Silent because the proxy itself holds it to its rate share (a large
+        // answer at a small share can take longer than idle_timeout): not the
+        // peer's idleness. Check again a full period after the pause.
+        deadlines_.set(token, now + idle);
+    } else {
+        close_client(token, control::RelayCloseReason::idle_timeout);
     }
 }
 
@@ -451,24 +512,10 @@ void Runtime::Impl::close_client(std::uint64_t token, bool record_pending_handsh
     MeConn* const bound_me = client.me;
     if (bound_me != nullptr && bound_me->session &&
         bound_me->state == MeConn::State::ready) {
-        // Best-effort per-logical close. It must not close the shared transport.
-        // encode_close() advances write_seq/CBC, so the frame size is admitted
-        // BEFORE encoding: a frame that cannot be staged is skipped instead of
-        // desynchronising the shared ME stream.
-        if (bound_me->frame_bytes + detail::kEncodedCloseFrameBytes <=
-            me_frame_capacity()) {
-            std::vector<std::uint8_t> frame;
-            try {
-                if (bound_me->session->encode_close(client.conn_id, frame) ==
-                    protocol::Status::Ok) {
-                    // Any post-encode loss desynchronises seq/CBC.
-                    if (!push_me_frame(*bound_me, std::move(frame))) {
-                        defer_me_failure(*bound_me);
-                    }
-                }
-            } catch (const std::exception&) {
-                defer_me_failure(*bound_me);
-            }
+        // Best-effort per-logical close. It must not close the shared transport;
+        // it is written together with the other frames of this iteration.
+        if (stage_me_close(*bound_me, client.conn_id) == MeCloseStage::failed) {
+            defer_me_failure(*bound_me);  // any post-encode loss desynchronises seq/CBC
         }
     }
     release_device(client, Clock::now());
@@ -515,8 +562,21 @@ void Runtime::Impl::close_client(std::uint64_t token, bool record_pending_handsh
         (void)io::set_tcp_user_timeout(client.fd.get(), 0);
     }
     client.fd.close();
+    if (client.pipe) {
+        // The port hears about it at the end of this iteration; until then
+        // calls on the stream are no-ops.
+        client.pipe->dead = true;
+        dead_pipes_.push_back(std::move(client.pipe));
+    }
     if (client.ip_counted) decrement_client_unique_ip(client);
+    release_pool_tag(client);
+    refund_precharge(client);
     set_counted_active(client, false);
+    // Every close (reject, policy sweep, error, shutdown via finalize()) runs
+    // here exactly once, before the recycle below drops `metrics`: the batched
+    // payload is added to the user's totals now, and zeroed, so it is neither
+    // lost nor counted twice.
+    flush_payload(client);
     if (client.metrics_counted && client.metrics) client.metrics->connection_closed();
     if (client.connection_counted) {
         stats_.connection_closed();

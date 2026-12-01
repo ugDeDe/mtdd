@@ -12,8 +12,8 @@
 namespace mtdd::protocol {
 namespace {
 
-constexpr std::size_t kFakeCertSize = 2878;
 constexpr std::uint16_t kPqGroup = 0x11ec;
+constexpr std::uint16_t kX25519Group = 0x001d;
 
 std::uint16_t be16(std::span<const std::uint8_t> b, std::size_t off) {
   return static_cast<std::uint16_t>((b[off] << 8) | b[off + 1]);
@@ -122,13 +122,18 @@ void ClientHelloInfo::wipe() {
   timestamp = 0;
   server_name.clear();
   server_name.shrink_to_fit();
+  offers_x25519 = false;
+  tls13_suites = 0;
 }
 
 namespace {
 
-// Shared ClientHello validation. `authenticate(input, canonical, secret)`
-// returns true when some key's HMAC over the canonical input matches the first
-// 28 digest bytes, filling the canonical HMAC and that key's secret.
+// Shared ClientHello validation. The structure (cipher suites, extensions,
+// SNI) is checked first, so a malformed hello costs no HMAC at all and the
+// caller can choose its candidate keys by SNI. `authenticate(input, digest,
+// canonical, secret, server_name)` returns true when some key's HMAC over the
+// canonical input matches the first 28 digest bytes, filling the canonical
+// HMAC and that key's secret. skew_seconds == 0 accepts any timestamp.
 template <typename Authenticate>
 HelloStatus validate_hello_core(std::span<const std::uint8_t> record, std::int64_t now_unix,
                                 std::uint32_t skew_seconds, ClientHelloInfo& out,
@@ -148,61 +153,26 @@ HelloStatus validate_hello_core(std::span<const std::uint8_t> record, std::int64
   if (hs_len != rec_len - 4) return HelloStatus::Invalid;
   if (record.size() < 76) return HelloStatus::Invalid;
 
-  std::array<std::uint8_t, 32> digest{};
-  std::copy_n(record.begin() + 11, 32, digest.begin());
   const std::size_t sid_len = record[43];
   if (sid_len != 32) return HelloStatus::Invalid;
   if (record.size() < 44 + sid_len) return HelloStatus::Invalid;
 
-  Bytes hmac_input;
-  hmac_input.reserve(record.size());
-  append(hmac_input, record.first(11));
-  hmac_input.insert(hmac_input.end(), 32, 0);
-  append(hmac_input, record.subspan(43));
-  std::array<std::uint8_t, 32> canonical{};
-  std::array<std::uint8_t, 16> secret{};
-  if (!authenticate(std::span<const std::uint8_t>(hmac_input), digest, canonical, secret)) {
-    crypto::secure_zero(digest);
-    crypto::secure_zero(hmac_input);
-    return HelloStatus::Unauthenticated;
-  }
-  struct Wipe {
-    std::array<std::uint8_t, 32>& canonical;
-    std::array<std::uint8_t, 16>& secret;
-    ~Wipe() {
-      crypto::secure_zero(canonical);
-      crypto::secure_zero(secret);
-    }
-  } wipe_keys{canonical, secret};
-
-  const std::uint32_t mask = (static_cast<std::uint32_t>(digest[28]) ^ canonical[28]) |
-                             ((static_cast<std::uint32_t>(digest[29]) ^ canonical[29]) << 8) |
-                             ((static_cast<std::uint32_t>(digest[30]) ^ canonical[30]) << 16) |
-                             ((static_cast<std::uint32_t>(digest[31]) ^ canonical[31]) << 24);
-  const std::int64_t diff = now_unix - static_cast<std::int64_t>(mask);
-  if (diff < -static_cast<std::int64_t>(skew_seconds) || diff > static_cast<std::int64_t>(skew_seconds)) {
-    crypto::secure_zero(digest);
-    crypto::secure_zero(hmac_input);
-    // Only after the HMAC matched, and nothing else: the caller measures the
-    // skew. The key and canonical HMAC are wiped by wipe_keys.
-    out.timestamp = mask;
-    return HelloStatus::ClockSkew;
-  }
-
-  // Cipher suites: echo the first non-GREASE TLS 1.3 suite.
+  // Cipher suites: echo the first non-GREASE TLS 1.3 suite (unless the real
+  // server is measured to pick another offered one); note every TLS 1.3 one.
   std::size_t pos = 44 + sid_len;
   if (pos + 2 > record.size()) return HelloStatus::Invalid;
   const std::size_t cs_len = be16(record, pos);
   pos += 2;
   if (cs_len == 0 || cs_len % 2 != 0 || pos + cs_len > record.size()) return HelloStatus::Invalid;
   std::uint16_t cipher = 0;
+  std::uint8_t tls13_suites = 0;
   for (std::size_t i = 0; i < cs_len; i += 2) {
     const std::uint16_t suite = be16(record, pos + i);
     if ((suite & 0x0f0f) == 0x0a0a) continue;  // GREASE
-    if (suite == 0x1301 || suite == 0x1302 || suite == 0x1303) {
-      cipher = suite;
-      break;
+    if (suite >= 0x1301 && suite <= 0x1305) {
+      tls13_suites = static_cast<std::uint8_t>(tls13_suites | (1u << (suite - 0x1301)));
     }
+    if (cipher == 0 && (suite == 0x1301 || suite == 0x1302 || suite == 0x1303)) cipher = suite;
   }
   if (cipher == 0) return HelloStatus::Invalid;  // no TLS 1.3 suite offered
   pos += cs_len;
@@ -215,6 +185,7 @@ HelloStatus validate_hello_core(std::span<const std::uint8_t> record, std::int64
   if (pos + ext_len > record.size()) return HelloStatus::Invalid;
 
   bool offers_pq = false;
+  bool offers_x25519 = false;
   std::string server_name;
   const std::size_t ext_end = pos + ext_len;
   while (pos + 4 <= ext_end) {
@@ -233,6 +204,7 @@ HelloStatus validate_hello_core(std::span<const std::uint8_t> record, std::int64
         const std::size_t key_len = be16(record, kp + 2);
         if (kp + 4 + key_len > ks_end) return HelloStatus::Invalid;
         if (group == kPqGroup && key_len == kPqClientKeyShare) offers_pq = true;
+        if (group == kX25519Group && key_len == 32) offers_x25519 = true;
         kp += 4 + key_len;
       }
       if (kp != ks_end) return HelloStatus::Invalid;
@@ -263,6 +235,45 @@ HelloStatus validate_hello_core(std::span<const std::uint8_t> record, std::int64
   }
   if (pos != ext_end) return HelloStatus::Invalid;
 
+  std::array<std::uint8_t, 32> digest{};
+  std::copy_n(record.begin() + 11, 32, digest.begin());
+  Bytes hmac_input;
+  hmac_input.reserve(record.size());
+  append(hmac_input, record.first(11));
+  hmac_input.insert(hmac_input.end(), 32, 0);
+  append(hmac_input, record.subspan(43));
+  std::array<std::uint8_t, 32> canonical{};
+  std::array<std::uint8_t, 16> secret{};
+  if (!authenticate(std::span<const std::uint8_t>(hmac_input), digest, canonical, secret,
+                    std::string_view(server_name))) {
+    crypto::secure_zero(digest);
+    crypto::secure_zero(hmac_input);
+    return HelloStatus::Unauthenticated;
+  }
+  struct Wipe {
+    std::array<std::uint8_t, 32>& canonical;
+    std::array<std::uint8_t, 16>& secret;
+    ~Wipe() {
+      crypto::secure_zero(canonical);
+      crypto::secure_zero(secret);
+    }
+  } wipe_keys{canonical, secret};
+
+  const std::uint32_t mask = (static_cast<std::uint32_t>(digest[28]) ^ canonical[28]) |
+                             ((static_cast<std::uint32_t>(digest[29]) ^ canonical[29]) << 8) |
+                             ((static_cast<std::uint32_t>(digest[30]) ^ canonical[30]) << 16) |
+                             ((static_cast<std::uint32_t>(digest[31]) ^ canonical[31]) << 24);
+  const std::int64_t diff = now_unix - static_cast<std::int64_t>(mask);
+  if (skew_seconds != 0 && (diff < -static_cast<std::int64_t>(skew_seconds) ||
+                            diff > static_cast<std::int64_t>(skew_seconds))) {
+    crypto::secure_zero(digest);
+    crypto::secure_zero(hmac_input);
+    // Only after the HMAC matched, and nothing else: the caller measures the
+    // skew. The key and canonical HMAC are wiped by wipe_keys.
+    out.timestamp = mask;
+    return HelloStatus::ClockSkew;
+  }
+
   out.digest = digest;
   out.canonical_hmac = canonical;
   std::copy_n(record.begin() + 44, 32, out.session_id.begin());
@@ -271,6 +282,9 @@ HelloStatus validate_hello_core(std::span<const std::uint8_t> record, std::int64
   out.timestamp = mask;
   out.server_name = std::move(server_name);
   out.offers_pq = offers_pq;
+  crypto::secure_zero(digest);
+  out.offers_x25519 = offers_x25519;
+  out.tls13_suites = tls13_suites;
   crypto::secure_zero(hmac_input);
   return HelloStatus::Ok;
 }
@@ -292,7 +306,8 @@ HelloStatus validate_client_hello(std::span<const std::uint8_t> record,
   return validate_hello_core(
       record, now_unix, skew_seconds, out,
       [&](std::span<const std::uint8_t> input, const std::array<std::uint8_t, 32>& digest,
-          std::array<std::uint8_t, 32>& canonical, std::array<std::uint8_t, 16>& matched) {
+          std::array<std::uint8_t, 32>& canonical, std::array<std::uint8_t, 16>& matched,
+          std::string_view) {
         canonical = crypto::hmac_sha256(secret, input);
         if (!hmac_prefix_matches(digest, canonical)) return false;
         std::copy(secret.begin(), secret.end(), matched.begin());
@@ -301,13 +316,15 @@ HelloStatus validate_client_hello(std::span<const std::uint8_t> record,
 }
 
 HelloStatus validate_client_hello(std::span<const std::uint8_t> record,
-                                  std::span<const crypto::HmacSha256Key* const> keys,
+                                  const HelloKeySelector& select_keys,
                                   std::int64_t now_unix, std::uint32_t skew_seconds,
                                   ClientHelloInfo& out, std::size_t& matched) {
   return validate_hello_core(
       record, now_unix, skew_seconds, out,
       [&](std::span<const std::uint8_t> input, const std::array<std::uint8_t, 32>& digest,
-          std::array<std::uint8_t, 32>& canonical, std::array<std::uint8_t, 16>& secret) {
+          std::array<std::uint8_t, 32>& canonical, std::array<std::uint8_t, 16>& secret,
+          std::string_view server_name) {
+        const auto keys = select_keys(server_name);
         for (std::size_t index = 0; index < keys.size(); ++index) {
           if (keys[index] == nullptr) continue;
           canonical = keys[index]->mac(input);
@@ -320,6 +337,15 @@ HelloStatus validate_client_hello(std::span<const std::uint8_t> record,
         crypto::secure_zero(canonical);
         return false;
       });
+}
+
+HelloStatus validate_client_hello(std::span<const std::uint8_t> record,
+                                  std::span<const crypto::HmacSha256Key* const> keys,
+                                  std::int64_t now_unix, std::uint32_t skew_seconds,
+                                  ClientHelloInfo& out, std::size_t& matched) {
+  return validate_client_hello(
+      record, HelloKeySelector([keys](std::string_view) { return keys; }), now_unix,
+      skew_seconds, out, matched);
 }
 
 std::optional<std::string> client_hello_sni(std::span<const std::uint8_t> record) {
@@ -372,11 +398,54 @@ std::optional<std::string> client_hello_sni(std::span<const std::uint8_t> record
   return std::nullopt;
 }
 
-std::vector<std::uint8_t> build_server_hello(const ClientHelloInfo& info, const RandomFn& random) {
+namespace {
+
+// Uniform in the configured (or fallback) inclusive range, clamped to one
+// legal record. The modulo bias over 2^32 is below 2^-17 for any range here.
+std::size_t server_flight_length(const ServerHelloOptions& options, const RandomFn& random) {
+  std::size_t lo = options.app_data_min;
+  std::size_t hi = options.app_data_max;
+  if (lo == 0 && hi == 0) {
+    lo = kServerFlightFallbackMin;
+    hi = kServerFlightFallbackMax;
+  }
+  lo = std::clamp(lo, kServerFlightMin, kServerFlightMax);
+  hi = std::clamp(std::max(hi, lo), kServerFlightMin, kServerFlightMax);
+  if (lo == hi) return lo;
+  std::array<std::uint8_t, 4> draw{};
+  random(draw);
+  const std::uint32_t value = (static_cast<std::uint32_t>(draw[0]) << 24) |
+                              (static_cast<std::uint32_t>(draw[1]) << 16) |
+                              (static_cast<std::uint32_t>(draw[2]) << 8) | draw[3];
+  return lo + value % (hi - lo + 1);
+}
+
+}  // namespace
+
+std::vector<std::uint8_t> build_server_hello(const ClientHelloInfo& info, const RandomFn& random,
+                                             const ServerHelloOptions& options) {
   if (!random) throw std::invalid_argument("build_server_hello requires a random source");
-  const bool pq = info.offers_pq;
-  const std::size_t sh_record = pq ? 95 + kPqServerKeyShare : 127;
-  const std::size_t out_len = sh_record + 6 + 5 + kFakeCertSize;
+  std::array<std::uint8_t, 32> x25519{};
+  if (options.x25519_public) {
+    x25519 = *options.x25519_public;
+  } else {
+    std::array<std::uint8_t, 32> private_key{};
+    random(private_key);
+    x25519 = crypto::x25519_public_key(private_key);
+    crypto::secure_zero(private_key);
+  }
+  const std::size_t flight = server_flight_length(options, random);
+  // The answer the real server would give this ClientHello (see
+  // ServerHelloOptions); unmeasured, the client's own first choices.
+  const bool pq = info.offers_pq && !(options.decline_pq && info.offers_x25519);
+  std::uint16_t cipher = info.cipher;
+  if (options.cipher >= 0x1301 && options.cipher <= 0x1305 &&
+      (info.tls13_suites & (1u << (options.cipher - 0x1301))) != 0) {
+    cipher = options.cipher;
+  }
+  const std::size_t key_share_len = 4 + 4 + (pq ? kPqServerKeyShare : 32);
+  const std::size_t sh_record = 81 + 6 + key_share_len;
+  const std::size_t out_len = sh_record + 6 + 5 + flight;
   Bytes out(out_len, 0);
 
   out[0] = 0x16;
@@ -390,28 +459,30 @@ std::vector<std::uint8_t> build_server_hello(const ClientHelloInfo& info, const 
   // out[11..43] is the zeroed server-random / HMAC placeholder.
   out[43] = 32;
   std::copy(info.session_id.begin(), info.session_id.end(), out.begin() + 44);
-  wr16(out, 76, info.cipher);
+  wr16(out, 76, cipher);
   out[78] = 0;
+  wr16(out, 79, static_cast<std::uint16_t>(6 + key_share_len));
 
+  // Extensions: supported_versions then key_share, or the other way round.
+  const std::size_t versions_at = options.key_share_first ? 81 + key_share_len : 81;
+  const std::size_t share_at = options.key_share_first ? 81 : 87;
+  const std::uint8_t supported_versions[6] = {0x00, 0x2b, 0x00, 0x02, 0x03, 0x04};
+  std::copy_n(supported_versions, 6, out.begin() + static_cast<std::ptrdiff_t>(versions_at));
+  wr16(out, share_at, 0x0033);
+  wr16(out, share_at + 2, static_cast<std::uint16_t>(key_share_len - 4));
+  const std::size_t key = share_at + 8;
   if (!pq) {
-    wr16(out, 79, 46);
-    const std::uint8_t supported_versions[6] = {0x00, 0x2b, 0x00, 0x02, 0x03, 0x04};
-    std::copy_n(supported_versions, 6, out.begin() + 81);
-    const std::uint8_t key_share[8] = {0x00, 0x33, 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20};
-    std::copy_n(key_share, 8, out.begin() + 87);
-    std::span<std::uint8_t> key(out.data() + 95, 32);
-    random(key);
+    wr16(out, share_at + 4, kX25519Group);
+    wr16(out, share_at + 6, 32);
+    std::copy(x25519.begin(), x25519.end(), out.begin() + static_cast<std::ptrdiff_t>(key));
   } else {
-    wr16(out, 79, static_cast<std::uint16_t>(6 + 4 + 4 + kPqServerKeyShare));
-    const std::uint8_t supported_versions[6] = {0x00, 0x2b, 0x00, 0x02, 0x03, 0x04};
-    std::copy_n(supported_versions, 6, out.begin() + 81);
-    out[87] = 0x00;
-    out[88] = 0x33;
-    wr16(out, 89, static_cast<std::uint16_t>(4 + kPqServerKeyShare));
-    wr16(out, 91, kPqGroup);
-    wr16(out, 93, static_cast<std::uint16_t>(kPqServerKeyShare));
-    std::span<std::uint8_t> key(out.data() + 95, kPqServerKeyShare);
-    random(key);
+    wr16(out, share_at + 4, kPqGroup);
+    wr16(out, share_at + 6, static_cast<std::uint16_t>(kPqServerKeyShare));
+    // ML-KEM-768 ciphertext (random), then the X25519 share.
+    std::span<std::uint8_t> ciphertext(out.data() + key, kPqServerKeyShare - 32);
+    random(ciphertext);
+    std::copy(x25519.begin(), x25519.end(),
+              out.begin() + static_cast<std::ptrdiff_t>(key + kPqServerKeyShare - 32));
   }
 
   const std::size_t ccs = sh_record;
@@ -421,8 +492,8 @@ std::vector<std::uint8_t> build_server_hello(const ClientHelloInfo& info, const 
   out[ad] = 0x17;
   out[ad + 1] = 0x03;
   out[ad + 2] = 0x03;
-  wr16(out, ad + 3, static_cast<std::uint16_t>(kFakeCertSize));
-  std::span<std::uint8_t> cert(out.data() + ad + 5, kFakeCertSize);
+  wr16(out, ad + 3, static_cast<std::uint16_t>(flight));
+  std::span<std::uint8_t> cert(out.data() + ad + 5, flight);
   random(cert);
 
   Bytes hmac_input;
@@ -610,6 +681,61 @@ struct FakeTlsConnection::Impl {
     return Status::Ok;
   }
 
+  // Parses the 64-byte obfuscated2 init at the front of `stream` and keys the
+  // ciphers. FakeTLS serves only the secure tag; raw mode may also allow
+  // intermediate.
+  Status take_obfuscation(bool& progress) {
+    ObfuscationParams params;
+    const auto st = parse_obfuscation_handshake(
+        std::span<const std::uint8_t>(stream).first(kObfuscationHandshakeSize), cfg.secret, params);
+    if (st == ObfuscationStatus::NeedMoreData) return Status::NeedMoreData;
+    if (st != ObfuscationStatus::Ok) {
+      return fail(st == ObfuscationStatus::UnsupportedTag ? "unsupported transport tag"
+                                                          : "invalid obfuscation handshake");
+    }
+    const bool intermediate_ok = cfg.raw_obfuscation && cfg.allow_intermediate;
+    if (params.tag != ProtoTag::Secure &&
+        !(params.tag == ProtoTag::Intermediate && intermediate_ok)) {
+      return fail(cfg.raw_obfuscation
+                      ? "unsupported transport tag for this secret mode"
+                      : "unsupported transport tag: only secure/padded-intermediate is served over FakeTLS");
+    }
+    replay = obfuscation_replay_key(
+        std::span<const std::uint8_t>(stream).first(kObfuscationHandshakeSize));
+    decryptor = std::make_unique<crypto::AesCtr>(params.decrypt_key, params.decrypt_iv);
+    decryptor->skip(kObfuscationHandshakeSize);
+    encryptor = std::make_unique<crypto::AesCtr>(params.encrypt_key, params.encrypt_iv);
+    obf = std::move(params);
+    stream.erase(stream.begin(), stream.begin() + static_cast<std::ptrdiff_t>(kObfuscationHandshakeSize));
+    state = State::Ready;
+    progress = true;
+    return Status::Ok;
+  }
+
+  // Raw mode: the init, then AES-CTR ciphertext decrypted straight from `wire`
+  // into plaintext_out (no copy of the ciphertext).
+  Status feed_raw(std::span<const std::uint8_t> wire, std::vector<std::uint8_t>& plaintext_out) {
+    bool progress = false;
+    if (state == State::Obfuscation) {
+      const std::size_t take = std::min(kObfuscationHandshakeSize - stream.size(), wire.size());
+      append(stream, wire.first(take));
+      wire = wire.subspan(take);
+      if (stream.size() < kObfuscationHandshakeSize) return Status::NeedMoreData;
+      if (const Status st = take_obfuscation(progress); st != Status::Ok) return st;
+      release_if_large(stream);
+    }
+    if (state == State::Ready && !wire.empty()) {
+      if (plaintext_out.size() + wire.size() > cfg.max_pending_plaintext) {
+        return fail("plaintext output limit exceeded");
+      }
+      const std::size_t old = plaintext_out.size();
+      plaintext_out.resize(old + wire.size());
+      decryptor->apply(wire, std::span<std::uint8_t>(plaintext_out).subspan(old));
+      progress = true;
+    }
+    return progress ? Status::Ok : Status::NeedMoreData;
+  }
+
   // Consume every complete TLS record currently buffered. The caller bounds the
   // *residue* after this returns, so a recv() batch can contain many records.
   Status consume_tls_records(bool& progress, std::vector<std::uint8_t>& to_client) {
@@ -628,7 +754,8 @@ struct FakeTlsConnection::Impl {
         if (type != 0x16) return fail("expected TLS ClientHello");
         if (len > cfg.max_client_hello) return fail("ClientHello too large");
         const auto hs = validate_client_hello(record, cfg.secret, cfg.clock(),
-                                               cfg.skew_seconds, hello);
+                                               cfg.enforce_time_skew ? cfg.skew_seconds : 0,
+                                               hello);
         if (hs == HelloStatus::ClockSkew) return fail("ClientHello clock skew");
         if (hs == HelloStatus::Unauthenticated) return fail("ClientHello authentication failed");
         if (hs != HelloStatus::Ok) return fail("invalid ClientHello");
@@ -636,7 +763,7 @@ struct FakeTlsConnection::Impl {
             !ascii_iequals(hello.server_name, *cfg.expected_server_name)) {
           return fail("ClientHello SNI mismatch");
         }
-        auto server_hello = build_server_hello(hello, cfg.random);
+        auto server_hello = build_server_hello(hello, cfg.random, cfg.server_hello);
         append(to_client, server_hello);
         state = State::Obfuscation;
         progress = true;
@@ -673,6 +800,7 @@ FakeTlsConnection::FakeTlsConnection(Config config) {
   if (!config.clock) config.clock = &system_now;
   impl_ = std::make_unique<Impl>();
   impl_->cfg = std::move(config);
+  if (impl_->cfg.raw_obfuscation) impl_->state = State::Obfuscation;
 }
 
 FakeTlsConnection::~FakeTlsConnection() = default;
@@ -685,6 +813,7 @@ Status FakeTlsConnection::feed(std::span<const std::uint8_t> wire,
   auto& s = *impl_;
   if (s.state == State::Failed) return Status::ProtocolError;
   if (s.state == State::Closed) return Status::Closed;
+  if (s.cfg.raw_obfuscation) return s.feed_raw(wire, plaintext_out);
 
   // Relay hot path: records straight from `wire`, bodies decrypted directly
   // into plaintext_out (see feed_ready).
@@ -713,26 +842,8 @@ Status FakeTlsConnection::feed(std::span<const std::uint8_t> wire,
   }
 
   if (s.state == State::Obfuscation && s.stream.size() >= kObfuscationHandshakeSize) {
-    ObfuscationParams params;
-    const auto st = parse_obfuscation_handshake(
-        std::span<const std::uint8_t>(s.stream).first(kObfuscationHandshakeSize), s.cfg.secret, params);
-    if (st == ObfuscationStatus::Ok) {
-      if (params.tag != ProtoTag::Secure) {
-        return s.fail("unsupported transport tag: only secure/padded-intermediate is served over FakeTLS");
-      }
-      s.replay = obfuscation_replay_key(
-          std::span<const std::uint8_t>(s.stream).first(kObfuscationHandshakeSize));
-      s.decryptor = std::make_unique<crypto::AesCtr>(params.decrypt_key, params.decrypt_iv);
-      s.decryptor->skip(kObfuscationHandshakeSize);
-      s.encryptor = std::make_unique<crypto::AesCtr>(params.encrypt_key, params.encrypt_iv);
-      s.obf = std::move(params);
-      s.stream.erase(s.stream.begin(), s.stream.begin() + static_cast<std::ptrdiff_t>(kObfuscationHandshakeSize));
-      s.state = State::Ready;
-      progress = true;
-    } else if (st != ObfuscationStatus::NeedMoreData) {
-      return s.fail(st == ObfuscationStatus::UnsupportedTag ? "unsupported transport tag"
-                                                            : "invalid obfuscation handshake");
-    }
+    const Status st = s.take_obfuscation(progress);
+    if (st != Status::Ok && st != Status::NeedMoreData) return st;
   }
 
   if (s.state == State::Ready && !s.stream.empty()) {
@@ -753,7 +864,7 @@ Status FakeTlsConnection::send(std::span<const std::uint8_t> plaintext,
                                std::vector<std::uint8_t>& to_client, std::size_t* open_record) {
   auto& s = *impl_;
   if (s.state != State::Ready) return Status::ProtocolError;
-  constexpr std::size_t kMaxBody = 16384;
+  constexpr std::size_t kMaxBody = kFakeTlsServerRecordBody;
   const std::size_t records = plaintext.size() / kMaxBody + (plaintext.size() % kMaxBody != 0);
   const std::size_t available = to_client.max_size() - to_client.size();
   if (plaintext.size() > available || records > (available - plaintext.size()) / kTlsHeaderSize) {
@@ -769,6 +880,13 @@ Status FakeTlsConnection::send(std::span<const std::uint8_t> plaintext,
       before(to_client.data(), plaintext.data() + plaintext.size())) {
     alias_copy.assign(plaintext.begin(), plaintext.end());
     plaintext = alias_copy;
+  }
+  if (s.cfg.raw_obfuscation) {
+    if (open_record) *open_record = kNoOpenRecord;
+    const std::size_t body_offset = to_client.size();
+    append(to_client, plaintext);
+    s.encryptor->apply(std::span<std::uint8_t>(to_client).subspan(body_offset));
+    return Status::Ok;
   }
   reserve_growing(to_client, to_client.size() + plaintext.size() + records * kTlsHeaderSize);
   std::size_t off = 0;
@@ -811,11 +929,11 @@ Status FakeTlsConnection::send_transport_message(ProtoTag tag,
   if (s.state != State::Ready) return Status::ProtocolError;
 
   std::size_t padding = 0;
-  std::array<std::uint8_t, 3> pad{};
+  std::array<std::uint8_t, kSecureMaxPadding> pad{};
   if (tag == ProtoTag::Secure && random) {
     std::uint8_t r = 0;
     random(std::span<std::uint8_t>(&r, 1));
-    padding = r % 4;
+    padding = r % (secure_padding_limit(payload.size(), s.cfg.secure_max_padding) + 1);
     if (padding) random(std::span<std::uint8_t>(pad).first(padding));
   }
 
@@ -830,7 +948,7 @@ Status FakeTlsConnection::send_transport_message(ProtoTag tag,
   }
 
   const std::size_t frame_size = 4 + payload.size() + padding;
-  constexpr std::size_t kMaxBody = 16384;
+  constexpr std::size_t kMaxBody = kFakeTlsServerRecordBody;
   const std::size_t records = frame_size / kMaxBody + (frame_size % kMaxBody != 0);
   const std::size_t available = to_client.max_size() - to_client.size();
   if (frame_size > available || records > (available - frame_size) / kTlsHeaderSize) {
@@ -876,6 +994,13 @@ Status FakeTlsConnection::send_transport_message(ProtoTag tag,
     }
   };
 
+  if (s.cfg.raw_obfuscation) {
+    if (open_record) *open_record = kNoOpenRecord;
+    const std::size_t body_offset = to_client.size();
+    append_frame_range(0, frame_size);
+    s.encryptor->apply(std::span<std::uint8_t>(to_client).subspan(body_offset));
+    return Status::Ok;
+  }
   std::size_t off = 0;
   if (const std::size_t room = open_record_room(to_client, open_record, kMaxBody); room != 0) {
     const std::size_t n = std::min(room, frame_size);

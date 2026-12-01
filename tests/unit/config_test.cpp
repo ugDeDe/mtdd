@@ -1,5 +1,6 @@
 #include "mtdd/config.hpp"
 #include "mtdd/metadata.hpp"
+#include "../../src/shaping_override.hpp"
 
 #include <gtest/gtest.h>
 #include <algorithm>
@@ -349,6 +350,145 @@ TEST(Config, ExplicitConnectionAndHandshakeCapsAreIndependent) {
     EXPECT_EQ(parsed.max_handshakes, 3U);
 }
 
+TEST(Config, ServerHelloDelayIsOffByDefaultAndBounded) {
+    const auto defaults = mtdd::Config::parse(minimal_config(), "/work");
+    EXPECT_EQ(defaults.server_hello_delay_min.count(), 0);
+    EXPECT_EQ(defaults.server_hello_delay_max.count(), 0);
+    EXPECT_EQ(defaults.public_view()["server_hello_delay_max_ms"].get<std::int64_t>(), 0);
+
+    auto value = minimal_config();
+    value["server_hello_delay_min_ms"] = 8;
+    value["server_hello_delay_max_ms"] = 24;
+    const auto parsed = mtdd::Config::parse(value, "/work");
+    EXPECT_EQ(parsed.server_hello_delay_min, std::chrono::milliseconds(8));
+    EXPECT_EQ(parsed.server_hello_delay_max, std::chrono::milliseconds(24));
+    EXPECT_EQ(parsed.public_view()["server_hello_delay_min_ms"].get<std::int64_t>(), 8);
+    EXPECT_EQ(parsed.public_view()["server_hello_delay_max_ms"].get<std::int64_t>(), 24);
+
+    value["server_hello_delay_max_ms"] = 1000;
+    EXPECT_NO_THROW(mtdd::Config::parse(value, "/work"));
+    value["server_hello_delay_max_ms"] = 1001;
+    EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+    value["server_hello_delay_max_ms"] = 5;
+    EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument) << "min > max";
+    value["server_hello_delay_max_ms"] = -1;
+    EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+    value.erase("server_hello_delay_max_ms");
+    EXPECT_EQ(mtdd::Config::parse(value, "/work").server_hello_delay_max,
+              std::chrono::milliseconds(8))
+        << "a minimum alone is a fixed delay";
+    value["server_hello_delay_min_ms"] = 1001;
+    EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+}
+
+TEST(Config, HelloHoldIsOffByDefaultAndBounded) {
+    const auto defaults = mtdd::Config::parse(minimal_config(), "/work");
+    EXPECT_EQ(defaults.hello_hold_min.count(), 0);
+    EXPECT_EQ(defaults.hello_hold_max.count(), 0);
+    EXPECT_EQ(defaults.public_view()["hello_hold_max_ms"].get<std::int64_t>(), 0);
+
+    auto value = minimal_config();
+    value["hello_hold_min_ms"] = 1000;
+    value["hello_hold_max_ms"] = 3000;
+    const auto parsed = mtdd::Config::parse(value, "/work");
+    EXPECT_EQ(parsed.hello_hold_min, std::chrono::milliseconds(1000));
+    EXPECT_EQ(parsed.hello_hold_max, std::chrono::milliseconds(3000));
+    EXPECT_EQ(parsed.public_view()["hello_hold_min_ms"].get<std::int64_t>(), 1000);
+    EXPECT_EQ(parsed.public_view()["hello_hold_max_ms"].get<std::int64_t>(), 3000);
+
+    value["hello_hold_max_ms"] = 5001;
+    EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+    value["hello_hold_max_ms"] = 999;
+    EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument) << "min > max";
+    value.erase("hello_hold_max_ms");
+    EXPECT_EQ(mtdd::Config::parse(value, "/work").hello_hold_max,
+              std::chrono::milliseconds(1000))
+        << "a minimum alone is a fixed hold";
+}
+
+TEST(Config, HelloHoldRejectsProxyProtocol) {
+    auto value = minimal_config();
+    value["hello_hold_min_ms"] = 1000;
+    value["proxy_protocol"] = true;
+    value["proxy_protocol_allow"] = nlohmann::json::array({"10.0.0.0/8"});
+    EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+}
+
+TEST(Config, S2cPaddingMaxDefaultsToFifteenAndIsBounded) {
+    const auto defaults = mtdd::Config::parse(minimal_config(), "/work");
+    EXPECT_EQ(defaults.s2c_padding_max_bytes, 15U);
+    EXPECT_EQ(defaults.public_view()["s2c_padding_max_bytes"].get<std::uint32_t>(), 15U);
+
+    auto value = minimal_config();
+    value["s2c_padding_max_bytes"] = 3;
+    EXPECT_EQ(mtdd::Config::parse(value, "/work").s2c_padding_max_bytes, 3U);
+    value["s2c_padding_max_bytes"] = 0;
+    EXPECT_EQ(mtdd::Config::parse(value, "/work").s2c_padding_max_bytes, 0U);
+    value["s2c_padding_max_bytes"] = 16;
+    EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+    value["s2c_padding_max_bytes"] = -1;
+    EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+}
+
+TEST(Config, HelloMaskingTimeoutDefaultsToFiveSecondsAndIsBounded) {
+    const auto defaults = mtdd::Config::parse(minimal_config(), "/work");
+    EXPECT_EQ(defaults.hello_masking_timeout, std::chrono::milliseconds(5000));
+    EXPECT_EQ(defaults.public_view()["hello_masking_timeout_ms"].get<std::int64_t>(), 5000);
+    auto value = minimal_config();
+    value["hello_masking_timeout_ms"] = 0;
+    EXPECT_EQ(mtdd::Config::parse(value, "/work").hello_masking_timeout.count(), 0);
+    value["hello_masking_timeout_ms"] = 60000;
+    EXPECT_EQ(mtdd::Config::parse(value, "/work").hello_masking_timeout.count(), 60000);
+    value["hello_masking_timeout_ms"] = 60001;
+    EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+}
+
+TEST(Config, RelayMaxAgeIsOffByDefaultAndValidated) {
+    const auto defaults = mtdd::Config::parse(minimal_config(), "/work");
+    EXPECT_EQ(defaults.relay_max_age_max.count(), 0);
+    EXPECT_EQ(defaults.relay_max_age_idle.count(), 5);
+    auto value = minimal_config();
+    value["relay_max_age_min_seconds"] = 1200;
+    auto parsed = mtdd::Config::parse(value, "/work");
+    EXPECT_EQ(parsed.relay_max_age_min.count(), 1200);
+    EXPECT_EQ(parsed.relay_max_age_max.count(), 1200) << "max defaults to min";
+    value["relay_max_age_max_seconds"] = 3600;
+    value["relay_max_age_idle_seconds"] = 10;
+    parsed = mtdd::Config::parse(value, "/work");
+    EXPECT_EQ(parsed.relay_max_age_max.count(), 3600);
+    EXPECT_EQ(parsed.relay_max_age_idle.count(), 10);
+    EXPECT_EQ(parsed.public_view()["relay_max_age_max_seconds"].get<std::int64_t>(), 3600);
+    value["relay_max_age_max_seconds"] = 600;
+    EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument) << "min > max";
+    value["relay_max_age_max_seconds"] = 3600;
+    value["relay_max_age_idle_seconds"] = 0;
+    EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+}
+
+TEST(Config, ServerHelloDelayAutoIsOnByDefaultAndBoolean) {
+    const auto defaults = mtdd::Config::parse(minimal_config(), "/work");
+    EXPECT_TRUE(defaults.server_hello_delay_auto);
+    EXPECT_TRUE(defaults.public_view()["server_hello_delay_auto"].get<bool>());
+
+    auto value = minimal_config();
+    value["server_hello_delay_auto"] = false;
+    const auto off = mtdd::Config::parse(value, "/work");
+    EXPECT_FALSE(off.server_hello_delay_auto);
+    EXPECT_FALSE(off.public_view()["server_hello_delay_auto"].get<bool>());
+
+    // Manual bounds may be set alongside it (they win at runtime).
+    value["server_hello_delay_auto"] = true;
+    value["server_hello_delay_min_ms"] = 5;
+    value["server_hello_delay_max_ms"] = 10;
+    EXPECT_TRUE(mtdd::Config::parse(value, "/work").server_hello_delay_auto);
+
+    for (const auto& bad : {nlohmann::json(1), nlohmann::json("true"), nlohmann::json(nullptr)}) {
+        value["server_hello_delay_auto"] = bad;
+        EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument) << bad.dump();
+    }
+    EXPECT_EQ(mtdd::Config::kMaxAutoServerHelloDelay, std::chrono::milliseconds(100));
+}
+
 TEST(Config, RequiresEnoughGlobalMemoryForOneMaximumFrameAndQueues) {
     auto value = minimal_config();
     value["global_buffer_bytes"] = 262144;
@@ -367,6 +507,167 @@ TEST(Config, FallbackDefaultsDisabledAndAcceptsFixedLoopback) {
     EXPECT_EQ(parsed.fallback_port, 18443);
     value["fallback_host"] = "::1";
     EXPECT_EQ(mtdd::Config::parse(value, "/work").fallback_host, "::1");
+}
+
+TEST(Config, WebIsOffByDefaultAndValidatedWhenEnabled) {
+    const auto defaults = mtdd::Config::parse(minimal_config(), "/work");
+    EXPECT_FALSE(defaults.web.enabled);
+    EXPECT_EQ(defaults.web.token_key_path, "/work/web-token.key");
+
+    auto value = minimal_config();
+    value["web"] = {{"enabled", true}, {"decoy", "127.0.0.1:18081"}};
+    const auto parsed = mtdd::Config::parse(value, "/work");
+    EXPECT_TRUE(parsed.web.enabled);
+    EXPECT_EQ(parsed.web.hosts, std::vector<std::string>{"example.org"});  // tls_domain
+    EXPECT_EQ(parsed.web.listen_host, "127.0.0.1");
+    EXPECT_EQ(parsed.web.listen_port, 18080);
+    EXPECT_EQ(parsed.web.decoy_port, 18081);
+    EXPECT_EQ(parsed.web.carrier, "websocket");
+    EXPECT_EQ(parsed.web.max_sessions, 0U) << "no global session limit by default";
+    EXPECT_EQ(parsed.web.max_sessions_per_user, 0U) << "one shared secret may serve thousands";
+    EXPECT_EQ(parsed.public_view().at("web").at("decoy"), "127.0.0.1:18081");
+
+    value["web"] = {{"enabled", true},
+                    {"decoy", "127.0.0.1:18081"},
+                    {"hosts", {"Proxy.Example.COM"}},
+                    {"base_path", "a/b-c"},
+                    {"carrier", "https"},
+                    {"listen", "[::1]:18090"}};
+    const auto custom = mtdd::Config::parse(value, "/work");
+    EXPECT_EQ(custom.web.hosts, std::vector<std::string>{"proxy.example.com"});
+    EXPECT_EQ(custom.web.base_path, "a/b-c");
+    EXPECT_EQ(custom.web.listen_host, "::1");
+
+    const std::vector<nlohmann::json> bad = {
+        {{"enabled", true}},                                                       // no decoy
+        {{"enabled", true}, {"decoy", "127.0.0.1:18081"}, {"listen", "0.0.0.0:18080"}},
+        {{"enabled", true}, {"decoy", "127.0.0.1:18081"}, {"carrier", "quic"}},
+        {{"enabled", true}, {"decoy", "127.0.0.1:18081"}, {"base_path", "/x"}},
+        {{"enabled", true}, {"decoy", "127.0.0.1:18081"}, {"hosts", {"bad host"}}},
+        {{"enabled", true}, {"decoy", "127.0.0.1:18080"}},                         // decoy == listen
+        {{"enabled", true}, {"decoy", "127.0.0.1:18081"}, {"surprise", 1}},
+        {{"enabled", true}, {"decoy", "127.0.0.1:18081"}, {"long_poll_seconds", 1}},
+    };
+    for (const auto& web : bad) {
+        auto broken = minimal_config();
+        broken["web"] = web;
+        EXPECT_THROW(mtdd::Config::parse(broken, "/work"), std::invalid_argument) << web.dump();
+    }
+}
+
+TEST(Config, ModesDefaultFromWebAndDecideItWhenGiven) {
+    EXPECT_EQ(mtdd::Config::parse(minimal_config(), "/work").modes, mtdd::kModeEe);
+    auto legacy = minimal_config();
+    legacy["web"] = {{"enabled", true}, {"decoy", "127.0.0.1:18081"}};
+    EXPECT_EQ(mtdd::Config::parse(legacy, "/work").modes, mtdd::kModeEe | mtdd::kModeWeb)
+        << "without the key: ee, plus web when web.enabled";
+
+    auto value = minimal_config();
+    value["modes"] = {"web", "dd"};
+    value["web"] = {{"decoy", "127.0.0.1:18081"}};
+    const auto parsed = mtdd::Config::parse(value, "/work");
+    EXPECT_EQ(parsed.modes, mtdd::kModeDd | mtdd::kModeWeb);
+    EXPECT_TRUE(parsed.web.enabled) << "modes turns WEB on";
+    EXPECT_EQ(parsed.public_view().at("modes"), nlohmann::json::array({"dd", "web"}));
+
+    value["modes"] = {"ee"};
+    EXPECT_FALSE(mtdd::Config::parse(value, "/work").web.enabled) << "and off";
+
+    // No FakeTLS, no FakeTLS domain needed; with ee it stays required.
+    auto web_only = minimal_config();
+    web_only.erase("tls_domain");
+    web_only["modes"] = {"web"};
+    web_only["web"] = {{"decoy", "127.0.0.1:18081"}, {"hosts", {"web.example.org"}}};
+    EXPECT_TRUE(mtdd::Config::parse(web_only, "/work").tls_domain.empty());
+    web_only["modes"] = {"ee", "web"};
+    EXPECT_THROW(mtdd::Config::parse(web_only, "/work"), std::invalid_argument);
+
+    const std::vector<std::pair<nlohmann::json, nlohmann::json>> bad = {
+        {nlohmann::json::array(), nullptr},
+        {{"ee", "ee"}, nullptr},
+        {{"tls"}, nullptr},
+        {"ee", nullptr},
+        {{"web"}, nullptr},                                                   // no web section
+        {{"web"}, {{"enabled", false}, {"decoy", "127.0.0.1:18081"}}},       // contrary
+        {{"ee"}, {{"enabled", true}, {"decoy", "127.0.0.1:18081"}}},        // contrary
+        {{"web"}, {{"enabled", true}}},                                      // web section incomplete
+    };
+    for (const auto& [modes, web] : bad) {
+        auto broken = minimal_config();
+        broken["modes"] = modes;
+        if (!web.is_null()) broken["web"] = web;
+        EXPECT_THROW(mtdd::Config::parse(broken, "/work"), std::invalid_argument) << modes.dump() << web.dump();
+    }
+}
+
+TEST(Config, WebRotationRangesDefaultOffAndValidate) {
+    auto value = minimal_config();
+    value["web"] = {{"enabled", true}, {"decoy", "127.0.0.1:18081"}};
+    const auto off = mtdd::Config::parse(value, "/work");
+    EXPECT_EQ(off.web.rotate_kib_max, 0U);
+    EXPECT_EQ(off.web.rotate_seconds_max.count(), 0);
+
+    value["web"]["rotate_kib_min"] = 4096;
+    value["web"]["rotate_kib_max"] = 16384;
+    value["web"]["rotate_seconds_min"] = 300;
+    const auto on = mtdd::Config::parse(value, "/work");
+    EXPECT_EQ(on.web.rotate_kib_min, 4096U);
+    EXPECT_EQ(on.web.rotate_kib_max, 16384U);
+    EXPECT_EQ(on.web.rotate_seconds_min.count(), 300);
+    EXPECT_EQ(on.web.rotate_seconds_max.count(), 300) << "max defaults to min";
+    EXPECT_EQ(on.public_view().at("web").at("rotate_kib_max"), 16384U);
+
+    const std::vector<std::pair<const char*, nlohmann::json>> bad = {
+        {"rotate_kib_min", 32},                // below 64 KiB
+        {"rotate_kib_max", 1ULL << 30},        // above 16 GiB
+        {"rotate_seconds_min", 90000},         // above a day
+        {"rotate_seconds_min", -1},
+    };
+    for (const auto& [key, number] : bad) {
+        auto broken = minimal_config();
+        broken["web"] = {{"enabled", true}, {"decoy", "127.0.0.1:18081"}, {key, number}};
+        EXPECT_THROW(mtdd::Config::parse(broken, "/work"), std::invalid_argument) << key;
+    }
+    auto inverted = minimal_config();
+    inverted["web"] = {{"enabled", true}, {"decoy", "127.0.0.1:18081"}, {"rotate_seconds_min", 60},
+                       {"rotate_seconds_max", 30}};
+    EXPECT_THROW(mtdd::Config::parse(inverted, "/work"), std::invalid_argument);
+    inverted["web"]["rotate_seconds_max"] = 0;  // an explicit 0 under a minimum
+    EXPECT_THROW(mtdd::Config::parse(inverted, "/work"), std::invalid_argument);
+}
+
+TEST(Config, WebPaddingAndCoalescingDefaultOffAndValidate) {
+    auto value = minimal_config();
+    value["web"] = {{"enabled", true}, {"decoy", "127.0.0.1:18081"}};
+    const auto off = mtdd::Config::parse(value, "/work");
+    EXPECT_EQ(off.web.pad_bucket_max, 0U);
+    EXPECT_EQ(off.web.coalesce.count(), 0);
+    value["web"]["pad_bucket_max_bytes"] = 4096;
+    value["web"]["coalesce_ms"] = 5;
+    const auto on = mtdd::Config::parse(value, "/work");
+    EXPECT_EQ(on.web.pad_bucket_max, 4096U);
+    EXPECT_EQ(on.web.coalesce.count(), 5);
+    EXPECT_EQ(on.public_view().at("web").at("coalesce_ms"), 5);
+    for (const auto& [key, number] : std::vector<std::pair<const char*, int>>{
+             {"pad_bucket_max_bytes", 64}, {"pad_bucket_max_bytes", 3000}, {"pad_bucket_max_bytes", 32768},
+             {"coalesce_ms", 51}}) {
+        auto broken = minimal_config();
+        broken["web"] = {{"enabled", true}, {"decoy", "127.0.0.1:18081"}, {key, number}};
+        EXPECT_THROW(mtdd::Config::parse(broken, "/work"), std::invalid_argument) << key << "=" << number;
+    }
+}
+
+TEST(Config, FallbackProxyProtocolNeedsAFixedTarget) {
+    EXPECT_FALSE(mtdd::Config::parse(minimal_config(), "/work").fallback_proxy_protocol);
+    auto value = minimal_config();
+    value["fallback_proxy_protocol"] = true;
+    EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+    value["fallback_port"] = 18443;
+    const auto parsed = mtdd::Config::parse(value, "/work");
+    EXPECT_TRUE(parsed.fallback_proxy_protocol);
+    EXPECT_EQ(parsed.public_view().at("fallback_proxy_protocol"), true);
+    value["fallback_proxy_protocol"] = "yes";
+    EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
 }
 
 TEST(Config, FallbackAcceptsRemoteMaskingTargets) {
@@ -413,6 +714,25 @@ TEST(Config, UniqueIpHistoryPathIsOptionalResolvedAndSeparateFromUsers) {
     value["unique_ip_stats_path"] = 123;
     EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
     value["unique_ip_stats_path"] = "";
+    EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+}
+
+TEST(Config, ClientClockSkewDefaultsTo120AndIsRangeChecked) {
+    EXPECT_EQ(mtdd::Config::parse(minimal_config(), "/work").client_clock_skew_seconds, 120U);
+    auto value = minimal_config();
+    value["client_clock_skew_seconds"] = 0;
+    EXPECT_EQ(mtdd::Config::parse(value, "/work").client_clock_skew_seconds, 0U);
+    value["client_clock_skew_seconds"] = 600;
+    const auto parsed = mtdd::Config::parse(value, "/work");
+    EXPECT_EQ(parsed.client_clock_skew_seconds, 600U);
+    EXPECT_EQ(parsed.public_view().at("client_clock_skew_seconds"), 600);
+    value["client_clock_skew_seconds"] = 86400;
+    EXPECT_EQ(mtdd::Config::parse(value, "/work").client_clock_skew_seconds, 86400U);
+    value["client_clock_skew_seconds"] = 86401;
+    EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+    value["client_clock_skew_seconds"] = -1;
+    EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+    value["client_clock_skew_seconds"] = "120";
     EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
 }
 
@@ -504,7 +824,93 @@ TEST_F(ConfigFiles, CancelledMetadataLoadDoesNotStartIO) {
     stop.request_stop();
     EXPECT_THROW(mtdd::load_me_metadata(metadata_config(), stop.get_token()), std::runtime_error);
 }
+
+TEST_F(ConfigFiles, Ipv6MetadataIsOptionalAndNeverCostsIpv4Routes) {
+    auto config = metadata_config();
+    write("me.conf", "default 2; proxy_for 2 127.0.0.1:8888;");
+    write("me.secret", std::string(128, '\x42'));
+    // Local IPv4 metadata without a local IPv6 file: no IPv6 list, no download.
+    auto result = mtdd::load_me_metadata(config);
+    EXPECT_EQ(result.endpoints.size(), 1U);
+    EXPECT_TRUE(result.endpoints_v6.empty());
+
+    config.me_config_v6_path = directory / "me6.conf";
+    write("me6.conf", "default 2; proxy_for 2 [2001:b28:f23d:f001::d]:8888;\n"
+                      "proxy_for -2 [2001:67c:4e8:f002::d]:80;");
+    result = mtdd::load_me_metadata(config);
+    ASSERT_EQ(result.endpoints_v6.size(), 2U);
+    EXPECT_EQ(result.endpoints_v6[0].host, "2001:b28:f23d:f001::d");
+    EXPECT_EQ(result.endpoints_v6[1].dc, -2);
+    EXPECT_EQ(result.endpoints.size(), 1U);
+
+    // A broken IPv6 list keeps the previous one (or none) and the IPv4 routes.
+    const auto previous = result.endpoints_v6;
+    write("me6.conf", "proxy_for 2 nonsense;");
+    result = mtdd::load_me_metadata(config, {}, &previous);
+    EXPECT_EQ(result.endpoints.size(), 1U);
+    EXPECT_EQ(result.endpoints_v6, previous);
+    result = mtdd::load_me_metadata(config);
+    EXPECT_EQ(result.endpoints.size(), 1U);
+    EXPECT_TRUE(result.endpoints_v6.empty());
+    std::filesystem::remove(config.me_config_v6_path);
+    result = mtdd::load_me_metadata(config, {}, &previous);
+    EXPECT_EQ(result.endpoints_v6, previous);
+
+    // "off" never reads the IPv6 list.
+    write("me6.conf", "proxy_for 2 [2001:db8::1]:443;");
+    config.me_ipv6 = mtdd::Config::MeIpv6::off;
+    EXPECT_TRUE(mtdd::load_me_metadata(config).endpoints_v6.empty());
+    // The IPv4 list stays mandatory in every mode.
+    config.me_ipv6 = mtdd::Config::MeIpv6::on;
+    write("me.conf", "");
+    EXPECT_THROW(mtdd::load_me_metadata(config), std::invalid_argument);
+}
 } // namespace
+
+TEST(Config, MeWriterCapDefaultsOffAndIsBounded) {
+    auto value = minimal_config();
+    auto config = mtdd::Config::parse(value, "/work");
+    EXPECT_EQ(config.me_connections_per_dc_total, 0U);
+    EXPECT_EQ(config.public_view()["me_connections_per_dc_total"], 0U);
+    for (const std::uint32_t valid : {0U, 1U, 64U, 1024U}) {
+        value["me_connections_per_dc_total"] = valid;
+        EXPECT_EQ(mtdd::Config::parse(value, "/work").me_connections_per_dc_total, valid);
+    }
+    value["me_connections_per_dc_total"] = 48;
+    EXPECT_EQ(mtdd::Config::parse(value, "/work").public_view()["me_connections_per_dc_total"], 48U);
+    for (const auto* invalid : {"1025", "-1", "\"8\"", "1.5"}) {
+        auto bad = value;
+        bad["me_connections_per_dc_total"] = nlohmann::json::parse(invalid);
+        EXPECT_THROW(mtdd::Config::parse(bad, "/work"), std::invalid_argument) << invalid;
+    }
+}
+
+TEST(Config, MeIpv6ModesAndLocalIpv6List) {
+    auto value = minimal_config();
+    auto config = mtdd::Config::parse(value, "/work");
+    EXPECT_EQ(config.me_ipv6, mtdd::Config::MeIpv6::automatic);
+    EXPECT_TRUE(config.me_config_v6_path.empty());
+    EXPECT_EQ(config.public_view()["me_ipv6"], "auto");
+    value["me_ipv6"] = "on";
+    EXPECT_EQ(mtdd::Config::parse(value, "/work").me_ipv6, mtdd::Config::MeIpv6::on);
+    value["me_ipv6"] = "off";
+    config = mtdd::Config::parse(value, "/work");
+    EXPECT_EQ(config.me_ipv6, mtdd::Config::MeIpv6::off);
+    EXPECT_EQ(config.public_view()["me_ipv6"], "off");
+    value["me_ipv6"] = "auto";
+    value["me_config_v6_path"] = "me6.txt";
+    config = mtdd::Config::parse(value, "/work");
+    EXPECT_EQ(config.me_config_v6_path, std::filesystem::path("/work/me6.txt"));
+    EXPECT_EQ(config.public_view()["me_config_v6_path"], "/work/me6.txt");
+    for (const auto* patch : {R"({"me_ipv6": "yes"})", R"({"me_ipv6": true})",
+                              R"({"me_ipv6": "off", "me_config_v6_path": "me6.txt"})",
+                              R"({"me_config_v6_path": "x.bin", "unique_ip_stats_path": "x.bin"})",
+                              R"({"me_config_v6_path": "q.json", "usage_state_path": "q.json"})"}) {
+        auto bad = minimal_config();
+        bad.update(nlohmann::json::parse(patch));
+        EXPECT_THROW(mtdd::Config::parse(bad, "/work"), std::invalid_argument) << patch;
+    }
+}
 
 TEST(Config, DirectFallbackIsOptInAndOnlyAcceptsSignedDcOneToFive) {
     auto value = minimal_config();
@@ -663,4 +1069,176 @@ TEST(Config, BufferBudgetAcceptsMoreThanOneGibibyte) {
     EXPECT_EQ(mtdd::Config::parse(value, "/work").global_buffer_bytes, 8 * kGiB);
     value["global_buffer_bytes"] = mtdd::kMaxGlobalBufferBytes + 1;
     EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+}
+
+TEST(Config, ShapingIsOffByDefaultAndParsesBothMediaRules) {
+    const auto defaults = mtdd::Config::parse(minimal_config(), "/work");
+    EXPECT_EQ(defaults.shaping, mtdd::ShapingConfig{});
+    EXPECT_EQ(defaults.public_view()["shaping"]["media_download"]["user_kbps"], 0U);
+
+    auto value = minimal_config();
+    value["shaping"] = {
+        {"media_download", {{"user_kbps", 8000}, {"total_kbps", 400000},
+                            {"burst_kib", 4096}, {"dcs", {-2, -4}}}},
+        {"media_upload", {{"user_kbps", 2000}}}};
+    const auto config = mtdd::Config::parse(value, "/work");
+    EXPECT_EQ(config.shaping.media_download.user_kbps, 8000U);
+    EXPECT_EQ(config.shaping.media_download.total_kbps, 400000U);
+    EXPECT_EQ(config.shaping.media_download.burst_kib, 4096U);
+    EXPECT_EQ(config.shaping.media_download.dcs, (std::vector<std::int16_t>{-2, -4}));
+    EXPECT_EQ(config.shaping.media_upload.user_kbps, 2000U);
+    EXPECT_TRUE(config.shaping.media_upload.dcs.empty());
+    const auto view = config.public_view()["shaping"];
+    EXPECT_EQ(view["media_download"]["burst_kib"], 4096U);
+    EXPECT_EQ(view["media_download"]["dcs"], nlohmann::json::array({-2, -4}));
+    EXPECT_EQ(view["media_upload"]["user_kbps"], 2000U);
+}
+
+TEST(Config, LegacyMediaRateKeysFillTheDownloadRule) {
+    auto value = minimal_config();
+    value["media_user_rate_kbps"] = 4000;
+    value["media_total_rate_kbps"] = 100000;
+    const auto config = mtdd::Config::parse(value, "/work");
+    EXPECT_EQ(config.shaping.media_download.user_kbps, 4000U);
+    EXPECT_EQ(config.shaping.media_download.total_kbps, 100000U);
+    EXPECT_EQ(config.shaping.media_upload, mtdd::MediaShapingRule{});
+
+    // Mixing the legacy keys with the new download rule is ambiguous.
+    value["shaping"] = {{"media_download", {{"user_kbps", 1}}}};
+    EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+    // ... but an upload rule next to them is fine.
+    value["shaping"] = {{"media_upload", {{"user_kbps", 1}}}};
+    EXPECT_NO_THROW(mtdd::Config::parse(value, "/work"));
+}
+
+TEST(Config, InvalidShapingIsRefused) {
+    const std::vector<nlohmann::json> bad{
+        nlohmann::json::array(),
+        {{"media_video", nlohmann::json::object()}},
+        {{"media_download", 5}},
+        {{"media_download", {{"rate", 1}}}},
+        {{"media_download", {{"user_kbps", -1}}}},
+        {{"media_download", {{"user_kbps", mtdd::kMaxShapingRateKbps + 1}}}},
+        {{"media_download", {{"burst_kib", 8}}}},
+        {{"media_download", {{"burst_kib", mtdd::kMaxShapingBurstKib + 1}}}},
+        {{"media_download", {{"dcs", -2}}}},
+        {{"media_download", {{"dcs", {2}}}}},
+        {{"media_download", {{"dcs", {-6}}}}},
+        {{"media_download", {{"dcs", {-2, -2}}}}},
+        {{"media_upload", {{"dcs", {"-2"}}}}}};
+    for (const auto& shaping : bad) {
+        auto value = minimal_config();
+        value["shaping"] = shaping;
+        EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument) << shaping.dump();
+    }
+    auto value = minimal_config();
+    value["shaping"] = {{"media_download", {{"burst_kib", 0}}}};
+    EXPECT_NO_THROW(mtdd::Config::parse(value, "/work"));
+}
+
+namespace {
+mtdd::ShapingConfig sample_shaping() {
+    mtdd::ShapingConfig shaping;
+    shaping.media_download = {8000, 400000, 4096, {-2, -4}};
+    shaping.media_upload = {2000, 0, 0, {}};
+    return shaping;
+}
+} // namespace
+
+TEST(Config, ParseShapingMergesOntoBase) {
+    const auto base = sample_shaping();
+    // A partial rule keeps the base's other fields and the untouched rule.
+    auto merged = mtdd::parse_shaping({{"media_download", {{"user_kbps", 6000}}}}, base);
+    EXPECT_EQ(merged.media_download.user_kbps, 6000U);
+    EXPECT_EQ(merged.media_download.total_kbps, 400000U);
+    EXPECT_EQ(merged.media_download.burst_kib, 4096U);
+    EXPECT_EQ(merged.media_download.dcs, (std::vector<std::int16_t>{-2, -4}));
+    EXPECT_EQ(merged.media_upload, base.media_upload);
+    // An empty object changes nothing.
+    EXPECT_EQ(mtdd::parse_shaping(nlohmann::json::object(), base), base);
+    // A given "dcs" replaces the list; [] means every media DC.
+    merged = mtdd::parse_shaping({{"media_download", {{"dcs", {-1}}}}}, base);
+    EXPECT_EQ(merged.media_download.dcs, (std::vector<std::int16_t>{-1}));
+    merged = mtdd::parse_shaping({{"media_download", {{"dcs", nlohmann::json::array()}}}}, base);
+    EXPECT_TRUE(merged.media_download.dcs.empty());
+    EXPECT_EQ(merged.media_download.user_kbps, 8000U);
+}
+
+TEST(Config, ParseShapingWithBaseNamesTheBadKey) {
+    const auto base = sample_shaping();
+    const auto message = [&](const nlohmann::json& value) {
+        try {
+            (void)mtdd::parse_shaping(value, base);
+        } catch (const std::invalid_argument& error) {
+            return std::string{error.what()};
+        }
+        return std::string{"no error"};
+    };
+    EXPECT_NE(message({{"media_video", nlohmann::json::object()}}).find("shaping.media_video"),
+              std::string::npos);
+    EXPECT_NE(message({{"media_upload", {{"rate", 1}}}}).find("shaping.media_upload.rate"),
+              std::string::npos);
+    EXPECT_NE(message({{"media_download", {{"burst_kib", 8}}}}).find("burst_kib"),
+              std::string::npos);
+}
+
+TEST(ShapingOverride, PatchMergesOntoEffectiveAndResetReturnsToConfig) {
+    std::vector<mtdd::ShapingConfig> applied;
+    mtdd::ShapingOverride state{sample_shaping(),
+                                [&applied](const mtdd::ShapingConfig& s) { applied.push_back(s); }};
+    EXPECT_FALSE(state.overridden());
+    EXPECT_EQ(state.view()["source"], "config");
+
+    state.patch({{"media_download", {{"user_kbps", 6000}}}});
+    ASSERT_EQ(applied.size(), 1U);
+    EXPECT_EQ(applied.back().media_download.user_kbps, 6000U);
+    EXPECT_EQ(applied.back().media_download.burst_kib, 4096U);
+    // A second patch builds on the first one, not on the config file.
+    state.patch({{"media_upload", {{"total_kbps", 1000}}}});
+    EXPECT_EQ(applied.back().media_download.user_kbps, 6000U);
+    EXPECT_EQ(applied.back().media_upload.total_kbps, 1000U);
+    const auto view = state.view();
+    EXPECT_EQ(view["source"], "api");
+    EXPECT_EQ(view["effective"]["media_download"]["user_kbps"], 6000U);
+    EXPECT_EQ(view["configured"]["media_download"]["user_kbps"], 8000U);
+
+    EXPECT_TRUE(state.reset());
+    EXPECT_EQ(applied.back(), sample_shaping());
+    EXPECT_FALSE(state.overridden());
+    EXPECT_FALSE(state.reset());
+}
+
+TEST(ShapingOverride, InvalidPatchLeavesStateAndRuntimeUntouched) {
+    std::vector<mtdd::ShapingConfig> applied;
+    mtdd::ShapingOverride state{sample_shaping(),
+                                [&applied](const mtdd::ShapingConfig& s) { applied.push_back(s); }};
+    EXPECT_THROW(state.patch({{"media_download", {{"user_kbps", -1}}}}), std::invalid_argument);
+    EXPECT_THROW(state.patch({{"other", nlohmann::json::object()}}), std::invalid_argument);
+    EXPECT_TRUE(applied.empty());
+    EXPECT_FALSE(state.overridden());
+    EXPECT_EQ(state.effective(), sample_shaping());
+}
+
+TEST(ShapingOverride, ReloadWhileOverriddenKeepsTheOverride) {
+    std::vector<mtdd::ShapingConfig> applied;
+    mtdd::ShapingOverride state{sample_shaping(),
+                                [&applied](const mtdd::ShapingConfig& s) { applied.push_back(s); }};
+    // Without an override a reload applies the new file's rules.
+    mtdd::ShapingConfig reloaded;
+    reloaded.media_download.user_kbps = 1000;
+    EXPECT_FALSE(state.reload(reloaded));
+    EXPECT_EQ(applied.back(), reloaded);
+
+    state.patch({{"media_upload", {{"user_kbps", 500}}}});
+    const auto overridden = applied.back();
+    mtdd::ShapingConfig newer;
+    newer.media_download.user_kbps = 2000;
+    EXPECT_TRUE(state.reload(newer));
+    EXPECT_EQ(applied.back(), overridden);
+    EXPECT_EQ(state.view()["configured"]["media_download"]["user_kbps"], 2000U);
+    EXPECT_EQ(state.view()["effective"]["media_download"]["user_kbps"], 1000U);
+
+    // Dropping the override lands on the newest configured rules.
+    EXPECT_TRUE(state.reset());
+    EXPECT_EQ(applied.back(), newer);
 }

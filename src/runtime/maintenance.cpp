@@ -91,6 +91,21 @@ void Runtime::Impl::housekeeping(Time now) {
     }
     shared_->replay.evict(now);
     refresh_ip_history();
+    // ServerHello key shares are generated here, a few per tick, instead of
+    // inside the handshake that needs one.
+    try {
+        x25519_pool_.reserve(detail::kX25519PoolSize);
+        for (std::size_t i = 0;
+             i < detail::kX25519PoolRefill && x25519_pool_.size() < detail::kX25519PoolSize; ++i) {
+            std::array<std::uint8_t, 32> private_key{};
+            random_(private_key);
+            const auto public_key = protocol::crypto::x25519_public_key(private_key);
+            protocol::crypto::secure_zero(private_key);
+            x25519_pool_.push_back(public_key);
+        }
+    } catch (...) {
+        // Allocation or OpenSSL failure: handshakes derive their own key.
+    }
     if (worker_index_ == 0 && config_.suspects && now >= next_suspect_prune_) {
         next_suspect_prune_ = now + std::chrono::seconds(60);
         try {
@@ -135,6 +150,11 @@ void Runtime::Impl::housekeeping(Time now) {
             }
         }
     }
+    try {
+        retire_aged_clients(now);
+    } catch (...) {
+        // Allocation failure: the next sweep retries.
+    }
     finish_eof_clients(now, true);
     finish_direct_eof(now);
     finish_fallback_pairs(now);
@@ -144,6 +164,74 @@ void Runtime::Impl::housekeeping(Time now) {
     // a client; re-evaluate this reactor's listener so a reactor that paused
     // accepting at the global cap resumes without waiting for local traffic.
     update_listener_interest();
+}
+
+Runtime::Impl::Time Runtime::Impl::draw_max_age(Time now) {
+    const auto low = config_.relay_max_age_min;
+    const auto high = config_.relay_max_age_max;
+    if (high.count() <= 0) return Time{};
+    auto lifetime = std::chrono::duration_cast<std::chrono::milliseconds>(low);
+    const auto span = std::chrono::duration_cast<std::chrono::milliseconds>(high - low);
+    if (span.count() > 0) {
+        std::array<std::uint8_t, 8> draw{};
+        random_(draw);
+        std::uint64_t value = 0;
+        for (const auto byte : draw) value = (value << 8) | byte;
+        lifetime += std::chrono::milliseconds(
+            static_cast<std::int64_t>(value % static_cast<std::uint64_t>(span.count() + 1)));
+    }
+    return now + lifetime;
+}
+
+void Runtime::Impl::retire_aged_clients(Time now) {
+    if (config_.relay_max_age_max.count() <= 0 || stopping_) return;
+    if (worker_index_ == 0 && now >= next_max_age_prune_) {
+        next_max_age_prune_ = now + std::chrono::seconds(60);
+        shared_->max_age.prune(now);
+    }
+    if (now < next_max_age_sweep_) return;
+    next_max_age_sweep_ = now + std::chrono::seconds(1);
+    const auto quiet = config_.relay_max_age_idle;
+    std::vector<std::uint64_t>& due = max_age_due_;
+    due.clear();
+    for (const auto& [token, owned] : clients_) {
+        const Client& client = *owned;
+        if (client.phase != Client::Phase::relay || client.close_requested ||
+            client.max_age_at == Time{} || now < client.max_age_at) {
+            continue;
+        }
+        // Only a silent session: nothing read or written lately, no request
+        // waiting for its answer, nothing queued either way, not held by the
+        // rate limiter. A transfer in progress is never cut.
+        if (client.awaiting_reply || now - client.last_activity < quiet ||
+            client.rate_pause_c2s || client.rate_pause_s2c || client.in_s2c_batch ||
+            !client.c2s.empty() || (client.out && !client.out->empty()) ||
+            client.s2c_offset < client.s2c_wire.size() ||
+            (client.direct_out && !client.direct_out->empty())) {
+            continue;
+        }
+        due.push_back(token);
+    }
+    for (const std::uint64_t token : due) {
+        const auto found = clients_.find(token);
+        if (found == clients_.end()) continue;
+        const Client& client = *found->second;
+        std::array<std::uint8_t, 2> draw{};
+        random_(draw);
+        const auto spread = static_cast<std::int64_t>(
+            (detail::kMaxAgeSpacingMax - detail::kMaxAgeSpacingMin).count() * 1000);
+        const auto spacing = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 detail::kMaxAgeSpacingMin) +
+                             std::chrono::milliseconds(
+                                 ((static_cast<std::int64_t>(draw[0]) << 8) | draw[1]) %
+                                 (spread + 1));
+        if (!shared_->max_age.try_take(detail::hello_ip_key(client.peer), now, now + spacing)) {
+            continue;  // another session of this address was just retired
+        }
+        if (client.watched) watch_log(*found->second, "close", "reason=max_age");
+        close_client(token, control::RelayCloseReason::max_age);
+    }
+    due.clear();
 }
 
 bool Runtime::Impl::budget_allows(std::size_t extra) const {
@@ -202,6 +290,7 @@ void Runtime::Impl::reaccount(Client& client) {
     if (client.c2b) next += client.c2b->capacity_bytes();
     if (client.direct_out) next += client.direct_out->capacity_bytes();
     next += client.s2c_wire.capacity();
+    next += client.held_server_hello.capacity();
     next += client.s2c_batch.capacity();
     next += client.c2s_capacity;
     if (next >= client.accounted) {
@@ -251,18 +340,9 @@ void Runtime::Impl::unpause_clients_if_possible(Time now) {
             for (auto& me : pool.conns) {
                 if (me && me->budget_paused) {
                     me->budget_paused = false;
-                    ++me->budget_resumes;
-                    if (me->budget_paused_at != Time{}) {
-                        const auto age = now > me->budget_paused_at
-                                             ? std::chrono::duration_cast<
-                                                   std::chrono::milliseconds>(
-                                                   now - me->budget_paused_at)
-                                                   .count()
-                                             : 0;
-                        me->budget_pause_max_ms =
-                            std::max(me->budget_pause_max_ms,
-                                     static_cast<std::uint64_t>(age > 0 ? age : 0));
-                    }
+                    // A pause its socket's failure already ended (backoff
+                    // member) is not a resume.
+                    end_me_budget_pause(*me, now, true);
                     update_me_interest(*me);
                 }
             }
@@ -316,6 +396,13 @@ void Runtime::Impl::unpause_clients_if_possible(Time now) {
 void Runtime::Impl::begin_shutdown(Time now) {
     if (stopping_) return;
     stopping_ = true;
+    {
+        // No WEB stream is adopted while draining; queued ones are closed.
+        std::vector<WebStreamHandoff> dropped;
+        const std::lock_guard lock{inbox_mutex_};
+        inbox_closed_ = true;
+        dropped.swap(inbox_);
+    }
     stats_.set_ready(worker_index_, false);
     shutdown_deadline_ = now + config_.shutdown_timeout;
     if (listener_.valid()) {
@@ -432,6 +519,20 @@ void Runtime::Impl::shutdown_pump(Time now) {
 void Runtime::Impl::finalize() {
     if (finalized_) return;
     finalized_ = true;
+    {
+        std::vector<WebStreamHandoff> dropped;
+        const std::lock_guard lock{inbox_mutex_};
+        inbox_closed_ = true;
+        dropped.swap(inbox_);
+    }
+    // The WEB gateway's loop on this reactor ends its sessions (and so its
+    // streams) while the clients still exist.
+    if (web_loop_token_ != 0) {
+        try {
+            shared_->web_driver.stop(worker_index_);
+        } catch (...) {
+        }
+    }
     // Never keep accepting after the reactor's event loop has ended, including
     // the fatal-error path that skips begin_shutdown().
     if (listener_.valid()) {
@@ -447,6 +548,9 @@ void Runtime::Impl::finalize() {
     for (const std::uint64_t token : tokens) {
         close_client(token, control::RelayCloseReason::shutdown);
     }
+    dead_pipes_.clear();
+    pipe_wakeups_.clear();
+    pipe_outputs_.clear();
     for (auto& [dc, pool] : me_pool_) {
         for (auto& me : pool.conns) {
             if (!me) continue;

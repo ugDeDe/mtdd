@@ -1,0 +1,313 @@
+#include "../support/runtime_fixture.hpp"
+
+#include "../../src/runtime/tls_front.hpp"
+#include "mtdd/web.hpp"
+#include "mtdd/web_gateway.hpp"
+
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
+#include <poll.h>
+
+#include <cctype>
+#include <regex>
+
+// ---------------------------------------------------------------------------
+// Native TLS front (stage 4): mtdd ends TLS for the WEB host on its own port,
+// moves the session into kernel TLS and hands the socket to the gateway.
+// Needs the kernel "tls" module; skipped without it.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr const char* kTlsHost = "proxy.example.com";
+
+struct TlsDirectScope {
+    explicit TlsDirectScope(std::uint16_t port) {
+        mtdd::detail::set_direct_endpoint_override(mtdd::detail::DirectEndpointOverride{"127.0.0.1", port});
+    }
+    ~TlsDirectScope() { mtdd::detail::set_direct_endpoint_override(std::nullopt); }
+};
+
+// Self-signed P-256 certificate for kTlsHost.
+void write_certificate(const std::filesystem::path& cert, const std::filesystem::path& key) {
+    EVP_PKEY* pkey = EVP_EC_gen("P-256");
+    X509* x509 = X509_new();
+    X509_set_version(x509, 2);
+    ASN1_INTEGER_set(X509_get_serialNumber(x509), 1);
+    X509_gmtime_adj(X509_getm_notBefore(x509), 0);
+    X509_gmtime_adj(X509_getm_notAfter(x509), 86400);
+    X509_set_pubkey(x509, pkey);
+    X509_NAME* name = X509_get_subject_name(x509);
+    X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>(kTlsHost), -1, -1, 0);
+    X509_set_issuer_name(x509, name);
+    X509_sign(x509, pkey, EVP_sha256());
+    FILE* out = std::fopen(cert.c_str(), "w");
+    PEM_write_X509(out, x509);
+    std::fclose(out);
+    out = std::fopen(key.c_str(), "w");
+    PEM_write_PrivateKey(out, pkey, nullptr, nullptr, 0, nullptr, nullptr);
+    std::fclose(out);
+    X509_free(x509);
+    EVP_PKEY_free(pkey);
+}
+
+struct TlsResponse {
+    int status{0};
+    std::map<std::string, std::string> headers;
+    Bytes body;
+};
+
+class TlsClient {
+public:
+    TlsClient(std::uint16_t port, const char* sni, const char* alpn = "http/1.1") {
+        ctx_ = SSL_CTX_new(TLS_client_method());
+        SSL_CTX_set_min_proto_version(ctx_, TLS1_3_VERSION);
+        fd_ = connect_loopback(port);
+        ssl_ = SSL_new(ctx_);
+        SSL_set_fd(ssl_, fd_);
+        SSL_set_tlsext_host_name(ssl_, sni);
+        std::string wire(1, static_cast<char>(std::strlen(alpn)));
+        wire += alpn;
+        SSL_set_alpn_protos(ssl_, reinterpret_cast<const unsigned char*>(wire.data()),
+                            static_cast<unsigned>(wire.size()));
+        timeval timeout{5, 0};
+        ::setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+        connected_ = SSL_connect(ssl_) == 1;
+    }
+    ~TlsClient() {
+        if (ssl_) SSL_free(ssl_);
+        if (ctx_) SSL_CTX_free(ctx_);
+        if (fd_ >= 0) ::close(fd_);
+    }
+    TlsClient(const TlsClient&) = delete;
+    TlsClient& operator=(const TlsClient&) = delete;
+    bool connected() const { return connected_; }
+
+    bool request(const std::string& method, const std::string& target,
+                 std::vector<std::pair<std::string, std::string>> headers, const Bytes& body,
+                 TlsResponse& response) {
+        std::string head = method + " " + target + " HTTP/1.1\r\nHost: " + kTlsHost + "\r\n";
+        for (const auto& [name, value] : headers) head += name + ": " + value + "\r\n";
+        if (!body.empty() || method == "POST") head += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+        head += "\r\n";
+        Bytes wire(head.begin(), head.end());
+        wire.insert(wire.end(), body.begin(), body.end());
+        if (SSL_write(ssl_, wire.data(), static_cast<int>(wire.size())) != static_cast<int>(wire.size())) return false;
+        std::size_t end = std::string::npos;
+        while ((end = std::string_view(reinterpret_cast<const char*>(carry_.data()), carry_.size()).find("\r\n\r\n")) ==
+               std::string::npos) {
+            if (!fill()) return false;
+        }
+        const std::string text(reinterpret_cast<const char*>(carry_.data()), end);
+        carry_.erase(carry_.begin(), carry_.begin() + static_cast<std::ptrdiff_t>(end + 4));
+        std::istringstream lines(text);
+        std::string line;
+        std::getline(lines, line);
+        response = TlsResponse{};
+        // Not a status line (the echo site returns the request itself): no
+        // HTTP response to parse.
+        if (line.size() < 12 || line.compare(0, 5, "HTTP/") != 0 ||
+            !std::isdigit(static_cast<unsigned char>(line[9])))
+            return false;
+        response.status = std::stoi(line.substr(9, 3));
+        while (std::getline(lines, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            const auto colon = line.find(':');
+            if (colon == std::string::npos) continue;
+            std::string name = line.substr(0, colon);
+            for (auto& c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            response.headers[name] = line.substr(colon + 2);
+        }
+        const std::size_t length =
+            response.headers.count("content-length") ? std::stoul(response.headers["content-length"]) : 0;
+        while (carry_.size() < length) {
+            if (!fill()) return false;
+        }
+        response.body.assign(carry_.begin(), carry_.begin() + static_cast<std::ptrdiff_t>(length));
+        carry_.erase(carry_.begin(), carry_.begin() + static_cast<std::ptrdiff_t>(length));
+        return true;
+    }
+
+private:
+    bool fill() {
+        std::array<std::uint8_t, 65536> chunk{};
+        const int got = SSL_read(ssl_, chunk.data(), static_cast<int>(chunk.size()));
+        if (got <= 0) return false;
+        carry_.insert(carry_.end(), chunk.begin(), chunk.begin() + got);
+        return true;
+    }
+
+    SSL_CTX* ctx_{nullptr};
+    SSL* ssl_{nullptr};
+    int fd_{-1};
+    bool connected_{false};
+    Bytes carry_;
+};
+
+struct TlsHarness {
+    TempDir certs;
+    mtdd::test::FakeDirectDc dc{2};
+    TlsDirectScope scope{dc.port()};
+    EchoBackend site;  // masking target and decoy
+    std::filesystem::path cert{certs.path() / "cert.pem"};
+    std::filesystem::path key{certs.path() / "key.pem"};
+    bool written = (write_certificate(cert, key), true);
+    std::uint8_t modes;
+    Daemon daemon{1, true, [this](mtdd::Config& config) {
+                      config.direct_fallback_enabled = true;
+                      config.direct_fallback_dcs = {2};
+                      config.modes = modes;
+                      config.tls_domain = (modes & mtdd::kModeEe) != 0 ? kTlsHost : "";
+                      config.masking = true;
+                      config.fallback_host = "127.0.0.1";
+                      config.fallback_port = site.port();
+                      config.web.enabled = true;
+                      config.web.hosts = {kTlsHost};
+                      config.web.decoy_host = "127.0.0.1";
+                      config.web.decoy_port = site.port();
+                      config.web.listen_port = 0;
+                      config.web.tls_cert_path = cert;
+                      config.web.tls_key_path = key;
+                  }};
+    std::unique_ptr<mtdd::web::Gateway> gateway;
+    bool active{false};
+
+    explicit TlsHarness(std::uint8_t modes_in = mtdd::kModeEe | mtdd::kModeWeb) : modes(modes_in) {
+        EXPECT_TRUE(daemon.services.add_user("alice", std::string(kSecretHex)));
+        EXPECT_TRUE(wait_for([&] { return daemon.services.metadata->snapshot() != nullptr; }, 3s));
+        mtdd::Config config = daemon.services.config;
+        config.web.token_key_path = daemon.services.dir.path() / "web-token.key";
+        mtdd::web::GatewayDeps deps;
+        daemon.attach_web_gateway(deps);
+        deps.users = daemon.services.store.get();
+        gateway = std::make_unique<mtdd::web::Gateway>(config, std::move(deps));
+        daemon.set_web_driver(gateway->driver());
+        active = daemon.set_web_tls_sink([this](mtdd::io::UniqueFd fd, mtdd::io::Endpoint peer) {
+            gateway->adopt(std::move(fd), std::move(peer));
+        });
+    }
+    ~TlsHarness() {
+        if (gateway) gateway->stop();
+        daemon.stop();  // the reactors run the gateway's loops
+    }
+};
+
+Bytes frame_of(mtdd::web::FrameType type, std::uint32_t stream, const Bytes& payload = {}) {
+    Bytes out;
+    mtdd::web::append_frame(out, type, stream, payload);
+    return out;
+}
+
+std::string dd_capability() {
+    Bytes dd{0xdd};
+    const auto secret = secret_bytes();
+    dd.insert(dd.end(), secret.begin(), secret.end());
+    return mtdd::web::base64url(mtdd::web::derive_capability(dd, kTlsHost, ""));
+}
+
+} // namespace
+
+TEST(WebTls, BridgeAndSessionThroughKernelTls) {
+    if (!mtdd::detail::ktls_supported()) GTEST_SKIP() << "kernel TLS unavailable (modprobe tls)";
+    TlsHarness h;
+    ASSERT_TRUE(h.active);
+    TlsClient client(h.daemon.port(), kTlsHost);
+    ASSERT_TRUE(client.connected()) << "TLS 1.3 handshake with mtdd failed";
+    TlsResponse page;
+    ASSERT_TRUE(client.request("GET", "/?bridge=" + dd_capability(), {}, {}, page));
+    ASSERT_EQ(page.status, 200);
+    const std::string html(page.body.begin(), page.body.end());
+    std::smatch match;
+    ASSERT_TRUE(std::regex_search(html, match, std::regex("bootstrap:\"([A-Za-z0-9_-]{43})\"")));
+    const std::string bootstrap = match[1];
+    EXPECT_EQ(h.gateway->counters().native_tls, 1U);
+
+    // A whole session on the same kernel-TLS connection (keep-alive).
+    TlsResponse created;
+    ASSERT_TRUE(client.request("POST", "/api/v1/session", {{"Authorization", "Bearer " + bootstrap}},
+                               frame_of(mtdd::web::FrameType::hello, 0, Bytes{1}), created));
+    ASSERT_EQ(created.status, 200);
+    const std::string token = created.headers["x-session-token"];
+    EXPECT_FALSE(token.empty());
+    // The address the core sees is the TLS client's own (no front involved).
+    TlsResponse gone;
+    ASSERT_TRUE(client.request("DELETE", "/api/v1/session", {{"Authorization", "Bearer " + token}}, {}, gone));
+    EXPECT_EQ(gone.status, 204);
+
+    // The site behind the gateway answers everything else, through kTLS too.
+    // The echo site sends the request back instead of a response, so only its
+    // arrival is checked.
+    TlsResponse site;
+    (void)client.request("GET", "/robots.txt", {}, {}, site);
+    EXPECT_TRUE(wait_for([&] { return h.site.accepted() >= 1; }, 3000ms));
+}
+
+TEST(WebTls, AcmeAndForeignNamesStillGoToMasking) {
+    if (!mtdd::detail::ktls_supported()) GTEST_SKIP() << "kernel TLS unavailable (modprobe tls)";
+    TlsHarness h;
+    ASSERT_TRUE(h.active);
+    {
+        TlsClient acme(h.daemon.port(), kTlsHost, "acme-tls/1");
+        EXPECT_FALSE(acme.connected()) << "the echo target cannot complete TLS";
+    }
+    {
+        TlsClient other(h.daemon.port(), "other.example.org");
+        EXPECT_FALSE(other.connected());
+    }
+    EXPECT_TRUE(wait_for([&] { return h.site.accepted() >= 2; }, 3000ms))
+        << "ACME and foreign names must reach the masking target";
+    EXPECT_EQ(h.gateway->counters().native_tls, 0U);
+}
+
+TEST(WebTls, WithoutFakeTlsEveryNameGetsTheWebCertificate) {
+    if (!mtdd::detail::ktls_supported()) GTEST_SKIP() << "kernel TLS unavailable (modprobe tls)";
+    TlsHarness h(mtdd::kModeWeb);
+    ASSERT_TRUE(h.active);
+    {
+        TlsClient other(h.daemon.port(), "other.example.org");
+        EXPECT_TRUE(other.connected()) << "no FakeTLS site to mask as: our own TLS answers";
+        // Stay connected and send a request, as a browser would: a client that
+        // hangs up right after the handshake may be gone before the hand-off.
+        // The echo site returns the request, so the reply is not parsed.
+        TlsResponse ignored;
+        (void)other.request("GET", "/", {}, {}, ignored);
+        // The front hands the socket to a gateway loop through a queue.
+        EXPECT_TRUE(wait_for([&] { return h.gateway->counters().native_tls >= 1; }, 3000ms));
+    }
+    {
+        TlsClient acme(h.daemon.port(), kTlsHost, "acme-tls/1");
+        EXPECT_FALSE(acme.connected()) << "ACME TLS-ALPN still belongs to the issuer behind masking";
+    }
+}
+
+TEST(WebTls, FakeTlsClientsAreUnaffected) {
+    if (!mtdd::detail::ktls_supported()) GTEST_SKIP() << "kernel TLS unavailable (modprobe tls)";
+    TlsHarness h;
+    TestClient client(h.daemon.port(), secret_bytes());
+    ASSERT_TRUE(client.valid());
+    // TestClient signs its hello for kDomain; this daemon's FakeTLS domain is
+    // the WEB host, so build the hello for it.
+    client.send_hello_bytes(make_client_hello(secret_bytes(), static_cast<std::uint32_t>(
+                                                                  std::chrono::duration_cast<std::chrono::seconds>(
+                                                                      std::chrono::system_clock::now().time_since_epoch())
+                                                                      .count()),
+                                              kTlsHost, 1));
+    std::array<std::uint8_t, 5> header{};
+    ASSERT_TRUE(recv_exact(client.fd(), header.data(), header.size(), 3000));
+    EXPECT_EQ(header[0], 0x16) << "an authenticated FakeTLS hello still gets the FakeTLS ServerHello";
+    EXPECT_EQ(h.gateway->counters().native_tls, 0U);
+}
+
+TEST(WebTls, HandshakeHelpersStopAtRecordBoundaries) {
+    const Bytes one{0x16, 0x03, 0x01, 0x00, 0x02, 0xaa, 0xbb};
+    EXPECT_EQ(mtdd::detail::tls_record_want({}), 5U);
+    EXPECT_EQ(mtdd::detail::tls_record_want(std::span<const std::uint8_t>(one).first(3)), 2U);
+    EXPECT_EQ(mtdd::detail::tls_record_want(std::span<const std::uint8_t>(one).first(6)), 1U);
+    EXPECT_EQ(mtdd::detail::tls_record_want(one), 5U);
+    Bytes two = one;
+    two.insert(two.end(), {0x17, 0x03, 0x03, 0x00});
+    EXPECT_EQ(mtdd::detail::tls_complete_records(two), one.size());
+    EXPECT_EQ(mtdd::detail::tls_record_want(two), 1U);
+}

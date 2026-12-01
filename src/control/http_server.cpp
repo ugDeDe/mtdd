@@ -67,6 +67,32 @@ std::string percent_encode(std::string_view value) {
   return out;
 }
 
+// Unpadded base64url (WEB link secret under a base path).
+std::string base64url_encode(const std::vector<unsigned char>& data) {
+  static constexpr char kAlphabet[] =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  std::string out;
+  std::size_t i = 0;
+  for (; i + 3 <= data.size(); i += 3) {
+    const uint32_t v = (uint32_t{data[i]} << 16) | (uint32_t{data[i + 1]} << 8) | data[i + 2];
+    out += kAlphabet[(v >> 18) & 63];
+    out += kAlphabet[(v >> 12) & 63];
+    out += kAlphabet[(v >> 6) & 63];
+    out += kAlphabet[v & 63];
+  }
+  if (data.size() - i == 1) {
+    const uint32_t v = uint32_t{data[i]} << 16;
+    out += kAlphabet[(v >> 18) & 63];
+    out += kAlphabet[(v >> 12) & 63];
+  } else if (data.size() - i == 2) {
+    const uint32_t v = (uint32_t{data[i]} << 16) | (uint32_t{data[i + 1]} << 8);
+    out += kAlphabet[(v >> 18) & 63];
+    out += kAlphabet[(v >> 12) & 63];
+    out += kAlphabet[(v >> 6) & 63];
+  }
+  return out;
+}
+
 std::string hex_encode(std::string_view value) {
   constexpr char hex[] = "0123456789abcdef";
   std::string out;
@@ -290,7 +316,12 @@ struct ControlServer::Impl {
       case ApiRoute::user_links: handle_links(request, route.name, status); break;
       case ApiRoute::user_devices: handle_devices(request, route.name, status); break;
       case ApiRoute::suspects: handle_suspects(request, status); break;
+      case ApiRoute::ja4: handle_ja4(request, status); break;
       case ApiRoute::ad_tag: handle_ad_tag(request, method, status); break;
+      case ApiRoute::shaping: handle_shaping(request, method, status); break;
+      case ApiRoute::pool: handle_pool(request, method, status); break;
+      case ApiRoute::pool_hll: handle_pool_hll(request, status); break;
+      case ApiRoute::web: handle_web(request, status); break;
       case ApiRoute::rotate_secret:
         handle_rotate(request, route.name, status);
         break;
@@ -450,6 +481,179 @@ struct ControlServer::Impl {
     audit(request, tag ? "ad_tag.override" : "ad_tag.reset", outcome, "", {"ad_tag"});
     status = 200;
     send_json(request, status, json{{"data", ad_tag_view()}});
+  }
+
+  // Pool profiles (control::PoolProfiles): POST replaces the whole set,
+  // DELETE drops it.
+  // Saved next to the unique-IP history, not in users.json, so a user manager
+  // that rewrites the users file (MTProxyL) does not undo it.
+  void handle_pool(evhttp_request* request, ApiMethod method, int& status) {
+    auto& pool = stats.pool();
+    if (method == ApiMethod::post) {
+      BodyRead body = read_body(request, options.max_body_bytes, false);
+      if (body.error) {
+        status = body.error->status;
+        send_error(request, status, body.error->type, body.error->message);
+        return;
+      }
+      std::string error;
+      try {
+        error = pool.apply(body.value);
+      } catch (const std::exception& e) {
+        status = 500;
+        send_error(request, status, "io_error", e.what());
+        return;
+      }
+      if (!error.empty()) {
+        status = 400;
+        send_error(request, status, "invalid_field", error);
+        return;
+      }
+      MutationOutcome outcome;
+      outcome.applied = true;
+      audit(request, "pool.set", outcome, "", {"profiles"});
+    } else if (method == ApiMethod::delete_) {
+      pool.clear();
+      MutationOutcome outcome;
+      outcome.applied = true;
+      audit(request, "pool.clear", outcome, "", {});
+    }
+    status = 200;
+    send_json(request, status, json{{"data", pool.view()}});
+  }
+
+  void handle_web(evhttp_request* request, int& status) {
+    const auto web = stats.web_stats();
+    json data{{"enabled", web.has_value()},
+              {"hosts", options.web_hosts},
+              {"base_path", options.web_base_path},
+              {"carrier", options.web_carrier}};
+    if (web) {
+      data["stats"] = {{"bridge_pages", web->bridge_pages},
+                       {"sessions_created", web->sessions_created},
+                       {"sessions_live", web->sessions_live},
+                       {"sessions_websocket", web->sessions_websocket},
+                       {"streams_live", web->streams_live},
+                       {"stream_refused", web->stream_refused},
+                       {"decoy_requests", web->decoy_requests},
+                       {"local_404", web->local_404},
+                       {"ws_resumes", web->ws_resumes},
+                       {"ws_rotations", web->ws_rotations}};
+      json ends = json::object();
+      for (const auto& [reason, count] : web->session_ends) ends[reason] = count;
+      data["stats"]["session_ends"] = std::move(ends);
+      json misses = json::object();
+      for (const auto& [reason, count] : web->local_404_reasons) misses[reason] = count;
+      data["stats"]["local_404_reasons"] = std::move(misses);
+    }
+    status = 200;
+    send_json(request, status, json{{"data", std::move(data)}});
+  }
+
+  // WEB links of one user: dd secret, one per host. Under a base path the
+  // server carries "host/path" and the secret is base64url(0x70 || 0xdd || s).
+  json web_links(const UserRecord& user) const {
+    json out = json::array();
+    if (options.web_hosts.empty() || !user.enabled) return out;
+    if ((user_modes(options.modes, user.policy.modes) & kModeWeb) == 0) return out;
+    if (!options.web_users.empty() &&
+        std::find(options.web_users.begin(), options.web_users.end(), user.name) ==
+            options.web_users.end()) {
+      return out;
+    }
+    std::string secret;
+    if (options.web_base_path.empty()) {
+      secret = "dd" + user.secret_hex;
+    } else {
+      std::vector<unsigned char> marked{0x70, 0xdd};
+      for (std::size_t i = 0; i + 1 < user.secret_hex.size(); i += 2) {
+        marked.push_back(static_cast<unsigned char>(std::stoul(user.secret_hex.substr(i, 2), nullptr, 16)));
+      }
+      secret = base64url_encode(marked);
+    }
+    for (const auto& host : options.web_hosts) {
+      const std::string server =
+          options.web_base_path.empty() ? host : host + "/" + options.web_base_path;
+      const std::string query = "server=" + percent_encode(server) + "&secret=" + secret;
+      out.push_back({{"host", host},
+                     {"telegram", "https://t.me/webproxy?" + query},
+                     {"native", "tg://webproxy?" + query}});
+    }
+    return out;
+  }
+
+  void handle_pool_hll(evhttp_request* request, int& status) {
+    json registers = stats.pool().registers();
+    if (registers["profiles"].empty()) {
+      status = 404;
+      send_error(request, status, "not_found", "no pool profile with an hll_key");
+      return;
+    }
+    status = 200;
+    send_json(request, status, json{{"data", std::move(registers)}});
+  }
+
+  // Live media shaping. The rules, their validation and the override state
+  // live behind the hooks (the leader owns the config types); this handler
+  // only checks the request shape, audits and serves the hook's view.
+  void send_shaping_view(evhttp_request* request, int& status) {
+    json view = json::parse(options.shaping_view_hook(), nullptr, false);
+    if (view.is_discarded() || !view.is_object()) {
+      status = 500;
+      send_error(request, status, "io_error", "shaping view is unavailable");
+      return;
+    }
+    status = 200;
+    send_json(request, status, json{{"data", std::move(view)}});
+  }
+
+  void handle_shaping(evhttp_request* request, ApiMethod method, int& status) {
+    if (!options.shaping_view_hook || !options.shaping_update_hook) {
+      status = 404;
+      send_error(request, status, "not_found", "live shaping is not available");
+      return;
+    }
+    if (method == ApiMethod::get) {
+      send_shaping_view(request, status);
+      return;
+    }
+    std::optional<std::string> patch;
+    std::vector<std::string> fields;
+    if (method == ApiMethod::patch) {
+      BodyRead body = read_body(request, options.max_body_bytes, false);
+      if (body.error) {
+        status = body.error->status;
+        send_error(request, status, body.error->type, body.error->message);
+        return;
+      }
+      if (body.value.empty()) {
+        status = 400;
+        send_error(request, status, "invalid_field",
+                   "shaping patch must name media_download and/or media_upload");
+        return;
+      }
+      for (auto rule = body.value.begin(); rule != body.value.end(); ++rule) {
+        if (!rule->is_object()) {
+          fields.push_back(rule.key());
+          continue;
+        }
+        for (auto field = rule->begin(); field != rule->end(); ++field) {
+          fields.push_back(rule.key() + "." + field.key());
+        }
+      }
+      patch = body.value.dump();
+    }
+    const std::string error = options.shaping_update_hook(patch);
+    if (!error.empty()) {
+      status = 400;
+      send_error(request, status, "invalid_field", error);
+      return;
+    }
+    MutationOutcome outcome;
+    outcome.applied = true;
+    audit(request, patch ? "shaping.override" : "shaping.reset", outcome, "",
+          patch ? std::move(fields) : std::vector<std::string>{"shaping"});
+    send_shaping_view(request, status);
   }
 
   void handle_config(evhttp_request* request, int& status) {
@@ -782,6 +986,7 @@ struct ControlServer::Impl {
            {"visits", row.visits},
            {"user", row.user.empty() ? json(nullptr) : json(row.user)},
            {"sni", row.sni.empty() ? json(nullptr) : json(row.sni)},
+           {"ja4", row.ja4.empty() ? json(nullptr) : json(row.ja4)},
            {"platform", row.platform},
            {"tls", row.tls},
            {"syn", {{"ttl", row.ttl}, {"window", row.window}, {"mss", row.mss},
@@ -805,6 +1010,37 @@ struct ControlServer::Impl {
                              {"watched", watched},
                              {"shadow_banned", banned},
                              {"suspects", std::move(array)}}}});
+  }
+
+  // GET /v1/ja4: the bounded JA4 fingerprint table, most frequent first.
+  void handle_ja4(evhttp_request* request, int& status) {
+    Query query;
+    if (reply_query_error(request, parse_query(request, {"limit"}, query), status)) return;
+    uint64_t limit = Ja4Table::kDefaultCapacity;
+    if (reply_query_error(request, query_uint(query, "limit", 1, 100000, limit), status)) {
+      return;
+    }
+    const auto table = stats.ja4().snapshot();
+    json array = json::array();
+    for (const auto& entry : table.entries) {
+      if (array.size() >= limit) break;
+      json row{{"ja4", entry.ja4},
+               {"total", entry.total},
+               {"first_seen", format_rfc3339(entry.first_seen)},
+               {"last_seen", format_rfc3339(entry.last_seen)}};
+      for (size_t i = 0; i < kJa4Outcomes; ++i) {
+        row[to_string(static_cast<Ja4Outcome>(i))] = entry.counts[i];
+      }
+      array.push_back(std::move(row));
+    }
+    status = 200;
+    send_json(request, status,
+              json{{"data", {{"capacity", table.capacity},
+                             {"total", table.entries.size()},
+                             {"evictions", table.evictions},
+                             {"unsampled", table.unsampled},
+                             {"sample_failed_per_second", Ja4Table::kFailedPerSecond},
+                             {"fingerprints", std::move(array)}}}});
   }
 
   void handle_events(evhttp_request* request, int& status) {
@@ -1015,6 +1251,9 @@ struct ControlServer::Impl {
         {"s2c", snapshot.backpressure_s2c_total}};
     data["buffer_budget"] = budget_json(snapshot);
     data["replay_cache_entries"] = snapshot.replay_cache_entries;
+    data["replay_cache_evicted_total"] = snapshot.replay_cache_evicted_total;
+    data["handshake_throttled_total"] = snapshot.hello_throttled_total;
+    data["handshake_hmac_attempts_total"] = snapshot.hello_hmac_attempts_total;
     data["build"] = {{"version", snapshot.build_version}};
     data["me"] = me_json(snapshot);
     status = 200;
@@ -1090,8 +1329,10 @@ struct ControlServer::Impl {
                                  {"name", "secret", "enabled", "max_connections",
                                   "expires_at", "data_quota_bytes",
                                   "max_unique_ips", "max_devices", "rate_limit_up_bytes_per_sec",
-                                  "rate_limit_down_bytes_per_sec", "note", "canary", "tls_domain",
-                                  "ad_tag"})) {
+                                  "rate_limit_down_bytes_per_sec",
+                                  "media_rate_limit_up_bytes_per_sec",
+                                  "media_rate_limit_down_bytes_per_sec", "note", "canary",
+                                  "tls_domain", "ad_tag", "modes"})) {
       status = error->status;
       send_error(request, status, error->type, error->message);
       return;
@@ -1198,8 +1439,10 @@ struct ControlServer::Impl {
                                             {"enabled", "max_connections",
                                              "expires_at", "data_quota_bytes",
                                              "max_unique_ips", "max_devices", "rate_limit_up_bytes_per_sec",
-                                             "rate_limit_down_bytes_per_sec", "note", "canary", "tls_domain",
-                                  "ad_tag"})) {
+                                             "rate_limit_down_bytes_per_sec",
+                                             "media_rate_limit_up_bytes_per_sec",
+                                             "media_rate_limit_down_bytes_per_sec", "note",
+                                             "canary", "tls_domain", "ad_tag", "modes"})) {
         status = error->status;
         send_error(request, status, error->type, error->message);
         return;
@@ -1287,19 +1530,34 @@ struct ControlServer::Impl {
       send_error(request, status, "not_found", "user not found", users->revision);
       return;
     }
+    // One group per mode the server offers and the user may use: ee
+    // (FakeTLS), dd (plain obfuscated2) and web. The top-level "telegram" and
+    // "native" repeat the ee link for older clients of this API.
+    const std::uint8_t modes = user_modes(options.modes, user->policy.modes);
     const std::string& link_domain =
         user->policy.tls_domain.empty() ? options.tls_domain : user->policy.tls_domain;
-    if (options.public_host.empty() || options.public_port == 0 || link_domain.empty()) {
+    const bool addressed = !options.public_host.empty() && options.public_port != 0;
+    json links = json::object();
+    const auto proxy_link = [&](const std::string& secret) {
+      const std::string query = "server=" + percent_encode(options.public_host) +
+                                "&port=" + std::to_string(options.public_port) + "&secret=" + secret;
+      return json{{"telegram", "https://t.me/proxy?" + query}, {"native", "tg://proxy?" + query}};
+    };
+    if ((modes & kModeEe) != 0 && addressed && !link_domain.empty()) {
+      links["ee"] = proxy_link("ee" + user->secret_hex + hex_encode(link_domain));
+      links["telegram"] = links["ee"]["telegram"];
+      links["native"] = links["ee"]["native"];
+    }
+    if ((modes & kModeDd) != 0 && addressed) links["dd"] = proxy_link("dd" + user->secret_hex);
+    if (auto web = web_links(*user); !web.empty()) links["web"] = std::move(web);
+    if (links.empty() && (modes & (kModeEe | kModeDd)) != 0 && !addressed) {
       status = 503;
       send_error(request, status, "public_address_unconfigured", "configure public_host to generate links");
       return;
     }
-    const std::string query = "server=" + percent_encode(options.public_host) +
-        "&port=" + std::to_string(options.public_port) + "&secret=ee" +
-        user->secret_hex + hex_encode(link_domain);
     status = 200;
     send_json(request, status, json{{"data", {{"name", user->name}, {"enabled", user->enabled},
-        {"links", {{"telegram", "https://t.me/proxy?" + query}, {"native", "tg://proxy?" + query}}}}}}, users->revision);
+        {"links", std::move(links)}}}}, users->revision);
   }
 
   void handle_devices(evhttp_request* request, const std::string& name, int& status) {

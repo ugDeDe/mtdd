@@ -19,6 +19,16 @@ readonly MTDD_SERVICE=mtdd.service
 readonly MTDD_NETTUNE=/usr/local/bin/mtdd-nettune
 readonly MTDD_NETTUNE_UNIT=/etc/systemd/system/mtdd-nettune.service
 readonly MTDD_NETTUNE_SERVICE=mtdd-nettune.service
+# WEB proxy: Caddy keeps the certificate and serves the decoy site, mtdd
+# serves HTTPS on the proxy port itself with a copy of that certificate.
+readonly MTDD_WEB_TLS=/etc/mtdd/web-tls
+readonly MTDD_SITE=/var/lib/mtdd-site
+readonly MTDD_CADDY_FILE=/etc/caddy/Caddyfile
+readonly MTDD_CADDY_SNIPPET=/etc/caddy/mtdd.caddy
+readonly MTDD_CERT_SYNC=/usr/local/bin/mtdd-webcert-sync
+readonly MTDD_CERT_UNIT=mtdd-webcert-sync
+readonly MTDD_TLS_MODULE_CONF=/etc/modules-load.d/mtdd-tls.conf
+MTDD_CADDY_DATA=${MTDD_CADDY_DATA:-/var/lib/caddy/.local/share/caddy}
 
 repo=${MTDD_REPOSITORY:-ugDeDe/mtdd}
 channel=main
@@ -35,6 +45,11 @@ user_set=0
 output=/usr/local/bin/mtdd
 base_url=
 binary_only=0
+modes=            # --modes ee,dd,web: what the server offers (users add: what the user may use)
+modes_set=0
+web_domain=       # --web-domain HOST: the WEB proxy's own domain (A record to this server)
+acme_email=       # --acme-email: contact for Let's Encrypt (optional)
+user_secret=      # --secret HEX: the user's secret instead of a random one
 
 invocation_args=$#
 command=
@@ -189,16 +204,25 @@ mtdd — установка и управление MTProto-прокси
   service start|stop|restart      Действие над systemd-службой
   logs [N|follow]                 Журнал: последние N строк (по умолчанию 50) или поток
   users [list]                    Список пользователей
-  users add ИМЯ                   Создать пользователя и показать ссылку
+  users add ИМЯ [--secret HEX] [--modes СПИСОК]
+                                  Создать пользователя (свой секрет, свои режимы) и показать ссылки
   users enable|disable ИМЯ        Включить или отключить пользователя
   users remove ИМЯ [--yes]        Удалить пользователя (без подтверждения с --yes)
   users rotate ИМЯ                Заменить секрет и показать новую ссылку
   users show ИМЯ                  Политики и статистика пользователя
   users devices ИМЯ               Устройства: платформа, DC, IP, подключено ли
-  users set ИМЯ ПОЛЕ ЗНАЧЕНИЕ     Срок, квота, лимиты IP/скорости/устройств, canary, заметка, ad_tag (none — снять)
+  users set ИМЯ ПОЛЕ ЗНАЧЕНИЕ     Срок, квота, лимиты IP/скорости/устройств, canary, заметка, ad_tag,
+                                  modes (ee,dd,web; none — все режимы сервера) · none — снять
   users reset-quota ИМЯ           Сбросить использованную квоту
   users audit [N]                 Последние N событий журнала аудита
-  links [ИМЯ]                     Ссылки подключения (все или одного)
+  links [ИМЯ]                     Ссылки подключения (все или одного): ee, dd, WEB
+  modes [СПИСОК]                  Режимы сервера: показать или сменить (ee,dd,web);
+                                  для web: --web-domain ДОМЕН, для ee: --domain ДОМЕН
+  web                             WEB-прокси: хосты, транспорт, TLS, сессии и потоки
+  shaping                         Медиа-шейпинг: правила, источник, живая нагрузка
+  shaping set ПРАВИЛО ПОЛЕ ЗНАЧ.  Изменить без перезапуска: media_download|media_upload,
+                                  user_kbps|total_kbps|burst_kib|dcs (dcs: -2,-4 или all)
+  shaping reset                   Вернуть правила из файла конфигурации
   suspects [МИН_СОВПАДЕНИЙ]       Подозрительные адреса: признаки, fraud score, отпечаток
   suspects json                   То же в JSON (для сбора с нескольких серверов)
   suspects block [МИН_SCORE]      Заблокировать в nftables адреса со score ≥ МИН_SCORE (по умолчанию 60)
@@ -215,7 +239,15 @@ mtdd — установка и управление MTProto-прокси
 
 Настройка новой установки:
 
-  --domain HOST           Домен маскировки FakeTLS
+  --modes СПИСОК          Режимы через запятую (по умолчанию ee):
+                            ee  — FakeTLS, маскировка под TLS чужого сайта
+                            dd  — обфускация без TLS (для сетей без DPI-фильтрации)
+                            web — WEB-прокси через свой домен и сайт (порт 443,
+                                  ставит Caddy для сертификата и сайта-приманки)
+  --domain HOST           Домен маскировки FakeTLS (для ee)
+  --web-domain HOST       Свой домен WEB-прокси с A-записью на сервер (для web)
+  --acme-email EMAIL      Почта для Let's Encrypt (необязательно)
+  --secret HEX            Секрет первого пользователя (32 hex) вместо случайного
   --ad-tag HEX            Рекламный тег Telegram (32 hex), необязателен
   --port PORT             Порт прокси (по умолчанию 443)
   --user NAME             Первый пользователь (по умолчанию admin)
@@ -232,18 +264,19 @@ mtdd — установка и управление MTProto-прокси
   --base-url URL          HTTPS-зеркало каталога релизов
   -h, --help              Показать справку
 
-API: 127.0.0.1:9090. При обновлении пользователи и токен сохраняются.
-Ссылка подключения выводится после установки и содержит секрет пользователя.
+API: 127.0.0.1:9090. При обновлении пользователи и токен сохраняются;
+--modes при обновлении меняет режимы (то же, что mtdd-ctl modes).
+Ссылки подключения выводятся после установки и содержат секрет пользователя.
 EOF
 }
 
 # Разбор аргументов: первый позиционный токен — подкоманда управления,
 # остальные позиционные — её аргументы; флаги принадлежат установщику.
-SUBCOMMANDS=" status service start stop restart logs users links suspects rotate metrics host check-config update uninstall menu help "
+SUBCOMMANDS=" status service start stop restart logs users links modes web shaping suspects rotate metrics host check-config update uninstall menu help "
 positional=()
 while (($#)); do
     case $1 in
-        --repo|--branch|--version|--domain|--ad-tag|--port|--public-host|--public-port|--user|--output|--base-url)
+        --repo|--branch|--version|--domain|--ad-tag|--port|--public-host|--public-port|--user|--output|--base-url|--modes|--web-domain|--acme-email|--secret)
             (($# >= 2)) || die "Не указано значение для $1"
             case $1 in
                 --repo) repo=$2 ;; --branch) channel=$2; channel_set=1 ;; --version) release_version=$2 ;;
@@ -251,6 +284,8 @@ while (($#)); do
                 --ad-tag) ad_tag=$2 ;; --port) proxy_port=$2; port_set=1 ;; --user) user_name=$2; user_set=1 ;;
                 --public-host) public_host=$2 ;; --public-port) public_port=$2 ;;
                 --output) output=$2 ;; --base-url) base_url=$2 ;;
+                --modes) modes=$2; modes_set=1 ;; --web-domain) web_domain=$2 ;;
+                --acme-email) acme_email=$2 ;; --secret) user_secret=$2 ;;
             esac
             shift 2 ;;
         --binary-only) binary_only=1; shift ;;
@@ -317,6 +352,36 @@ valid_port() {
 
 valid_user_name() {
     [[ $1 =~ ^[A-Za-z0-9_.-]{1,64}$ ]]
+}
+
+valid_secret() {
+    [[ $1 =~ ^[0-9a-fA-F]{32}$ ]]
+}
+
+# normalize_modes "web, ee" -> "ee,web": known names, no repeats, fixed order.
+normalize_modes() {
+    python3 - "${1-}" <<'PY'
+import sys
+names = [n.strip().lower() for n in sys.argv[1].replace(" ", ",").split(",") if n.strip()]
+if not names or len(set(names)) != len(names) or any(n not in ("ee", "dd", "web") for n in names):
+    sys.exit(1)
+print(",".join(n for n in ("ee", "dd", "web") if n in names))
+PY
+}
+
+has_mode() { [[ ",$1," == *",$2,"* ]]; }
+
+# config_modes — the server's modes from the config ("modes", or the default:
+# ee, plus web when web.enabled).
+config_modes() {
+    python3 - "$MTDD_CONF" <<'PY'
+import json, sys
+config = json.load(open(sys.argv[1]))
+modes = config.get("modes")
+if not modes:
+    modes = ["ee"] + (["web"] if (config.get("web") or {}).get("enabled") else [])
+print(",".join(m for m in ("ee", "dd", "web") if m in modes))
+PY
 }
 
 prompt() {
@@ -440,6 +505,7 @@ cmd_status() {
         return 1
     fi
     kv 'API' "$(api_endpoint)"
+    kv 'Режимы' "$( (config_modes 2>/dev/null || echo '?') | sed 's/,/, /g')"
     kv 'health' "$(api_fields "$health")"
     kv 'ready' "$(api_fields "$ready")"
     status_json=$(api GET /v1/status 2>/dev/null) || status_json=
@@ -481,6 +547,19 @@ if dcs:
 ') || summary=
     if [[ -n $summary ]]; then
         printf '%s\n' "$summary"
+        local web_line
+        web_line=$(api GET /v1/web 2>/dev/null | python3 -c '
+import json, sys
+try:
+    web = json.load(sys.stdin)["data"]
+except Exception:
+    sys.exit(1)
+if web.get("enabled"):
+    stats = web.get("stats", {})
+    print("  WEB: {} · сессий {} · потоков {}".format(", ".join(web.get("hosts", [])),
+          stats.get("sessions_live", 0), stats.get("streams_live", 0)))
+' 2>/dev/null) || web_line=
+        [[ -n $web_line ]] && printf '%s\n' "$web_line"
         metrics_record "$status_json"
         kv 'Метрики' 'sudo mtdd-ctl metrics · --watch — живой режим с графиками'
         return 0
@@ -549,15 +628,40 @@ except Exception:
     sys.exit(1)
 links = data.get("links", {})
 mark = "" if data.get("enabled") else " (disabled)"
-print("  {}{}: {}".format(data.get("name", "?"), mark, links.get("telegram", "")))
-print("  tg://: {}".format(links.get("native", "")))
+print("  {}{}".format(data.get("name", "?"), mark))
+ee = links.get("ee") or ({"telegram": links["telegram"], "native": links.get("native", "")}
+                         if links.get("telegram") else None)
+groups = [("ee", ee), ("dd", links.get("dd"))] + [("WEB", web) for web in links.get("web", [])]
+shown = False
+for label, group in groups:
+    if group:
+        shown = True
+        print("    {:<4} {}".format(label, group.get("telegram", "")))
+        print("    {:<4} {}".format("", group.get("native", "")))
+if not shown:
+    print("    нет ссылок: у пользователя нет ни одного включённого на сервере режима")
 ' || { err "Не удалось разобрать ссылку для $name"; return 1; }
 }
 
-cmd_users_add() {
-    local name=$1 response secret
+cmd_users_add() { # cmd_users_add ИМЯ — с --secret HEX и --modes СПИСОК, если заданы
+    local name=$1 response secret body list=
     valid_user_name "$name" || { err 'Имя: 1–64 символа A–Z, a–z, 0–9, _ . -'; return 1; }
-    response=$(api POST /v1/users "{\"name\":\"$name\"}" 2>/dev/null) \
+    if [[ -n $user_secret ]] && ! valid_secret "$user_secret"; then
+        err 'Секрет: 32 шестнадцатеричных символа'
+        return 1
+    fi
+    if [[ -n $modes ]]; then
+        list=$(normalize_modes "$modes") || { err 'Режимы: список из ee, dd, web через запятую'; return 1; }
+    fi
+    body=$(NAME=$name SECRET=${user_secret,,} MODES=$list python3 -c '
+import json, os
+body = {"name": os.environ["NAME"]}
+if os.environ["SECRET"]:
+    body["secret"] = os.environ["SECRET"]
+if os.environ["MODES"]:
+    body["modes"] = os.environ["MODES"].split(",")
+print(json.dumps(body))')
+    response=$(api POST /v1/users "$body" 2>/dev/null) \
         || { err "Не удалось создать $name (уже существует?)"; return 1; }
     secret=$(printf '%s' "$response" | python3 -c 'import json, sys; print(json.load(sys.stdin)["data"].get("secret", ""))') || secret=
     [[ -n $secret ]] && warn "Секрет $name (показывается один раз): $secret"
@@ -664,6 +768,11 @@ elif field in ("rate_limit_up_bytes_per_sec", "rate_limit_down_bytes_per_sec"):
     value = None if raw.lower() in CLEAR else parse_size(raw)
     if value is not None and value < 1024:
         fail("Лимит скорости должен быть не меньше 1K (1024 байт/с)")
+elif field in ("media_rate_limit_up_bytes_per_sec", "media_rate_limit_down_bytes_per_sec"):
+    # none — как в shaping конфига; 0 — без личного медиа-лимита (общий total_kbps действует).
+    value = None if raw.lower() in CLEAR else parse_size(raw)
+    if value is not None and 0 < value < 1024:
+        fail("Медиа-лимит: 0 (без лимита) или не меньше 1K (1024 байт/с)")
 elif field == "max_unique_ips":
     if raw.lower() in CLEAR:
         value = None
@@ -693,6 +802,14 @@ elif field == "ad_tag":
         value = raw.lower()
         if not re.fullmatch(r"[0-9a-f]{32}", value) or set(value) == {"0"}:
             fail("ad_tag: 32 шестнадцатеричных символа (не все нули) или none")
+elif field == "modes":
+    if raw.lower() in CLEAR + ("all", "все"):
+        value = None
+    else:
+        names = [n.strip().lower() for n in raw.replace(" ", ",").split(",") if n.strip()]
+        if not names or len(set(names)) != len(names) or any(n not in ("ee", "dd", "web") for n in names):
+            fail("Режимы: список из ee, dd, web через запятую или none (все режимы сервера)")
+        value = [n for n in ("ee", "dd", "web") if n in names]
 elif field == "note":
     try:
         raw.encode("utf-8")
@@ -801,6 +918,12 @@ def rate(v):
     return "без лимита" if v is None else size(v) + "/s"
 
 
+def media_rate(v):
+    if v is None:
+        return "по конфигу (shaping)"
+    return "без личного лимита" if v == 0 else size(v) + "/s"
+
+
 used = user.get("quota_used_bytes", data.get("quota_used_bytes", stats.get("quota_used_bytes")))
 rows = [
     ("Имя", user.get("name", "?")),
@@ -812,9 +935,12 @@ rows = [
     ("Ловушка (canary)", "да — каждое подключение считается подозрительным" if user.get("canary") else "нет"),
     ("Скорость ↑", rate(user.get("rate_limit_up_bytes_per_sec"))),
     ("Скорость ↓", rate(user.get("rate_limit_down_bytes_per_sec"))),
+    ("Медиа ↑", media_rate(user.get("media_rate_limit_up_bytes_per_sec"))),
+    ("Медиа ↓", media_rate(user.get("media_rate_limit_down_bytes_per_sec"))),
     ("Макс. соединений", "без лимита" if user.get("max_connections") is None else str(user["max_connections"])),
     ("Заметка", user.get("note") or "—"),
     ("Свой ad_tag", user.get("ad_tag") or "общий"),
+    ("Режимы", ", ".join(user["modes"]) if user.get("modes") else "все режимы сервера"),
     ("Соединений", str(stats.get("active_connections", 0))),
     ("Уникальных IP", str(stats.get("unique_ips_active", 0))),
     ("Устройств", "{} подключено · {} за 15 мин".format(stats.get("devices_connected", 0), stats.get("devices", 0))),
@@ -912,7 +1038,7 @@ cmd_users() {
         list)
             cmd_users_list ;;
         add)
-            ((${#cargs[@]} >= 2)) || { err 'Использование: install.sh users add ИМЯ'; return 1; }
+            ((${#cargs[@]} >= 2)) || { err 'Использование: install.sh users add ИМЯ [--secret HEX] [--modes ee,dd,web]'; return 1; }
             cmd_users_add "${cargs[1]}" ;;
         enable)
             ((${#cargs[@]} >= 2)) || { err 'Использование: install.sh users enable ИМЯ'; return 1; }
@@ -933,7 +1059,7 @@ cmd_users() {
             ((${#cargs[@]} >= 2)) || { err 'Использование: install.sh users devices ИМЯ'; return 1; }
             cmd_users_devices "${cargs[1]}" ;;
         set)
-            ((${#cargs[@]} >= 4)) || { err 'Использование: install.sh users set ИМЯ expires_at|data_quota_bytes|max_unique_ips|max_devices|canary|rate_limit_up_bytes_per_sec|rate_limit_down_bytes_per_sec|note|ad_tag ЗНАЧЕНИЕ'; return 1; }
+            ((${#cargs[@]} >= 4)) || { err 'Использование: install.sh users set ИМЯ expires_at|data_quota_bytes|max_unique_ips|max_devices|canary|rate_limit_up_bytes_per_sec|rate_limit_down_bytes_per_sec|media_rate_limit_up_bytes_per_sec|media_rate_limit_down_bytes_per_sec|note|ad_tag|modes ЗНАЧЕНИЕ'; return 1; }
             cmd_users_set "${cargs[1]}" "${cargs[2]}" "${cargs[3]}" ;;
         reset-quota)
             ((${#cargs[@]} >= 2)) || { err 'Использование: install.sh users reset-quota ИМЯ'; return 1; }
@@ -942,6 +1068,151 @@ cmd_users() {
             cmd_audit "${cargs[1]-}" ;;
         *)
             err "Неизвестное действие users: $action (list|add|enable|disable|remove|rotate|show|devices|set|reset-quota|audit)"
+            return 1 ;;
+    esac
+}
+
+# ---------------------------------------------------------------------------
+# Медиа-шейпинг: живые правила через API (/v1/shaping), без перезапуска
+# ---------------------------------------------------------------------------
+shaping_body() { # shaping_body ПРАВИЛО ПОЛЕ ЗНАЧЕНИЕ — печатает JSON-тело PATCH или причину отказа (код 1)
+    python3 - "${1-}" "${2-}" "${3-}" <<'PY'
+import json
+import re
+import sys
+
+rule, field, raw = sys.argv[1], sys.argv[2], sys.argv[3].strip()
+MAX_RATE = 100_000_000
+MIN_BURST, MAX_BURST = 16, 1024 * 1024
+
+
+def fail(message):
+    print(message, file=sys.stderr)
+    sys.exit(1)
+
+
+if rule not in ("media_download", "media_upload"):
+    fail("Правило: media_download (загрузка медиа клиентом) или media_upload (отправка)")
+if field in ("user_kbps", "total_kbps"):
+    if not re.fullmatch(r"\d{1,9}", raw) or int(raw) > MAX_RATE:
+        fail("{}: целое число кбит/с от 0 (без лимита) до {}".format(field, MAX_RATE))
+    value = int(raw)
+elif field == "burst_kib":
+    if not re.fullmatch(r"\d{1,7}", raw) or not (int(raw) == 0 or MIN_BURST <= int(raw) <= MAX_BURST):
+        fail("burst_kib: 0 (по умолчанию) или от {} до {} КиБ".format(MIN_BURST, MAX_BURST))
+    value = int(raw)
+elif field == "dcs":
+    if raw.lower() in ("", "all", "none", "-", "все"):
+        value = []
+    else:
+        value = []
+        for part in raw.split(","):
+            part = part.strip()
+            if not re.fullmatch(r"-[1-5]", part):
+                fail("dcs: медиа-DC через запятую (-1…-5), например -2,-4; all — все медиа-DC")
+            if int(part) in value:
+                fail("dcs: DC {} указан дважды".format(part))
+            value.append(int(part))
+else:
+    fail("Поле: user_kbps, total_kbps, burst_kib или dcs")
+print(json.dumps({rule: {field: value}}, ensure_ascii=True, separators=(",", ":")))
+PY
+}
+
+shaping_render() { # shaping_render — читает ответ /v1/shaping из stdin, печатает строки «ПОДПИСЬ<TAB>ЗНАЧЕНИЕ»
+    python3 -c '
+import json
+import sys
+
+data = json.load(sys.stdin).get("data") or {}
+
+
+def rate(kbps):
+    kbps = int(kbps or 0)
+    if kbps == 0:
+        return "без лимита"
+    return "{} кбит/с (≈{:.2f} МБ/с)".format(kbps, kbps * 125 / 1e6)
+
+
+def speed(bps):
+    value = float(bps or 0)
+    for unit in ("Б/с", "КиБ/с", "МиБ/с", "ГиБ/с"):
+        if value < 1024 or unit == "ГиБ/с":
+            return "{:.0f} {}".format(value, unit) if unit == "Б/с" else "{:.1f} {}".format(value, unit)
+        value /= 1024
+
+
+def dcs(items):
+    return ", ".join(str(dc) for dc in items) if items else "все медиа-DC"
+
+
+source = data.get("source")
+rows = [("Источник", "API (до перезапуска или reset)" if source == "api" else "файл конфигурации")]
+names = (("media_download", "Медиа ↓ (Telegram → клиент)"), ("media_upload", "Медиа ↑ (клиент → Telegram)"))
+effective = data.get("effective") or {}
+configured = data.get("configured") or {}
+state = data.get("state") or {}
+for key, title in names:
+    rule = effective.get(key) or {}
+    live = state.get(key) or {}
+    rows.append(("", ""))
+    rows.append((title, ""))
+    rows.append(("  На пользователя", rate(rule.get("user_kbps"))))
+    rows.append(("  Всего на сервер", rate(rule.get("total_kbps"))))
+    burst = int(rule.get("burst_kib") or 0)
+    rows.append(("  Запас (burst)", "{} КиБ".format(burst) if burst else "по умолчанию"))
+    rows.append(("  DC", dcs(rule.get("dcs") or [])))
+    if source == "api" and configured.get(key) != rule:
+        base = configured.get(key) or {}
+        rows.append(("  В конфиге", "{} / всего {} / burst {} / DC {}".format(
+            rate(base.get("user_kbps")), rate(base.get("total_kbps")),
+            base.get("burst_kib", 0), dcs(base.get("dcs") or []))))
+    rows.append(("  Активных", "{} (тяжёлых {})".format(live.get("active_users", 0), live.get("heavy_users", 0))))
+    rows.append(("  Лёгкие используют", speed(live.get("light_bytes_per_sec", 0))))
+for label, value in rows:
+    print("{}\t{}".format(label, value))
+'
+}
+
+cmd_shaping_show() {
+    local response rows label value
+    response=$(api_try GET /v1/shaping 2>&1) \
+        || { err "Нет связи с API: ${response:-ошибка curl}"; return 1; }
+    api_check "$response" 2>/dev/null || { err "Не удалось получить правила шейпинга:$(api_check "$response" 2>&1 || true)"; return 1; }
+    rows=$(printf '%s' "$response" | shaping_render) || { err 'Не удалось разобрать ответ'; return 1; }
+    section 'Медиа-шейпинг'
+    while IFS=$'\t' read -r label value; do
+        if [[ -z $label ]]; then printf '\n'; else kv "$label" "$value"; fi
+    done <<<"$rows"
+}
+
+cmd_shaping_set() { # cmd_shaping_set ПРАВИЛО ПОЛЕ ЗНАЧЕНИЕ — изменить одно поле живого правила
+    local body response msg
+    body=$(shaping_body "${1-}" "${2-}" "${3-}" 2>&1) || { err "$body"; return 1; }
+    response=$(api_try PATCH /v1/shaping "$body" 2>&1) \
+        || { err "Нет связи с API: ${response:-ошибка curl}"; return 1; }
+    msg=$(api_check "$response" 2>&1) || { err "Не удалось изменить шейпинг:${msg}"; return 1; }
+    ok "Шейпинг $1.$2 обновлён · действует до перезапуска или shaping reset"
+}
+
+cmd_shaping_reset() {
+    local response msg
+    response=$(api_try DELETE /v1/shaping 2>&1) \
+        || { err "Нет связи с API: ${response:-ошибка curl}"; return 1; }
+    msg=$(api_check "$response" 2>&1) || { err "Не удалось сбросить шейпинг:${msg}"; return 1; }
+    ok 'Шейпинг возвращён к правилам из файла конфигурации'
+}
+
+cmd_shaping() { # cmd_shaping [show|set ПРАВИЛО ПОЛЕ ЗНАЧЕНИЕ|reset]
+    local action=${1-show}
+    case $action in
+        show) cmd_shaping_show ;;
+        set)
+            (($# >= 4)) || { err 'Использование: install.sh shaping set media_download|media_upload user_kbps|total_kbps|burst_kib|dcs ЗНАЧЕНИЕ'; return 1; }
+            cmd_shaping_set "$2" "$3" "$4" ;;
+        reset) cmd_shaping_reset ;;
+        *)
+            err "Неизвестное действие shaping: $action (show|set|reset)"
             return 1 ;;
     esac
 }
@@ -1067,6 +1338,116 @@ cmd_links() {
     done <<< "$names"
     return "$rc"
 }
+
+# WEB-прокси: настройки шлюза (/v1/config) и живые счётчики (/v1/web).
+cmd_web() {
+    local web config
+    section 'mtdd · WEB-прокси'
+    web=$(api GET /v1/web 2>/dev/null) || { err 'API не отвечает'; return 1; }
+    config=$(api GET /v1/config 2>/dev/null) || config='{}'
+    WEB_JSON=$web CONFIG_JSON=$config python3 - <<'PY' || { err 'Не удалось разобрать /v1/web'; return 1; }
+import json, os
+web = json.loads(os.environ["WEB_JSON"]).get("data", {})
+config = json.loads(os.environ["CONFIG_JSON"]).get("data", {}).get("config", {})
+settings = config.get("web", {}) if isinstance(config, dict) else {}
+if not web.get("enabled"):
+    print("  WEB-прокси выключен. Включить: sudo mtdd-ctl modes ee,web --web-domain ВАШ-ДОМЕН")
+    print("  (нужна A-запись домена на этот сервер, порты 80 и 443)")
+    raise SystemExit(0)
+def row(key, value):
+    print("  {:<22} {}".format(key, value))
+hosts = ", ".join(web.get("hosts", [])) or "—"
+base = web.get("base_path") or ""
+row("Хосты", hosts + (" · путь /" + base + "/" if base else ""))
+row("Транспорт", {"websocket": "WebSocket (запасной — HTTPS)", "https": "HTTPS"}.get(web.get("carrier"), web.get("carrier", "?")))
+own_tls = bool(settings.get("tls_cert_path"))
+row("TLS", "свой, сессии в ядре (kTLS)" if own_tls else "фронт за маскировкой (Caddy)")
+row("Сайт-приманка", settings.get("decoy", "?"))
+tls_domain = config.get("tls_domain", "")
+if tls_domain and tls_domain.lower() in [h.lower() for h in web.get("hosts", [])]:
+    row("FakeTLS", "на том же домене — различим при активной проверке (дайте ee другой tls_domain)")
+elif tls_domain:
+    row("FakeTLS", "отдельный домен " + tls_domain)
+stats = web.get("stats", {})
+live = stats.get("sessions_live", 0)
+ws = stats.get("sessions_websocket", 0)
+print()
+row("Сессий", "{} (WebSocket {}, HTTPS {}) · всего создано {}".format(live, ws, max(live - ws, 0), stats.get("sessions_created", 0)))
+row("Потоков", "{} · отказов {}".format(stats.get("streams_live", 0), stats.get("stream_refused", 0)))
+row("Страниц моста", stats.get("bridge_pages", 0))
+row("Запросов к сайту", stats.get("decoy_requests", 0))
+row("Локальных 404", "{} (подлинная метка не по назначению)".format(stats.get("local_404", 0)))
+print()
+print("  Ссылки tg://webproxy — sudo mtdd-ctl links")
+PY
+}
+
+# cmd_modes [СПИСОК] — показать режимы сервера или сменить их (ee, dd, web).
+# Для web нужен свой домен (--web-domain или из конфигурации): Caddy выпускает
+# сертификат, mtdd перезапускается. Ошибка WEB-настройки завершает команду.
+cmd_modes() {
+    local current candidate
+    current=$(config_modes) || { err 'Не удалось прочитать конфигурацию'; return 1; }
+    if ((${#cargs[@]} == 0)); then
+        section 'mtdd · режимы'
+        kv 'Включены' "${current//,/, }"
+        has_mode "$current" ee && kv 'ee' "FakeTLS под $(cfg_get tls_domain '?')" || kv 'ee' 'выключен'
+        has_mode "$current" dd && kv 'dd' 'обфускация без TLS (заметна для DPI)' || kv 'dd' 'выключен'
+        if has_mode "$current" web; then
+            kv 'web' "WEB-прокси: $(python3 -c 'import json,sys; print(", ".join((json.load(open(sys.argv[1])).get("web") or {}).get("hosts") or []))' "$MTDD_CONF")"
+        else
+            kv 'web' 'выключен'
+        fi
+        printf '\n'
+        step 'Сменить: sudo mtdd-ctl modes ee,dd,web [--domain FAKETLS-ДОМЕН] [--web-domain WEB-ДОМЕН]'
+        step 'Режимы пользователя: sudo mtdd-ctl users set ИМЯ modes ee,web (none — все режимы сервера)'
+        return 0
+    fi
+    modes=$(normalize_modes "${cargs[0]}") || { err 'Режимы: список из ee, dd, web через запятую'; return 1; }
+    if [[ $modes == "$current" && -z $web_domain && -z $domain ]]; then
+        ok "Режимы не изменились: ${modes//,/, }"
+        return 0
+    fi
+    public_host=$(cfg_get public_host '')
+    public_port=$(cfg_get public_port '')
+    mode_inputs_from_config
+    has_mode "$modes" web && web_setup "$web_domain"
+    candidate=$(mktemp /etc/mtdd/.config.XXXXXXXX)
+    write_mode_config "$MTDD_CONF" "$candidate"
+    chown root:mtdd "$candidate"
+    chmod 0640 "$candidate"
+    if ! "$MTDD_BIN" --config "$candidate" --check-config >/dev/null; then
+        rm -f -- "$candidate"
+        err 'Проверка конфигурации не пройдена; режимы не изменены'
+        return 1
+    fi
+    mv -f -- "$candidate" "$MTDD_CONF"
+    ok "Режимы: ${modes//,/, }"
+    systemctl restart "$MTDD_SERVICE" || { err 'Не удалось перезапустить службу'; return 1; }
+    ok 'Служба перезапущена; ссылки:'
+    sleep 1
+    cargs=()
+    cmd_links
+}
+
+# Меню: смена режимов в подоболочке — die в настройке WEB не закрывает меню.
+menu_modes() {
+    local list web
+    menu_run cmd_modes
+    menu_read list '  › Новые режимы (ee,dd,web; Enter — оставить): ' || return 0
+    [[ -n $list ]] || return 0
+    if has_mode "$(normalize_modes "$list" 2>/dev/null || true)" web &&
+        [[ -z $(python3 -c 'import json,sys; print(((json.load(open(sys.argv[1])).get("web") or {}).get("hosts") or [""])[0])' "$MTDD_CONF") ]]; then
+        menu_read web '  › Домен WEB-прокси (A-запись на этот сервер): ' || return 0
+        web_domain=$web
+    fi
+    cargs=("$list")
+    menu_run in_subshell cmd_modes
+    cargs=()
+    menu_pause
+}
+
+in_subshell() { ( "$@" ); }
 
 cmd_rotate() {
     ((${#cargs[@]} >= 1)) || { err 'Использование: install.sh rotate ИМЯ'; return 1; }
@@ -2153,6 +2534,21 @@ cmd_uninstall() {
     # Stopping the tuning unit restores exactly the interface values it set.
     systemctl disable --now "$MTDD_NETTUNE_SERVICE" 2>/dev/null || true
     rm -f -- "$MTDD_NETTUNE_UNIT" "$MTDD_NETTUNE"
+    # WEB: copies of the certificate and our Caddy sites; Caddy itself stays.
+    systemctl disable --now "$MTDD_CERT_UNIT.path" "$MTDD_CERT_UNIT.timer" 2>/dev/null || true
+    rm -f -- "/etc/systemd/system/$MTDD_CERT_UNIT".{service,path,timer} "$MTDD_CERT_SYNC" "$MTDD_TLS_MODULE_CONF"
+    if [[ -f $MTDD_CADDY_SNIPPET ]]; then
+        rm -f -- "$MTDD_CADDY_SNIPPET"
+        if [[ -f $MTDD_CADDY_FILE ]]; then
+            if [[ -f $MTDD_CADDY_FILE.mtdd-backup ]]; then
+                mv -f -- "$MTDD_CADDY_FILE.mtdd-backup" "$MTDD_CADDY_FILE"
+            else
+                sed -i '/^# Sites of the mtdd WEB proxy (mtdd installer)\.$/d; \#^import /etc/caddy/mtdd\.caddy$#d' "$MTDD_CADDY_FILE"
+            fi
+            systemctl reload caddy 2>/dev/null || true
+        fi
+        ok 'Сайты mtdd убраны из Caddy (сам Caddy и его сертификаты оставлены)'
+    fi
     systemctl daemon-reload 2>/dev/null || true
     remove_ctl_links
     rm -f -- "$MTDD_BIN" "$MTDD_CTL"
@@ -2164,7 +2560,7 @@ cmd_uninstall() {
         remove_state=1
     fi
     if ((remove_state)); then
-        rm -rf -- /etc/mtdd "$MTDD_STATE"
+        rm -rf -- /etc/mtdd "$MTDD_STATE" "$MTDD_SITE"
         getent passwd mtdd >/dev/null 2>&1 && userdel mtdd 2>/dev/null || true
         ok 'Конфигурация, токен и пользователи удалены'
     else
@@ -2215,7 +2611,8 @@ menu_user_policy() { # menu_user_policy ИМЯ — политики одного
         menu_row 4 'Лимит уникальных IP' 9 'Отключить'
         menu_row 5 'Лимит скорости ↑' 10 'Сбросить квоту'
         menu_row 11 'Лимит устройств' 12 'Устройства'
-        menu_row 0 'Назад'
+        menu_row 13 'Медиа-лимит ↓' 14 'Медиа-лимит ↑'
+        menu_row 15 'Режимы ee · dd · web' 0 'Назад'
         menu_footer
         menu_read choice '  › ' || return 0
         case $choice in
@@ -2230,7 +2627,10 @@ menu_user_policy() { # menu_user_policy ИМЯ — политики одного
             9) menu_run cmd_users_action "$name" disable; menu_pause ;;
             10) menu_run cmd_users_action "$name" reset-quota; menu_pause ;;
             12) menu_run cmd_users_devices "$name"; menu_pause ;;
+            13) menu_ask_set "$name" media_rate_limit_down_bytes_per_sec 'Медиа ↓ в секунду (например 1M; 0 — без личного лимита; Enter/none — как в конфиге)'; menu_pause ;;
+            14) menu_ask_set "$name" media_rate_limit_up_bytes_per_sec 'Медиа ↑ в секунду (например 1M; 0 — без личного лимита; Enter/none — как в конфиге)'; menu_pause ;;
             11) menu_ask_set "$name" max_devices 'Макс. устройств (по auth_key_id; Enter/none — без лимита)'; menu_pause ;;
+            15) menu_ask_set "$name" modes 'Режимы через запятую (ee,dd,web; Enter/none — все режимы сервера)'; menu_pause ;;
             0|q|Q) return 0 ;;
             *) : ;;
         esac
@@ -2254,7 +2654,12 @@ menu_users() {
                 menu_pause ;;
             2)
                 menu_read name '  › Имя нового пользователя: ' || return 0
-                [[ -n $name ]] && menu_run cmd_users_add "$name"
+                if [[ -n $name ]]; then
+                    menu_read user_secret '  › Секрет (32 hex; Enter — случайный): ' || return 0
+                    menu_read modes '  › Режимы (ee,dd,web; Enter — все режимы сервера): ' || return 0
+                    menu_run cmd_users_add "$name"
+                    user_secret= modes=
+                fi
                 menu_pause ;;
             3)
                 menu_read name '  › Имя пользователя: ' || return 0
@@ -2279,6 +2684,37 @@ menu_users() {
                 [[ -n $name ]] && menu_user_policy "$name" ;;
             8)
                 menu_run cmd_audit 20
+                menu_pause ;;
+            0|q|Q) return 0 ;;
+            *) : ;;
+        esac
+    done
+}
+
+menu_shaping() {
+    local choice rule field value
+    while :; do
+        menu_frame 'Медиа-шейпинг' ''
+        menu_row 1 'Правила и нагрузка' 3 'Вернуть из конфига'
+        menu_row 2 'Изменить поле' 0 'Назад'
+        menu_footer
+        menu_read choice '  › ' || return 0
+        case $choice in
+            1) menu_run cmd_shaping_show; menu_pause ;;
+            2)
+                menu_read rule '  › Правило (1 — media_download ↓, 2 — media_upload ↑): ' || return 0
+                case $rule in
+                    1|'') rule=media_download ;;
+                    2) rule=media_upload ;;
+                esac
+                menu_read field '  › Поле (user_kbps, total_kbps, burst_kib, dcs): ' || return 0
+                menu_read value '  › Значение (кбит/с, КиБ или DC через запятую, all — все): ' || return 0
+                [[ -n $field ]] && menu_run cmd_shaping_set "$rule" "$field" "$value"
+                menu_pause ;;
+            3)
+                if confirm 'Сбросить изменения шейпинга из API и вернуть правила конфигурации?'; then
+                    menu_run cmd_shaping_reset
+                fi
                 menu_pause ;;
             0|q|Q) return 0 ;;
             *) : ;;
@@ -2329,14 +2765,15 @@ cmd_menu() {
     local choice host port
     while :; do
         if ((ui_color)); then printf '\033[H\033[2J' >/dev/tty; fi
-        banner 'управление прокси · MTProto / FakeTLS' >/dev/tty
+        banner 'управление прокси · MTProto / FakeTLS / WEB' >/dev/tty
         menu_frame 'Разделы' "$(service_badge)"
         menu_row 1 'Статус' 6 'Метрики · графики'
         menu_row 2 'Пользователи' 7 'Обновить бинарник'
         menu_row 3 'Ссылки' 8 'Публичный адрес'
         menu_row 4 'Журнал' 9 'Проверить конфигурацию'
         menu_row 5 'Перезапуск службы' 10 'Подозрительные адреса'
-        menu_row 0 'Выход'
+        menu_row 11 'Медиа-шейпинг' 12 'WEB-прокси'
+        menu_row 13 'Режимы: ee · dd · web' 0 'Выход'
         menu_footer
         printf '  %sРаздел — цифра · q — выход%s\n\n' "$dim" "$reset" >/dev/tty
         menu_read choice '  › ' || break
@@ -2351,6 +2788,11 @@ cmd_menu() {
             10)
                 menu_run cmd_suspects list
                 menu_pause ;;
+            11) menu_shaping ;;
+            12)
+                menu_run cmd_web
+                menu_pause ;;
+            13) menu_modes ;;
             4)
                 menu_run cmd_logs 50
                 menu_pause ;;
@@ -2411,11 +2853,23 @@ users_path = Path(config['users_path'])
 if not users_path.is_absolute():
     users_path = Path('/etc/mtdd') / users_path
 users = json.loads(users_path.read_text())['users']
+server = config.get('modes') or (['ee'] + (['web'] if (config.get('web') or {}).get('enabled') else []))
+hosts = (config.get('web') or {}).get('hosts') or []
 for user in users:
-    query = urlencode({'server': config['public_host'],
-                       'port': config.get('public_port', config['proxy_port']),
-                       'secret': 'ee' + user['secret'] + config['tls_domain'].encode('ascii').hex()})
-    print(f"  {user['name']}{' (disabled)' if not user['enabled'] else ''}: https://t.me/proxy?{query}")
+    modes = [m for m in server if not user.get('modes') or m in user['modes']]
+    name = user['name'] + ('' if user['enabled'] else ' (disabled)')
+    port = config.get('public_port', config['proxy_port'])
+    if 'ee' in modes and config.get('tls_domain'):
+        query = urlencode({'server': config['public_host'], 'port': port,
+                           'secret': 'ee' + user['secret'] + config['tls_domain'].encode('ascii').hex()})
+        print(f"  {name}: https://t.me/proxy?{query}")
+    if 'dd' in modes:
+        query = urlencode({'server': config['public_host'], 'port': port, 'secret': 'dd' + user['secret']})
+        print(f"  {name} · dd: https://t.me/proxy?{query}")
+    if 'web' in modes:
+        for host in hosts:
+            query = urlencode({'server': host, 'secret': 'dd' + user['secret']})
+            print(f"  {name} · WEB: https://t.me/webproxy?{query}")
 PY
 }
 
@@ -2611,7 +3065,7 @@ download_and_stage() {
 
 run_install() {
     init_base_url
-    banner 'установка прокси · MTProto / FakeTLS'
+    banner 'установка прокси · MTProto · FakeTLS · WEB'
     ((EUID == 0)) || die 'Для установки службы нужны права root: запустите через sudo'
     [[ $output == /usr/local/bin/mtdd ]] || die '--output доступен только вместе с --binary-only'
     for cmd in python3 systemctl useradd getent; do need "$cmd"; done
@@ -2623,30 +3077,71 @@ run_install() {
     else
         fresh=1
         needs_dialog=0
-        if [[ -z $domain || -z $ad_tag ]]; then needs_dialog=1; fi
+        if [[ -n $modes ]]; then
+            modes=$(normalize_modes "$modes") || die 'Режимы: список из ee, dd, web через запятую (например ee,web)'
+        fi
+        # Диалог — когда чего-то не хватает; без --modes режим по умолчанию ee.
+        if [[ -z $ad_tag ]] || { has_mode "${modes:-ee}" ee && [[ -z $domain ]]; } ||
+            { has_mode "${modes:-ee}" web && [[ -z $web_domain ]]; }; then
+            needs_dialog=1
+        fi
         [[ ! -e $MTDD_STATE/users.json ]] || die 'Найдены существующие пользователи; перезапись запрещена'
         section 'Настройка прокси'
-        step 'FakeTLS-домен — маскировка, а не адрес вашего сервера.'
         if ((needs_dialog)); then
-            has_tty || die 'Для новой установки укажите --domain (либо запустите установщик в терминале)'
+            has_tty || die 'Для новой установки укажите --domain (для ee), --web-domain (для web) и --ad-tag либо запустите установщик в терминале'
             if ((!channel_set)); then
                 printf '  Каналы: main — основной, dev — тестовый\n\n' >/dev/tty
                 prompt channel 'Канал сборки (main/dev)' "$channel"
                 [[ $channel == main || $channel == dev ]] || die 'Для --branch укажите main или dev'
             fi
-            [[ -n $domain ]] || prompt domain 'Домен FakeTLS'
+            if ((!modes_set)); then
+                printf '  Режимы: ee — FakeTLS (маскировка под TLS чужого сайта), dd — обычная\n' >/dev/tty
+                printf '  обфускация без TLS (легко распознаётся DPI), web — WEB-прокси через свой\n' >/dev/tty
+                printf '  домен и сайт (нужна A-запись на этот сервер и порт 443)\n\n' >/dev/tty
+                prompt modes 'Режимы через запятую' "${modes:-ee}"
+                modes=$(normalize_modes "$modes") || die 'Режимы: список из ee, dd, web через запятую (например ee,web)'
+            fi
+            if has_mode "$modes" ee; then
+                step 'FakeTLS-домен — маскировка, а не адрес вашего сервера.'
+                [[ -n $domain ]] || prompt domain 'Домен FakeTLS'
+            fi
+            if has_mode "$modes" web; then
+                step 'WEB-домен — ваш собственный домен с A-записью на этот сервер.'
+                [[ -n $web_domain ]] || prompt web_domain 'Домен WEB-прокси'
+            fi
             # Рекламный тег необязателен: пусто — прокси без спонсорского канала.
             [[ -n $ad_tag ]] || prompt ad_tag 'Рекламный тег Telegram (32 hex, Enter — пропустить)' ""
             ((!port_set)) && prompt proxy_port 'TCP-порт прокси' "$proxy_port"
             ((!user_set)) && prompt user_name 'Имя первого пользователя' "$user_name"
         fi
-        [[ -n $domain ]] || die 'Укажите домен FakeTLS через --domain'
+        modes=${modes:-ee}
+        if has_mode "$modes" ee; then
+            [[ -n $domain ]] || die 'Режим ee: укажите домен FakeTLS через --domain'
+        fi
+        if has_mode "$modes" web; then
+            [[ -n $web_domain ]] || die 'Режим web: укажите свой домен через --web-domain'
+        fi
     fi
     if ((fresh)); then
         [[ -z $ad_tag || ( $ad_tag =~ ^[[:xdigit:]]{32}$ && $ad_tag != 00000000000000000000000000000000 ) ]] || die 'Тег должен содержать 32 hex-символа и не состоять из нулей (или быть пустым)'
         valid_port "$proxy_port" || die 'Порт прокси должен быть в диапазоне 1–65535'
         [[ $user_name =~ ^[A-Za-z0-9_-]{1,32}$ ]] || die 'Имя пользователя: 1–32 символа A–Z, a–z, 0–9, _ или -'
-        valid_dns_name "$domain" || die 'Неверное DNS-имя FakeTLS'
+        [[ -z $domain ]] || valid_dns_name "$domain" || die 'Неверное DNS-имя FakeTLS'
+        [[ -z $user_secret ]] || valid_secret "$user_secret" || die 'Секрет: 32 шестнадцатеричных символа'
+        user_secret=${user_secret,,}
+        if has_mode "$modes" web; then
+            web_domain=${web_domain,,}
+            valid_dns_name "$web_domain" || die 'Неверное DNS-имя WEB-прокси'
+            [[ ${public_port:-$proxy_port} == 443 ]] ||
+                die 'Режим web работает только на порту 443 (ссылки tg://webproxy не несут порта)'
+            if has_mode "$modes" ee && [[ ${domain,,} == "$web_domain" ]]; then
+                warn 'FakeTLS и WEB на одном домене различимы при активной проверке; дайте ee другой домен'
+            fi
+        fi
+    elif [[ -n $modes ]]; then
+        # Обновление с --modes: недостающее берём из текущей конфигурации.
+        modes=$(normalize_modes "$modes") || die 'Режимы: список из ee, dd, web через запятую (например ee,web)'
+        mode_inputs_from_config
     fi
     if ((!fresh)) && [[ -z $public_host ]]; then
         public_host=$(python3 -c "import json; print(json.load(open('$MTDD_CONF')).get('public_host', ''))") || die 'Не удалось прочитать существующую конфигурацию'
@@ -2669,11 +3164,14 @@ run_install() {
     fi
     section 'Параметры установки'
     if ((fresh)); then
-        step "Режим: новая установка · канал: $channel"
-        step "FakeTLS: $domain · локальный порт: $proxy_port · пользователь: $user_name"
-        step 'Маскировка проб: автоматический релей по SNI на реальный сайт'
+        step "Новая установка · канал: $channel · режимы: ${modes//,/, }"
+        has_mode "$modes" ee && step "FakeTLS (ee): $domain · маскировка проб: релей по SNI на реальный сайт"
+        has_mode "$modes" dd && warn 'dd: обфускация без TLS — работает там, где DPI не фильтрует'
+        has_mode "$modes" web && step "WEB: https://$web_domain · сертификат Let's Encrypt через Caddy"
+        step "Локальный порт: $proxy_port · пользователь: $user_name"
     else
-        step "Режим: обновление · канал: $channel · пользователи и токен сохраняются"
+        step "Обновление · канал: $channel · пользователи и токен сохраняются"
+        [[ -n $modes ]] && step "Режимы: ${modes//,/, }"
     fi
     step "Публичный адрес для ссылок: $public_host${public_port:+:$public_port}"
 
@@ -2690,7 +3188,8 @@ run_install() {
     install -d -m 0700 -o mtdd -g mtdd "$MTDD_STATE"
     if ((fresh)); then
         MTDD_INSTALL_DOMAIN=$domain MTDD_INSTALL_TAG=$ad_tag MTDD_INSTALL_PORT=$proxy_port \
-        MTDD_INSTALL_USER=$user_name MTDD_PUBLIC_HOST=$public_host MTDD_PUBLIC_PORT=$public_port python3 - <<'PY'
+        MTDD_INSTALL_USER=$user_name MTDD_INSTALL_SECRET=$user_secret \
+        MTDD_PUBLIC_HOST=$public_host MTDD_PUBLIC_PORT=$public_port python3 - <<'PY'
 import json
 import os
 import secrets
@@ -2698,15 +3197,18 @@ from pathlib import Path
 
 config = {"proxy_host": "0.0.0.0", "proxy_port": int(os.environ["MTDD_INSTALL_PORT"]),
           "control_host": "127.0.0.1", "control_port": 9090,
-          "api_token_env": "MTDD_API_TOKEN", "tls_domain": os.environ["MTDD_INSTALL_DOMAIN"],
+          "api_token_env": "MTDD_API_TOKEN",
           "users_path": "/var/lib/mtdd/users.json"}
+if os.environ["MTDD_INSTALL_DOMAIN"]:
+    config["tls_domain"] = os.environ["MTDD_INSTALL_DOMAIN"]
 if os.environ.get("MTDD_INSTALL_TAG"):
     config["ad_tag"] = os.environ["MTDD_INSTALL_TAG"]
 config["public_host"] = os.environ["MTDD_PUBLIC_HOST"]
 if os.environ["MTDD_PUBLIC_PORT"]:
     config["public_port"] = int(os.environ["MTDD_PUBLIC_PORT"])
 users = {"version": 1, "revision": 1, "users": [{"name": os.environ["MTDD_INSTALL_USER"],
-         "secret": secrets.token_hex(16), "enabled": True, "max_connections": None, "generation": 1}]}
+         "secret": os.environ["MTDD_INSTALL_SECRET"] or secrets.token_hex(16), "enabled": True,
+         "max_connections": None, "generation": 1}]}
 Path('/etc/mtdd/config.json').write_text(json.dumps(config, indent=2) + '\n')
 Path('/etc/mtdd/credentials.env').write_text(''.join(
     f'{name}={secrets.token_hex(32)}\n'
@@ -2719,6 +3221,7 @@ PY
         chmod 0600 /etc/mtdd/credentials.env
         chown mtdd:mtdd "$MTDD_STATE/users.json"
         chmod 0600 "$MTDD_STATE/users.json"
+        write_mode_config "$MTDD_CONF" "$MTDD_CONF"
     else
         # Обновление: дописываем недостающие токены, существующие значения не трогаем.
         python3 - "$MTDD_CREDS" <<'PY'
@@ -2738,6 +3241,17 @@ with open(path, 'r+') as f:  # открытие на месте сохраняе
             add = '\n' + add
         f.write(add)
 PY
+    fi
+    if [[ -n $modes ]]; then
+        has_mode "$modes" web && web_setup "$web_domain"
+        if ((!fresh)); then
+            local modes_candidate
+            modes_candidate=$(mktemp /etc/mtdd/.config.XXXXXXXX)
+            write_mode_config "$MTDD_CONF" "$modes_candidate"
+            chown root:mtdd "$modes_candidate"
+            chmod 0640 "$modes_candidate"
+            mv -f -- "$modes_candidate" "$MTDD_CONF"
+        fi
     fi
     config_candidate=$(mktemp /etc/mtdd/.config.XXXXXXXX)
     trap 'rm -rf -- "$work"; rm -f -- "$staged" "$config_candidate"' EXIT
@@ -2790,7 +3304,7 @@ PY
     install -m 0644 /dev/stdin "$MTDD_UNIT" <<'EOF'
 [Unit]
 Description=mtdd MTProto proxy
-After=network-online.target
+After=network-online.target caddy.service
 Wants=network-online.target
 
 [Service]
@@ -2841,6 +3355,266 @@ EOF
     step 'API-токен:  /etc/mtdd/credentials.env (только root)'
     warn 'Откройте публичный TCP-порт в firewall и настройте NAT при необходимости.'
     line
+}
+
+# ---------------------------------------------------------------------------
+# Режимы и WEB-прокси: Caddy выпускает сертификат и отдаёт сайт-приманку,
+# mtdd сам отвечает по HTTPS на порту прокси с копией сертификата (kTLS).
+# ---------------------------------------------------------------------------
+
+# web_dns_check ДОМЕН АДРЕС — предупреждает, если A-запись домена не на сервере.
+web_dns_check() {
+    local host=$1 expected=$2 resolved
+    resolved=$(python3 - "$host" <<'PY' 2>/dev/null || true
+import socket, sys
+try:
+    print(" ".join(sorted({a[4][0] for a in socket.getaddrinfo(sys.argv[1], 443, socket.AF_INET)})))
+except OSError:
+    pass
+PY
+)
+    if [[ -z $resolved ]]; then
+        warn "WEB: $host пока не резолвится; сертификат выпускается, только когда A-запись указывает на этот сервер"
+    elif [[ -n $expected && " $resolved " != *" $expected "* ]]; then
+        warn "WEB: $host указывает на $resolved, а не на $expected — сертификат не выпустится"
+    fi
+}
+
+ensure_caddy() {
+    command -v caddy >/dev/null 2>&1 && return 0
+    command -v apt-get >/dev/null 2>&1 ||
+        die 'WEB: нужен Caddy (https://caddyserver.com/docs/install); установите его и повторите'
+    step 'WEB: устанавливаю Caddy из официального репозитория…'
+    local keyring=/usr/share/keyrings/caddy-stable-archive-keyring.gpg
+    local list=/etc/apt/sources.list.d/caddy-stable.list
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq debian-keyring debian-archive-keyring \
+        apt-transport-https curl gnupg >/dev/null
+    curl -1sLf https://dl.cloudsmith.io/public/caddy/stable/gpg.key | gpg --dearmor --yes -o "$keyring"
+    curl -1sLf https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt -o "$list"
+    chmod 0644 "$keyring" "$list"
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq caddy >/dev/null
+    command -v caddy >/dev/null 2>&1 || die 'WEB: Caddy не установился'
+}
+
+# Пакетный Caddyfile по умолчанию (одна страница-заглушка на :80) заменяем
+# строкой import; свой Caddyfile оператора дополняем ею (с резервной копией).
+caddy_wire_snippet() {
+    local backup=
+    if [[ -f $MTDD_CADDY_FILE ]] && grep -Eq '^[[:space:]]*import[[:space:]]+/etc/caddy/mtdd\.caddy[[:space:]]*$' "$MTDD_CADDY_FILE"; then
+        :
+    elif [[ ! -f $MTDD_CADDY_FILE ]] || python3 - "$MTDD_CADDY_FILE" <<'PY'
+import re, sys
+text = "\n".join(l.split("#", 1)[0] for l in open(sys.argv[1]).read().splitlines())
+sys.exit(0 if re.sub(r"\s+", " ", text).strip() in (
+    "", ":80 { root * /usr/share/caddy file_server }") else 1)
+PY
+    then
+        if [[ -f $MTDD_CADDY_FILE ]]; then
+            backup="$MTDD_CADDY_FILE.mtdd-backup"
+            cp -a -- "$MTDD_CADDY_FILE" "$backup"
+        fi
+        install -d -m 0755 /etc/caddy
+        printf '# Sites of the mtdd WEB proxy (mtdd installer).\nimport %s\n' "$MTDD_CADDY_SNIPPET" >"$MTDD_CADDY_FILE"
+        chmod 0644 "$MTDD_CADDY_FILE"
+    else
+        backup="$MTDD_CADDY_FILE.mtdd-backup"
+        cp -a -- "$MTDD_CADDY_FILE" "$backup"
+        printf '\n# Sites of the mtdd WEB proxy (mtdd installer).\nimport %s\n' "$MTDD_CADDY_SNIPPET" >>"$MTDD_CADDY_FILE"
+    fi
+    if ! caddy validate --config "$MTDD_CADDY_FILE" --adapter caddyfile >/dev/null 2>&1; then
+        [[ -n $backup ]] && mv -f -- "$backup" "$MTDD_CADDY_FILE"
+        die "WEB: Caddy не принял конфигурацию; проверьте: caddy validate --config $MTDD_CADDY_FILE"
+    fi
+}
+
+# web_setup ДОМЕН — kTLS, Caddy (сертификат, приманка), копия сертификата.
+web_setup() {
+    local host=$1 waited=0
+    section 'WEB-прокси'
+    step "WEB: домен $host · сертификат Let's Encrypt через Caddy, HTTPS отвечает сам mtdd"
+    web_dns_check "$host" "$public_host"
+    if ! modprobe tls 2>/dev/null && [[ ! -d /sys/module/tls ]]; then
+        die 'WEB: нет модуля ядра tls (kTLS); нужно ядро Linux 4.13+ с CONFIG_TLS'
+    fi
+    install -d -m 0755 "$(dirname "$MTDD_TLS_MODULE_CONF")"
+    printf 'tls\n' >"$MTDD_TLS_MODULE_CONF"
+    chmod 0644 "$MTDD_TLS_MODULE_CONF"
+    ensure_caddy
+    if [[ ! -e $MTDD_SITE ]]; then
+        install -d -m 0755 "$MTDD_SITE"
+        cat >"$MTDD_SITE/index.html" <<'HTML'
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Welcome</title></head>
+<body><main><h1>Welcome</h1><p>This site is being set up.</p></main></body></html>
+HTML
+        chmod 0644 "$MTDD_SITE/index.html"
+    fi
+    local email_line=
+    [[ -n $acme_email ]] && email_line=$'\n\t\t\temail '"$acme_email"
+    install -d -m 0755 /etc/caddy
+    cat >"$MTDD_CADDY_SNIPPET" <<EOF
+# mtdd WEB proxy for $host (written by the mtdd installer; rewritten on reinstall).
+# mtdd owns the public HTTPS port: Caddy only issues the certificate and
+# serves the decoy site, both on loopback, plus port 80 for issuance.
+
+# Port 80: certificate issuance (HTTP-01) and the redirect to HTTPS.
+http://$host {
+	redir https://{host}{uri} permanent
+}
+
+# Holds the certificate for $host; mtdd-webcert-sync copies it for mtdd.
+https://$host:18443 {
+	bind 127.0.0.1
+	tls {
+		issuer acme {$email_line
+			disable_tlsalpn_challenge
+		}
+	}
+	respond 404
+}
+
+# The decoy site: what everyone but the Telegram bridge sees on $host.
+# Any Host (the gateway passes the visitor's), bound to loopback only.
+http://:18081 {
+	bind 127.0.0.1
+	root * $MTDD_SITE
+	file_server
+}
+EOF
+    chmod 0644 "$MTDD_CADDY_SNIPPET"
+    caddy_wire_snippet
+    systemctl enable caddy >/dev/null 2>&1 || true
+    systemctl reload caddy 2>/dev/null || systemctl restart caddy || die 'WEB: не удалось запустить Caddy'
+    install -d -m 0755 "$(dirname "$MTDD_CERT_SYNC")" /etc/systemd/system
+    install -m 0755 /dev/stdin "$MTDD_CERT_SYNC" <<EOF
+#!/bin/sh
+# Copies the certificate Caddy keeps for the WEB host to where mtdd reads it
+# (mtdd notices the change and reloads it). mtdd installer.
+set -eu
+host=$host
+data=\${MTDD_CADDY_DATA:-$MTDD_CADDY_DATA}
+crt=\$(ls -t "\$data"/certificates/*/"\$host"/"\$host".crt 2>/dev/null | head -n 1)
+[ -n "\$crt" ] || { echo "mtdd-webcert-sync: no certificate for \$host yet" >&2; exit 1; }
+key=\${crt%.crt}.key
+install -d -m 0750 -o root -g mtdd $MTDD_WEB_TLS
+install -m 0640 -o root -g mtdd "\$key" $MTDD_WEB_TLS/key.pem.new
+install -m 0640 -o root -g mtdd "\$crt" $MTDD_WEB_TLS/cert.pem.new
+mv -f $MTDD_WEB_TLS/key.pem.new $MTDD_WEB_TLS/key.pem
+mv -f $MTDD_WEB_TLS/cert.pem.new $MTDD_WEB_TLS/cert.pem
+EOF
+    step 'WEB: жду сертификат от Let'"'"'s Encrypt (до 3 минут)…'
+    until MTDD_CADDY_DATA=$MTDD_CADDY_DATA "$MTDD_CERT_SYNC" 2>/dev/null; do
+        ((waited < ${MTDD_CERT_WAIT_SECONDS:-180})) ||
+            die "WEB: сертификат для $host не получен. Проверьте A-запись домена и что порт 80 открыт; журнал: journalctl -u caddy"
+        sleep 3
+        waited=$((waited + 3))
+    done
+    local crt
+    crt=$(ls -t "$MTDD_CADDY_DATA"/certificates/*/"$host"/"$host".crt | head -n 1)
+    install -m 0644 /dev/stdin "/etc/systemd/system/$MTDD_CERT_UNIT.service" <<EOF
+[Unit]
+Description=Copy the mtdd WEB host certificate from Caddy
+
+[Service]
+Type=oneshot
+ExecStart=$MTDD_CERT_SYNC
+EOF
+    install -m 0644 /dev/stdin "/etc/systemd/system/$MTDD_CERT_UNIT.path" <<EOF
+[Unit]
+Description=Watch the mtdd WEB host certificate kept by Caddy
+
+[Path]
+PathChanged=$crt
+PathChanged=${crt%.crt}.key
+Unit=$MTDD_CERT_UNIT.service
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    install -m 0644 /dev/stdin "/etc/systemd/system/$MTDD_CERT_UNIT.timer" <<EOF
+[Unit]
+Description=Daily copy of the mtdd WEB host certificate (renewals the path unit missed)
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1h
+Persistent=true
+Unit=$MTDD_CERT_UNIT.service
+
+[Install]
+WantedBy=timers.target
+EOF
+    systemctl daemon-reload
+    systemctl enable --now "$MTDD_CERT_UNIT.path" "$MTDD_CERT_UNIT.timer" >/dev/null 2>&1 || true
+    ok "WEB: сертификат для $host получен"
+}
+
+# mode_inputs_from_config — для смены режимов на установленном сервере:
+# домен FakeTLS и домен WEB, не заданные параметрами, берутся из конфигурации.
+mode_inputs_from_config() {
+    local current
+    current=$(python3 - "$MTDD_CONF" <<'PY'
+import json, sys
+config = json.load(open(sys.argv[1]))
+hosts = (config.get("web") or {}).get("hosts") or [""]
+print(config.get("tls_domain", ""))
+print(hosts[0])
+print(config.get("public_port") or config.get("proxy_port") or "")
+PY
+) || die 'Не удалось прочитать конфигурацию'
+    local current_domain current_web current_port
+    { IFS= read -r current_domain; IFS= read -r current_web; IFS= read -r current_port; } <<<"$current"
+    domain=${domain:-$current_domain}
+    web_domain=${web_domain:-$current_web}
+    web_domain=${web_domain,,}
+    if has_mode "$modes" ee; then
+        [[ -n $domain ]] || die 'Режим ee: укажите домен FakeTLS через --domain'
+        valid_dns_name "$domain" || die 'Неверное DNS-имя FakeTLS'
+    fi
+    if has_mode "$modes" web; then
+        [[ -n $web_domain ]] || die 'Режим web: укажите свой домен через --web-domain'
+        valid_dns_name "$web_domain" || die 'Неверное DNS-имя WEB-прокси'
+        [[ ${public_port:-$current_port} == 443 ]] ||
+            die 'Режим web работает только на порту 443 (ссылки tg://webproxy не несут порта)'
+    fi
+}
+
+# write_mode_config ИСТОЧНИК ЦЕЛЬ — конфигурация с режимами MODES (ee,dd,web):
+# tls_domain из TLS_DOMAIN (если задан), раздел web для WEB_DOMAIN.
+write_mode_config() {
+    MODES=$modes TLS_DOMAIN=$domain WEB_DOMAIN=$web_domain python3 - "$1" "$2" <<'PY'
+import json, os, sys
+from pathlib import Path
+config = json.loads(Path(sys.argv[1]).read_text())
+modes = os.environ["MODES"].split(",")
+# Plain FakeTLS needs no "modes" key (binaries before modes reject it).
+if modes != ["ee"] or "modes" in config:
+    config["modes"] = modes
+if os.environ["TLS_DOMAIN"]:
+    config["tls_domain"] = os.environ["TLS_DOMAIN"]
+web = config.get("web")
+if "web" in modes or web is not None:
+    web = config.setdefault("web", {})
+    web.pop("enabled", None)  # "modes" decides
+    if os.environ["WEB_DOMAIN"]:
+        web["hosts"] = [os.environ["WEB_DOMAIN"]]
+    if "web" in modes:
+        defaults = {
+            "listen": "127.0.0.1:18080", "decoy": "127.0.0.1:18081",
+            "tls_cert_path": "/etc/mtdd/web-tls/cert.pem", "tls_key_path": "/etc/mtdd/web-tls/key.pem",
+            # Anti-DPI on the WEB carrier (docs/web-proxy.md): rotation,
+            # padding to size buckets, coalescing of small messages.
+            "rotate_kib_min": 4096, "rotate_kib_max": 16384,
+            "rotate_seconds_min": 120, "rotate_seconds_max": 600,
+            "pad_bucket_max_bytes": 4096, "coalesce_ms": 5,
+        }
+        for key, value in defaults.items():
+            web.setdefault(key, value)
+Path(sys.argv[2]).write_text(json.dumps(config, indent=2) + "\n")
+PY
 }
 
 # Ядро по умолчанию рассчитано на сотни соединений: очередь приёма, число
@@ -3038,6 +3812,9 @@ if [[ -n $command ]]; then
         logs) mg_require_root && mg_require_install && mg_require_tools && cmd_logs "${cargs[0]-}" ;;
         users) mg_require_root && mg_require_install && mg_require_tools && cmd_users "${cargs[@]}" ;;
         links) mg_require_root && mg_require_install && mg_require_tools && cmd_links "${cargs[@]}" ;;
+        web) mg_require_root && mg_require_install && mg_require_tools && cmd_web ;;
+        modes) mg_require_root && mg_require_install && mg_require_tools && cmd_modes ;;
+        shaping) mg_require_root && mg_require_install && mg_require_tools && cmd_shaping "${cargs[@]}" ;;
         suspects) mg_require_root && mg_require_install && mg_require_tools && cmd_suspects "${cargs[@]}" ;;
         rotate) mg_require_root && mg_require_install && mg_require_tools && cmd_rotate "${cargs[@]}" ;;
         metrics) mg_require_root && mg_require_install && mg_require_tools && cmd_metrics "${cargs[@]}" ;;

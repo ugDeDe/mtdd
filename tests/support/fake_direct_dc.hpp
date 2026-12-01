@@ -144,6 +144,9 @@ public:
         return unsolicited_sent_.load(std::memory_order_relaxed);
     }
     std::uint32_t header_tag() const { return header_tag_.load(std::memory_order_relaxed); }
+    // The obfuscated2 tag the relay must announce (padded intermediate by
+    // default; intermediate for a `plain` WEB stream).
+    void set_expected_tag(std::uint32_t tag) { expected_tag_.store(tag, std::memory_order_relaxed); }
     std::int16_t header_dc() const { return header_dc_.load(std::memory_order_relaxed); }
     bool header_ok() const { return header_ok_.load(std::memory_order_relaxed); }
     const std::vector<std::vector<std::uint8_t>>& payloads() const { return payloads_; }
@@ -188,7 +191,7 @@ private:
             (static_cast<std::uint16_t>(tail[5]) << 8));
         header_tag_.store(tag, std::memory_order_relaxed);
         header_dc_.store(dc, std::memory_order_relaxed);
-        const bool ok = tag == 0xddddddddU && dc == expected_dc_;
+        const bool ok = tag == expected_tag_.load(std::memory_order_relaxed) && dc == expected_dc_;
         header_ok_.store(ok, std::memory_order_relaxed);
         if (!ok) return;
 
@@ -298,6 +301,7 @@ private:
     std::vector<std::vector<std::uint8_t>> unsolicited_;
     bool unsolicited_write_shutdown_{false};
     std::atomic<std::uint32_t> header_tag_{0};
+    std::atomic<std::uint32_t> expected_tag_{0xddddddddU};
     std::atomic<std::int16_t> header_dc_{0};
     std::atomic<bool> header_ok_{false};
     mutable std::mutex payloads_mutex_;

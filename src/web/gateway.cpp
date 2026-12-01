@@ -1,0 +1,2069 @@
+// WEB proxy gateway: one epoll thread behind the TLS front (docs/web-proxy.md).
+//
+// Every request of a WEB host arrives here as plain HTTP/1.1. Only three
+// things are served locally: the bridge page for an authentic capability, the
+// carrier endpoints for an authentic token, and an uncacheable 404 for an
+// authentic credential used the wrong way. Everything else is passed to the
+// decoy site byte for byte. The event loops run on the reactors' threads (loop
+// i on reactor i, Gateway::driver()), and each logical stream of a session is a
+// socketless raw obfuscated2 client of that reactor: bytes move between the
+// session and the core by calls (WebStream / WebStreamPort), never through a
+// socket.
+
+#include "mtdd/web_gateway.hpp"
+
+#include "bridge.hpp"
+#include "mtdd/control.hpp"
+#include "mtdd/protocol.hpp"
+#include "mtdd/web_session.hpp"
+
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/timerfd.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <charconv>
+#include <chrono>
+#include <cstring>
+#include <iostream>
+#include <mutex>
+#include <shared_mutex>
+#include <stdexcept>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace mtdd::web {
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+using Bytes = std::vector<std::uint8_t>;
+
+constexpr std::uint64_t kListenerTag = 1;
+constexpr std::uint64_t kWakeTag = 2;
+constexpr std::uint64_t kTimerTag = 3;  // coalescing deadlines
+constexpr std::uint64_t kKindShift = 60;
+constexpr std::uint64_t kConnKind = 1;
+constexpr std::uint64_t kDecoyKind = 2;
+constexpr std::uint64_t kIdMask = (1ULL << kKindShift) - 1;
+
+constexpr std::size_t kReadChunk = 64U * 1024U;
+constexpr std::size_t kMaxConnBuffer = 4U << 20;       // request bytes held at once
+constexpr std::size_t kMaxUpBody = 4U << 20;
+constexpr std::size_t kMaxCreateBody = 64;
+constexpr std::size_t kSpliceBuffer = 256U * 1024U;
+constexpr std::size_t kWsMaxMessage = 4U << 20;
+constexpr std::size_t kWsOutLimit = 2U << 20;
+// v2: a standalone uplink ACK once this much client data was applied.
+constexpr std::size_t kAckBytes = 256U * 1024U;
+// v2 coalescing (web.coalesce): a downlink below this waits for more.
+constexpr std::size_t kCoalesceBytes = 16U * 1024U;
+// Live bridge bootstraps (two minutes each): room for a mass reconnect of
+// tens of thousands of devices after a restart.
+constexpr std::size_t kMaxBootstraps = 65536;
+constexpr auto kHeadTimeout = std::chrono::seconds(30);
+constexpr auto kDecoyIdle = std::chrono::seconds(300);
+constexpr auto kBootstrapTtl = std::chrono::seconds(120);
+constexpr auto kTick = std::chrono::milliseconds(250);
+
+std::string lower(std::string_view text) {
+    std::string out(text);
+    for (auto& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return out;
+}
+
+struct Net {
+    std::array<std::uint8_t, 16> address{};
+    unsigned prefix{0};
+    bool v6{false};
+};
+
+std::optional<Net> parse_net(const std::string& entry) {
+    Net net;
+    const auto slash = entry.find('/');
+    const std::string address = entry.substr(0, slash);
+    if (inet_pton(AF_INET, address.c_str(), net.address.data()) == 1) {
+        net.prefix = 32;
+    } else if (inet_pton(AF_INET6, address.c_str(), net.address.data()) == 1) {
+        net.prefix = 128;
+        net.v6 = true;
+    } else {
+        return std::nullopt;
+    }
+    if (slash != std::string::npos) net.prefix = static_cast<unsigned>(std::stoul(entry.substr(slash + 1)));
+    return net;
+}
+
+bool net_contains(const Net& net, const std::string& ip) {
+    std::array<std::uint8_t, 16> bytes{};
+    const bool v6 = ip.find(':') != std::string::npos;
+    if (v6 != net.v6) return false;
+    if (inet_pton(v6 ? AF_INET6 : AF_INET, ip.c_str(), bytes.data()) != 1) return false;
+    unsigned bits = net.prefix;
+    for (std::size_t i = 0; bits > 0; ++i, bits = bits >= 8 ? bits - 8 : 0) {
+        const unsigned take = std::min(bits, 8U);
+        const auto mask = static_cast<std::uint8_t>(0xff << (8 - take));
+        if ((bytes[i] & mask) != (net.address[i] & mask)) return false;
+    }
+    return true;
+}
+
+bool numeric_ip(const std::string& text) {
+    std::array<std::uint8_t, 16> bytes{};
+    return inet_pton(AF_INET, text.c_str(), bytes.data()) == 1 ||
+           inet_pton(AF_INET6, text.c_str(), bytes.data()) == 1;
+}
+
+std::optional<std::uint64_t> parse_u64(const std::string* text) {
+    if (text == nullptr || text->empty() || text->size() > 19) return std::nullopt;
+    std::uint64_t value = 0;
+    const auto parsed = std::from_chars(text->data(), text->data() + text->size(), value);
+    if (parsed.ec != std::errc{} || parsed.ptr != text->data() + text->size()) return std::nullopt;
+    return value;
+}
+
+std::array<std::uint8_t, 32> load_token_key(const std::filesystem::path& path, const RandomBytes& random) {
+    std::array<std::uint8_t, 32> key{};
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd >= 0) {
+        struct stat info {};
+        const bool ok = ::fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && (info.st_mode & 077) == 0 &&
+                        info.st_size == static_cast<off_t>(key.size()) &&
+                        ::read(fd, key.data(), key.size()) == static_cast<ssize_t>(key.size());
+        ::close(fd);
+        if (!ok) {
+            throw std::runtime_error("web.token_key_path must be a private (0600) file of 32 bytes");
+        }
+        return key;
+    }
+    if (errno != ENOENT) throw std::runtime_error("cannot open web.token_key_path");
+    random(key);
+    const int out = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (out < 0) throw std::runtime_error("cannot create web.token_key_path");
+    const bool written = ::write(out, key.data(), key.size()) == static_cast<ssize_t>(key.size()) &&
+                         ::fsync(out) == 0;
+    ::close(out);
+    if (!written) throw std::runtime_error("cannot write web.token_key_path");
+    return key;
+}
+
+struct SvHash {
+    using is_transparent = void;
+    std::size_t operator()(std::string_view text) const noexcept { return std::hash<std::string_view>{}(text); }
+};
+struct SvEqual {
+    using is_transparent = void;
+    bool operator()(std::string_view a, std::string_view b) const noexcept { return a == b; }
+};
+using StringSet = std::unordered_set<std::string, SvHash, SvEqual>;
+
+bool url_char(char c) noexcept {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' ||
+           c == '_';
+}
+
+int hex(char c) noexcept {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+}  // namespace
+
+struct Loop;
+
+struct AtomicCounters {
+    std::atomic<std::uint64_t> bridge_pages{0};
+    std::atomic<std::uint64_t> sessions_created{0};
+    std::atomic<std::uint64_t> streams_live{0};
+    std::atomic<std::uint64_t> decoy_requests{0};
+    std::atomic<std::uint64_t> local_404{0};
+    std::atomic<std::uint64_t> stream_refused{0};
+    std::atomic<std::uint64_t> native_tls{0};
+    std::atomic<std::uint64_t> handoffs{0};
+    std::atomic<std::uint64_t> ws_resumes{0};
+    std::atomic<std::uint64_t> ws_rotations{0};
+    std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(SessionEnd::count)> session_ends{};
+    std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(Miss::count)> misses{};
+};
+
+// State shared by every event loop. Sessions themselves belong to one loop
+// (the owner byte of their tokens); only what all loops must agree on is
+// here: the key, the live tokens (so no loop leaks another loop's token to
+// the site) and the session limits.
+struct Shared {
+    Shared(const Config& config, GatewayDeps deps_in)
+        : web(config.web),
+          deps(std::move(deps_in)),
+          random(deps.random ? deps.random : RandomBytes(protocol::system_random())),
+          signer(load_token_key(config.web.token_key_path, random)) {
+        base = web.base_path.empty() ? "/" : "/" + web.base_path + "/";
+        for (const auto& entry : web.trusted_proxies) {
+            if (auto net = parse_net(entry)) trusted.push_back(*net);
+        }
+        hosts.insert(web.hosts.begin(), web.hosts.end());
+        allowed_users.insert(web.users.begin(), web.users.end());
+    }
+
+    void add_token(const std::string& token) {
+        const std::unique_lock lock{tokens_mutex};
+        tokens.insert(token);
+    }
+    void remove_token(const std::string& token) {
+        const std::unique_lock lock{tokens_mutex};
+        tokens.erase(token);
+    }
+    // One more session for `user` if the limits allow it.
+    bool reserve_session(const std::string& user) {
+        const std::lock_guard lock{sessions_mutex};
+        auto& mine = user_sessions[user];
+        if ((web.max_sessions != 0 && total_sessions >= web.max_sessions) ||
+            (web.max_sessions_per_user != 0 && mine >= web.max_sessions_per_user)) {
+            if (mine == 0) user_sessions.erase(user);
+            return false;
+        }
+        ++mine;
+        ++total_sessions;
+        return true;
+    }
+    void release_session(const std::string& user) {
+        const std::lock_guard lock{sessions_mutex};
+        if (const auto found = user_sessions.find(user); found != user_sessions.end() && --found->second == 0) {
+            user_sessions.erase(found);
+        }
+        if (total_sessions != 0) --total_sessions;
+    }
+
+    WebConfig web;
+    GatewayDeps deps;
+    RandomBytes random;
+    TokenSigner signer;
+    std::string base;
+    std::vector<Net> trusted;
+    std::unordered_set<std::string> hosts;
+    std::unordered_set<std::string> allowed_users;
+    AtomicCounters counters;
+    std::shared_mutex tokens_mutex;
+    StringSet tokens;  // live bootstrap and session tokens of every loop
+    std::mutex sessions_mutex;
+    std::unordered_map<std::string, std::size_t> user_sessions;
+    std::size_t total_sessions{0};
+    std::vector<std::unique_ptr<Loop>> loops;
+    std::atomic<bool> stopping{false};
+    std::atomic<std::size_t> next_adopt{0};
+};
+
+// One event loop of the gateway: its own epoll, its own SO_REUSEPORT listener
+// and the sessions whose tokens carry its index.
+struct Loop {
+    struct SessionEntry;
+
+    struct Conn {
+        enum class State { head, body, parked, websocket, decoy, closing };
+        std::uint64_t id{0};
+        io::UniqueFd fd;
+        std::string peer_ip;
+        std::uint16_t peer_port{0};
+        State state{State::head};
+        Bytes in;
+        Bytes out;
+        std::size_t out_offset{0};
+        bool close_after_write{false};
+        bool read_eof{false};
+        std::uint32_t armed{0};
+        Clock::time_point started{};
+        // Current request.
+        HttpRequest request;
+        std::size_t head_bytes{0};
+        std::optional<BodyDecoder> body;
+        Bytes body_bytes;
+        int route{0};
+        std::string token;
+        std::size_t handoff{0};
+        Miss miss{Miss::bad_request};  // why api_route() refused
+        SessionEnd end{SessionEnd::ws_error};  // why a WebSocket drop ends its session
+        // Parked /down.
+        SessionEntry* session{nullptr};
+        std::uint64_t cursor{0};
+        Clock::time_point deadline{};
+        // WebSocket.
+        std::optional<WsReader> ws;
+        Bytes ws_pending;        // a message the session could not take yet
+        bool ws_has_pending{false};
+        Clock::time_point last_rx{};
+        Clock::time_point last_tx{};  // last carrier message (v2 heartbeat)
+        bool ping_sent{false};
+        bool v2{false};               // resumable carrier protocol (tproxy-v2)
+        std::uint64_t ws_ack{0};      // v2: the client's last downlink batch
+        bool ws_rotation{false};      // v2: a planned replacement (".r")
+        bool ws_knows_gone{false};    // the bridge offered "tproxy-gone" (close 4404)
+        std::string ws_protocol;      // the subprotocol item to echo
+        // Decoy splice.
+        io::UniqueFd decoy;
+        std::uint32_t decoy_armed{0};
+        bool decoy_connecting{false};
+        Bytes to_decoy;
+        std::size_t to_decoy_offset{0};
+        bool decoy_eof{false};
+        bool decoy_write_shut{false};
+        bool client_write_shut{false};
+        Clock::time_point last_io{};
+    };
+
+    // The gateway's side of one logical stream; the core holds a reference
+    // until closed() or WebStream::close().
+    struct Port final : WebStreamPort {
+        Port(Loop& loop_in, SessionEntry& session_in, std::uint32_t id_in)
+            : loop(loop_in), session(session_in), id(id_in) {}
+        std::size_t room() override {
+            const std::size_t room = loop.downlink_room(session, id);
+            if (room == 0) starved = true;
+            return room;
+        }
+        void push(std::span<const std::uint8_t> data) override {
+            loop.push_downlink(session, id, data);
+            // The core keeps whatever did not fit: tell it when room comes.
+            if (loop.downlink_room(session, id) == 0) starved = true;
+        }
+        void want_input() override { loop.queue_pump(session); }
+        void closed() override {
+            stream = nullptr;
+            loop.stream_ended(session, id);
+        }
+
+        Loop& loop;
+        SessionEntry& session;
+        std::uint32_t id;
+        WebStream* stream{nullptr};
+        bool starved{false};  // the core found no room: tell it when there is
+    };
+
+    struct StreamIo {
+        std::unique_ptr<Port> port;
+    };
+
+    struct SessionEntry {
+        std::string token;
+        std::string bootstrap;
+        std::string user;
+        std::uint64_t generation{0};
+        WebSecretMode mode{WebSecretMode::dd};
+        std::string peer_ip;
+        std::uint16_t peer_port{0};
+        std::unique_ptr<Session> logic;
+        std::unordered_map<std::uint32_t, StreamIo> streams;
+        Conn* ws{nullptr};
+        Conn* parked{nullptr};
+        Clock::time_point last_seen{};
+        // v2: the session outlives its WebSocket for web.reconnect_grace;
+        // carrier_end says why the last one went, for the session end count.
+        bool resumable{false};
+        SessionEnd carrier_end{SessionEnd::ws_error};
+        // v2 coalescing: a small downlink waits until then (zero: not held).
+        Clock::time_point hold_until{};
+        bool closing{false};
+        bool pump_queued{false};
+    };
+
+    struct Capability {
+        std::string user;
+        WebSecretMode mode{WebSecretMode::dd};
+    };
+
+    struct Bootstrap {
+        Capability who;
+        Clock::time_point expires{};
+        std::string session;  // set once consumed
+    };
+
+    enum Route : int {
+        kDecoy = 0,
+        kLocal404,
+        kBridge,
+        kCreate,
+        kDelete,
+        kUp,
+        kDown,
+        kWs,
+        kWsGone,   // a v2 WebSocket for an ended session: 101, then close 4404
+        kHandoff,  // a token of another loop: the connection moves there
+    };
+
+    Loop(Shared& shared_in, std::size_t index_in, std::uint16_t port)
+        : shared(shared_in),
+          web(shared_in.web),
+          deps(shared_in.deps),
+          random(shared_in.random),
+          signer(shared_in.signer),
+          base(shared_in.base),
+          trusted(shared_in.trusted),
+          hosts(shared_in.hosts),
+          allowed_users(shared_in.allowed_users),
+          counters(shared_in.counters),
+          stopping(shared_in.stopping),
+          index(index_in) {
+        auto listened = io::listen_tcp(web.listen_host, port, 1024, true);
+        if (!listened.ok()) {
+            errno = listened.error;
+            throw std::system_error(errno, std::generic_category(), "cannot bind web.listen");
+        }
+        listener = std::move(listened.fd);
+        if (const auto local = io::local_endpoint(listener.get())) bound_port = local->port;
+        epoll.reset(::epoll_create1(EPOLL_CLOEXEC));
+        wake.reset(::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC));
+        if (!epoll || !wake) throw std::system_error(errno, std::generic_category(), "web gateway setup");
+        add(listener.get(), kListenerTag, EPOLLIN);
+        add(wake.get(), kWakeTag, EPOLLIN);
+        if (web.coalesce.count() > 0) {
+            timer.reset(::timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC));
+            if (!timer) throw std::system_error(errno, std::generic_category(), "web gateway timer");
+            add(timer.get(), kTimerTag, EPOLLIN);
+        }
+    }
+
+    // --- epoll ----------------------------------------------------------------
+
+    void add(int fd, std::uint64_t tag, std::uint32_t events) {
+        epoll_event event{};
+        event.events = events;
+        event.data.u64 = tag;
+        if (::epoll_ctl(epoll.get(), EPOLL_CTL_ADD, fd, &event) != 0) {
+            throw std::system_error(errno, std::generic_category(), "epoll_ctl add");
+        }
+    }
+
+    void set(int fd, std::uint64_t tag, std::uint32_t& armed, std::uint32_t desired) {
+        if (armed == desired) return;
+        epoll_event event{};
+        event.events = desired;
+        event.data.u64 = tag;
+        (void)::epoll_ctl(epoll.get(), EPOLL_CTL_MOD, fd, &event);
+        armed = desired;
+    }
+
+    static std::uint64_t tag(std::uint64_t kind, std::uint64_t id) { return (kind << kKindShift) | id; }
+
+    // --- run loop -------------------------------------------------------------
+
+    // Reactor `index` saw the loop's epoll readable: one non-blocking round.
+    void poll(Clock::time_point now) {
+        std::array<epoll_event, 256> events{};
+        const int count = ::epoll_wait(epoll.get(), events.data(), static_cast<int>(events.size()), 0);
+        for (int i = 0; i < count; ++i) {
+            try {
+                dispatch(events[static_cast<std::size_t>(i)].data.u64, events[static_cast<std::size_t>(i)].events,
+                         now);
+            } catch (const std::exception& error) {
+                std::cerr << "mtdd: web gateway: " << error.what() << "\n";
+            }
+        }
+    }
+
+    void tick(Clock::time_point now) {
+        if (now < next_tick) return;
+        next_tick = now + kTick;
+        housekeeping(now);
+    }
+
+    // The reactor ends: every session and connection with it.
+    void shutdown() {
+        if (shut) return;
+        {
+            const std::lock_guard lock{adopt_mutex};
+            shut = true;
+            adopted.clear();
+        }
+        std::vector<std::string> tokens;
+        for (const auto& [token, session] : sessions) tokens.push_back(token);
+        for (const auto& token : tokens) close_session(token, SessionEnd::shutdown);
+        pending_pumps.clear();
+        ended_streams.clear();
+        for (auto& [id, conn] : conns) {
+            if (conn->state != Conn::State::closing) drop(*conn);
+        }
+        dead.clear();
+        conns.clear();
+        live_sessions.store(0, std::memory_order_relaxed);
+        live_websocket.store(0, std::memory_order_relaxed);
+    }
+
+    void dispatch(std::uint64_t value, std::uint32_t events, Clock::time_point now) {
+        if (value == kListenerTag) {
+            accept_conns(now);
+            return;
+        }
+        if (value == kTimerTag) {
+            std::uint64_t ignored = 0;
+            (void)::read(timer.get(), &ignored, sizeof(ignored));
+            release_holds(Clock::now());
+            return;
+        }
+        if (value == kWakeTag) {
+            std::uint64_t ignored = 0;
+            (void)::read(wake.get(), &ignored, sizeof(ignored));
+            take_adopted(now);
+            return;
+        }
+        const std::uint64_t kind = value >> kKindShift;
+        const std::uint64_t id = value & kIdMask;
+        const auto found = conns.find(id);
+        if (found == conns.end()) return;
+        Conn& conn = *found->second;
+        if (kind == kDecoyKind) {
+            on_decoy(conn, events, now);
+        } else {
+            on_conn(conn, events, now);
+        }
+    }
+
+    struct Adopted {
+        io::UniqueFd fd;
+        io::Endpoint peer;
+        Bytes prefix;  // request bytes another loop already read
+        bool native{false};
+    };
+
+    // Thread-safe: a connection for this loop (from the native TLS front, or
+    // handed over by another loop).
+    bool post(Adopted item) {
+        {
+            const std::lock_guard lock{adopt_mutex};
+            if (shut || stopping.load(std::memory_order_relaxed) || adopted.size() >= 65536) return false;
+            adopted.push_back(std::move(item));
+        }
+        const std::uint64_t one = 1;
+        (void)::write(wake.get(), &one, sizeof(one));
+        return true;
+    }
+
+    void take_adopted(Clock::time_point now) {
+        std::vector<Adopted> batch;
+        {
+            const std::lock_guard lock{adopt_mutex};
+            batch.swap(adopted);
+        }
+        for (auto& item : batch) {
+            auto conn = std::make_unique<Conn>();
+            conn->id = ++next_id;
+            conn->fd = std::move(item.fd);
+            conn->peer_ip = item.peer.address;
+            conn->peer_port = item.peer.port;
+            conn->started = now;
+            conn->last_io = now;
+            conn->in = std::move(item.prefix);
+            add(conn->fd.get(), tag(kConnKind, conn->id), EPOLLIN | EPOLLRDHUP);
+            conn->armed = EPOLLIN | EPOLLRDHUP;
+            if (item.native) counters.native_tls.fetch_add(1, std::memory_order_relaxed);
+            Conn& raw = *conn;
+            conns.emplace(conn->id, std::move(conn));
+            // Bytes that arrived with the hand-off raise no epoll event.
+            if (!raw.in.empty()) {
+                process(raw, now);
+                if (raw.state != Conn::State::closing) update(raw);
+            }
+        }
+    }
+
+    void hand_off(Conn& conn) {
+        Loop& owner = *shared.loops[conn.handoff];
+        (void)::epoll_ctl(epoll.get(), EPOLL_CTL_DEL, conn.fd.get(), nullptr);
+        Adopted item;
+        item.fd = std::move(conn.fd);
+        item.peer = io::Endpoint{conn.peer_ip, conn.peer_port};
+        item.prefix = std::move(conn.in);
+        conn.in.clear();
+        drop(conn);
+        counters.handoffs.fetch_add(1, std::memory_order_relaxed);
+        (void)owner.post(std::move(item));
+    }
+
+    void accept_conns(Clock::time_point now) {
+        for (int i = 0; i < 64; ++i) {
+            sockaddr_storage address{};
+            socklen_t length = sizeof(address);
+            const int fd = ::accept4(listener.get(), reinterpret_cast<sockaddr*>(&address), &length,
+                                     SOCK_NONBLOCK | SOCK_CLOEXEC);
+            if (fd < 0) return;
+            auto conn = std::make_unique<Conn>();
+            conn->id = ++next_id;
+            conn->fd.reset(fd);
+            if (const auto peer = io::endpoint_from_address(&address, static_cast<std::size_t>(length))) {
+                conn->peer_ip = peer->address;
+                conn->peer_port = peer->port;
+            }
+            conn->started = now;
+            conn->last_io = now;
+            add(fd, tag(kConnKind, conn->id), EPOLLIN | EPOLLRDHUP);
+            conn->armed = EPOLLIN | EPOLLRDHUP;
+            conns.emplace(conn->id, std::move(conn));
+        }
+    }
+
+    // --- connection I/O ---------------------------------------------------------
+
+    void on_conn(Conn& conn, std::uint32_t events, Clock::time_point now) {
+        if (conn.state == Conn::State::decoy) {
+            on_decoy_client(conn, events, now);
+            return;
+        }
+        if ((events & (EPOLLERR | EPOLLHUP)) != 0) {
+            drop(conn);
+            return;
+        }
+        if ((events & EPOLLOUT) != 0) flush(conn);
+        if (conn.state == Conn::State::closing) return;
+        if ((events & (EPOLLIN | EPOLLRDHUP)) != 0) read_conn(conn, now);
+    }
+
+    void read_conn(Conn& conn, Clock::time_point now) {
+        auto& chunk = scratch;
+        while (conn.in.size() < kMaxConnBuffer) {
+            const ssize_t got = ::recv(conn.fd.get(), chunk.data(), chunk.size(), 0);
+            if (got > 0) {
+                conn.in.insert(conn.in.end(), chunk.begin(), chunk.begin() + got);
+                conn.last_io = now;
+                conn.last_rx = now;
+                continue;
+            }
+            if (got == 0) {
+                conn.read_eof = true;
+                break;
+            }
+            if (errno == EINTR) continue;
+            if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                drop(conn);
+                return;
+            }
+            break;
+        }
+        if (conn.state == Conn::State::websocket) {
+            ws_input(conn, now);
+        } else if (conn.state != Conn::State::parked) {
+            process(conn, now);
+        }
+        if (conn.state == Conn::State::closing) return;
+        if (conn.read_eof && conn.state != Conn::State::decoy) {
+            // The front finished sending; a parked or unfinished request has
+            // nobody to answer.
+            // A v1 session ends with its WebSocket; a v2 one waits (drop()).
+            if (conn.state == Conn::State::websocket) conn.end = SessionEnd::ws_closed;
+            drop(conn);
+            return;
+        }
+        update(conn);
+    }
+
+    void process(Conn& conn, Clock::time_point now) {
+        while (true) {
+            if (conn.state == Conn::State::head) {
+                if (conn.in.empty()) return;
+                std::size_t used = 0;
+                const auto status = parse_request_head(conn.in, conn.request, used);
+                if (status == HttpStatus::need_more) return;
+                if (status == HttpStatus::invalid) {
+                    // Not ours to judge: the site answers malformed requests.
+                    start_decoy(conn, conn.in.size(), now);
+                    return;
+                }
+                conn.head_bytes = used;
+                route(conn, now);
+                if (conn.state != Conn::State::body) return;
+            }
+            if (conn.state == Conn::State::body) {
+                std::size_t used = 0;
+                const auto status = conn.body->feed(
+                    std::span<const std::uint8_t>(conn.in).subspan(conn.head_bytes), conn.body_bytes, used);
+                if (status == HttpStatus::invalid) {
+                    local_404(conn, false);
+                    return;
+                }
+                if (status == HttpStatus::need_more) {
+                    conn.in.erase(conn.in.begin(), conn.in.begin() + static_cast<std::ptrdiff_t>(conn.head_bytes + used));
+                    conn.head_bytes = 0;
+                    return;
+                }
+                conn.in.erase(conn.in.begin(), conn.in.begin() + static_cast<std::ptrdiff_t>(conn.head_bytes + used));
+                conn.head_bytes = 0;
+                conn.body.reset();
+                handle(conn, now);
+                if (conn.state != Conn::State::head) return;
+            }
+        }
+    }
+
+    // --- routing ----------------------------------------------------------------
+
+    void route(Conn& conn, Clock::time_point now) {
+        refresh_users();
+        const auto& request = conn.request;
+        const std::string* host_header = request.header("host");
+        std::string host = host_header ? lower(*host_header) : std::string{};
+        if (host.size() > 4 && host.compare(host.size() - 4, 4, ":443") == 0) host.resize(host.size() - 4);
+        const bool ours = hosts.count(host) != 0;
+        conn.token.clear();
+        conn.miss = Miss::bad_request;
+        const std::string_view target = request.target;
+        const auto question = target.find('?');
+        const std::string_view path = target.substr(0, question);
+        const std::string_view query =
+            question == std::string_view::npos ? std::string_view{} : target.substr(question + 1);
+        int kind = kDecoy;
+        if (ours && path.substr(0, base.size()) == base) {
+            const std::string_view rest = path.substr(base.size());
+            if (rest.empty() && query.size() == 7 + 43 && query.substr(0, 7) == "bridge=" &&
+                request.method == "GET") {
+                const auto found = capabilities.find(host + "\n" + std::string(query.substr(7)));
+                if (found != capabilities.end()) {
+                    serve_bridge(conn, host, found->second, now);
+                    return;
+                }
+            } else if (rest == "api/v1/session" || rest == "api/v1/up" || rest == "api/v1/down" ||
+                       rest == "api/v1/ws") {
+                kind = api_route(conn, rest, query);
+            }
+        }
+        if (kind == kHandoff) {
+            hand_off(conn);
+            return;
+        }
+        if (kind == kDecoy && leaks_credential(conn)) {
+            kind = kLocal404;
+            conn.miss = Miss::leak;
+        }
+        if (kind == kDecoy) {
+            start_decoy(conn, conn.head_bytes, now);
+            return;
+        }
+        if (kind == kLocal404) {
+            local_404(conn, true, conn.miss);
+            return;
+        }
+        conn.route = kind;
+        // Bodies: HELLO for a create, frames for /up; the others carry none.
+        const std::size_t limit = kind == kCreate ? kMaxCreateBody : kind == kUp ? kMaxUpBody : 0;
+        if ((request.chunked || request.content_length.value_or(0) > 0) && limit == 0) {
+            local_404(conn, true);
+            return;
+        }
+        if (request.content_length && *request.content_length > limit) {
+            local_404(conn, true);
+            return;
+        }
+        conn.body.emplace(request, limit);
+        conn.body_bytes.clear();
+        conn.state = Conn::State::body;
+    }
+
+    // Authenticated API request kind, kLocal404 for an authentic token used
+    // wrongly, kDecoy without an authentic token.
+    int api_route(Conn& conn, std::string_view rest, std::string_view query) {
+        const auto& request = conn.request;
+        std::string token;
+        if (rest == "api/v1/ws") {
+            const std::string* protocols = request.header("sec-websocket-protocol");
+            if (protocols) {
+                std::string_view list = *protocols;
+                while (!list.empty()) {
+                    const auto comma = list.find(',');
+                    std::string_view item = list.substr(0, comma);
+                    while (!item.empty() && item.front() == ' ') item.remove_prefix(1);
+                    while (!item.empty() && item.back() == ' ') item.remove_suffix(1);
+                    if (item.substr(0, 10) == "tproxy-v1.") {
+                        token = std::string(item.substr(10));
+                        conn.v2 = false;
+                        conn.ws_protocol = std::string(item);
+                        break;
+                    }
+                    // tproxy-v2.<token>.<last downlink batch received>[.r]
+                    // (".r": a planned rotation, not a lost socket)
+                    if (item.substr(0, 10) == "tproxy-v2." && item.size() > 10 + 43 + 1 && item[10 + 43] == '.') {
+                        std::string_view digits = item.substr(10 + 43 + 1);
+                        const bool rotation = digits.size() > 2 && digits.substr(digits.size() - 2) == ".r";
+                        if (rotation) digits.remove_suffix(2);
+                        std::uint64_t ack = 0;
+                        const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), ack);
+                        if (error == std::errc{} && end == digits.data() + digits.size() && digits.size() <= 20) {
+                            token = std::string(item.substr(10, 43));
+                            conn.v2 = true;
+                            conn.ws_ack = ack;
+                            conn.ws_rotation = rotation;
+                            conn.ws_protocol = std::string(item);
+                            break;
+                        }
+                    }
+                    if (comma == std::string_view::npos) break;
+                    list.remove_prefix(comma + 1);
+                }
+                // A bridge that handles close code 4404 offers this item too.
+                conn.ws_knows_gone = protocols->find("tproxy-gone") != std::string::npos;
+            }
+        } else if (const std::string* auth = request.header("authorization");
+                   auth && auth->size() > 7 && auth->compare(0, 7, "Bearer ") == 0) {
+            token = auth->substr(7);
+        }
+        if (token.size() != 43) return kDecoy;
+        const auto raw = base64url_decode(token);
+        if (!raw || !signer.verify(*raw)) return kDecoy;
+        const auto info = signer.verify(*raw);
+        conn.token = token;
+        if (info->owner != index) {
+            // Another loop owns this session or bootstrap: the connection
+            // moves there with the bytes read so far.
+            if (info->owner >= shared.loops.size()) return kLocal404;
+            conn.handoff = info->owner;
+            return kHandoff;
+        }
+        conn.miss = Miss::bad_request;
+        if (!query.empty()) return kLocal404;
+        if (rest == "api/v1/session") {
+            if (request.method == "POST" && info->kind == TokenKind::bootstrap) {
+                if (bootstraps.count(token)) return kCreate;
+                conn.miss = Miss::bootstrap_spent;
+                return kLocal404;
+            }
+            if (request.method == "DELETE" && info->kind == TokenKind::session) {
+                if (sessions.count(token)) return kDelete;
+                conn.miss = Miss::session_gone;
+                return kLocal404;
+            }
+            return kLocal404;
+        }
+        if (info->kind != TokenKind::session) return kLocal404;
+        if (!sessions.count(token)) {
+            conn.miss = Miss::session_gone;
+            // A browser hides a refused upgrade's status, so a v2 bridge
+            // learns of the end from a close code instead of retrying.
+            // Only a bridge that says it knows 4404 gets it: an older one
+            // would take the 101 for a working socket and retry at once.
+            if (rest == "api/v1/ws" && conn.v2 && conn.ws_knows_gone && request.method == "GET") return kWsGone;
+            return kLocal404;
+        }
+        if (rest == "api/v1/up") return request.method == "POST" || request.method == "PUT" ? kUp : kLocal404;
+        if (rest == "api/v1/down") return request.method == "POST" || request.method == "PUT" ? kDown : kLocal404;
+        return request.method == "GET" ? kWs : kLocal404;
+    }
+
+    // An authentic capability or live token anywhere in the request head
+    // (percent-decoded) never reaches the site.
+    bool leaks_credential(const Conn& conn) {
+        std::string decoded;
+        const std::string_view head(reinterpret_cast<const char*>(conn.in.data()), conn.head_bytes);
+        decoded.reserve(head.size());
+        for (std::size_t i = 0; i < head.size(); ++i) {
+            if (head[i] == '%' && i + 2 < head.size() && hex(head[i + 1]) >= 0 && hex(head[i + 2]) >= 0) {
+                decoded.push_back(static_cast<char>(hex(head[i + 1]) * 16 + hex(head[i + 2])));
+                i += 2;
+            } else {
+                decoded.push_back(head[i]);
+            }
+        }
+        std::size_t run = 0;
+        const std::shared_lock lock{shared.tokens_mutex};
+        for (std::size_t i = 0; i < decoded.size(); ++i) {
+            run = url_char(decoded[i]) ? run + 1 : 0;
+            if (run < 43) continue;
+            const std::string_view window(decoded.data() + i + 1 - 43, 43);
+            if (credential_strings.find(window) != credential_strings.end() ||
+                shared.tokens.find(window) != shared.tokens.end()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // --- users and capabilities ----------------------------------------------
+
+    void refresh_users() {
+        const auto snapshot = deps.users ? deps.users->snapshot() : nullptr;
+        if (snapshot == users_snapshot && !users_dirty) return;
+        users_snapshot = snapshot;
+        users_dirty = false;
+        capabilities.clear();
+        user_generations.clear();
+        if (snapshot) {
+            for (const auto& user : snapshot->users) {
+                if (!user.enabled || user.secret_hex.size() != 32) continue;
+                if (!allowed_users.empty() && !allowed_users.count(user.name)) continue;
+                // A user whose own modes leave out "web" (sessions of one
+                // already open end below: no generation for them).
+                if (user.policy.modes != 0 && (user.policy.modes & kModeWeb) == 0) continue;
+                Bytes secret;
+                for (std::size_t i = 0; i < 32; i += 2) {
+                    const int high = hex(user.secret_hex[i]);
+                    const int low = hex(user.secret_hex[i + 1]);
+                    if (high < 0 || low < 0) {
+                        secret.clear();
+                        break;
+                    }
+                    secret.push_back(static_cast<std::uint8_t>(high * 16 + low));
+                }
+                if (secret.size() != 16) continue;
+                Bytes dd{0xdd};
+                dd.insert(dd.end(), secret.begin(), secret.end());
+                for (const auto& host : hosts) {
+                    capabilities[host + "\n" + base64url(derive_capability(secret, host, web.base_path))] =
+                        Capability{user.name, WebSecretMode::plain};
+                    capabilities[host + "\n" + base64url(derive_capability(dd, host, web.base_path))] =
+                        Capability{user.name, WebSecretMode::dd};
+                }
+                protocol::crypto::secure_zero(secret);
+                protocol::crypto::secure_zero(dd);
+                user_generations[user.name] = user.generation;
+            }
+        }
+        rebuild_credential_strings();
+        // Sessions of users that left (disabled, deleted, rotated) end now.
+        std::vector<std::string> revoked;
+        for (const auto& [token, session] : sessions) {
+            const auto found = user_generations.find(session->user);
+            if (found == user_generations.end() || found->second != session->generation) revoked.push_back(token);
+        }
+        for (const auto& token : revoked) close_session(token, SessionEnd::revoked);
+    }
+
+    void rebuild_credential_strings() {
+        credential_strings.clear();
+        for (const auto& [key, cap] : capabilities) credential_strings.insert(key.substr(key.find('\n') + 1));
+    }
+
+    // --- local responses -------------------------------------------------------
+
+    void respond(Conn& conn, HttpResponse response, bool keep_alive) {
+        keep_alive = keep_alive && conn.request.keep_alive;
+        response.headers.emplace_back("Cache-Control", "no-store");
+        const auto wire = response.serialize(keep_alive);
+        conn.out.insert(conn.out.end(), wire.begin(), wire.end());
+        conn.state = keep_alive ? Conn::State::head : Conn::State::closing;
+        conn.close_after_write = !keep_alive;
+        conn.route = 0;
+        flush(conn);
+    }
+
+    void local_404(Conn& conn, bool keep_alive, Miss why = Miss::bad_request) {
+        counters.local_404.fetch_add(1, std::memory_order_relaxed);
+        counters.misses[static_cast<std::size_t>(why)].fetch_add(1, std::memory_order_relaxed);
+        HttpResponse response;
+        response.status = 404;
+        if (conn.state == Conn::State::head || conn.state == Conn::State::body) {
+            // The rest of a refused request (its body) is not read.
+            keep_alive = keep_alive && !conn.request.chunked && conn.request.content_length.value_or(0) == 0;
+            conn.in.erase(conn.in.begin(), conn.in.begin() + static_cast<std::ptrdiff_t>(
+                                                              std::min(conn.head_bytes, conn.in.size())));
+            conn.head_bytes = 0;
+            conn.body.reset();
+        }
+        respond(conn, std::move(response), keep_alive);
+    }
+
+    void serve_bridge(Conn& conn, const std::string& host, const Capability& who, Clock::time_point now) {
+        purge_bootstraps(now);
+        conn.in.erase(conn.in.begin(), conn.in.begin() + static_cast<std::ptrdiff_t>(conn.head_bytes));
+        conn.head_bytes = 0;
+        if (bootstraps.size() >= kMaxBootstraps) {
+            HttpResponse busy;
+            busy.status = 503;
+            busy.headers.emplace_back("Retry-After", "1");
+            respond(conn, std::move(busy), true);
+            return;
+        }
+        const auto token = base64url(signer.issue(TokenKind::bootstrap, static_cast<std::uint8_t>(index), random));
+        bootstraps[token] = Bootstrap{who, now + kBootstrapTtl, {}};
+        shared.add_token(token);
+        std::array<std::uint8_t, 18> nonce_bytes{};
+        random(nonce_bytes);
+        BridgeOptions options;
+        options.long_poll_seconds = static_cast<int>(web.long_poll.count());
+        options.rotate_kib_min = web.rotate_kib_min;
+        options.rotate_kib_max = web.rotate_kib_max;
+        options.rotate_seconds_min = static_cast<std::uint64_t>(web.rotate_seconds_min.count());
+        options.rotate_seconds_max = static_cast<std::uint64_t>(web.rotate_seconds_max.count());
+        options.pad_bucket_max = web.pad_bucket_max;
+        options.coalesce_ms = static_cast<std::uint64_t>(web.coalesce.count());
+        const auto page = bridge_page(token, base, host, base64url(nonce_bytes), options);
+        HttpResponse response;
+        response.status = 200;
+        response.headers = {
+            {"Content-Type", "text/html; charset=utf-8"},
+            {"Content-Security-Policy", page.csp},
+            {"Referrer-Policy", "no-referrer"},
+            {"X-Content-Type-Options", "nosniff"},
+            {"X-DNS-Prefetch-Control", "off"},
+            {"Permissions-Policy",
+             "accelerometer=(), autoplay=(), camera=(), clipboard-read=(), clipboard-write=(), "
+             "display-capture=(), geolocation=(), gyroscope=(), hid=(), magnetometer=(), "
+             "microphone=(), payment=(), screen-wake-lock=(), serial=(), usb=()"},
+        };
+        response.body.assign(page.html.begin(), page.html.end());
+        counters.bridge_pages.fetch_add(1, std::memory_order_relaxed);
+        respond(conn, std::move(response), true);
+    }
+
+    void purge_bootstraps(Clock::time_point now) {
+        for (auto it = bootstraps.begin(); it != bootstraps.end();) {
+            const bool session_alive = !it->second.session.empty() && sessions.count(it->second.session);
+            if (it->second.expires <= now && !session_alive) {
+                shared.remove_token(it->first);
+                it = bootstraps.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    // --- authenticated requests -------------------------------------------------
+
+    void handle(Conn& conn, Clock::time_point now) {
+        switch (conn.route) {
+            case kCreate: create_session(conn, now); return;
+            case kDelete: {
+                close_session(conn.token, SessionEnd::deleted);
+                HttpResponse done;
+                done.status = 204;
+                respond(conn, std::move(done), true);
+                return;
+            }
+            case kUp: uplink(conn, now); return;
+            case kDown: downlink(conn, now); return;
+            case kWs: upgrade(conn, now); return;
+            case kWsGone: ws_gone(conn); return;
+            default: local_404(conn, false); return;
+        }
+    }
+
+    void create_session(Conn& conn, Clock::time_point now) {
+        auto found = bootstraps.find(conn.token);
+        if (found == bootstraps.end()) {
+            local_404(conn, true);
+            return;
+        }
+        FrameView hello;
+        std::size_t used = 0;
+        if (parse_frame(conn.body_bytes, hello, used) != FrameStatus::ok || hello.type != FrameType::hello ||
+            used != conn.body_bytes.size()) {
+            local_404(conn, true);
+            return;
+        }
+        Bootstrap& bootstrap = found->second;
+        SessionEntry* entry = nullptr;
+        if (!bootstrap.session.empty()) {
+            // A retried create whose response was lost: the same session.
+            const auto existing = sessions.find(bootstrap.session);
+            if (existing == sessions.end()) {
+                local_404(conn, true);
+                return;
+            }
+            entry = existing->second.get();
+        } else {
+            if (bootstrap.expires <= now) {
+                local_404(conn, true);
+                return;
+            }
+            const auto generation = user_generations.find(bootstrap.who.user);
+            if (generation == user_generations.end()) {
+                local_404(conn, true);
+                return;
+            }
+            if (!shared.reserve_session(bootstrap.who.user)) {
+                HttpResponse busy;
+                busy.status = 503;
+                busy.headers.emplace_back("Retry-After", "1");
+                respond(conn, std::move(busy), true);
+                return;
+            }
+            auto session = std::make_unique<SessionEntry>();
+            session->token = base64url(signer.issue(TokenKind::session, static_cast<std::uint8_t>(index), random));
+            session->bootstrap = found->first;
+            session->user = bootstrap.who.user;
+            session->generation = generation->second;
+            session->mode = bootstrap.who.mode;
+            client_address(conn, session->peer_ip, session->peer_port);
+            session->last_seen = now;
+            SessionLimits limits;
+            limits.max_streams = web.max_streams_per_session;
+            limits.batch_bytes = web.batch_bytes;
+            limits.pad_bucket_max = web.pad_bucket_max;
+            SessionEntry* raw = session.get();
+            session->logic = std::make_unique<Session>(
+                limits, Session::Hooks{[this, raw](std::uint32_t id) { return open_stream(*raw, id); },
+                                       [this, raw](std::uint32_t id) { drop_stream(*raw, id); },
+                                       [this, raw](std::uint32_t id, std::span<const std::uint8_t> data) {
+                                           return write_direct(*raw, id, data);
+                                       }});
+            bootstrap.session = session->token;
+            shared.add_token(session->token);
+            entry = raw;
+            sessions.emplace(session->token, std::move(session));
+            counters.sessions_created.fetch_add(1, std::memory_order_relaxed);
+        }
+        entry->last_seen = now;
+        HttpResponse response;
+        response.status = 200;
+        response.headers = {{"Content-Type", "application/octet-stream"},
+                            {"X-Session-Token", entry->token},
+                            {"X-Down-Cursor", "0"},
+                            {"X-Carrier-Mode", web.carrier}};
+        append_frame(response.body, FrameType::welcome, 0);
+        respond(conn, std::move(response), true);
+    }
+
+    void client_address(const Conn& conn, std::string& ip, std::uint16_t& port) const {
+        ip = conn.peer_ip;
+        port = conn.peer_port == 0 ? 1 : conn.peer_port;
+        const bool trusted_front = std::any_of(trusted.begin(), trusted.end(),
+                                               [&](const Net& net) { return net_contains(net, conn.peer_ip); });
+        if (!trusted_front || conn.request.count("x-forwarded-for") != 1) return;
+        const std::string forwarded = *conn.request.header("x-forwarded-for");
+        if (forwarded.find(',') != std::string::npos || !numeric_ip(forwarded)) return;
+        ip = forwarded;
+    }
+
+    SessionEntry* session_of(const Conn& conn) {
+        const auto found = sessions.find(conn.token);
+        return found == sessions.end() ? nullptr : found->second.get();
+    }
+
+    void uplink(Conn& conn, Clock::time_point now) {
+        SessionEntry* session = session_of(conn);
+        const auto seq = parse_u64(conn.request.header("x-up-seq"));
+        if (session == nullptr || !seq) {
+            local_404(conn, true);
+            return;
+        }
+        session->last_seen = now;
+        const auto result = session->logic->apply_sequenced(*seq, conn.body_bytes);
+        if (result == Session::Uplink::retry) {
+            HttpResponse busy;
+            busy.status = 503;
+            busy.headers.emplace_back("Retry-After", "1");
+            respond(conn, std::move(busy), true);
+            return;
+        }
+        if (result == Session::Uplink::fail) {
+            close_session(session->token, SessionEnd::protocol_error);
+            local_404(conn, false);
+            return;
+        }
+        HttpResponse done;
+        done.status = 204;
+        done.headers.emplace_back("X-Up-Ack", std::to_string(*seq));
+        respond(conn, std::move(done), true);
+        pump(*session);
+    }
+
+    void downlink(Conn& conn, Clock::time_point now) {
+        SessionEntry* session = session_of(conn);
+        const auto cursor = parse_u64(conn.request.header("x-down-cursor"));
+        if (session == nullptr || !cursor) {
+            local_404(conn, true);
+            return;
+        }
+        session->last_seen = now;
+        if (session->parked != nullptr) {
+            // The newest poll wins; the older one completes empty.
+            Conn* old = session->parked;
+            session->parked = nullptr;
+            old->session = nullptr;
+            answer_down_empty(*old, old->cursor);
+        }
+        const auto down = session->logic->poll_down(*cursor);
+        if (down.kind == Session::Down::Kind::bad) {
+            close_session(session->token, SessionEnd::protocol_error);
+            local_404(conn, false);
+            return;
+        }
+        if (down.kind == Session::Down::Kind::batch) {
+            answer_down(conn, down);
+            pump(*session);
+            return;
+        }
+        conn.state = Conn::State::parked;
+        conn.session = session;
+        conn.cursor = *cursor;
+        conn.deadline = now + web.long_poll;
+        session->parked = &conn;
+        update(conn);
+    }
+
+    void answer_down(Conn& conn, const Session::Down& down) {
+        HttpResponse response;
+        response.status = 200;
+        response.headers = {{"Content-Type", "application/octet-stream"},
+                            {"X-Down-Cursor", std::to_string(down.cursor)}};
+        response.body.assign(down.body.begin(), down.body.end());
+        conn.state = Conn::State::head;
+        respond(conn, std::move(response), true);
+    }
+
+    void answer_down_empty(Conn& conn, std::uint64_t cursor) {
+        HttpResponse response;
+        response.status = 204;
+        response.headers.emplace_back("X-Down-Cursor", std::to_string(cursor));
+        conn.state = Conn::State::head;
+        respond(conn, std::move(response), true);
+        if (conn.state == Conn::State::head && !conn.in.empty()) process(conn, Clock::now());
+    }
+
+    void upgrade(Conn& conn, Clock::time_point now) {
+        SessionEntry* session = session_of(conn);
+        const auto& request = conn.request;
+        const std::string* key = request.header("sec-websocket-key");
+        const std::string* version = request.header("sec-websocket-version");
+        const std::string* upgrade_header = request.header("upgrade");
+        if (session == nullptr || key == nullptr || version == nullptr || *version != "13" ||
+            upgrade_header == nullptr || lower(*upgrade_header) != "websocket") {
+            local_404(conn, false);
+            return;
+        }
+        // v1: one WebSocket per session, ever. v2: a new one replaces the
+        // current one (the client saw it die first); the versions never mix.
+        if (session->ws != nullptr && (!conn.v2 || !session->resumable)) {
+            local_404(conn, false, Miss::ws_taken);
+            return;
+        }
+        if (!conn.v2 && session->resumable) {
+            local_404(conn, false);
+            return;
+        }
+        if (conn.v2) {
+            if (!session->logic->resume(conn.ws_ack)) {
+                // The client claims batches it was never sent: nothing
+                // consistent to resume.
+                local_404(conn, false);
+                close_session(session->token, SessionEnd::protocol_error);
+                return;
+            }
+            if (session->ws != nullptr) {
+                Conn& old = *session->ws;
+                old.session = nullptr;
+                session->ws = nullptr;
+                drop(old);
+            }
+            if (session->resumable) {
+                (conn.ws_rotation ? counters.ws_rotations : counters.ws_resumes)
+                    .fetch_add(1, std::memory_order_relaxed);
+            }
+            session->resumable = true;
+        }
+        HttpResponse response;
+        response.status = 101;
+        response.headers = {{"Upgrade", "websocket"},
+                            {"Connection", "Upgrade"},
+                            {"Sec-WebSocket-Accept", websocket_accept(*key)},
+                            {"Sec-WebSocket-Protocol", conn.ws_protocol}};
+        const auto wire = response.serialize(true);
+        conn.out.insert(conn.out.end(), wire.begin(), wire.end());
+        conn.state = Conn::State::websocket;
+        conn.ws.emplace(kWsMaxMessage);
+        conn.session = session;
+        conn.last_rx = now;
+        conn.last_tx = now;
+        session->ws = &conn;
+        session->last_seen = now;
+        if (conn.v2) {
+            // Everything the client has not acknowledged, in order, then
+            // where the uplink stands, so it can drop what was applied.
+            for (std::size_t i = 0; i < session->logic->journal_size(); ++i) {
+                const auto message = session->logic->journal(i);
+                const auto start = begin_ws_binary(conn.out);
+                conn.out.insert(conn.out.end(), message.begin(), message.end());
+                finish_ws_binary(conn.out, start);
+            }
+            const auto start = begin_ws_binary(conn.out);
+            session->logic->append_ack(conn.out);
+            finish_ws_binary(conn.out, start);
+        }
+        flush(conn);
+        if (!conn.in.empty()) ws_input(conn, now);
+        pump(*session);
+    }
+
+    // The session behind this v2 WebSocket has ended: accept the upgrade and
+    // close at once with 4404, which the bridge reports as a failed session.
+    void ws_gone(Conn& conn) {
+        const auto& request = conn.request;
+        const std::string* key = request.header("sec-websocket-key");
+        const std::string* version = request.header("sec-websocket-version");
+        const std::string* upgrade_header = request.header("upgrade");
+        if (key == nullptr || version == nullptr || *version != "13" || upgrade_header == nullptr ||
+            lower(*upgrade_header) != "websocket") {
+            local_404(conn, false, Miss::session_gone);
+            return;
+        }
+        counters.local_404.fetch_add(1, std::memory_order_relaxed);
+        counters.misses[static_cast<std::size_t>(Miss::session_gone)].fetch_add(1, std::memory_order_relaxed);
+        HttpResponse response;
+        response.status = 101;
+        response.headers = {{"Upgrade", "websocket"},
+                            {"Connection", "Upgrade"},
+                            {"Sec-WebSocket-Accept", websocket_accept(*key)},
+                            {"Sec-WebSocket-Protocol", conn.ws_protocol}};
+        const auto wire = response.serialize(true);
+        conn.out.insert(conn.out.end(), wire.begin(), wire.end());
+        const std::array<std::uint8_t, 2> gone{0x11, 0x34};  // 4404
+        append_ws_frame(conn.out, WsOpcode::close, gone);
+        conn.close_after_write = true;
+        conn.state = Conn::State::closing;
+        flush(conn);
+    }
+
+    // --- WebSocket carrier -------------------------------------------------------
+
+    void ws_input(Conn& conn, Clock::time_point now) {
+        SessionEntry* session = conn.session;
+        if (session == nullptr) {
+            drop(conn);
+            return;
+        }
+        if (conn.ws_has_pending) {
+            const auto result = conn.v2 ? session->logic->apply_message(conn.ws_pending)
+                                        : session->logic->apply(conn.ws_pending);
+            if (result == Session::Uplink::retry) return;  // still no room
+            conn.ws_has_pending = false;
+            conn.ws_pending.clear();
+            if (result == Session::Uplink::fail) {
+                close_session(session->token, SessionEnd::protocol_error);
+                return;
+            }
+        }
+        std::size_t pos = 0;
+        while (pos < conn.in.size()) {
+            WsMessage message;
+            std::size_t used = 0;
+            const auto status =
+                conn.ws->feed(std::span<const std::uint8_t>(conn.in).subspan(pos), message, used);
+            pos += used;
+            if (status == WsReader::Status::need_more) break;
+            if (status != WsReader::Status::ok) {
+                ws_close(conn, status == WsReader::Status::too_big ? 1009 : 1002, SessionEnd::ws_protocol);
+                return;
+            }
+            session->last_seen = now;
+            conn.ping_sent = false;
+            if (message.opcode == WsOpcode::ping) {
+                append_ws_frame(conn.out, WsOpcode::pong, message.payload);
+                continue;
+            }
+            if (message.opcode == WsOpcode::pong) continue;
+            if (message.opcode == WsOpcode::close && conn.v2) {
+                // v2: the session waits for the next WebSocket (or DELETE).
+                ws_detach(conn, SessionEnd::ws_closed);
+                return;
+            }
+            if (message.opcode != WsOpcode::binary) {
+                ws_close(conn, message.opcode == WsOpcode::close ? 1000 : 1003,
+                         message.opcode == WsOpcode::close ? SessionEnd::ws_closed : SessionEnd::ws_protocol);
+                return;
+            }
+            const auto result =
+                conn.v2 ? session->logic->apply_message(message.payload) : session->logic->apply(message.payload);
+            if (result == Session::Uplink::fail) {
+                ws_close(conn, 1002, SessionEnd::protocol_error);
+                return;
+            }
+            if (result == Session::Uplink::retry) {
+                // Backpressure: hold the message and stop reading until the
+                // backends drain.
+                conn.ws_pending = std::move(message.payload);
+                conn.ws_has_pending = true;
+                break;
+            }
+        }
+        conn.in.erase(conn.in.begin(), conn.in.begin() + static_cast<std::ptrdiff_t>(pos));
+        pump(*session);
+    }
+
+    // v2: answers the client's close and lets the session wait for a resume.
+    void ws_detach(Conn& conn, SessionEnd why) {
+        const std::array<std::uint8_t, 2> payload{0x03, 0xe8};  // 1000
+        append_ws_frame(conn.out, WsOpcode::close, payload);
+        conn.close_after_write = true;
+        if (SessionEntry* session = conn.session) {
+            conn.session = nullptr;
+            session->ws = nullptr;
+            session->carrier_end = why;
+            session->last_seen = Clock::now();
+        }
+        conn.state = Conn::State::closing;
+        flush(conn);
+    }
+
+    void ws_close(Conn& conn, std::uint16_t code, SessionEnd why) {
+        const std::array<std::uint8_t, 2> payload{static_cast<std::uint8_t>(code >> 8),
+                                                  static_cast<std::uint8_t>(code)};
+        append_ws_frame(conn.out, WsOpcode::close, payload);
+        conn.close_after_write = true;
+        SessionEntry* session = conn.session;
+        conn.session = nullptr;
+        if (session) {
+            session->ws = nullptr;
+            close_session(session->token, why);
+        }
+        conn.state = Conn::State::closing;
+        flush(conn);
+    }
+
+    // --- streams -----------------------------------------------------------------
+
+    bool open_stream(SessionEntry& session, std::uint32_t id) {
+        StreamIo stream;
+        stream.port = std::make_unique<Port>(*this, session, id);
+        if (deps.open) {
+            stream.port->stream = deps.open(index, *stream.port, io::Endpoint{session.peer_ip, session.peer_port},
+                                            session.user, session.mode);
+        }
+        if (stream.port->stream == nullptr) {
+            counters.stream_refused.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        session.streams.emplace(id, std::move(stream));
+        counters.streams_live.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
+    // The session forgets the stream (client CLOSE, session end): the core
+    // ends it too.
+    void drop_stream(SessionEntry& session, std::uint32_t id) {
+        const auto found = session.streams.find(id);
+        if (found == session.streams.end()) return;
+        auto port = std::move(found->second.port);
+        session.streams.erase(found);
+        counters.streams_live.fetch_sub(1, std::memory_order_relaxed);
+        if (WebStream* stream = std::exchange(port->stream, nullptr)) stream->close();
+    }
+
+    // The core ended the stream (Port::closed): CLOSE goes to the client.
+    void stream_ended(SessionEntry& session, std::uint32_t id) {
+        ended_streams.emplace_back(session.token, id);
+    }
+
+    std::size_t downlink_room(SessionEntry& session, std::uint32_t id) const {
+        if (session.closing || !session.logic->live(id)) return 0;
+        return session.logic->downlink_room(id);
+    }
+
+    void push_downlink(SessionEntry& session, std::uint32_t id, std::span<const std::uint8_t> data) {
+        if (session.closing || data.empty()) return;
+        session.logic->push_downlink(id, data);
+        queue_pump(session);
+    }
+
+    void queue_pump(SessionEntry& session) {
+        if (session.pump_queued || session.closing) return;
+        session.pump_queued = true;
+        pending_pumps.push_back(session.token);
+    }
+
+    // Client DATA straight into the core while nothing is queued before it
+    // (no copy into the session); the rest is queued.
+    std::size_t write_direct(SessionEntry& session, std::uint32_t id, std::span<const std::uint8_t> data) {
+        const auto found = session.streams.find(id);
+        if (found == session.streams.end() || found->second.port->stream == nullptr) return 0;
+        return found->second.port->stream->input(data);
+    }
+
+    // Queued client DATA into the core, as much as it takes now.
+    void write_stream(SessionEntry& session, std::uint32_t id) {
+        auto& port = *session.streams.at(id).port;
+        while (port.stream != nullptr) {
+            const auto pending = session.logic->uplink(id);
+            if (pending.empty()) return;
+            const std::size_t taken = port.stream->input(pending);
+            if (taken == 0) return;  // paused: want_input() follows
+            session.logic->uplink_written(id, taken);
+        }
+    }
+
+    // After any change: move pending uplink into the core, let it send
+    // relay output that waited for room, and move queued downlink to the
+    // carrier.
+    void pump(SessionEntry& session) {
+        if (session.closing) return;
+        for (auto& [id, stream] : session.streams) {
+            if (stream.port->stream != nullptr && !session.logic->uplink(id).empty()) write_stream(session, id);
+        }
+        const std::string token = session.token;
+        if (session.ws != nullptr) {
+            Conn& conn = *session.ws;
+            if (conn.ws_has_pending) ws_input(conn, Clock::now());
+            if (conn.state == Conn::State::websocket && conn.session == &session) {
+                bool sent = false;
+                bool holding = false;
+                if (conn.v2 && web.coalesce.count() > 0 && session.logic->has_downlink() &&
+                    session.logic->downlink_pending() < kCoalesceBytes) {
+                    // Little to send: give it web.coalesce to grow.
+                    const auto now = Clock::now();
+                    if (session.hold_until == Clock::time_point{}) {
+                        session.hold_until = now + web.coalesce;
+                        hold(session);
+                    }
+                    holding = now < session.hold_until;
+                }
+                if (!holding) session.hold_until = {};
+                while (!holding && session.logic->has_downlink() && conn.out.size() - conn.out_offset < kWsOutLimit) {
+                    const auto start = begin_ws_binary(conn.out);
+                    if (conn.v2) {
+                        session.logic->append_message(conn.out);
+                    } else {
+                        session.logic->append_batch(conn.out);
+                    }
+                    finish_ws_binary(conn.out, start);
+                    sent = true;
+                }
+                // Uplink acknowledgments ride on downlink batches; a busy
+                // upload with no downlink gets a standalone ACK now and then
+                // (the tick acknowledges the rest).
+                if (conn.v2 && session.logic->ack_due(kAckBytes)) {
+                    const auto start = begin_ws_binary(conn.out);
+                    session.logic->append_ack(conn.out);
+                    finish_ws_binary(conn.out, start);
+                    sent = true;
+                }
+                if (sent) conn.last_tx = Clock::now();
+                flush(conn);
+            }
+        } else if (session.parked != nullptr && session.logic->has_downlink()) {
+            Conn& conn = *session.parked;
+            const auto down = session.logic->poll_down(conn.cursor);
+            if (down.kind == Session::Down::Kind::batch) {
+                session.parked = nullptr;
+                conn.session = nullptr;
+                answer_down(conn, down);
+            }
+        }
+        // The carrier may have ended the session; otherwise the downlink just
+        // moved, so the core may send what waited for room.
+        const auto found = sessions.find(token);
+        if (found == sessions.end() || found->second.get() != &session || session.closing) return;
+        for (auto& [id, stream] : session.streams) {
+            Port& port = *stream.port;
+            if (port.starved && port.stream != nullptr && session.logic->downlink_room(id) > 0) {
+                port.starved = false;
+                port.stream->output_ready();
+            }
+        }
+    }
+
+    // Coalescing deadlines, in time order (they all wait web.coalesce).
+    void hold(const SessionEntry& session) {
+        holds.emplace_back(session.hold_until, session.token);
+        if (holds.size() == 1) arm_timer(Clock::now());
+    }
+
+    void arm_timer(Clock::time_point now) {
+        if (holds.empty()) return;
+        const auto wait = std::max<Clock::duration>(holds.front().first - now, std::chrono::microseconds(1));
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(wait).count();
+        itimerspec spec{};
+        spec.it_value.tv_sec = static_cast<time_t>(ns / 1'000'000'000);
+        spec.it_value.tv_nsec = static_cast<long>(ns % 1'000'000'000);
+        (void)::timerfd_settime(timer.get(), 0, &spec, nullptr);
+    }
+
+    void release_holds(Clock::time_point now) {
+        while (!holds.empty() && holds.front().first <= now) {
+            const auto found = sessions.find(holds.front().second);
+            if (found != sessions.end()) queue_pump(*found->second);
+            holds.pop_front();
+        }
+        arm_timer(now);
+    }
+
+    void close_session(const std::string& token, SessionEnd why) {
+        const auto found = sessions.find(token);
+        if (found == sessions.end()) return;
+        SessionEntry& session = *found->second;
+        if (session.closing) return;
+        session.closing = true;
+        counters.session_ends[static_cast<std::size_t>(why)].fetch_add(1, std::memory_order_relaxed);
+        session.logic->close_all();  // drops every stream through the hook
+        if (session.parked != nullptr) {
+            Conn* conn = session.parked;
+            conn->session = nullptr;
+            session.parked = nullptr;
+            local_404(*conn, false);
+        }
+        if (session.ws != nullptr) {
+            Conn* conn = session.ws;
+            conn->session = nullptr;
+            session.ws = nullptr;
+            const std::array<std::uint8_t, 2> going{0x03, 0xe9};  // 1001
+            append_ws_frame(conn->out, WsOpcode::close, going);
+            conn->close_after_write = true;
+            conn->state = Conn::State::closing;
+            flush(*conn);
+        }
+        shared.remove_token(token);
+        shared.release_session(session.user);
+        if (const auto bootstrap = bootstraps.find(session.bootstrap); bootstrap != bootstraps.end()) {
+            shared.remove_token(bootstrap->first);
+            bootstraps.erase(bootstrap);
+        }
+        sessions.erase(found);
+    }
+
+    // --- decoy -------------------------------------------------------------------
+
+    // Hands the connection to the site: the request bytes as received (the
+    // head with "Connection: close" added unless it is an upgrade, so the
+    // site ends the exchange and no later request of this connection is ever
+    // judged by the site), then a byte splice both ways.
+    void start_decoy(Conn& conn, std::size_t head_bytes, Clock::time_point now) {
+        counters.decoy_requests.fetch_add(1, std::memory_order_relaxed);
+        auto connected = io::connect_tcp(web.decoy_host, web.decoy_port);
+        if (!connected.ok()) {
+            HttpResponse bad;
+            bad.status = 502;
+            respond(conn, std::move(bad), false);
+            return;
+        }
+        conn.decoy = std::move(connected.fd);
+        conn.decoy_connecting = connected.in_progress;
+        const bool parsed = head_bytes >= 4 && head_bytes <= conn.in.size() &&
+                            std::equal(conn.in.begin() + static_cast<std::ptrdiff_t>(head_bytes - 4),
+                                       conn.in.begin() + static_cast<std::ptrdiff_t>(head_bytes),
+                                       "\r\n\r\n") &&
+                            conn.state != Conn::State::closing;
+        const bool upgrade = parsed && conn.request.header("upgrade") != nullptr;
+        if (parsed && !upgrade) {
+            conn.to_decoy.assign(conn.in.begin(), conn.in.begin() + static_cast<std::ptrdiff_t>(head_bytes - 2));
+            static constexpr std::string_view kClose = "Connection: close\r\n\r\n";
+            conn.to_decoy.insert(conn.to_decoy.end(), kClose.begin(), kClose.end());
+            conn.to_decoy.insert(conn.to_decoy.end(), conn.in.begin() + static_cast<std::ptrdiff_t>(head_bytes),
+                                 conn.in.end());
+        } else {
+            conn.to_decoy = std::move(conn.in);
+        }
+        conn.in.clear();
+        conn.to_decoy_offset = 0;
+        conn.state = Conn::State::decoy;
+        conn.last_io = now;
+        add(conn.decoy.get(), tag(kDecoyKind, conn.id), EPOLLOUT | EPOLLIN | EPOLLRDHUP);
+        conn.decoy_armed = EPOLLOUT | EPOLLIN | EPOLLRDHUP;
+        decoy_update(conn);
+    }
+
+    void on_decoy(Conn& conn, std::uint32_t events, Clock::time_point now) {
+        conn.last_io = now;
+        if (conn.decoy_connecting) {
+            if ((events & (EPOLLOUT | EPOLLERR | EPOLLHUP)) == 0) return;
+            int error = 0;
+            socklen_t length = sizeof(error);
+            if (::getsockopt(conn.decoy.get(), SOL_SOCKET, SO_ERROR, &error, &length) != 0 || error != 0) {
+                drop(conn);
+                return;
+            }
+            conn.decoy_connecting = false;
+        }
+        if ((events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP)) != 0 && !conn.decoy_eof) {
+            auto& chunk = scratch;
+            while (conn.out.size() - conn.out_offset < kSpliceBuffer) {
+                const ssize_t got = ::recv(conn.decoy.get(), chunk.data(), chunk.size(), 0);
+                if (got > 0) {
+                    conn.out.insert(conn.out.end(), chunk.begin(), chunk.begin() + got);
+                    continue;
+                }
+                if (got == 0) {
+                    conn.decoy_eof = true;
+                } else if (errno == EINTR) {
+                    continue;
+                } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                    conn.decoy_eof = true;
+                }
+                break;
+            }
+        }
+        decoy_update(conn);
+    }
+
+    void on_decoy_client(Conn& conn, std::uint32_t events, Clock::time_point now) {
+        conn.last_io = now;
+        if ((events & EPOLLERR) != 0) {
+            drop(conn);
+            return;
+        }
+        if ((events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP)) != 0 && !conn.read_eof) {
+            auto& chunk = scratch;
+            while (conn.to_decoy.size() - conn.to_decoy_offset < kSpliceBuffer) {
+                const ssize_t got = ::recv(conn.fd.get(), chunk.data(), chunk.size(), 0);
+                if (got > 0) {
+                    conn.to_decoy.insert(conn.to_decoy.end(), chunk.begin(), chunk.begin() + got);
+                    continue;
+                }
+                if (got == 0) {
+                    conn.read_eof = true;
+                } else if (errno == EINTR) {
+                    continue;
+                } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                    drop(conn);
+                    return;
+                }
+                break;
+            }
+        }
+        decoy_update(conn);
+    }
+
+    void decoy_update(Conn& conn) {
+        // Client -> site.
+        if (!conn.decoy_connecting) {
+            while (conn.to_decoy_offset < conn.to_decoy.size()) {
+                const ssize_t sent = ::send(conn.decoy.get(), conn.to_decoy.data() + conn.to_decoy_offset,
+                                            conn.to_decoy.size() - conn.to_decoy_offset, MSG_NOSIGNAL);
+                if (sent > 0) {
+                    conn.to_decoy_offset += static_cast<std::size_t>(sent);
+                } else if (sent < 0 && errno == EINTR) {
+                    continue;
+                } else if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    break;
+                } else {
+                    drop(conn);
+                    return;
+                }
+            }
+            if (conn.to_decoy_offset == conn.to_decoy.size()) {
+                conn.to_decoy.clear();
+                conn.to_decoy_offset = 0;
+                if (conn.read_eof && !conn.decoy_write_shut) {
+                    (void)::shutdown(conn.decoy.get(), SHUT_WR);
+                    conn.decoy_write_shut = true;
+                }
+            }
+        }
+        // Site -> client.
+        while (conn.out_offset < conn.out.size()) {
+            const ssize_t sent = ::send(conn.fd.get(), conn.out.data() + conn.out_offset,
+                                        conn.out.size() - conn.out_offset, MSG_NOSIGNAL);
+            if (sent > 0) {
+                conn.out_offset += static_cast<std::size_t>(sent);
+            } else if (sent < 0 && errno == EINTR) {
+                continue;
+            } else if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                break;
+            } else {
+                drop(conn);
+                return;
+            }
+        }
+        if (conn.out_offset == conn.out.size()) {
+            conn.out.clear();
+            conn.out_offset = 0;
+            if (conn.decoy_eof && !conn.client_write_shut) {
+                (void)::shutdown(conn.fd.get(), SHUT_WR);
+                conn.client_write_shut = true;
+            }
+        }
+        if (conn.client_write_shut && (conn.read_eof || conn.decoy_write_shut)) {
+            drop(conn);
+            return;
+        }
+        if (conn.decoy_eof && conn.client_write_shut) {
+            drop(conn);
+            return;
+        }
+        std::uint32_t client = 0;
+        if (!conn.read_eof && conn.to_decoy.size() - conn.to_decoy_offset < kSpliceBuffer) client |= EPOLLIN | EPOLLRDHUP;
+        if (conn.out_offset < conn.out.size()) client |= EPOLLOUT;
+        set(conn.fd.get(), tag(kConnKind, conn.id), conn.armed, client);
+        std::uint32_t site = 0;
+        if (conn.decoy_connecting) {
+            site = EPOLLOUT;
+        } else {
+            if (!conn.decoy_eof && conn.out.size() - conn.out_offset < kSpliceBuffer) site |= EPOLLIN | EPOLLRDHUP;
+            if (conn.to_decoy_offset < conn.to_decoy.size()) site |= EPOLLOUT;
+        }
+        set(conn.decoy.get(), tag(kDecoyKind, conn.id), conn.decoy_armed, site);
+    }
+
+    // --- output and lifetime ---------------------------------------------------
+
+    void flush(Conn& conn) {
+        while (conn.out_offset < conn.out.size()) {
+            const ssize_t sent = ::send(conn.fd.get(), conn.out.data() + conn.out_offset,
+                                        conn.out.size() - conn.out_offset, MSG_NOSIGNAL);
+            if (sent > 0) {
+                conn.out_offset += static_cast<std::size_t>(sent);
+                continue;
+            }
+            if (sent < 0 && errno == EINTR) continue;
+            if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+            drop(conn);
+            return;
+        }
+        if (conn.out_offset == conn.out.size()) {
+            conn.out.clear();
+            conn.out_offset = 0;
+            if (conn.close_after_write) {
+                drop(conn);
+                return;
+            }
+            // Room again on the WebSocket: more downlink may follow.
+            if (conn.state == Conn::State::websocket && conn.session && conn.session->logic->has_downlink()) {
+                queue_pump(*conn.session);
+            }
+        }
+        update(conn);
+    }
+
+    void update(Conn& conn) {
+        if (conn.state == Conn::State::closing && !conn.close_after_write) return;
+        if (conn.state == Conn::State::decoy || !conn.fd.valid()) return;
+        std::uint32_t desired = 0;
+        const bool reading = conn.state == Conn::State::head || conn.state == Conn::State::body ||
+                             conn.state == Conn::State::parked ||
+                             (conn.state == Conn::State::websocket && !conn.ws_has_pending);
+        if (reading && !conn.read_eof && conn.in.size() < kMaxConnBuffer) desired |= EPOLLIN | EPOLLRDHUP;
+        if (conn.out_offset < conn.out.size()) desired |= EPOLLOUT;
+        set(conn.fd.get(), tag(kConnKind, conn.id), conn.armed, desired);
+    }
+
+    void drop(Conn& conn) {
+        if (conn.session != nullptr) {
+            SessionEntry* session = conn.session;
+            conn.session = nullptr;
+            if (session->parked == &conn) session->parked = nullptr;
+            if (session->ws == &conn) {
+                session->ws = nullptr;
+                if (session->resumable) {
+                    // v2: the bridge reconnects within web.reconnect_grace.
+                    session->carrier_end = conn.end;
+                    session->last_seen = Clock::now();
+                } else {
+                    close_session(session->token, conn.end);  // a v1 WebSocket loss ends the session
+                }
+            }
+        }
+        if (conn.fd.valid()) {
+            (void)::epoll_ctl(epoll.get(), EPOLL_CTL_DEL, conn.fd.get(), nullptr);
+            conn.fd.close();
+        }
+        if (conn.decoy.valid()) {
+            (void)::epoll_ctl(epoll.get(), EPOLL_CTL_DEL, conn.decoy.get(), nullptr);
+            conn.decoy.close();
+        }
+        conn.state = Conn::State::closing;
+        dead.push_back(conn.id);
+    }
+
+    void reap() {
+        // A pump can queue more (the core answers at once): a few rounds.
+        for (int round = 0; round < 4 && (!pending_pumps.empty() || !ended_streams.empty()); ++round) {
+            std::vector<std::pair<std::string, std::uint32_t>> ended;
+            ended.swap(ended_streams);
+            for (const auto& [token, id] : ended) {
+                const auto found = sessions.find(token);
+                if (found == sessions.end()) continue;
+                SessionEntry& session = *found->second;
+                const auto stream = session.streams.find(id);
+                if (stream == session.streams.end()) continue;
+                session.streams.erase(stream);
+                counters.streams_live.fetch_sub(1, std::memory_order_relaxed);
+                session.logic->backend_closed(id);
+                queue_pump(session);
+            }
+            std::vector<std::string> tokens;
+            tokens.swap(pending_pumps);
+            for (const auto& token : tokens) {
+                const auto found = sessions.find(token);
+                if (found == sessions.end()) continue;
+                found->second->pump_queued = false;
+                pump(*found->second);
+            }
+        }
+        for (const auto id : dead) conns.erase(id);
+        dead.clear();
+    }
+
+    void housekeeping(Clock::time_point now) {
+        refresh_users();
+        purge_bootstraps(now);
+        std::vector<std::string> expired;
+        for (auto& [token, session] : sessions) {
+            if (session->ws == nullptr && now - session->last_seen > web.reconnect_grace) expired.push_back(token);
+        }
+        for (const auto& token : expired) {
+            const auto found = sessions.find(token);
+            if (found == sessions.end()) continue;
+            close_session(token, found->second->resumable ? found->second->carrier_end : SessionEnd::https_idle);
+        }
+        for (auto& [id, conn_ptr] : conns) {
+            Conn& conn = *conn_ptr;
+            if (conn.state == Conn::State::closing) continue;
+            if (conn.state == Conn::State::parked && now >= conn.deadline) {
+                SessionEntry* session = conn.session;
+                if (session) session->parked = nullptr;
+                conn.session = nullptr;
+                answer_down_empty(conn, conn.cursor);
+                continue;
+            }
+            if ((conn.state == Conn::State::head || conn.state == Conn::State::body) &&
+                now - conn.last_io > kHeadTimeout) {
+                drop(conn);
+                continue;
+            }
+            if (conn.state == Conn::State::decoy && now - conn.last_io > kDecoyIdle) {
+                drop(conn);
+                continue;
+            }
+            if (conn.state == Conn::State::websocket && conn.v2 && conn.session != nullptr) {
+                // Owed acknowledgments, and a heartbeat the bridge's watchdog
+                // waits for: a silent WebSocket is a dead one to the bridge.
+                SessionEntry& session = *conn.session;
+                if (session.logic->ack_due(0) || now - conn.last_tx >= web.long_poll) {
+                    const auto start = begin_ws_binary(conn.out);
+                    session.logic->append_ack(conn.out);
+                    finish_ws_binary(conn.out, start);
+                    conn.last_tx = now;
+                    flush(conn);
+                    if (conn.state != Conn::State::websocket) continue;
+                }
+            }
+            if (conn.state == Conn::State::websocket) {
+                const auto idle = now - conn.last_rx;
+                if (idle > 2 * web.long_poll) {
+                    conn.end = SessionEnd::ws_ping_timeout;
+                    drop(conn);
+                } else if (idle > web.long_poll && !conn.ping_sent) {
+                    append_ws_frame(conn.out, WsOpcode::ping, {});
+                    conn.ping_sent = true;
+                    flush(conn);
+                }
+            }
+        }
+        live_sessions.store(sessions.size(), std::memory_order_relaxed);
+        std::uint64_t websocket = 0;
+        for (const auto& [token, session] : sessions) websocket += session->ws != nullptr;
+        live_websocket.store(websocket, std::memory_order_relaxed);
+    }
+
+    Shared& shared;
+    const WebConfig& web;
+    GatewayDeps& deps;
+    RandomBytes& random;
+    TokenSigner& signer;
+    const std::string& base;
+    const std::vector<Net>& trusted;
+    const std::unordered_set<std::string>& hosts;
+    const std::unordered_set<std::string>& allowed_users;
+    AtomicCounters& counters;
+    std::atomic<bool>& stopping;
+    const std::size_t index;
+    io::UniqueFd listener;
+    io::UniqueFd epoll;
+    io::UniqueFd wake;
+    io::UniqueFd timer;  // coalescing deadlines (web.coalesce only)
+    std::deque<std::pair<Clock::time_point, std::string>> holds;
+    std::uint16_t bound_port{0};
+    Clock::time_point next_tick{};
+    bool shut{false};  // guarded by adopt_mutex for post()
+    std::atomic<std::uint64_t> live_sessions{0};
+    std::atomic<std::uint64_t> live_websocket{0};
+    std::uint64_t next_id{16};
+    std::unordered_map<std::uint64_t, std::unique_ptr<Conn>> conns;
+    std::vector<std::uint64_t> dead;
+    std::vector<std::string> pending_pumps;
+    std::unordered_map<std::string, std::unique_ptr<SessionEntry>> sessions;
+    std::vector<std::pair<std::string, std::uint32_t>> ended_streams;
+    std::unordered_map<std::string, Bootstrap> bootstraps;
+    std::shared_ptr<const control::UserSnapshot> users_snapshot;
+    bool users_dirty{true};
+    std::unordered_map<std::string, Capability> capabilities;  // host "\n" capability
+    std::unordered_map<std::string, std::uint64_t> user_generations;
+    StringSet credential_strings;  // this host's capabilities (live tokens are in Shared)
+    // Receive scratch, never zeroed: every read fills only what it returns.
+    std::vector<std::uint8_t> scratch = std::vector<std::uint8_t>(std::max(kReadChunk, kMaxRelayData));
+    std::mutex adopt_mutex;
+    std::vector<Adopted> adopted;
+};
+
+struct Gateway::Impl {
+    Impl(const Config& config, GatewayDeps deps) : shared(config, std::move(deps)) {
+        std::size_t count = shared.deps.loops;
+        if (count == 0) count = config.workers != 0 ? config.workers : std::thread::hardware_concurrency();
+        count = std::clamp<std::size_t>(count, 1, 64);
+        std::uint16_t port = config.web.listen_port;
+        for (std::size_t i = 0; i < count; ++i) {
+            shared.loops.push_back(std::make_unique<Loop>(shared, i, port));
+            port = shared.loops.front()->bound_port;  // every loop on the first one's port
+        }
+    }
+    Loop* loop(std::size_t index) { return index < shared.loops.size() ? shared.loops[index].get() : nullptr; }
+    Shared shared;
+};
+
+Gateway::Gateway(const Config& config, GatewayDeps deps)
+    : impl_(std::make_unique<Impl>(config, std::move(deps))) {}
+
+Gateway::~Gateway() { stop(); }
+
+WebLoopDriver Gateway::driver() {
+    Impl* impl = impl_.get();
+    WebLoopDriver driver;
+    driver.fd = [impl](std::size_t index) {
+        Loop* loop = impl->loop(index);
+        return loop != nullptr ? loop->epoll.get() : -1;
+    };
+    driver.ready = [impl](std::size_t index) {
+        if (Loop* loop = impl->loop(index); loop != nullptr && !loop->shut) loop->poll(Clock::now());
+    };
+    driver.tick = [impl](std::size_t index) {
+        if (Loop* loop = impl->loop(index); loop != nullptr && !loop->shut) loop->tick(Clock::now());
+    };
+    driver.flush = [impl](std::size_t index) {
+        if (Loop* loop = impl->loop(index); loop != nullptr && !loop->shut) loop->reap();
+    };
+    driver.stop = [impl](std::size_t index) {
+        if (Loop* loop = impl->loop(index)) loop->shutdown();
+    };
+    return driver;
+}
+
+void Gateway::stop() noexcept {
+    if (!impl_) return;
+    impl_->shared.stopping.store(true);
+}
+std::uint16_t Gateway::port() const noexcept { return impl_->shared.loops.front()->bound_port; }
+
+void Gateway::adopt(io::UniqueFd fd, io::Endpoint peer) {
+    auto& loops = impl_->shared.loops;
+    const std::size_t pick = impl_->shared.next_adopt.fetch_add(1, std::memory_order_relaxed) % loops.size();
+    Loop::Adopted item;
+    item.fd = std::move(fd);
+    item.peer = std::move(peer);
+    item.native = true;
+    (void)loops[pick]->post(std::move(item));
+}
+
+GatewayCounters Gateway::counters() const {
+    const auto& c = impl_->shared.counters;
+    GatewayCounters out;
+    out.bridge_pages = c.bridge_pages.load(std::memory_order_relaxed);
+    out.sessions_created = c.sessions_created.load(std::memory_order_relaxed);
+    for (const auto& loop : impl_->shared.loops) {
+        out.sessions_live += loop->live_sessions.load(std::memory_order_relaxed);
+        out.sessions_websocket += loop->live_websocket.load(std::memory_order_relaxed);
+    }
+    out.streams_live = c.streams_live.load(std::memory_order_relaxed);
+    out.decoy_requests = c.decoy_requests.load(std::memory_order_relaxed);
+    out.local_404 = c.local_404.load(std::memory_order_relaxed);
+    out.stream_refused = c.stream_refused.load(std::memory_order_relaxed);
+    out.native_tls = c.native_tls.load(std::memory_order_relaxed);
+    out.handoffs = c.handoffs.load(std::memory_order_relaxed);
+    out.ws_resumes = c.ws_resumes.load(std::memory_order_relaxed);
+    out.ws_rotations = c.ws_rotations.load(std::memory_order_relaxed);
+    for (std::size_t i = 0; i < out.session_ends.size(); ++i) {
+        out.session_ends[i] = c.session_ends[i].load(std::memory_order_relaxed);
+    }
+    for (std::size_t i = 0; i < out.misses.size(); ++i) out.misses[i] = c.misses[i].load(std::memory_order_relaxed);
+    return out;
+}
+
+}  // namespace mtdd::web

@@ -5,6 +5,7 @@
   "control_host": "127.0.0.1",
   "control_port": 9090,
   "api_token_env": "MTDD_API_TOKEN",
+  "modes": ["ee"],
   "tls_domain": "example.org",
   "masking": true,
   "users_path": "runtime/users.json",

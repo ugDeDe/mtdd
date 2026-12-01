@@ -20,7 +20,9 @@ cmake --build build -j2
 ctest --test-dir build --output-on-failure
 ```
 
-These commands configure, build, and run the offline suite. To test a specific
+These commands configure, build, and run the offline suite. CI also runs the
+Python tests: `python3 -m unittest discover -s tests/unit -p '*_test.py'`
+(the installer suite is `installer_test.py`). To test a specific
 case, use `ctest --test-dir build -R 'MeAudit' --output-on-failure`. Check a
 local configuration with `./build/mtdd --config config.local.json --check-config`.
 Use a separate sanitizer build with `-DMTDD_SANITIZE=ON`; run its tests with
@@ -45,8 +47,9 @@ tests and require an authorized test deployment.
 
 ## Changes & Security
 
-This workspace does not include Git history, so no existing commit convention
-can be verified. Use concise, descriptive commit subjects. In pull requests,
+Commits use Conventional Commits subjects (`feat(web): …`, `fix: …`,
+`docs: …`, `perf: …`) with a concise, descriptive summary. Development happens on
+`dev`; pull requests target `main`. In pull requests,
 explain the behavior change, relevant risks, and tests run; link an issue when
 available. Never commit credentials, user secrets, API tokens, live traffic, or
 local configuration. Keep the management API on a trusted network or secure

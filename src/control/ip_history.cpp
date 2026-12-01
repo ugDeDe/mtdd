@@ -536,7 +536,7 @@ CalendarStarts calendar_starts(int64_t unix_seconds) noexcept {
 }  // namespace detail
 
 struct IpHistory::Impl {
-  Impl(std::filesystem::path path);
+  Impl(std::filesystem::path path, const std::array<uint8_t, kKeyBytes>* fixed_key = nullptr);
   ~Impl();
 
   bool rotate(int64_t unix_seconds);
@@ -577,7 +577,7 @@ struct IpHistory::Impl {
   std::thread background_;
 };
 
-IpHistory::Impl::Impl(std::filesystem::path path)
+IpHistory::Impl::Impl(std::filesystem::path path, const std::array<uint8_t, kKeyBytes>* fixed_key)
     : path_(std::move(path)), persistence_enabled_(!path_.empty()) {
   if (!mac_.ok()) {
     throw std::runtime_error("ip history: HMAC-SHA256 initialization failed");
@@ -593,7 +593,13 @@ IpHistory::Impl::Impl(std::filesystem::path path)
       throw std::runtime_error("ip history: " + *error);
     }
     StateImage loaded;
-    if (read_state_file(path_, loaded)) {
+    const bool readable = read_state_file(path_, loaded);
+    if (readable && fixed_key != nullptr && loaded.key != *fixed_key) {
+      // Written under another key: its registers cannot be merged with the
+      // new ones. Start empty; the next checkpoint replaces the file.
+      key_ = *fixed_key;
+      persisted_version_ = 0;
+    } else if (readable) {
       key_ = loaded.key;
       collection_started_at_ = loaded.collection_started_at;
       bool stale = false;
@@ -617,9 +623,13 @@ IpHistory::Impl::Impl(std::filesystem::path path)
       }
       // A v1 file is rewritten as v2 by the first checkpoint.
       persisted_version_ = (stale || loaded.version < 2) ? 0 : 1;
+    } else if (fixed_key != nullptr) {
+      key_ = *fixed_key;
     } else if (RAND_bytes(key_.data(), static_cast<int>(key_.size())) != 1) {
       throw std::runtime_error("ip history: key generation failed");
     }
+  } else if (fixed_key != nullptr) {
+    key_ = *fixed_key;
   } else if (RAND_bytes(key_.data(), static_cast<int>(key_.size())) != 1) {
     throw std::runtime_error("ip history: key generation failed");
   }
@@ -821,6 +831,24 @@ void IpHistory::Impl::checkpoint_loop() {
 
 IpHistory::IpHistory(std::filesystem::path path)
     : impl_(std::make_unique<Impl>(std::move(path))) {}
+
+IpHistory::IpHistory(std::filesystem::path path, const std::array<uint8_t, 32>& key)
+    : impl_(std::make_unique<Impl>(std::move(path), &key)) {}
+
+IpHistoryRegisters IpHistory::registers() const {
+  IpHistoryRegisters out;
+  std::lock_guard lock(impl_->mutex_);
+  out.hour = impl_->hour_;
+  out.day = impl_->day_;
+  out.week = impl_->week_;
+  out.hour_active = impl_->hour_active_;
+  out.day_active = impl_->day_active_;
+  out.week_active = impl_->week_active_;
+  out.hour_started_at = impl_->starts_.hour;
+  out.day_started_at = impl_->starts_.day;
+  out.week_started_at = impl_->starts_.week;
+  return out;
+}
 
 IpHistory::~IpHistory() = default;
 

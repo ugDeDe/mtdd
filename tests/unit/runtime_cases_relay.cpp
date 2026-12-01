@@ -402,14 +402,70 @@ TEST(Runtime, FullRelayThroughFakeMiddleEnd) {
     const Bytes expected{0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x33, 0x44};
     EXPECT_EQ(response, expected);
 
+    // Per-user payload is batched per connection and published by the 1 Hz
+    // pass, so the totals may trail the reply briefly.
+    EXPECT_TRUE(wait_for(
+        [&] {
+            const auto current = daemon.services.stats.snapshot();
+            const auto found = current.users.find("alice");
+            return found != current.users.end() &&
+                   found->second.payload_c2s_bytes >= request.size() &&
+                   found->second.payload_s2c_bytes >= expected.size();
+        },
+        3000ms));
     const auto snapshot = daemon.services.stats.snapshot();
-    const auto user = snapshot.users.find("alice");
-    ASSERT_NE(user, snapshot.users.end());
-    EXPECT_GE(user->second.payload_c2s_bytes, request.size());
-    EXPECT_GE(user->second.payload_s2c_bytes, expected.size());
+    ASSERT_NE(snapshot.users.find("alice"), snapshot.users.end());
     ASSERT_NE(snapshot.me_dcs.find("2"), snapshot.me_dcs.end());
     EXPECT_TRUE(snapshot.me_dcs.at("2").connected);
     EXPECT_GE(snapshot.me_dcs.at("2").requests_success, 1U);
+}
+
+// A DC listed only in the IPv6 list (me_ipv6 "auto") is reached over IPv6: the
+// runtime derives the ME keys from the IPv6 socket ends, advertises the IPv6
+// listener address and sends a zero IPv4 field in the handshake process id.
+TEST(Runtime, FullRelayThroughIpv6MiddleEnd) {
+    std::unique_ptr<FakeMe> me;
+    try {
+        me = std::make_unique<FakeMe>(me_secret(), 1, 0ms, 1, 0ms, 0ms, false, 0, 1500,
+                                      kBurstSize, true, 0, false, "::1");
+    } catch (const std::exception&) {
+        GTEST_SKIP() << "no IPv6 loopback on this host";
+    }
+    const std::uint16_t me_port = me->port();
+    Daemon daemon(me_port, true, [me_port](mtdd::Config& config) {
+        // DC 2 only in the IPv6 list; the IPv4 list names another DC.
+        std::ofstream v4{config.me_config_path, std::ios::binary | std::ios::trunc};
+        v4 << "proxy_for 4 127.0.0.1:1;\n";
+        config.me_config_v6_path = config.me_config_path.parent_path() / "me6.txt";
+        std::ofstream v6{config.me_config_v6_path, std::ios::binary};
+        v6 << "proxy_for 2 [::1]:" << me_port << ";\n";
+    });
+    ASSERT_TRUE(daemon.services.add_user("alice", std::string(kSecretHex)));
+    ASSERT_TRUE(wait_for([&] { return daemon.services.stats.ready(); }, 5s));
+
+    TestClient client(daemon.port(), secret_bytes());
+    ASSERT_TRUE(client.valid());
+    ASSERT_TRUE(client.send_hello());
+    ASSERT_TRUE(client.start_obfuscation(2));
+    const Bytes request = burst_payload(0);
+    ASSERT_TRUE(client.send_message(request));
+    ASSERT_EQ(me->future().wait_for(5s), std::future_status::ready);
+    const auto observation = me->future().get();
+    ASSERT_TRUE(observation.ok) << "the IPv6 ME handshake or relay failed";
+    EXPECT_EQ(observation.inner, request);
+    std::array<std::uint8_t, 16> loopback{};
+    loopback[15] = 1;
+    EXPECT_EQ(observation.our_addr,
+              mtdd::protocol::Endpoint::v6(loopback, daemon.port()).wire20());
+    ASSERT_TRUE(observation.saw_sender_pid);
+    const Bytes sender(observation.sender_pid.begin(), observation.sender_pid.end());
+    EXPECT_EQ(rd32(sender, 0), 0U) << "IPv6 process ids carry no IPv4 address";
+    EXPECT_EQ(rd32(sender, 4) & 0xffffu, observation.peer_port);
+
+    Bytes response;
+    ASSERT_TRUE(client.read_message(response));
+    const Bytes expected{0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x33, 0x44};
+    EXPECT_EQ(response, expected);
 }
 
 // Live ad-tag override: an ME session already open when the override arrives
@@ -699,38 +755,117 @@ TEST(Runtime, BufferBudgetReturnsToBaselineAfterClientChurn) {
 // Replay cache admission
 // ---------------------------------------------------------------------------
 
-// A saturated replay cache is fail-closed: it never evicts a live entry to make
-// room, and it rejects new unique handshakes with reason="overload". Retention
-// (not capacity pressure) is the only way entries leave, so the capacity must
-// cover the full timestamp horizon at the offered hello rate.
-TEST(ReplayCache, SaturationIsFailClosedAndRetentionReleasesEntries) {
-    using Outcome = mtdd::detail::ReplayCache::Outcome;
-    mtdd::detail::ReplayCache cache{2};
-    EXPECT_EQ(cache.capacity(), 2U);
-    const auto key = [](std::uint8_t seed) {
-        std::array<std::uint8_t, 32> out{};
-        out.fill(seed);
-        return out;
-    };
-    const auto now = std::chrono::steady_clock::now();
-    EXPECT_EQ(cache.insert(key(1), now), Outcome::accepted);
-    EXPECT_EQ(cache.insert(key(2), now), Outcome::accepted);
-    EXPECT_EQ(cache.insert(key(3), now), Outcome::saturated);
-    EXPECT_EQ(cache.size(), 2U);
-    EXPECT_EQ(cache.insert(key(1), now), Outcome::duplicate);
-
-    const auto later = now + mtdd::detail::kReplayRetention + std::chrono::seconds{1};
-    EXPECT_EQ(cache.insert(key(3), later), Outcome::accepted);
-    EXPECT_EQ(cache.size(), 1U);
+// The replay cache is a fixed-size sharded table: a full bucket evicts the
+// entry that expires soonest (and counts it) instead of refusing handshakes,
+// and every key still held is detected exactly.
+std::array<std::uint8_t, 32> replay_key(std::uint32_t seed) {
+    std::array<std::uint8_t, 32> out{};
+    for (std::size_t i = 0; i < out.size(); ++i) {
+        out[i] = static_cast<std::uint8_t>((seed >> ((i % 4) * 8)) ^ (i * 37U));
+    }
+    return out;
 }
 
-TEST(ReplayCache, CapacityCoversDesignHelloRateForRetentionWindow) {
+TEST(ReplayCache, FullBucketEvictsTheSoonestExpiringEntryAndCountsIt) {
+    using Outcome = mtdd::detail::ReplayCache::Outcome;
+    mtdd::detail::ReplayCache cache{mtdd::detail::kReplayBucketSlots};  // one bucket
+    ASSERT_EQ(cache.capacity(), mtdd::detail::kReplayBucketSlots);
+    const auto now = std::chrono::steady_clock::now();
+    const auto slots = static_cast<std::uint32_t>(mtdd::detail::kReplayBucketSlots);
+    for (std::uint32_t i = 0; i < slots; ++i) {
+        EXPECT_EQ(cache.insert(replay_key(i), now + std::chrono::seconds{i}), Outcome::accepted);
+    }
+    EXPECT_EQ(cache.size(), mtdd::detail::kReplayBucketSlots);
+    EXPECT_EQ(cache.evicted(), 0U);
+    // Full of live entries: key 0 (inserted first, expires soonest) makes room.
+    const auto later = now + std::chrono::seconds{slots};
+    EXPECT_EQ(cache.insert(replay_key(100), later), Outcome::evicted);
+    EXPECT_EQ(cache.evicted(), 1U);
+    EXPECT_EQ(cache.size(), mtdd::detail::kReplayBucketSlots);
+    for (std::uint32_t i = 1; i < slots; ++i) {
+        EXPECT_EQ(cache.insert(replay_key(i), later), Outcome::duplicate) << i;
+    }
+    EXPECT_EQ(cache.insert(replay_key(100), later), Outcome::duplicate);
+    // The evicted key is no longer known; re-adding it evicts key 1.
+    EXPECT_EQ(cache.insert(replay_key(0), later), Outcome::evicted);
+    EXPECT_EQ(cache.evicted(), 2U);
+    EXPECT_EQ(cache.insert(replay_key(0), later), Outcome::duplicate);
+}
+
+TEST(ReplayCache, EntriesLiveForTheFullRetentionThenFreeTheirSlot) {
+    using Outcome = mtdd::detail::ReplayCache::Outcome;
+    mtdd::detail::ReplayCache cache{mtdd::detail::kReplayBucketSlots};
+    EXPECT_EQ(cache.retention(), mtdd::detail::kReplayRetention);
+    cache.set_retention(std::chrono::seconds{10});
+    EXPECT_EQ(cache.retention(), std::chrono::seconds{10});
+    const auto now = std::chrono::steady_clock::now();
+    EXPECT_EQ(cache.insert(replay_key(1), now), Outcome::accepted);
+    EXPECT_EQ(cache.insert(replay_key(2), now), Outcome::accepted);
+    EXPECT_EQ(cache.insert(replay_key(1), now + std::chrono::seconds{9}), Outcome::duplicate);
+    EXPECT_EQ(cache.insert(replay_key(1), now + std::chrono::seconds{10}), Outcome::duplicate);
+    // Expired: accepted again into its own (free) slot, never counted as eviction.
+    EXPECT_EQ(cache.insert(replay_key(1), now + std::chrono::seconds{12}), Outcome::accepted);
+    EXPECT_EQ(cache.evicted(), 0U);
+    EXPECT_EQ(cache.size(), 2U);
+    cache.evict(now + std::chrono::seconds{12});  // key 2 expired, key 1 renewed
+    EXPECT_EQ(cache.size(), 1U);
+    cache.evict(now + std::chrono::seconds{30});
+    EXPECT_EQ(cache.size(), 0U);
+    EXPECT_TRUE(cache.empty());
+    // Expired slots are free: a full bucket of expired entries evicts nothing.
+    const auto much_later = now + std::chrono::seconds{40};
+    for (std::uint32_t i = 0; i < 2 * mtdd::detail::kReplayBucketSlots; ++i) {
+        const auto at = much_later + std::chrono::seconds{12 * i};
+        EXPECT_EQ(cache.insert(replay_key(10 + i), at), Outcome::accepted) << i;
+    }
+    EXPECT_EQ(cache.evicted(), 0U);
+}
+
+TEST(ReplayCache, RetentionCoversTwiceTheClockSkewWindow) {
+    using mtdd::detail::replay_retention_for_skew;
+    EXPECT_EQ(replay_retention_for_skew(120), std::chrono::seconds{270});
+    EXPECT_EQ(replay_retention_for_skew(120), mtdd::detail::kReplayRetention);
+    EXPECT_EQ(replay_retention_for_skew(1), std::chrono::seconds{32});
+    EXPECT_EQ(replay_retention_for_skew(86400), std::chrono::seconds{172830});
+    // 0 ignores client timestamps: a fixed hour, capacity bounds the memory.
+    EXPECT_EQ(replay_retention_for_skew(0), std::chrono::seconds{3600});
+}
+
+TEST(ReplayCache, DefaultCapacityIsFixedMemoryAndCoversTheDesignHelloRate) {
     // Documented live peak is ~890 authenticated hellos/s; size for 2180/s so
-    // the cache is not the binding admission limit below that rate.
+    // eviction (not refusal) starts only well above that rate.
     constexpr std::size_t kDesignHellosPerSecond = 2180;
-    EXPECT_GE(mtdd::detail::kReplayCapacity,
+    mtdd::detail::ReplayCache cache;
+    EXPECT_EQ(cache.capacity(), mtdd::detail::kReplayCapacity);
+    EXPECT_GE(cache.capacity(),
               static_cast<std::size_t>(mtdd::detail::kReplayRetention.count()) *
                   kDesignHellosPerSecond);
+    // 16-byte key + 4-byte expiry per slot: 15 MiB at the default capacity.
+    EXPECT_LE(mtdd::detail::kReplayCapacity * 20U, 16U * 1024U * 1024U);
+    EXPECT_EQ(cache.size(), 0U);
+}
+
+TEST(ReplayCache, ConcurrentInsertsStayExactAndBounded) {
+    using Outcome = mtdd::detail::ReplayCache::Outcome;
+    mtdd::detail::ReplayCache cache{1U << 18};  // load ~6%: no eviction expected
+    constexpr std::uint32_t kThreads = 4;
+    constexpr std::uint32_t kPerThread = 4000;
+    std::atomic<std::uint32_t> wrong{0};
+    const auto now = std::chrono::steady_clock::now();
+    std::vector<std::thread> threads;
+    for (std::uint32_t t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&, t] {
+            for (std::uint32_t i = 0; i < kPerThread; ++i) {
+                const auto key = replay_key(t * kPerThread + i + 1);
+                if (cache.insert(key, now) == Outcome::duplicate) wrong.fetch_add(1);
+                if (cache.insert(key, now) != Outcome::duplicate) wrong.fetch_add(1);
+            }
+        });
+    }
+    for (auto& thread : threads) thread.join();
+    EXPECT_EQ(wrong.load(), 0U);
+    EXPECT_LE(cache.size(), cache.capacity());
+    EXPECT_EQ(cache.size() + cache.evicted(), std::size_t{kThreads} * kPerThread);
 }
 
 // ---------------------------------------------------------------------------
@@ -798,7 +933,13 @@ TEST(Runtime, ClientObjectsAreReusedWithoutStateBleed) {
               alice_after_close.payload_c2s_bytes);
     EXPECT_EQ(snapshot.users.at("alice").payload_s2c_bytes,
               alice_after_close.payload_s2c_bytes);
-    EXPECT_GE(snapshot.users.at("bob").payload_c2s_bytes, 16U * 1024U);
+    // bob is still connected: his batched payload shows after the 1 Hz pass.
+    EXPECT_TRUE(wait_for(
+        [&] {
+            return daemon.services.stats.snapshot().users.at("bob").payload_c2s_bytes >=
+                   16U * 1024U;
+        },
+        3000ms));
     EXPECT_EQ(snapshot.users.at("bob").unique_ips_active, 1U);
     EXPECT_EQ(snapshot.active_unique_ips, 1U);
     EXPECT_EQ(stat_counter(daemon.services.stats, "handshakes", "success"), 2U);
@@ -1224,7 +1365,7 @@ std::chrono::milliseconds fetch_media(std::uint64_t user_kbps, std::size_t count
     Daemon daemon(me.port(), true, [&](mtdd::Config& config) {
         std::ofstream file{config.me_config_path, std::ios::binary};
         file << "proxy_for -2 127.0.0.1:" << me.port() << ";\n";
-        config.media_user_rate_kbps = user_kbps;
+        config.shaping.media_download.user_kbps = user_kbps;
         config.idle_timeout = 60s;
     });
     if (!daemon.services.add_user("alice", std::string(kSecretHex))) return -1ms;
@@ -1268,7 +1409,7 @@ TEST(Runtime, MediaUserRateIsSplitEvenlyAcrossConnections) {
     Daemon daemon(me.port(), true, [&](mtdd::Config& config) {
         std::ofstream file{config.me_config_path, std::ios::binary};
         file << "proxy_for -2 127.0.0.1:" << me.port() << ";\n";
-        config.media_user_rate_kbps = 4000;
+        config.shaping.media_download.user_kbps = 4000;
         config.idle_timeout = 60s;
     });
     ASSERT_TRUE(daemon.services.add_user("alice", std::string(kSecretHex)));
@@ -1303,6 +1444,323 @@ TEST(Runtime, MediaUserRateIsSplitEvenlyAcrossConnections) {
     EXPECT_LT(static_cast<double>(slowest.count()),
               2.0 * static_cast<double>(fastest.count()))
         << "fastest=" << fastest.count() << "ms slowest=" << slowest.count() << "ms";
+}
+
+namespace {
+struct MediaFetch {
+    std::chrono::milliseconds elapsed{-1};
+    std::uint64_t throttled{0};
+    std::uint64_t idle_closes{0};
+};
+
+// Fetches `count` 128 KiB answers from media DC `dc` for "alice" (created with
+// `policy`), one request at a time, under `shaping` and `idle_timeout`.
+MediaFetch fetch_media_shaped(const mtdd::ShapingConfig& shaping, std::size_t count,
+                              std::int16_t dc = -2,
+                              const mtdd::control::UserPolicy& policy = {},
+                              std::chrono::seconds idle_timeout = 60s) {
+    constexpr std::size_t kAnswer = 128U * 1024U;
+    MediaFetch out;
+    FakeMe me{me_secret(), 100000, 0ms, 1, 0ms, 0ms, true, kAnswer, 30000};
+    Daemon daemon(me.port(), true, [&](mtdd::Config& config) {
+        std::ofstream file{config.me_config_path, std::ios::binary};
+        file << "proxy_for " << dc << " 127.0.0.1:" << me.port() << ";\n";
+        config.shaping = shaping;
+        config.idle_timeout = idle_timeout;
+    });
+    mtdd::control::CreateUserRequest request;
+    request.name = "alice";
+    request.secret = std::string(kSecretHex);
+    request.policy = policy;
+    if (!daemon.services.store->create_user(request).ok()) return out;
+    if (!wait_for([&] { return daemon.services.stats.ready(); }, 4s)) return out;
+    TestClient client(daemon.port(), secret_bytes());
+    if (!client.valid() || !client.send_hello() || !client.start_obfuscation(dc)) return out;
+    const auto started = std::chrono::steady_clock::now();
+    for (std::size_t index = 0; index < count; ++index) {
+        if (!client.send_message(burst_payload(index))) return out;
+        Bytes response;
+        if (!client.read_message(response, 15000) || response.size() != kAnswer) return out;
+    }
+    out.elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - started);
+    const auto snapshot = daemon.services.stats.snapshot();
+    out.throttled = snapshot.media_throttled_total;
+    out.idle_closes = snapshot.relay_closes_total[static_cast<std::size_t>(
+        mtdd::control::RelayCloseReason::idle_timeout)];
+    return out;
+}
+
+mtdd::ShapingConfig download_rule(std::uint64_t user_kbps, std::uint64_t burst_kib = 0,
+                                  std::vector<std::int16_t> dcs = {}) {
+    mtdd::ShapingConfig shaping;
+    shaping.media_download.user_kbps = user_kbps;
+    shaping.media_download.burst_kib = burst_kib;
+    shaping.media_download.dcs = std::move(dcs);
+    return shaping;
+}
+} // namespace
+
+TEST(Runtime, MediaBurstLetsShortTransfersThroughAndPacesLongOnes) {
+    // 4000 kbit/s = 500 KB/s with a 1 MiB burst. Six answers (768 KiB) fit in
+    // the burst: a loopback copy. Sixteen (2 MiB) spend the burst and then
+    // move the remaining 1 MiB at the rate: about two seconds.
+    const auto short_fetch = fetch_media_shaped(download_rule(4000, 1024), 6);
+    ASSERT_GE(short_fetch.elapsed.count(), 0);
+    EXPECT_LT(short_fetch.elapsed, 1000ms);
+    EXPECT_EQ(short_fetch.throttled, 0U);
+
+    const auto long_fetch = fetch_media_shaped(download_rule(4000, 1024), 16);
+    ASSERT_GE(long_fetch.elapsed.count(), 0) << "a shaped download must complete";
+    EXPECT_GE(long_fetch.elapsed, 1500ms);
+    EXPECT_LT(long_fetch.elapsed, 8000ms);
+    EXPECT_GE(long_fetch.throttled, 1U);
+}
+
+TEST(Runtime, MediaRuleCoversOnlyItsSelectedDcs) {
+    // A 100 KB/s rule for DC -3 leaves a DC -2 download alone.
+    const auto other = fetch_media_shaped(download_rule(800, 0, {-3}), 12, -2);
+    ASSERT_GE(other.elapsed.count(), 0);
+    EXPECT_LT(other.elapsed, 1500ms);
+    EXPECT_EQ(other.throttled, 0U);
+    // The same rule selecting DC -2 does throttle it.
+    const auto selected = fetch_media_shaped(download_rule(4000, 0, {-3, -2}), 12, -2);
+    ASSERT_GE(selected.elapsed.count(), 0);
+    EXPECT_GE(selected.elapsed, 1800ms);
+    EXPECT_GE(selected.throttled, 1U);
+}
+
+TEST(Runtime, PersonalMediaLimitOverridesTheRule) {
+    // 0 exempts the user from the rule's per-user limit.
+    mtdd::control::UserPolicy exempt;
+    exempt.media_rate_limit_down_bytes_per_sec = 0;
+    const auto free_fetch = fetch_media_shaped(download_rule(800), 12, -2, exempt);
+    ASSERT_GE(free_fetch.elapsed.count(), 0);
+    EXPECT_LT(free_fetch.elapsed, 1500ms);
+    EXPECT_EQ(free_fetch.throttled, 0U);
+    // A personal value limits the user even when the rule sets no user limit.
+    mtdd::control::UserPolicy limited;
+    limited.media_rate_limit_down_bytes_per_sec = 500U * 1000U;
+    const auto slow = fetch_media_shaped(mtdd::ShapingConfig{}, 12, -2, limited);
+    ASSERT_GE(slow.elapsed.count(), 0);
+    EXPECT_GE(slow.elapsed, 1800ms);
+    EXPECT_GE(slow.throttled, 1U);
+}
+
+TEST(Runtime, RatePausedConnectionOutlivesIdleTimeout) {
+    // 128 kbit/s = 16 KB/s: each 128 KiB answer pauses this connection's
+    // requests for about four seconds, twice the idle timeout. The pause is
+    // the proxy's doing, so the connection must not be closed as idle.
+    const auto fetch = fetch_media_shaped(download_rule(128), 2, -2, {}, 2s);
+    ASSERT_GE(fetch.elapsed.count(), 0) << "the paused connection was closed";
+    EXPECT_GE(fetch.elapsed, 3000ms);
+    EXPECT_EQ(fetch.idle_closes, 0U);
+}
+
+TEST(Runtime, MediaTotalIsSharedPerUserBeforePerConnection) {
+    // A 500 KB/s total: alice downloads on two connections, bob on one. The
+    // total goes to users first, so bob gets about as much as alice, not half.
+    constexpr std::size_t kAnswer = 128U * 1024U;
+    FakeMe me{me_secret(), 100000, 0ms, 3, 0ms, 0ms, true, kAnswer, 30000};
+    Daemon daemon(me.port(), true, [&](mtdd::Config& config) {
+        std::ofstream file{config.me_config_path, std::ios::binary};
+        file << "proxy_for -2 127.0.0.1:" << me.port() << ";\n";
+        config.shaping.media_download.total_kbps = 4000;
+        config.idle_timeout = 60s;
+    });
+    ASSERT_TRUE(daemon.services.add_user("alice", std::string(kSecretHex)));
+    ASSERT_TRUE(daemon.services.add_user("bob", "101112131415161718191a1b1c1d1e1f"));
+    ASSERT_TRUE(wait_for([&] { return daemon.services.stats.ready(); }, 4s));
+    std::atomic<bool> stop{false};
+    std::atomic<int> failures{0};
+    // Counted by the clients as each answer arrives: the per-user payload
+    // counters are published in batches and lag by whole answers, which on a
+    // slow runner skews a few-second window.
+    std::atomic<std::uint64_t> alice_received{0};
+    std::atomic<std::uint64_t> bob_received{0};
+    const auto fetch = [&](const A16& secret, std::uint8_t variant, std::atomic<std::uint64_t>& received) {
+        TestClient client(daemon.port(), secret);
+        if (!client.valid() || !client.send_hello(0, variant) || !client.start_obfuscation(-2)) {
+            failures.fetch_add(1);
+            return;
+        }
+        for (std::size_t index = 0; !stop.load(); ++index) {
+            if (!client.send_message(burst_payload(index % 200))) break;
+            Bytes response;
+            if (!client.read_message(response, 15000) || response.size() != kAnswer) {
+                if (!stop.load()) failures.fetch_add(1);
+                return;
+            }
+            received.fetch_add(response.size());
+        }
+    };
+    std::thread alice_one(fetch, secret_bytes(), 0, std::ref(alice_received));
+    std::thread alice_two(fetch, secret_bytes(), 1, std::ref(alice_received));
+    std::thread bob(fetch, bob_secret_bytes(), 2, std::ref(bob_received));
+    std::this_thread::sleep_for(2000ms);  // past the bursts and the first split
+    const std::uint64_t alice0 = alice_received.load();
+    const std::uint64_t bob0 = bob_received.load();
+    // About 30 answers of 128 KiB at the total: long enough that being one or
+    // two whole answers apart does not decide the ratio.
+    constexpr double kWindowSeconds = 8.0;
+    std::this_thread::sleep_for(8000ms);
+    const auto alice_bytes = static_cast<double>(alice_received.load() - alice0);
+    const auto bob_bytes = static_cast<double>(bob_received.load() - bob0);
+    stop.store(true);
+    alice_one.join();
+    alice_two.join();
+    bob.join();
+    ASSERT_EQ(failures.load(), 0);
+    ASSERT_GT(bob_bytes, 0.0);
+    // Per connection the split would give alice twice bob's bytes.
+    EXPECT_LT(alice_bytes / bob_bytes, 1.5) << "alice=" << alice_bytes << " bob=" << bob_bytes;
+    EXPECT_GT(alice_bytes / bob_bytes, 0.6) << "alice=" << alice_bytes << " bob=" << bob_bytes;
+    // Together they stay near the total (ME answers are whole, so allow slack).
+    EXPECT_LT((alice_bytes + bob_bytes) / kWindowSeconds, 500000.0 * 1.4);
+}
+
+TEST(Runtime, MediaShareUnusedByALightConnectionGoesToTheHeavyOne) {
+    // alice has a 500 KB/s media limit and two connections: one downloads
+    // continuously, the other fetches one 128 KiB answer a second (light).
+    // An equal split would cap the heavy one at 250 KB/s; the work-conserving
+    // split gives it what the light one leaves, about 370 KB/s.
+    constexpr std::size_t kAnswer = 128U * 1024U;
+    FakeMe me{me_secret(), 100000, 0ms, 2, 0ms, 0ms, true, kAnswer, 30000};
+    Daemon daemon(me.port(), true, [&](mtdd::Config& config) {
+        std::ofstream file{config.me_config_path, std::ios::binary};
+        file << "proxy_for -2 127.0.0.1:" << me.port() << ";\n";
+        config.shaping.media_download.user_kbps = 4000;
+        config.idle_timeout = 60s;
+    });
+    ASSERT_TRUE(daemon.services.add_user("alice", std::string(kSecretHex)));
+    ASSERT_TRUE(wait_for([&] { return daemon.services.stats.ready(); }, 4s));
+    std::atomic<bool> stop{false};
+    std::atomic<int> failures{0};
+    std::atomic<std::uint64_t> heavy_bytes{0};
+    const auto run = [&](std::uint8_t variant, bool heavy) {
+        TestClient client(daemon.port(), secret_bytes());
+        if (!client.valid() || !client.send_hello(0, variant) || !client.start_obfuscation(-2)) {
+            failures.fetch_add(1);
+            return;
+        }
+        for (std::size_t index = 0; !stop.load(); ++index) {
+            if (!client.send_message(burst_payload(index % 200))) break;
+            Bytes response;
+            if (!client.read_message(response, 15000) || response.size() != kAnswer) {
+                if (!stop.load()) failures.fetch_add(1);
+                return;
+            }
+            if (heavy) {
+                heavy_bytes.fetch_add(response.size());
+            } else {
+                std::this_thread::sleep_for(1000ms);
+            }
+        }
+    };
+    std::thread light_thread(run, 0, false);
+    std::thread heavy_thread(run, 1, true);
+    std::this_thread::sleep_for(3000ms);  // bursts spent, demand classified
+    // Live counters while both are running.
+    const auto during = daemon.services.stats.snapshot();
+    const auto metrics_text = daemon.services.stats.prometheus_text();
+    const std::uint64_t start = heavy_bytes.load();
+    const auto t0 = std::chrono::steady_clock::now();
+    std::this_thread::sleep_for(5000ms);
+    const double seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    const double heavy_rate = static_cast<double>(heavy_bytes.load() - start) / seconds;
+    stop.store(true);
+    light_thread.join();
+    heavy_thread.join();
+    ASSERT_EQ(failures.load(), 0);
+    EXPECT_GT(heavy_rate, 300000.0) << heavy_rate;
+    EXPECT_LT(heavy_rate, 500000.0 * 1.2) << heavy_rate;
+
+    const auto& download = during.shaping[1];
+    EXPECT_EQ(download.user_rate_bytes_per_sec, 500000U);
+    EXPECT_EQ(download.active_users, 1);
+    EXPECT_EQ(download.heavy_users, 1);
+    EXPECT_GT(download.light_bytes_per_sec, 0U);
+    const auto& alice = during.users.at("alice");
+    EXPECT_EQ(alice.rate_active_connections, 2);
+    EXPECT_EQ(alice.rate_heavy_connections[1], 1);
+    EXPECT_GT(alice.rate_share_bytes_per_sec[1], 250000U);
+    for (const char* needle :
+         {"mtdd_shaping_active_users{class=\"media_download\"} 1",
+          "mtdd_shaping_heavy_users{class=\"media_download\"} 1",
+          "mtdd_shaping_limit_bytes_per_second{class=\"media_download\",scope=\"user\"} 500000",
+          "mtdd_user_rate_heavy_connections{user=\"alice\",direction=\"s2c\"} 1",
+          "mtdd_user_rate_share_bytes_per_second{user=\"alice\",direction=\"s2c\"}"}) {
+        EXPECT_NE(metrics_text.find(needle), std::string::npos) << needle;
+    }
+}
+
+TEST(Runtime, MediaTotalHoldsUnderConnectionChurnAndPipelinedRequests) {
+    // The load that broke the per-connection-only limit: many short media
+    // connections, each sending three requests at once (as Telegram does for
+    // file parts) and closing after the answers. Every new connection used to
+    // start with a fresh budget, and requests already forwarded to the ME are
+    // answered regardless, so the total ran several times over the limit.
+    constexpr std::size_t kAnswer = 128U * 1024U;
+    constexpr double kTotal = 4000.0 * 125.0;  // 4000 kbit/s = 500000 B/s
+    FakeMe me{me_secret(), 1000000, 0ms, 4, 0ms, 0ms, true, kAnswer, 30000};
+    Daemon daemon(me.port(), true, [&](mtdd::Config& config) {
+        std::ofstream file{config.me_config_path, std::ios::binary};
+        file << "proxy_for -2 127.0.0.1:" << me.port() << ";\n";
+        config.shaping.media_download.total_kbps = 4000;
+        config.idle_timeout = 60s;
+        config.max_connections = 512;
+        config.max_handshakes = 512;
+    });
+    ASSERT_TRUE(daemon.services.add_user("alice", std::string(kSecretHex)));
+    ASSERT_TRUE(wait_for([&] { return daemon.services.stats.ready(); }, 4s));
+    std::atomic<bool> stop{false};
+    std::atomic<std::uint32_t> sequence{0};
+    std::atomic<std::uint64_t> sessions{0};
+    const auto churn = [&] {
+        const auto base = static_cast<std::uint32_t>(
+            std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::system_clock::now().time_since_epoch())
+                .count());
+        while (!stop.load()) {
+            // A distinct (timestamp, variant) per hello: no replay rejects.
+            const std::uint32_t n = sequence.fetch_add(1);
+            TestClient client(daemon.port(), secret_bytes());
+            if (!client.valid() ||
+                !client.send_hello(base - (n / 256U) % 100U, static_cast<std::uint8_t>(n % 256U)) ||
+                !client.start_obfuscation(-2)) {
+                continue;
+            }
+            bool ok = true;
+            for (std::size_t index = 0; index < 3 && ok; ++index) {
+                ok = client.send_message(burst_payload(index));
+            }
+            for (std::size_t index = 0; index < 3 && ok && !stop.load(); ++index) {
+                Bytes response;
+                ok = client.read_message(response, 3000) && response.size() == kAnswer;
+            }
+            if (ok) sessions.fetch_add(1);
+        }
+    };
+    std::vector<std::thread> threads;
+    for (int i = 0; i < 8; ++i) threads.emplace_back(churn);
+    const auto metrics = daemon.services.stats.user("alice");
+    std::this_thread::sleep_for(2000ms);  // past the first second of tolerance
+    const std::uint64_t start = metrics->payload_s2c_bytes();
+    const std::uint64_t sessions_start = sessions.load();
+    const auto t0 = std::chrono::steady_clock::now();
+    std::this_thread::sleep_for(6000ms);
+    const double seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    const double rate = static_cast<double>(metrics->payload_s2c_bytes() - start) / seconds;
+    const std::uint64_t completed = sessions.load() - sessions_start;
+    stop.store(true);
+    for (auto& thread : threads) thread.join();
+    // Media keeps flowing (connections are served, not starved) ...
+    EXPECT_GT(rate, kTotal * 0.5) << rate;
+    EXPECT_GE(completed, 3U);
+    // ... but the total holds despite the churn.
+    EXPECT_LT(rate, kTotal * 1.3) << rate << " B/s over " << completed << " sessions";
 }
 
 TEST(Runtime, DeviceLimitClosesNewAuthKeyOnTheMiddleEndPath) {
@@ -1343,4 +1801,225 @@ TEST(Runtime, DeviceLimitClosesNewAuthKeyOnTheMiddleEndPath) {
                   mtdd::control::RelayCloseReason::device_limit)],
               1U);
     EXPECT_EQ(snapshot.users.at("alice").devices, 1U);
+}
+
+// A quick ack alone would be a TLS record with a 4-byte body, which real TLS
+// never sends (AEAD overhead alone is 17 bytes). It must reach the client in
+// the same record as the next answer, even when the answer arrives in a later
+// ME read.
+TEST(Runtime, MiddleEndQuickAckRidesWithTheNextAnswer) {
+    FakeMe me{me_secret(), 1, 0ms, 1, 0ms, 0ms, false, 0, 1500, kBurstSize, true, 0, false,
+              "127.0.0.1", 200ms};
+    Daemon daemon(me.port(), true);
+    ASSERT_TRUE(daemon.services.add_user("alice", std::string(kSecretHex)));
+    ASSERT_TRUE(wait_for([&] { return daemon.services.metadata->snapshot() != nullptr; }, 3s));
+    ASSERT_TRUE(wait_for([&] { return daemon.services.stats.ready(); }, 3s));
+
+    TestClient client(daemon.port(), secret_bytes());
+    ASSERT_TRUE(client.valid());
+    ASSERT_TRUE(client.send_hello());
+    ASSERT_TRUE(client.start_obfuscation(2));
+    ASSERT_TRUE(client.send_message(burst_payload(0)));
+
+    // The ack is in flight 200 ms before the answer: nothing may reach the
+    // client meanwhile.
+    EXPECT_FALSE(client.peer_sent_data(120));
+
+    Bytes response;
+    ASSERT_TRUE(client.read_message(response));
+    EXPECT_EQ(response, (Bytes{0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x33, 0x44}));
+    ASSERT_EQ(client.quick_acks().size(), 1u);
+    EXPECT_EQ(client.quick_acks()[0], rd32(Bytes(kFakeMeQuickAck.begin(), kFakeMeQuickAck.end()), 0));
+    // Ack and answer share one record: 4 (ack) + 4 (length) + 8 + 0..15 padding.
+    ASSERT_EQ(client.record_lengths().size(), 1u);
+    EXPECT_GE(client.record_lengths()[0], 16u);
+    EXPECT_LE(client.record_lengths()[0], 16u + mtdd::protocol::kSecureMaxPadding);
+    ASSERT_EQ(me.future().wait_for(5s), std::future_status::ready);
+    EXPECT_TRUE(me.future().get().ok);
+}
+
+// s2c_padding_max_bytes = 15 (the production default) reaches the ME answer
+// path: whole padding words appear after MTProto-sized answers, never more
+// than three; a transport-code-sized answer keeps at most 3 padding bytes.
+TEST(Runtime, MiddleEndAnswersCarryUpToFifteenPaddingBytes) {
+    constexpr std::size_t kAnswers = 64;
+    for (const std::size_t answer_bytes : {std::size_t{40}, std::size_t{0}}) {
+        // response_bytes 0 = the fixture's plain 8-byte answer (< 24: a code).
+        const std::size_t size = answer_bytes == 0 ? 8 : answer_bytes;
+        FakeMe me{me_secret(), kAnswers, 0ms, 1, 0ms, 0ms, true, answer_bytes, 1500};
+        Daemon daemon(me.port(), true,
+                      [](mtdd::Config& c) { c.s2c_padding_max_bytes = 15; });
+        ASSERT_TRUE(daemon.services.add_user("alice", std::string(kSecretHex)));
+        ASSERT_TRUE(wait_for([&] { return daemon.services.metadata->snapshot() != nullptr; }, 3s));
+        ASSERT_TRUE(wait_for([&] { return daemon.services.stats.ready(); }, 3s));
+
+        TestClient client(daemon.port(), secret_bytes());
+        ASSERT_TRUE(client.valid());
+        ASSERT_TRUE(client.send_hello());
+        ASSERT_TRUE(client.start_obfuscation(2));
+        const Bytes prefix{0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x33, 0x44};
+        std::size_t with_padding_words = 0;
+        for (std::size_t i = 0; i < kAnswers; ++i) {
+            ASSERT_TRUE(client.send_message(burst_payload(i)));
+            Bytes response;
+            ASSERT_TRUE(client.read_message(response)) << i;
+            ASSERT_GE(response.size(), size) << i;
+            // TestClient keeps whole padding words, as tdlib does.
+            EXPECT_LE(response.size() - size, 12u) << i;
+            EXPECT_EQ(Bytes(response.begin(), response.begin() + 8), prefix) << i;
+            if (response.size() > size) ++with_padding_words;
+        }
+        if (size >= mtdd::protocol::kMinMtprotoMessage) {
+            // P(no padding >= 4 in 64 answers) = (1/4)^64.
+            EXPECT_GT(with_padding_words, 0u);
+        } else {
+            EXPECT_EQ(with_padding_words, 0u) << "a transport code got >= 4 padding bytes";
+        }
+        ASSERT_EQ(me.future().wait_for(5s), std::future_status::ready);
+        EXPECT_TRUE(me.future().get().ok);
+    }
+}
+
+namespace {
+std::uint64_t max_age_closes(const mtdd::control::Statistics& stats) {
+    return stats.snapshot().relay_closes_total[static_cast<std::size_t>(
+        mtdd::control::RelayCloseReason::max_age)];
+}
+
+void short_max_age(mtdd::Config& c) {
+    c.relay_max_age_min = 1s;
+    c.relay_max_age_max = 1s;
+    c.relay_max_age_idle = 1s;
+    c.idle_timeout = 60s;
+}
+} // namespace
+
+// Past its drawn lifetime, a silent session is closed (FIN) with reason
+// max_age; the client simply reconnects.
+TEST(RelayMaxAge, SilentSessionPastItsLifetimeIsClosed) {
+    FakeMe me{me_secret(), 1, 0ms, 1, 0ms, 0ms, false, 0, 10000};
+    Daemon daemon(me.port(), true, short_max_age);
+    ASSERT_TRUE(daemon.services.add_user("alice", std::string(kSecretHex)));
+    ASSERT_TRUE(wait_for([&] { return daemon.services.metadata->snapshot() != nullptr; }, 3s));
+    ASSERT_TRUE(wait_for([&] { return daemon.services.stats.ready(); }, 3s));
+    TestClient client(daemon.port(), secret_bytes());
+    ASSERT_TRUE(client.valid());
+    ASSERT_TRUE(client.send_hello());
+    ASSERT_TRUE(client.start_obfuscation(2));
+    ASSERT_TRUE(client.send_message(burst_payload(0)));
+    Bytes response;
+    ASSERT_TRUE(client.read_message(response));
+    EXPECT_TRUE(client.wait_closed_for(6000)) << "lifetime 1 s + 1 s of silence + sweep";
+    EXPECT_TRUE(wait_for([&] { return max_age_closes(daemon.services.stats) == 1U; }, 2s));
+}
+
+// A session that keeps talking is never cut, however old; it goes once quiet.
+TEST(RelayMaxAge, ActiveSessionIsKeptUntilItFallsSilent) {
+    constexpr std::size_t kMessages = 12;
+    FakeMe me{me_secret(), kMessages, 0ms, 1, 0ms, 0ms, true, 0, 15000};
+    Daemon daemon(me.port(), true, short_max_age);
+    ASSERT_TRUE(daemon.services.add_user("alice", std::string(kSecretHex)));
+    ASSERT_TRUE(wait_for([&] { return daemon.services.metadata->snapshot() != nullptr; }, 3s));
+    ASSERT_TRUE(wait_for([&] { return daemon.services.stats.ready(); }, 3s));
+    TestClient client(daemon.port(), secret_bytes());
+    ASSERT_TRUE(client.valid());
+    ASSERT_TRUE(client.send_hello());
+    ASSERT_TRUE(client.start_obfuscation(2));
+    // ~4.4 s of traffic every 400 ms: well past the 1 s lifetime, never 1 s quiet.
+    for (std::size_t i = 0; i < kMessages - 1; ++i) {
+        ASSERT_TRUE(client.send_message(burst_payload(i))) << i;
+        Bytes response;
+        ASSERT_TRUE(client.read_message(response)) << i;
+        std::this_thread::sleep_for(400ms);
+    }
+    EXPECT_EQ(max_age_closes(daemon.services.stats), 0U);
+    EXPECT_TRUE(client.wait_closed_for(5000)) << "closed once it fell silent";
+    EXPECT_EQ(max_age_closes(daemon.services.stats), 1U);
+}
+
+// Two sessions of one address past their lifetime: one is retired, the other
+// only after the 30..90 s per-address spacing.
+TEST(RelayMaxAge, SessionsOfOneAddressAreRetiredOneAtATime) {
+    FakeMe me{me_secret(), 2, 0ms, 1, 0ms, 0ms, true, 0, 15000, kBurstSize, false};
+    Daemon daemon(me.port(), true, short_max_age);
+    ASSERT_TRUE(daemon.services.add_user("alice", std::string(kSecretHex)));
+    ASSERT_TRUE(wait_for([&] { return daemon.services.metadata->snapshot() != nullptr; }, 3s));
+    ASSERT_TRUE(wait_for([&] { return daemon.services.stats.ready(); }, 3s));
+    TestClient a(daemon.port(), secret_bytes());
+    TestClient b(daemon.port(), secret_bytes());
+    std::uint8_t variant = 1;
+    for (auto* client : {&a, &b}) {
+        ASSERT_TRUE(client->valid());
+        // Distinct hellos: an identical second one would be a replay.
+        ASSERT_TRUE(client->send_hello(0, variant++));
+        ASSERT_TRUE(client->start_obfuscation(2));
+        ASSERT_TRUE(client->send_message(burst_payload(0)));
+        Bytes response;
+        ASSERT_TRUE(client->read_message(response));
+    }
+    ASSERT_TRUE(wait_for([&] { return max_age_closes(daemon.services.stats) == 1U; }, 6s));
+    // The other one survives well past its own lifetime and silence.
+    std::this_thread::sleep_for(3s);
+    EXPECT_EQ(max_age_closes(daemon.services.stats), 1U);
+    const bool a_closed = a.wait_closed_for(100);
+    const bool b_closed = b.wait_closed_for(100);
+    EXPECT_NE(a_closed, b_closed) << "exactly one of the two was retired";
+}
+
+// Many connections of one secret fetching small media ("photos") under a
+// shared limit: real bytes are far below the limit's budget for the run, so
+// every fetch must finish promptly. Unused 128 KiB request pre-payments of
+// waiting connections must not starve everyone (they once froze all
+// downloads for tens of seconds, whatever the configured rate).
+TEST(MediaShaping, SmallFetchesOfManyConnectionsAreNotStarvedByPrepayments) {
+    constexpr std::size_t kClients = 24;
+    constexpr std::size_t kFetches = 4;
+    constexpr std::size_t kAnswer = 8U * 1024U;
+    FakeMe me{me_secret(), 100000, 0ms, 1, 0ms, 0ms, true, kAnswer, 60000};
+    Daemon daemon(me.port(), true, [&](mtdd::Config& config) {
+        std::ofstream file{config.me_config_path, std::ios::binary};
+        file << "proxy_for -2 127.0.0.1:" << me.port() << ";\n";
+        config.shaping.media_download.total_kbps = 1600;  // 200 KB/s
+        config.idle_timeout = 120s;
+        config.max_connections = 64;
+        config.max_handshakes = 64;
+    });
+    ASSERT_TRUE(daemon.services.add_user("alice", std::string(kSecretHex)));
+    ASSERT_TRUE(wait_for([&] { return daemon.services.stats.ready(); }, 4s));
+    std::array<std::int64_t, kClients> slowest_ms{};
+    std::array<bool, kClients> done{};
+    const auto start = std::chrono::steady_clock::now();
+    const auto fetch = [&](std::size_t slot) {
+        TestClient client(daemon.port(), secret_bytes());
+        if (!client.valid() || !client.send_hello(0, static_cast<std::uint8_t>(slot)) ||
+            !client.start_obfuscation(-2)) {
+            return;
+        }
+        std::int64_t worst = 0;
+        for (std::size_t index = 0; index < kFetches; ++index) {
+            const auto asked = std::chrono::steady_clock::now();
+            if (!client.send_message(burst_payload(index))) return;
+            Bytes response;
+            if (!client.read_message(response, 40000) || response.size() < kAnswer) return;
+            worst = std::max<std::int64_t>(
+                worst, std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - asked)
+                           .count());
+        }
+        slowest_ms[slot] = worst;
+        done[slot] = true;
+    };
+    std::vector<std::thread> threads;
+    for (std::size_t slot = 0; slot < kClients; ++slot) threads.emplace_back(fetch, slot);
+    for (auto& thread : threads) thread.join();
+    const auto total = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - start);
+    std::int64_t worst = 0;
+    for (std::size_t slot = 0; slot < kClients; ++slot) {
+        EXPECT_TRUE(done[slot]) << "client " << slot << " never got its photos";
+        worst = std::max(worst, slowest_ms[slot]);
+    }
+    // 24 x 4 x 8 KiB = 768 KiB at 200 KB/s (+ a one-second burst): ~3-4 s.
+    EXPECT_LT(total, 10000ms) << "total=" << total.count() << "ms";
+    EXPECT_LT(worst, 5000) << "a single small fetch waited " << worst << "ms";
 }

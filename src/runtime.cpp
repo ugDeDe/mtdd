@@ -12,7 +12,9 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
+#include <random>
 #include <exception>
 #include <stdexcept>
 #include <system_error>
@@ -86,30 +88,132 @@ std::size_t replay_capacity() {
     return g_replay_capacity.value_or(kReplayCapacity);
 }
 
+namespace {
+
+std::uint64_t replay_mix(std::uint64_t x) noexcept {
+    x ^= x >> 30;
+    x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27;
+    x *= 0x94d049bb133111ebULL;
+    x ^= x >> 31;
+    return x;
+}
+
+std::uint64_t replay_seed() noexcept {
+    std::uint64_t seed = 0;
+    try {
+        std::random_device device;
+        seed = (static_cast<std::uint64_t>(device()) << 32) ^ device();
+    } catch (...) {
+    }
+    // Still distinct per process when random_device is unavailable.
+    seed ^= static_cast<std::uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    seed ^= static_cast<std::uint64_t>(::getpid()) << 17;
+    return replay_mix(seed);
+}
+
+}  // namespace
+
+ReplayCache::ReplayCache(std::size_t capacity)
+    : buckets_(std::max<std::size_t>(1, (capacity + kReplayBucketSlots - 1) / kReplayBucketSlots)),
+      shard_count_(std::min(buckets_, kReplayShards)), seed_(replay_seed()),
+      base_(std::chrono::steady_clock::now()), shards_(std::make_unique<Shard[]>(shard_count_)) {
+    // Bucket is an implicit-lifetime aggregate of integers: zeroed memory is a
+    // table of empty slots, and untouched pages are never committed.
+    table_ = static_cast<Bucket*>(std::calloc(buckets_, sizeof(Bucket)));
+    if (table_ == nullptr) throw std::bad_alloc();
+}
+
+ReplayCache::~ReplayCache() { std::free(table_); }
+
+void ReplayCache::set_retention(std::chrono::seconds retention) noexcept {
+    const auto seconds = std::clamp<std::int64_t>(retention.count(), 1, 86400LL * 365);
+    retention_.store(static_cast<std::uint32_t>(seconds), std::memory_order_relaxed);
+}
+
+std::uint32_t ReplayCache::tick(std::chrono::steady_clock::time_point now) const noexcept {
+    // Ticks start at 1 so 0 can mean "never used"; a time before base_ (a
+    // caller's earlier timestamp) is tick 1.
+    if (now <= base_) return 1;
+    const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(now - base_).count();
+    return static_cast<std::uint32_t>(std::min<std::int64_t>(seconds, 0x7fffffffLL)) + 1U;
+}
+
+std::size_t ReplayCache::bucket_of(const std::array<std::uint8_t, 32>& key) const noexcept {
+    std::uint64_t word = 0;
+    std::memcpy(&word, key.data() + 16, sizeof(word));
+    const std::uint64_t hash = replay_mix(word ^ seed_);
+    // Multiply-shift range reduction: any bucket count, no modulo bias worth
+    // the name for counts far below 2^32.
+    return static_cast<std::size_t>(((hash >> 32) * static_cast<std::uint64_t>(buckets_)) >> 32);
+}
+
 ReplayCache::Outcome ReplayCache::insert(const std::array<std::uint8_t, 32>& key,
                                          std::chrono::steady_clock::time_point now) {
-    const std::lock_guard lock{mutex_};
-    evict_locked(now);
-    if (entries_.find(key) != entries_.end()) return Outcome::duplicate;
-    if (entries_.size() >= capacity_) return Outcome::saturated;
-    entries_.emplace(key, now);
-    order_.emplace_back(key, now);
-    return Outcome::accepted;
+    const std::uint32_t now_tick = tick(now);
+    // +1: a slot never expires before its full retention has passed.
+    const std::uint32_t expiry = now_tick + retention_.load(std::memory_order_relaxed) + 1U;
+    const std::size_t index = bucket_of(key);
+    Shard& shard = shard_of(index);
+    Bucket& bucket = table_[index];
+    const std::lock_guard lock{shard.mutex};
+    std::size_t free_slot = kReplayBucketSlots;
+    std::size_t soonest = 0;
+    for (std::size_t slot = 0; slot < kReplayBucketSlots; ++slot) {
+        const std::uint32_t slot_expiry = bucket.expiry[slot];
+        if (slot_expiry > now_tick) {
+            if (std::memcmp(bucket.keys[slot].data(), key.data(), 16) == 0) {
+                return Outcome::duplicate;
+            }
+            if (slot_expiry < bucket.expiry[soonest] || bucket.expiry[soonest] <= now_tick) {
+                soonest = slot;
+            }
+        } else if (free_slot == kReplayBucketSlots ||
+                   (slot_expiry != 0 && bucket.expiry[free_slot] == 0)) {
+            // Prefer an expired slot to a never-used one: it is still counted
+            // in `used`, so reusing it keeps size() close to the live count.
+            free_slot = slot;
+        }
+    }
+    Outcome outcome = Outcome::accepted;
+    if (free_slot == kReplayBucketSlots) {
+        free_slot = soonest;
+        outcome = Outcome::evicted;
+        evicted_.fetch_add(1, std::memory_order_relaxed);
+    } else if (bucket.expiry[free_slot] == 0) {
+        shard.used.fetch_add(1, std::memory_order_relaxed);
+    }
+    std::memcpy(bucket.keys[free_slot].data(), key.data(), 16);
+    bucket.expiry[free_slot] = expiry;
+    return outcome;
 }
 
 void ReplayCache::evict(std::chrono::steady_clock::time_point now) {
-    const std::lock_guard lock{mutex_};
-    evict_locked(now);
+    const std::uint32_t now_tick = tick(now);
+    const std::size_t step = std::max<std::size_t>(1, (buckets_ + kReplayShards - 1) / kReplayShards);
+    const std::size_t first = sweep_cursor_.fetch_add(step, std::memory_order_relaxed);
+    for (std::size_t i = 0; i < std::min(step, buckets_); ++i) {
+        const std::size_t index = (first + i) % buckets_;
+        Shard& shard = shard_of(index);
+        Bucket& bucket = table_[index];
+        const std::lock_guard lock{shard.mutex};
+        for (std::size_t slot = 0; slot < kReplayBucketSlots; ++slot) {
+            if (bucket.expiry[slot] != 0 && bucket.expiry[slot] <= now_tick) {
+                bucket.expiry[slot] = 0;
+                bucket.keys[slot] = {};
+                shard.used.fetch_sub(1, std::memory_order_relaxed);
+            }
+        }
+    }
 }
 
-void ReplayCache::evict_locked(std::chrono::steady_clock::time_point now) {
-    while (!order_.empty() && now - order_.front().second >= kReplayRetention) {
-        const auto key = order_.front().first;
-        const auto stamp = order_.front().second;
-        order_.pop_front();
-        const auto found = entries_.find(key);
-        if (found != entries_.end() && found->second == stamp) entries_.erase(found);
+std::size_t ReplayCache::size() const noexcept {
+    std::size_t total = 0;
+    for (std::size_t i = 0; i < shard_count_; ++i) {
+        total += shards_[i].used.load(std::memory_order_relaxed);
     }
+    return total;
 }
 
 bool SkewSeenCache::insert(const std::array<std::uint8_t, 32>& digest,
@@ -129,14 +233,20 @@ bool SkewSeenCache::insert(const std::array<std::uint8_t, 32>& digest,
     return true;
 }
 
-std::size_t ReplayCache::size() const noexcept {
-    const std::lock_guard lock{mutex_};
-    return entries_.size();
+IpKey hello_ip_key(const protocol::Endpoint& peer) noexcept {
+    const auto wire = peer.wire20();
+    IpKey key{};
+    std::copy_n(wire.begin(), key.size(), key.begin());
+    return key;
 }
 
-bool ReplayCache::empty() const noexcept {
-    const std::lock_guard lock{mutex_};
-    return entries_.empty();
+IpKey hello_prefix_key(const IpKey& ip) noexcept {
+    constexpr std::array<std::uint8_t, 12> mapped_prefix{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+    IpKey key = ip;
+    const bool v4 = std::equal(mapped_prefix.begin(), mapped_prefix.end(), ip.begin());
+    // IPv4 /24 (last octet); IPv6 /56 (bytes 7..15).
+    std::fill(key.begin() + (v4 ? 15 : 7), key.end(), std::uint8_t{0});
+    return key;
 }
 
 void SharedState::register_wake(int fd) {
@@ -192,6 +302,13 @@ void clear_reactor_fatal_for_test() noexcept {
     for (auto& slot : g_reactor_fatal) slot.store(false, std::memory_order_relaxed);
 }
 
+std::shared_ptr<SharedState> standalone_shared_state(const Config& config) {
+    auto state = std::make_shared<SharedState>(1, config.global_buffer_bytes);
+    state->me_connections_per_dc_total.store(config.me_connections_per_dc_total,
+                                             std::memory_order_relaxed);
+    return state;
+}
+
 } // namespace detail
 
 Runtime::Impl::Impl(const Config& config, control::UserStore& users,
@@ -202,13 +319,26 @@ Runtime::Impl::Impl(const Config& config, control::UserStore& users,
                     bool signal_owner)
     : config_(config), ping_tuning_(detail::me_ping_tuning()), users_(users),
       stats_(statistics), metadata_(metadata), barrier_(barrier),
-      shared_(shared ? std::move(shared)
-                     : std::make_shared<detail::SharedState>(
-                           1, config.global_buffer_bytes)),
+      shared_(shared ? std::move(shared) : detail::standalone_shared_state(config)),
       worker_index_(worker_index), reuse_port_(reuse_port),
       signal_owner_(signal_owner), random_(protocol::buffered_random()) {
     if (config_.max_frame_bytes == 0 || config_.connection_queue_bytes == 0) {
         throw std::invalid_argument("runtime configuration has zero limits");
+    }
+    // Every reactor carries the same config: storing the same value is benign.
+    shared_->replay.set_retention(
+        detail::replay_retention_for_skew(config_.client_clock_skew_seconds));
+    {
+        std::array<std::uint8_t, 24> seeds{};
+        random_(seeds);
+        const auto seed_at = [&](std::size_t offset) {
+            std::uint64_t value = 0;
+            std::memcpy(&value, seeds.data() + offset, sizeof(value));
+            return value;
+        };
+        hello_ip_hints_.set_seed(seed_at(0));
+        hello_prefix_hints_.set_seed(seed_at(8));
+        hello_failures_.set_seed(seed_at(16));
     }
     for (const auto& entry : config_.watch_ips) {
         auto net = detail::parse_watch_net(entry);
@@ -282,6 +412,8 @@ void Runtime::Impl::setup() {
     wake_.reset(::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC));
     if (!wake_) throw syscall_error("eventfd");
     shared_->register_wake(wake_.get());
+    inbox_fd_.reset(::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC));
+    if (!inbox_fd_) throw syscall_error("eventfd");
 
     const int backlog = config_.max_connections == 0
                             ? 4096
@@ -298,6 +430,15 @@ void Runtime::Impl::setup() {
     // per-connection setsockopt. Small FakeTLS records: no Nagle. Keepalive and
     // TCP_USER_TIMEOUT find vanished peers instead of idle_timeout.
     (void)io::set_tcp_nodelay(listener_.get());
+    // hello_hold: the smallest receive buffer (the kernel rounds it up to its
+    // minimum) makes the SYN-ACK offer a ~1.1 KB window, inherited by every
+    // accepted socket; release_hello_hold() enlarges it per connection.
+    if (config_.hello_hold_max.count() > 0 && !config_.proxy_protocol) {
+        const int smallest = 1;
+        if (::setsockopt(listener_.get(), SOL_SOCKET, SO_RCVBUF, &smallest, sizeof(smallest)) != 0) {
+            throw syscall_error("setsockopt SO_RCVBUF (hello_hold)");
+        }
+    }
     // Keep each connection's SYN for the platform fingerprint (read once in
     // make_client; the kernel frees it on read or close).
     if (config_.fingerprint) {
@@ -331,6 +472,7 @@ void Runtime::Impl::setup() {
     };
     add_fixed(Kind::listener, listener_.get(), EPOLLIN, listener_events_, listener_token_);
     add_fixed(Kind::wake, wake_.get(), EPOLLIN, wake_events_, wake_token_);
+    add_fixed(Kind::inbox, inbox_fd_.get(), EPOLLIN, inbox_events_, inbox_token_);
 
     // signalfd only works for signals that are actually blocked by the process.
     // The leader blocks SIGINT/SIGTERM before creating threads. When a test or a
@@ -388,8 +530,10 @@ void Runtime::Impl::run() {
         stats_.set_worker_housekeeping_lateness(worker_index_, 0, 0);
 
         std::array<epoll_event, detail::kEpollBatch> events{};
+        register_web_loop();
         while (true) {
             now = Clock::now();
+            if (web_loop_token_ == 0) register_web_loop();
             if (exit_requested() && !stopping_) begin_shutdown(now);
             if (stopping_) {
                 shutdown_pump(now);
@@ -415,6 +559,7 @@ void Runtime::Impl::run() {
                 poll_users(now);
                 poll_metadata(now);
                 housekeeping(now);
+                if (web_loop_token_ != 0) shared_->web_driver.tick(worker_index_);
                 // Test seam: a synthetic fatal error leaves the loop like any
                 // other exception, so finalize() runs and run() rethrows.
                 if (detail::consume_reactor_fatal_for_test(worker_index_)) {
@@ -425,6 +570,7 @@ void Runtime::Impl::run() {
             if (now >= next_gauge_) {
                 reaccount_shared();
                 unpause_clients_if_possible(now);
+                if (worker_index_ == 0) publish_shaping_state();
                 // Buffer/replay gauges are refreshed at 1 Hz, not per packet.
                 stats_.set_replay_cache_entries(worker_index_, shared_->replay.size());
                 std::uint64_t queued = 0;
@@ -437,10 +583,18 @@ void Runtime::Impl::run() {
                 // re-reads its share of the user's (and media) limits.
                 for (auto& [token, client] : clients_) {
                     (void)token;
-                    if (client->counted_active && client->window_bytes == 0) {
+                    // Batched per-user payload (detail::PayloadBatch): totals
+                    // lag by at most this pass; sweep_user_policy() below
+                    // reads this reactor's quota usage after the flush.
+                    flush_payload(*client);
+                    // A connection held by its own rate pause still wants to
+                    // move data: it stays counted (and heavy).
+                    if (client->counted_active && client->window_bytes == 0 &&
+                        !client->rate_pause_c2s && !client->rate_pause_s2c) {
                         set_counted_active(*client, false);
                     }
                     client->window_bytes = 0;
+                    update_rate_demand(*client);
                     if (client->counted_active || client->rate_up != 0 ||
                         client->rate_down != 0 || rate_limited(*client)) {
                         recompute_rate_share(*client);
@@ -593,6 +747,9 @@ void Runtime::Impl::run() {
             // 150 ms housekeeping tick.
             const Time finished = Clock::now();
             finish_eof_clients(finished);
+            // The WEB gateway's deferred work and the socketless streams'
+            // notifications, once per iteration.
+            deliver_web_events();
             // Fallback pairs are pumped by their own read/write events; the
             // sweep only closes finished or expired pairs, so it runs from the
             // 150 ms housekeeping tick instead of after every epoll batch.
@@ -667,11 +824,36 @@ void Runtime::Impl::update_client_interest(Client& client) {
     const bool rate_paused =
         client.rate_pause_c2s ||
         (client.rate_pause_s2c && client.route != Client::Route::direct);
+    // A held ServerHello stops reading too: nothing the client sends may be
+    // processed (or answered) before the hello is out.
     if (!client.read_eof && !client.draining && !client.budget_paused &&
-        !client.close_requested && !rate_paused && !client.c2s_backpressured) {
+        !client.close_requested && !rate_paused && !client.c2s_backpressured &&
+        client.held_server_hello.empty() && !client.hello_hold) {
         desired |= EPOLLIN;
     }
     if (client_wants_write(client)) desired |= EPOLLOUT;
+    if (client.pipe) {
+        // A socketless WEB stream: no epoll. The gateway pushes input; once
+        // the stream takes input again after refusing some, its port hears
+        // it at the end of this iteration.
+        if ((desired & EPOLLIN) != 0 && client.pipe->want_input) {
+            client.pipe->want_input = false;
+            pipe_wakeups_.push_back(client.token);
+        }
+        // Output waits (a socket would arm EPOLLOUT): it moves at the end of
+        // this iteration if the session has room; with none, room() marks the
+        // port starved and output_ready() follows.
+        if ((desired & EPOLLOUT) != 0 && !client.pipe->output_queued && client.pipe->port->room() > 0) {
+            client.pipe->output_queued = true;
+            pipe_outputs_.push_back(client.token);
+        }
+        client.armed = desired;
+        return;
+    }
+    if (!client.fd.valid()) {  // a socketless stream before its pipe is attached
+        client.armed = desired;
+        return;
+    }
     set_interest(client.token, client.fd.get(), client.armed, desired);
 }
 
@@ -724,6 +906,9 @@ void Runtime::Impl::update_listener_interest() {
 }
 
 int Runtime::Impl::wait_timeout_ms(Time now) const {
+    // Frames staged after flush_pending_me()'s last round (a close inside it)
+    // have no EPOLLOUT armed: poll so the next iteration writes them.
+    if (!me_flush_tokens_.empty()) return 0;
     Time limit = now + std::chrono::milliseconds(250);
     if (next_poll_ < limit) limit = next_poll_;
     if (next_gauge_ < limit) limit = next_gauge_;
@@ -760,6 +945,19 @@ void Runtime::Impl::handle_event(const Target& target, std::uint32_t events, Tim
         // peers, not only itself.
         request_stop();
         begin_shutdown(now);
+        break;
+    }
+    case Kind::web_loop:
+        if (web_loop_token_ != 0) shared_->web_driver.ready(worker_index_);
+        break;
+    case Kind::inbox: {
+        std::uint64_t value = 0;
+        ssize_t read = 0;
+        do {
+            read = ::read(inbox_fd_.get(), &value, sizeof(value));
+        } while (read < 0 && errno == EINTR);
+        (void)read;
+        drain_inbox(now);
         break;
     }
     case Kind::signal: {

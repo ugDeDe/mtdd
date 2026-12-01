@@ -6,7 +6,10 @@
 // libevent. Implementation lives in src/control/.
 #pragma once
 
+#include <mtdd/pool_profile.hpp>
+
 #include "mtdd/ip_history.hpp"
+#include "mtdd/modes.hpp"
 
 #include <array>
 #include <atomic>
@@ -140,6 +143,12 @@ struct UserPolicy {
   // connections: up = client to Telegram, down = Telegram to client.
   std::optional<uint64_t> rate_limit_up_bytes_per_sec;
   std::optional<uint64_t> rate_limit_down_bytes_per_sec;
+  // Personal media shaping (signed DC < 0 selected by the config's
+  // shaping.media_upload / media_download), bytes per second, in place of
+  // the rule's user_kbps. 0 exempts the user from the per-user media limit
+  // (the process-wide total_kbps still applies); nullopt = the rule's value.
+  std::optional<uint64_t> media_rate_limit_up_bytes_per_sec;
+  std::optional<uint64_t> media_rate_limit_down_bytes_per_sec;
   std::string note;  // admin free text, <= kMaxNoteBytes of printable UTF-8
   // Bait user: its link is published on purpose, so every connection that
   // authenticates with it is reported as a suspect (signal "canary").
@@ -154,11 +163,15 @@ struct UserPolicy {
   // user's ME requests, so the sponsored channel shown to the user is the
   // one registered for this tag. The Direct DC route carries no ad tag.
   std::string ad_tag;
+  // Modes this user may use (kModeEe | kModeDd | kModeWeb), within the ones
+  // the server offers; 0 = all of the server's. The user's links follow it.
+  uint8_t modes{0};
 
   bool empty() const noexcept {
     return !expires_at && !data_quota_bytes && !max_unique_ips && !max_devices &&
            !rate_limit_up_bytes_per_sec && !rate_limit_down_bytes_per_sec &&
-           note.empty() && !canary && tls_domain.empty() && ad_tag.empty();
+           !media_rate_limit_up_bytes_per_sec && !media_rate_limit_down_bytes_per_sec &&
+           note.empty() && !canary && tls_domain.empty() && ad_tag.empty() && modes == 0;
   }
   bool operator==(const UserPolicy&) const = default;
 };
@@ -174,15 +187,19 @@ struct UserPolicyPatch {
   Patch<uint32_t> max_devices;
   Patch<uint64_t> rate_limit_up_bytes_per_sec;
   Patch<uint64_t> rate_limit_down_bytes_per_sec;
+  Patch<uint64_t> media_rate_limit_up_bytes_per_sec;
+  Patch<uint64_t> media_rate_limit_down_bytes_per_sec;
   std::optional<std::string> note;  // "" clears
   std::optional<bool> canary;
   std::optional<std::string> tls_domain;  // "" clears (back to the global domain)
   std::optional<std::string> ad_tag;      // "" clears (back to the global ad tag)
+  std::optional<uint8_t> modes;           // 0 clears (back to every server mode)
 
   bool empty() const noexcept {
     return !expires_at && !data_quota_bytes && !max_unique_ips && !max_devices &&
            !rate_limit_up_bytes_per_sec && !rate_limit_down_bytes_per_sec &&
-           !note && !canary && !tls_domain && !ad_tag;
+           !media_rate_limit_up_bytes_per_sec && !media_rate_limit_down_bytes_per_sec &&
+           !note && !canary && !tls_domain && !ad_tag && !modes;
   }
 };
 
@@ -348,6 +365,10 @@ enum class HandshakeResult { success, failure, timeout, replay };
 // "gt_1200s"). Such a hello is still rejected and also counted as a handshake
 // failure; this only shows how far off the clocks were.
 inline constexpr std::size_t kClockSkewBuckets = 4;
+// ServerHellos held for the processing time measured on the real server
+// (server_hello_delay_auto), by the delay applied. Fixed labels: "le_1ms",
+// "le_5ms", "le_10ms", "le_25ms", "le_50ms", "le_100ms" (the auto cap).
+inline constexpr std::size_t kAutoDelayBuckets = 6;
 // Why an authenticated relay session ended. First recorded reason wins.
 enum class RelayCloseReason : uint8_t {
   other,
@@ -361,8 +382,9 @@ enum class RelayCloseReason : uint8_t {
   revoked,         // user disabled, deleted or rotated
   shutdown,
   device_limit,    // a new device (auth key) beyond the user's max_devices
+  max_age,         // relay_max_age_*: an idle session past its drawn lifetime
 };
-inline constexpr std::size_t kRelayCloseReasons = 11;
+inline constexpr std::size_t kRelayCloseReasons = 12;
 enum class Direction { client_to_server, server_to_client };
 enum class BufferState { queued, pending_write, relay };
 enum class MeResult { success, failure, timeout };
@@ -423,6 +445,11 @@ enum class ApiRoute {
   user_devices,
   suspects,
   ad_tag,
+  ja4,
+  shaping,
+  pool,
+  pool_hll,
+  web,
 };
 enum class ApiMethod { get, post, patch, delete_, other };
 
@@ -451,6 +478,23 @@ struct UserMetricsSnapshot {
   uint64_t quota_used_bytes{0};
   // Unix seconds of the last reset_quota(); 0 = never reset.
   int64_t quota_reset_at{0};
+  // Rate shaping: active limited connections, heavy ones per direction
+  // ([0] = up, [1] = down; media classes included in these), and what one
+  // heavy connection may move now (bytes/s, 0 = unlimited).
+  int64_t rate_active_connections{0};
+  std::array<int64_t, 2> rate_heavy_connections{};
+  std::array<uint64_t, 2> rate_share_bytes_per_sec{};
+};
+
+// One media shaping class as published by the runtime (index 0 =
+// media_upload, 1 = media_download): its rule and live split counters.
+struct ShapingClassSnapshot {
+  uint64_t user_rate_bytes_per_sec{0};
+  uint64_t total_rate_bytes_per_sec{0};
+  uint64_t burst_bytes{0};
+  int64_t active_users{0};
+  int64_t heavy_users{0};
+  uint64_t light_bytes_per_sec{0};
 };
 
 struct MeDcSnapshot {
@@ -494,6 +538,14 @@ struct MeDcSnapshot {
   uint64_t scale_up_total{0};
   uint64_t scale_down_total{0};
   uint64_t creation_failures_total{0};
+  // Process-wide writer slots held for this DC (the count the
+  // me_connections_per_dc_total cap applies to; equals `connections` once
+  // every reactor has published), and dials that cap refused.
+  uint64_t writer_slots{0};
+  uint64_t writer_cap_refusals_total{0};
+  // Times a reactor moved new dials of this DC to the other address family
+  // (me_ipv6 failover).
+  uint64_t family_fallbacks_total{0};
   // Keepalive: mean EMA RTT of the ready pool members and lifetime counters.
   uint64_t ping_rtt_us{0};
   uint64_t pings_sent_total{0};
@@ -582,11 +634,24 @@ struct StatisticsSnapshot {
   std::map<std::string, uint64_t> budget_refusals;  // by BudgetRefusal label
   // [client_clock][skew bucket], every label present (see kClockSkewBuckets).
   std::map<std::string, std::map<std::string, uint64_t>> hello_clock_skew_total;
+  // [delay bucket], every label present (see kAutoDelayBuckets), and the sum
+  // of the applied automatic delays in microseconds.
+  std::map<std::string, uint64_t> server_hello_auto_delay_total;
+  uint64_t server_hello_auto_delay_us_total{0};
   std::array<uint64_t, kRelayCloseReasons> relay_closes_total{};
   std::array<uint64_t, kSuspectSignals> suspect_events_total{};
   uint64_t suspect_shadow_bans_total{0};
   uint64_t media_throttled_total{0};
+  uint64_t media_upload_throttled_total{0};
+  std::array<ShapingClassSnapshot, 2> shaping{};  // [0] media_upload, [1] media_download
   uint64_t replay_cache_entries{0};
+  // Live replay entries dropped to make room (fixed-size cache).
+  uint64_t replay_cache_evicted_total{0};
+  // ClientHellos from a throttled address (many failed authentications)
+  // that were tried against hinted keys only.
+  uint64_t hello_throttled_total{0};
+  // ClientHello HMAC computations (one per candidate key tried).
+  uint64_t hello_hmac_attempts_total{0};
   uint64_t api_requests_total{0};
   uint64_t me_pending_buffer_bytes{0};
   std::map<std::string, MeDcSnapshot> me_dcs;  // bounded signed DC labels
@@ -598,8 +663,30 @@ struct StatisticsSnapshot {
 };
 
 // Connection-lifetime handle. All operations are lock-free atomics; workers may
-// hold one for the lifetime of a connection and update it per accepted payload
-// without a mutex.
+// hold one for the lifetime of a connection and update it without a mutex. The
+// runtime batches payload per connection (64 KiB, the 1 Hz client pass, and
+// close), so payload totals read here trail live traffic by at most that much.
+// A rate budget shared by every connection it covers, on every reactor: a
+// GCRA "theoretical arrival time" in steady-clock nanoseconds behind one
+// atomic, so a new connection draws from the same budget instead of bringing
+// its own. The rate is passed per call (0 = unlimited), so a changed limit
+// needs no state migration.
+class SharedRateBucket {
+ public:
+  // Charges `bytes` (0 only checks) and returns the steady-clock time in ns
+  // at which the budget is back within `tolerance_bytes`, or 0 if it already
+  // is. Always succeeds (debt model).
+  int64_t charge(uint64_t bytes, uint64_t rate, uint64_t tolerance_bytes,
+                 int64_t now_ns) noexcept;
+  // Same resume time without charging anything.
+  int64_t resume_at(uint64_t rate, uint64_t tolerance_bytes, int64_t now_ns) const noexcept;
+  // Gives back `bytes` charged earlier (an unused advance charge).
+  void refund(uint64_t bytes, uint64_t rate) noexcept;
+
+ private:
+  std::atomic<int64_t> tat_{0};
+};
+
 class UserMetrics {
  public:
   void connection_opened() noexcept;
@@ -621,25 +708,37 @@ class UserMetrics {
   void reset_quota() noexcept;
   int64_t quota_reset_at() const noexcept;
 
-  // Per-user token bucket (one per direction), shared by every connection of
-  // the user on every reactor. Implemented as a GCRA "theoretical arrival
-  // time" in steady-clock nanoseconds, so it is one lock-free atomic per
-  // direction and a rate change needs no bucket state migration.
-  // Charges `bytes` against `rate_bytes_per_sec` (0 = unlimited, no-op).
-  // Always succeeds (debt model): returns the steady-clock time in ns at which
-  // the direction may be read again, or 0 if no pause is needed.
-  int64_t rate_consume(Direction direction, uint64_t bytes,
-                       uint64_t rate_bytes_per_sec, int64_t now_ns) noexcept;
-  // Same pause computation without charging anything.
-  int64_t rate_resume_at(Direction direction, uint64_t rate_bytes_per_sec,
-                         int64_t now_ns) const noexcept;
-  // Burst allowance in bytes for a rate: max(rate, 64 KiB).
-  static uint64_t rate_burst_bytes(uint64_t rate_bytes_per_sec) noexcept;
-  // Connections of this user that moved payload in the last second (all, and
-  // media DCs only), summed over reactors. Rate limits are split by these.
-  void add_active_connections(int64_t all, int64_t media) noexcept;
+  // Connections of this user that moved payload in the last second, summed
+  // over reactors: all of them (for the user's own rate limits) and those in
+  // each media shaping class (signed DC < 0 selected by shaping.media_*).
+  // Rate limits are split by these counts.
+  void add_active_connections(int64_t delta) noexcept;
   int64_t active_rate_connections() const noexcept;
-  int64_t active_media_connections() const noexcept;
+  // Adds `delta` to the media class of `direction` (server_to_client =
+  // media_download, client_to_server = media_upload). Returns +1 when the
+  // user's count went from 0 to non-zero, -1 when it went back to 0, else 0,
+  // so the caller can keep a process-wide count of active users per class.
+  int add_active_media(Direction direction, int64_t delta) noexcept;
+  int64_t active_media_connections(Direction direction) const noexcept;
+  // Work-conserving split (runtime policy.cpp). Per rate class, the user's
+  // active limited connections that are held at their share ("heavy": paused,
+  // or used >= 90% of it in the last second) and the last-second payload of
+  // the others ("light"). Heavy connections share what light ones leave.
+  enum class RateClass : uint8_t { up, down, media_up, media_down };
+  static constexpr size_t kRateClasses = 4;
+  // Returns +1 when the user's heavy count went from 0 to non-zero, -1 when
+  // it went back to 0, else 0 (for process-wide heavy-user counts).
+  int add_heavy_connections(RateClass rate_class, int64_t delta) noexcept;
+  void add_light_bytes(RateClass rate_class, int64_t delta) noexcept;
+  int64_t heavy_connections(RateClass rate_class) const noexcept;
+  int64_t light_bytes(RateClass rate_class) const noexcept;
+  // What one heavy connection of this user may move now, bytes/s per
+  // direction (0 = unlimited); published by the runtime for /metrics.
+  void set_rate_share(Direction direction, uint64_t bytes_per_sec) noexcept;
+  uint64_t rate_share(Direction direction) const noexcept;
+  // The user's shared budget per rate class: what all of the user's
+  // connections in the class may move together.
+  SharedRateBucket& rate_bucket(RateClass rate_class) noexcept;
   // Bumped on every active-count change, so connections can refresh their
   // share as soon as the split changes instead of on the next 1 Hz pass.
   uint64_t active_generation() const noexcept;
@@ -661,17 +760,89 @@ class UserMetrics {
   std::atomic<uint64_t> qualified_ips_{0};
   std::atomic<uint64_t> devices_{0};
   std::atomic<uint64_t> devices_connected_{0};
-  std::atomic<uint64_t> payload_c2s_{0};
+  // Own cache line: payload flushes from every reactor serving the user write
+  // here, and must not invalidate the connection/IP gauges above (nor the
+  // rate buckets below).
+  alignas(64) std::atomic<uint64_t> payload_c2s_{0};
   std::atomic<uint64_t> payload_s2c_{0};
   // Quota usage is (c2s + s2c) - quota_base_: the hot path pays only the
   // existing per-direction counter, and reset/restore just move the base.
   std::atomic<int64_t> quota_base_{0};
   std::atomic<int64_t> quota_reset_at_{0};
-  // Own cache line: rate buckets are written by every reactor serving the user.
-  alignas(64) std::atomic<int64_t> rate_tat_[2]{};
-  std::atomic<int64_t> active_rate_conns_{0};
-  std::atomic<int64_t> active_media_conns_{0};
+  // Own cache line: active counts are written by every reactor serving the
+  // user whenever a limited connection becomes active or idle.
+  alignas(64) std::atomic<int64_t> active_rate_conns_{0};
+  // [0] = media_upload (client_to_server), [1] = media_download.
+  std::atomic<int64_t> active_media_conns_[2]{};
   std::atomic<uint64_t> active_generation_{0};
+  std::atomic<int64_t> heavy_conns_[kRateClasses]{};
+  std::atomic<int64_t> light_bytes_[kRateClasses]{};
+  // [0] = up (client_to_server), [1] = down.
+  std::atomic<uint64_t> rate_share_[2]{};
+  // Own cache line: charged by every reactor serving a limited user.
+  alignas(64) SharedRateBucket rate_buckets_[kRateClasses];
+};
+
+// What became of a ClientHello whose JA4 fingerprint was recorded.
+enum class Ja4Outcome : uint8_t {
+  authenticated,    // valid secret, not a replay: handshake proceeds
+  unauthenticated,  // no key matched / foreign SNI / shadow ban: masking or close
+  throttled,        // unauthenticated from an address over the failed-probe threshold
+  replay,           // valid secret, already seen (in-window or stale)
+  clock_skew,       // valid secret, timestamp outside the skew window
+};
+inline constexpr std::size_t kJa4Outcomes = 5;
+const char* to_string(Ja4Outcome outcome) noexcept;
+
+// Process-wide bounded JA4 -> outcome counters (GET /v1/ja4). At most
+// `capacity` fingerprints are kept: a new one on a full table evicts the entry
+// with the lowest total, the least recently seen among ties, so a scanner's
+// stream of one-off values churns among themselves while the fingerprints of
+// real clients (high totals) stay. One mutex; touched once per recorded
+// handshake, never per packet.
+//
+// Failed hellos can be produced at any rate by a scanner, at no HMAC cost to
+// the proxy, so their fingerprinting is sampled: at most kFailedPerSecond
+// failed outcomes (unauthenticated/throttled) per wall-clock second are
+// fingerprinted process-wide; the rest are only counted (unsampled).
+// Authenticated, replay and clock_skew hellos already paid an HMAC and are
+// always recorded.
+class Ja4Table {
+ public:
+  static constexpr std::size_t kDefaultCapacity = 256;
+  static constexpr uint32_t kFailedPerSecond = 200;
+
+  struct Entry {
+    std::string ja4;
+    std::array<uint64_t, kJa4Outcomes> counts{};
+    uint64_t total{0};
+    int64_t first_seen{0};  // Unix seconds
+    int64_t last_seen{0};
+  };
+  struct Snapshot {
+    std::size_t capacity{0};
+    uint64_t evictions{0};
+    uint64_t unsampled{0};
+    std::vector<Entry> entries;  // total descending, then last_seen descending
+  };
+
+  explicit Ja4Table(std::size_t capacity = kDefaultCapacity);
+  ~Ja4Table();
+  Ja4Table(const Ja4Table&) = delete;
+  Ja4Table& operator=(const Ja4Table&) = delete;
+
+  // Sampling gate for failed outcomes: true while this second's budget lasts.
+  // A false return is counted as unsampled; the caller then skips the JA4.
+  bool sample_failed(int64_t unix_now) noexcept;
+  void record(std::string_view ja4, Ja4Outcome outcome, int64_t unix_now);
+  Snapshot snapshot() const;
+  std::size_t size() const;
+  uint64_t evictions() const noexcept;
+  uint64_t unsampled() const noexcept;
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
 };
 
 // Thread-safe. Label sets are bounded by construction (enums and fixed label
@@ -711,6 +882,27 @@ class Statistics {
   void set_device_lister(DeviceLister lister);
   std::vector<DeviceInfo> devices(const std::string& user) const;
 
+  // WEB proxy gateway counters (GET /v1/web, mtdd_web_*), provided by the
+  // gateway when it runs.
+  struct WebStats {
+    uint64_t bridge_pages{0};       // bridge pages served (authentic capability)
+    uint64_t sessions_created{0};
+    uint64_t sessions_live{0};
+    uint64_t sessions_websocket{0}; // live sessions carried by a WebSocket
+    uint64_t streams_live{0};
+    uint64_t stream_refused{0};     // OPENs the core or a limit refused
+    uint64_t decoy_requests{0};     // requests passed to the site
+    uint64_t local_404{0};          // authentic credentials used the wrong way
+    uint64_t ws_resumes{0};         // sessions continued on a new WebSocket
+    uint64_t ws_rotations{0};       // WebSockets replaced as planned
+    // (reason, count): why sessions ended and why a 404 was local.
+    std::vector<std::pair<std::string, uint64_t>> session_ends;
+    std::vector<std::pair<std::string, uint64_t>> local_404_reasons;
+  };
+  using WebLister = std::function<WebStats()>;
+  void set_web_lister(WebLister lister);
+  std::optional<WebStats> web_stats() const;
+
   // Runtime suspect table (GET /v1/suspects), provided by the runtime.
   struct SuspectInfo {
     std::string ip;
@@ -722,6 +914,7 @@ class Statistics {
     uint32_t visits{0};
     std::string user;         // last authenticated user, if any
     std::string sni;          // last ClientHello SNI, if any
+    std::string ja4;          // last recorded ClientHello JA4, if any
     std::string platform{"Undefined"};
     std::string tls{"other"};
     uint8_t ttl{0};
@@ -734,10 +927,28 @@ class Statistics {
     bool real_client{false};    // also had real sessions (a non-zero auth key)
   };
   using SuspectLister = std::function<std::vector<SuspectInfo>()>;
+  // Processing time measured on the real server of each masked tls_domain
+  // (the masking probe), provided by the runtime; metrics only.
+  struct ServerTimingInfo {
+    std::string domain;
+    uint64_t low_us{0};     // p25
+    uint64_t median_us{0};  // p50
+    uint64_t high_us{0};    // p75
+    uint64_t samples{0};    // 0: no processing time measured yet
+    // ApplicationData records of the real server's flight (FakeTLS sends 1).
+    uint64_t flight_records{0};
+  };
+  using ServerTimingLister = std::function<std::vector<ServerTimingInfo>()>;
+  void set_server_timing_lister(ServerTimingLister lister);
+  std::vector<ServerTimingInfo> server_timings() const;
   void set_suspect_lister(SuspectLister lister);
   std::vector<SuspectInfo> suspects() const;
   void suspect_event(SuspectSignal signal) noexcept;
   void suspect_shadow_banned() noexcept;
+
+  // Process-wide JA4 fingerprint table (GET /v1/ja4, mtdd_ja4_* metrics).
+  Ja4Table& ja4() noexcept;
+  const Ja4Table& ja4() const noexcept;
 
   // Global connection counters.
   void connection_accepted() noexcept;
@@ -747,6 +958,14 @@ class Statistics {
   // A valid-secret ClientHello outside the timestamp window. `skew_seconds` is
   // server clock - client timestamp: positive when the client clock is behind.
   void hello_clock_skew(int64_t skew_seconds) noexcept;
+  // A ServerHello held for an automatic (measured) delay; 0 included.
+  void server_hello_auto_delay(std::chrono::microseconds delay) noexcept;
+  // A ClientHello from a throttled address (see hello_throttled_total).
+  void hello_throttled() noexcept;
+  // `count` HMACs were computed to authenticate one ClientHello.
+  void hello_hmac_attempts(uint64_t count) noexcept;
+  // A live replay-cache entry was evicted to admit a new handshake.
+  void replay_cache_evicted() noexcept;
 
   // Returns nullptr for names outside the store's [A-Za-z0-9_.-]{1,64}
   // contract or once max_tracked_users is reached. Callers keep the shared
@@ -761,6 +980,9 @@ class Statistics {
 
   // Startup-only, once, before the reactor/control threads run. An empty path
   // is memory-only. Construction may throw a generic startup/read error.
+  // Pool profile (GET/PUT/DELETE /v1/pool): weighted ad tags and the pool's
+  // mergeable unique-IP history. Shared by the runtime and the control API.
+  PoolProfiles& pool() noexcept;
   void enable_ip_history(std::string path = {});
   // False when history is disabled. Exceptions are contained and counted.
   bool rotate_ip_history(int64_t unix_seconds) noexcept;
@@ -783,7 +1005,12 @@ class Statistics {
   void budget_refusal(BudgetRefusal kind) noexcept;
   void relay_closed(RelayCloseReason reason) noexcept;
   // Media shaping held a client (one count per throttle episode).
+  // A media connection paused by its rate share: download (s2c) or upload.
   void media_throttled() noexcept;
+  void media_upload_throttled() noexcept;
+  // Published by the runtime once a second: index 0 = media_upload,
+  // 1 = media_download.
+  void set_shaping_class(size_t index, const ShapingClassSnapshot& value) noexcept;
   void set_replay_cache_entries(uint64_t entries) noexcept;
   void set_replay_cache_entries(std::size_t worker, uint64_t entries) noexcept;
 
@@ -868,6 +1095,13 @@ class Statistics {
   // label set and `values` shape as MeWorkerSnapshot; never summed with peers.
   void me_worker(std::size_t worker, int dc,
                  const MeWorkerSnapshot& values) noexcept;
+  // Process-wide ME writer slot taken (true) or returned (false). Called by
+  // the slot owner exactly once each way, so the sum is exact.
+  void me_writer_slot(int dc, bool acquired) noexcept;
+  // A dial refused by the process-wide writer cap (rate-limited per pool).
+  void me_writer_cap_refused(int dc) noexcept;
+  // New dials of the DC moved to the other address family.
+  void me_family_fallback(int dc) noexcept;
   void me_pool_scaling(std::size_t worker, int dc, uint64_t target,
                        uint64_t clients, uint64_t up, uint64_t down,
                        uint64_t failures) noexcept;
@@ -914,6 +1148,15 @@ struct HttpOptions {
   std::string public_host;
   uint16_t public_port{0};
   std::string tls_domain;
+  // WEB proxy: links (tg://webproxy) for users allowed on it; empty hosts =
+  // WEB is off.
+  std::vector<std::string> web_hosts;
+  std::string web_base_path;
+  std::vector<std::string> web_users;  // empty = every user
+  std::string web_carrier;
+  // Modes the server offers (config "modes"): links are issued for these
+  // only, narrowed by each user's own modes.
+  uint8_t modes{kModeEe};
   std::string bind_address{"127.0.0.1"};
   uint16_t port{0};  // 0 => ephemeral, actual port from start()
   // Required; never persisted or logged by this module. Supplied by the leader
@@ -953,6 +1196,16 @@ struct HttpOptions {
   // one) and returns false when the runtime rejected it. Nothing is persisted:
   // a restart returns to config.ad_tag. Without a hook the route answers 404.
   std::function<bool(const std::optional<std::array<uint8_t, 16>>&)> ad_tag_hook;
+  // api role, optional: live media shaping (GET/PATCH/DELETE /v1/shaping).
+  // Both hooks are JSON text so this library stays free of the config types.
+  // shaping_view_hook returns the object served as "data" ({source,
+  // effective, configured, state}). shaping_update_hook receives a PATCH body
+  // object (merged onto the effective rules) or nullopt (drop the override,
+  // back to the configured rules) and returns an empty string on success or
+  // the validation message, answered as 400 invalid_field. Nothing is
+  // persisted. Without both hooks the route answers 404.
+  std::function<std::string()> shaping_view_hook;
+  std::function<std::string(const std::optional<std::string>&)> shaping_update_hook;
 };
 
 class ControlServer {

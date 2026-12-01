@@ -35,6 +35,7 @@
 #include <utility>
 #include <vector>
 
+#include "mtdd/web_gateway.hpp"
 #include "mtdd/config.hpp"
 #include "mtdd/control.hpp"
 #include "mtdd/io.hpp"
@@ -110,6 +111,9 @@ mtdd::protocol::Endpoint to_protocol(const mtdd::io::Endpoint& endpoint) {
         return mtdd::protocol::Endpoint::v4({bytes[0], bytes[1], bytes[2], bytes[3]},
                                             endpoint.port);
     }
+    // IPv6 text must be parsed too: an unparsed (all-zero) address would make
+    // the fake ME derive its keys for "::" instead of the real socket end.
+    if (::inet_pton(AF_INET6, endpoint.address.c_str(), bytes.data()) != 1) bytes.fill(0);
     return mtdd::protocol::Endpoint::v6(bytes, endpoint.port);
 }
 
@@ -257,8 +261,10 @@ bool wait_closed(int fd, int timeout_ms) {
 // Client Hello / obfuscation builder (mirrors the client side of FakeTLS)
 // ---------------------------------------------------------------------------
 
+// `offer_pq`: an X25519MLKEM768 share precedes the X25519 one, as the
+// Telegram client (like Chrome) sends both.
 Bytes make_client_hello(const A16& secret, std::uint32_t timestamp, std::string_view sni,
-                        std::uint8_t variant = 0) {
+                        std::uint8_t variant = 0, bool offer_pq = false) {
     Bytes random;
     for (int i = 0; i < 32; ++i) {
         random.push_back(static_cast<std::uint8_t>(0x20 + i + variant));
@@ -270,7 +276,14 @@ Bytes make_client_hello(const A16& secret, std::uint32_t timestamp, std::string_
     Bytes key;
     for (int i = 0; i < 32; ++i) key.push_back(static_cast<std::uint8_t>(0x80 + i + variant));
 
-    Bytes entry{0x00, 0x1d, 0x00, 0x20};
+    Bytes entry;
+    if (offer_pq) {
+        entry = {0x11, 0xec};
+        put16(entry, static_cast<std::uint16_t>(mtdd::protocol::kPqClientKeyShare));
+        entry.insert(entry.end(), mtdd::protocol::kPqClientKeyShare,
+                     static_cast<std::uint8_t>(0x90 + variant));
+    }
+    entry.insert(entry.end(), {0x00, 0x1d, 0x00, 0x20});
     append(entry, key);
     Bytes key_share;
     put16(key_share, static_cast<std::uint16_t>(entry.size()));
@@ -469,6 +482,11 @@ public:
     bool read_message(Bytes& payload, int timeout_ms = 3000) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
         while (true) {
+            while (s2c_plain_.size() >= 4 && (rd32(s2c_plain_, 0) & 0x80000000U) != 0) {
+                // Quick ack: a bare 4-byte length word with the top bit set.
+                quick_acks_.push_back(rd32(s2c_plain_, 0));
+                s2c_plain_.erase(s2c_plain_.begin(), s2c_plain_.begin() + 4);
+            }
             if (s2c_plain_.size() >= 4) {
                 const std::uint32_t length = rd32(s2c_plain_, 0);
                 if (length == 0 || length > (4U << 20)) return false;
@@ -495,12 +513,17 @@ public:
             }
             if (header[0] == 0x15) return false;
             if (header[0] != 0x17 || !s2c_) continue;
+            record_lengths_.push_back(length);
             s2c_->apply(body);
             append(s2c_plain_, body);
         }
     }
 
     const Bytes& hello_bytes() const { return hello_; }
+    // Bodies of post-handshake ApplicationData records read so far, and quick
+    // ack words decoded from them.
+    const std::vector<std::size_t>& record_lengths() const { return record_lengths_; }
+    const std::vector<std::uint32_t>& quick_acks() const { return quick_acks_; }
     void close() {
         if (fd_ >= 0) {
             ::close(fd_);
@@ -535,6 +558,8 @@ private:
     std::optional<mtdd::protocol::crypto::AesCtr> c2s_;
     std::optional<mtdd::protocol::crypto::AesCtr> s2c_;
     Bytes s2c_plain_;
+    std::vector<std::size_t> record_lengths_;
+    std::vector<std::uint32_t> quick_acks_;
 };
 
 // ---------------------------------------------------------------------------
@@ -582,6 +607,10 @@ mtdd::Config make_config(const std::filesystem::path& directory, std::uint16_t m
     config.max_connections = 64;
     config.max_handshakes = 32;
     config.max_frame_bytes = 2U * 1024U * 1024U;
+    // TestClient, like tdlib, strips only len % 4; whole padding words would
+    // stay in its payload. Runtime cases compare exact ME answers, so keep the
+    // padding within one word unless a case opts into the full 0..15.
+    config.s2c_padding_max_bytes = 3;
     config.connection_queue_bytes = 256U * 1024U;
     config.global_buffer_bytes = 64U * 1024U * 1024U;
     config.handshake_timeout = 2s;

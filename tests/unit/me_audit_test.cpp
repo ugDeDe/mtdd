@@ -14,6 +14,7 @@
 // access adjustment is confined to this translation unit.
 
 #include <gtest/gtest.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -36,6 +37,7 @@
 #include "mtdd/metadata.hpp"
 #include "mtdd/protocol.hpp"
 #include "mtdd/runtime_support.hpp"
+#include "../support/fake_tls_fixture.hpp"
 
 #define private public
 #include "mtdd/runtime.hpp"
@@ -180,6 +182,7 @@ struct ReadyMe {
     Bytes handshake_request_enc;
     Bytes handshake_answer_enc;
     std::unique_ptr<crypto::AesCbc> read_enc;
+    std::unique_ptr<crypto::AesCbc> write_dec;  // proxy -> ME, after the handshake request
 };
 
 ReadyMe make_ready_config(MiddleEndConfig cfg) {
@@ -205,6 +208,8 @@ ReadyMe make_ready_config(MiddleEndConfig cfg) {
     }
     out.read_enc =
         std::make_unique<crypto::AesCbc>(k.read_key, last_block(out.handshake_answer_enc));
+    out.write_dec =
+        std::make_unique<crypto::AesCbc>(k.write_key, last_block(out.handshake_request_enc));
     return out;
 }
 
@@ -273,6 +278,70 @@ TEST(MeAudit, NormalCloseMustNotLoseAdvancedCbcFrame) {
     test.reactor->close_client(12345);
     EXPECT_TRUE(me.failure_deferred || me.session->write_seq() == seq_before)
         << "CBC/seq advanced but the close frame was discarded";
+}
+
+// Logical closes are staged like requests: a burst of closes on one shared ME
+// socket leaves in one write before the next epoll_wait, as one in-order,
+// seq/CBC-continuous stream the ME decodes frame by frame.
+TEST(MeAudit, LogicalClosesAreBatchedIntoOneWriteInEncodeOrder) {
+    AuditReactor test("close-batch");
+    auto ready = make_ready();
+    mtdd::Runtime::Impl::MeConn me;
+    me.dc = 2;
+    me.state = mtdd::Runtime::Impl::MeConn::State::ready;
+    me.session = std::move(ready.session);
+    me.out.emplace(test.config.connection_queue_bytes);
+    me.token = test.reactor->add_target({mtdd::Runtime::Impl::Kind::me, &me});
+    test.reactor->me_by_token_[me.token] = &me;
+    int sockets[2];
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets), 0);
+    me.fd.reset(sockets[0]);
+    mtdd::io::UniqueFd peer(sockets[1]);
+
+    constexpr int kClients = 3;
+    const std::int32_t seq_before = me.session->write_seq();
+    for (int i = 0; i < kClients; ++i) {
+        auto client = std::make_unique<mtdd::Runtime::Impl::Client>();
+        client->token = 5000U + static_cast<std::uint64_t>(i);
+        client->me = &me;
+        client->conn_id.fill(static_cast<std::uint8_t>(0x40 + i));
+        test.reactor->clients_.emplace(client->token, std::move(client));
+    }
+    for (int i = 0; i < kClients; ++i) {
+        test.reactor->close_client(5000U + static_cast<std::uint64_t>(i));
+    }
+    ASSERT_FALSE(me.failure_deferred);
+    ASSERT_EQ(me.session->write_seq(), seq_before + kClients);
+    std::array<std::uint8_t, 512> wire{};
+    EXPECT_LT(::recv(peer.get(), wire.data(), wire.size(), MSG_DONTWAIT), 0)
+        << "a close was written on its own instead of with the batch";
+    const auto now = mtdd::Runtime::Impl::Clock::now();
+    EXPECT_EQ(test.reactor->wait_timeout_ms(now), 0) << "staged closes must not wait in epoll";
+
+    test.reactor->flush_pending_me(now);
+    const ssize_t got = ::recv(peer.get(), wire.data(), wire.size(), MSG_DONTWAIT);
+    ASSERT_EQ(got, static_cast<ssize_t>(kClients * mtdd::detail::kEncodedCloseFrameBytes));
+    Bytes stream(wire.begin(), wire.begin() + got);
+    ready.write_dec->decrypt(stream);
+    const auto rd32 = [&](std::size_t at) {
+        return static_cast<std::uint32_t>(stream[at]) |
+               static_cast<std::uint32_t>(stream[at + 1]) << 8 |
+               static_cast<std::uint32_t>(stream[at + 2]) << 16 |
+               static_cast<std::uint32_t>(stream[at + 3]) << 24;
+    };
+    for (int i = 0; i < kClients; ++i) {
+        const std::size_t at = static_cast<std::size_t>(i) * mtdd::detail::kEncodedCloseFrameBytes;
+        EXPECT_EQ(rd32(at), 24U) << "frame " << i;
+        EXPECT_EQ(static_cast<std::int32_t>(rd32(at + 4)), seq_before + i) << "frame " << i;
+        EXPECT_EQ(rd32(at + 8), 0x1fcf425dU) << "frame " << i;  // RPC_CLOSE_CONN
+        for (std::size_t b = 0; b < 8; ++b) {
+            EXPECT_EQ(stream[at + 12 + b], 0x40 + i) << "frame " << i << " conn id byte " << b;
+        }
+    }
+    EXPECT_TRUE(me.out->empty());
+    EXPECT_TRUE(test.reactor->me_flush_tokens_.empty());
+    test.reactor->me_by_token_.erase(me.token);
+    test.reactor->remove_target(me.token);
 }
 
 TEST(MeAudit, MeFinMustReadPendingPayloadBeforeFailure) {
@@ -464,6 +533,226 @@ TEST(MeAudit, MeBudgetPauseAndResumeAreVisiblePerWorker) {
     EXPECT_EQ(resumed.budget_pauses_total, 1u);
     EXPECT_EQ(resumed.budget_resumes_total, 1u);
 
+    test.reactor->remove_target(me.token);
+    test.reactor->me_pool_.clear();
+}
+
+// A paused member that retires without resuming keeps its pause in the
+// published maximum, and retirement is not counted as a resume.
+TEST(MeAudit, BudgetPauseMaxSurvivesPausedRetirement) {
+    AuditReactor test("me-budget-retire");
+    auto ready = make_ready();
+    auto owned = std::make_unique<mtdd::Runtime::Impl::MeConn>();
+    auto& me = *owned;
+    me.dc = 2;
+    me.state = mtdd::Runtime::Impl::MeConn::State::ready;
+    me.session = std::move(ready.session);
+    me.token = test.reactor->add_target({mtdd::Runtime::Impl::Kind::me, &me});
+    int sockets[2];
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets), 0);
+    me.fd.reset(sockets[0]);
+    mtdd::io::UniqueFd peer(sockets[1]);
+    auto& pool = test.reactor->me_pool_[2];
+    pool.desired_generation = 1;
+    pool.serving_generation = 1;
+    pool.scale_target = 1;
+    pool.conns.push_back(std::move(owned));
+
+    test.reactor->update_me_interest(me);
+    ASSERT_NE(me.armed & EPOLLIN, 0u);
+    const auto paused_at = mtdd::Runtime::Impl::Clock::now();
+    test.reactor->budget_used_ = test.config.global_buffer_bytes;
+    test.reactor->read_me(me, paused_at);
+    ASSERT_TRUE(me.budget_paused);
+    ASSERT_EQ(me.budget_pauses, 1u);
+
+    // The running pause is visible before retirement.
+    test.reactor->publish_me_worker_diagnostics(
+        2, paused_at + std::chrono::milliseconds{250});
+    auto snapshot = test.stats.snapshot();
+    EXPECT_EQ(snapshot.workers[0].me_dcs.at("2").max_pause_age_ms, 250u);
+
+    // Retire the still-paused member without ever resuming it. The elapsed
+    // pause must be folded into the retained maximum before the object dies.
+    me.draining = true;
+    me.draining_deadline = paused_at;
+    test.reactor->reap_me_pool(paused_at + std::chrono::seconds{2});
+    ASSERT_TRUE(pool.conns.empty());
+
+    test.reactor->publish_me_worker_diagnostics(
+        2, paused_at + std::chrono::seconds{2});
+    snapshot = test.stats.snapshot();
+    const auto& retired = snapshot.workers[0].me_dcs.at("2");
+    EXPECT_EQ(retired.budget_paused_connections, 0u)
+        << "a retired member is not a currently paused socket";
+    EXPECT_EQ(retired.current_pause_age_ms, 0u);
+    EXPECT_GE(retired.max_pause_age_ms, 2000u)
+        << "the maximum dropped when a paused member retired";
+    EXPECT_EQ(retired.budget_pauses_total, 1u);
+    EXPECT_EQ(retired.budget_resumes_total, 0u)
+        << "retirement without a resume must not count as one";
+
+    // Future samples must never go back below that observed maximum.
+    test.reactor->publish_me_worker_diagnostics(
+        2, paused_at + std::chrono::seconds{10});
+    snapshot = test.stats.snapshot();
+    EXPECT_GE(snapshot.workers[0].me_dcs.at("2").max_pause_age_ms, 2000u);
+
+    test.reactor->me_pool_.clear();
+}
+
+// A pause its socket's failure ended is not a currently paused socket and
+// is not counted as a resume when housekeeping clears the relay flag.
+TEST(MeAudit, BudgetPausedBackoffMemberIsNotACurrentlyPausedSocket) {
+    AuditReactor test("me-budget-backoff");
+    auto ready = make_ready();
+    auto owned = std::make_unique<mtdd::Runtime::Impl::MeConn>();
+    auto& me = *owned;
+    me.dc = 2;
+    me.state = mtdd::Runtime::Impl::MeConn::State::ready;
+    me.session = std::move(ready.session);
+    me.token = test.reactor->add_target({mtdd::Runtime::Impl::Kind::me, &me});
+    int sockets[2];
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets), 0);
+    me.fd.reset(sockets[0]);
+    mtdd::io::UniqueFd peer(sockets[1]);
+    me.clients = 2;
+    auto& pool = test.reactor->me_pool_[2];
+    pool.desired_generation = 1;
+    pool.serving_generation = 1;
+    pool.scale_target = 1;
+    pool.conns.push_back(std::move(owned));
+
+    test.reactor->update_me_interest(me);
+    ASSERT_NE(me.armed & EPOLLIN, 0u);
+    const auto paused_at = mtdd::Runtime::Impl::Clock::now();
+    test.reactor->budget_used_ = test.config.global_buffer_bytes;
+    test.reactor->read_me(me, paused_at);
+    ASSERT_TRUE(me.budget_paused);
+    ASSERT_EQ(me.budget_pauses, 1u);
+
+    // Fail the socket while it is budget-paused. The relay flag is retained
+    // (existing behavior) but the member now has no fd and no clients.
+    test.reactor->fail_me(me, paused_at + std::chrono::milliseconds{150});
+    ASSERT_EQ(me.state, mtdd::Runtime::Impl::MeConn::State::backoff);
+    ASSERT_FALSE(me.fd.valid());
+    ASSERT_TRUE(me.budget_paused)
+        << "diagnostics must not clear the existing relay gate";
+    ASSERT_GT(me.next_attempt, paused_at + std::chrono::milliseconds{150})
+        << "the failed member must still be scheduled for retry";
+
+    test.reactor->publish_me_worker_diagnostics(
+        2, paused_at + std::chrono::seconds{5});
+    auto snapshot = test.stats.snapshot();
+    const auto& backoff = snapshot.workers[0].me_dcs.at("2");
+    EXPECT_EQ(backoff.budget_paused_connections, 0u)
+        << "a closed/backoff member without a socket was reported as paused";
+    EXPECT_EQ(backoff.bound_clients_on_paused, 0u);
+    EXPECT_EQ(backoff.current_pause_age_ms, 0u);
+    EXPECT_GE(backoff.max_pause_age_ms, 150u)
+        << "the terminal pause duration was not retained";
+    EXPECT_EQ(backoff.budget_pauses_total, 1u);
+    EXPECT_EQ(backoff.budget_resumes_total, 0u);
+
+    // Housekeeping still clears the retained relay flag and re-arms nothing
+    // without a socket, but that terminal clear is not a resume.
+    test.reactor->budget_used_ = 0;
+    test.reactor->unpause_clients_if_possible(
+        paused_at + std::chrono::seconds{5});
+    EXPECT_FALSE(me.budget_paused);
+    EXPECT_EQ(me.budget_resumes, 0u)
+        << "a terminal pause was counted as a successful resume";
+    test.reactor->publish_me_worker_diagnostics(
+        2, paused_at + std::chrono::seconds{6});
+    snapshot = test.stats.snapshot();
+    EXPECT_EQ(snapshot.workers[0].me_dcs.at("2").budget_resumes_total, 0u);
+    EXPECT_GE(snapshot.workers[0].me_dcs.at("2").max_pause_age_ms, 150u);
+
+    test.reactor->remove_target(me.token);
+    test.reactor->me_pool_.clear();
+}
+
+// A valid RPC_PROXY_ANS whose payload this client's encoder rejects (empty or
+// unaligned) is a fault of that answer only: the client is closed, the shared
+// ME writer and the other clients multiplexed on it keep working.
+TEST(MeAudit, ClientAnswerEncodingFailureClosesOnlyThatClient) {
+    AuditReactor test("me-answer-contain");
+    auto ready = make_ready();
+    auto owned = std::make_unique<mtdd::Runtime::Impl::MeConn>();
+    auto& me = *owned;
+    me.dc = 2;
+    me.state = mtdd::Runtime::Impl::MeConn::State::ready;
+    me.session = std::move(ready.session);
+    me.token = test.reactor->add_target({mtdd::Runtime::Impl::Kind::me, &me});
+    int sockets[2];
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets), 0);
+    me.fd.reset(sockets[0]);
+    mtdd::io::UniqueFd peer(sockets[1]);
+    auto& pool = test.reactor->me_pool_[2];
+    pool.desired_generation = 1;
+    pool.serving_generation = 1;
+    pool.scale_target = 1;
+    pool.conns.push_back(std::move(owned));
+
+    const auto add_client = [&](std::uint64_t token, std::uint8_t id_byte) {
+        auto client = std::make_unique<mtdd::Runtime::Impl::Client>();
+        client->token = token;
+        client->me = &me;
+        client->phase = mtdd::Runtime::Impl::Client::Phase::relay;
+        client->tls.emplace(mtdd::test::ready_fake_tls());
+        client->out.emplace(test.config.connection_queue_bytes);
+        client->metrics = std::make_shared<mtdd::control::UserMetrics>();
+        client->conn_id.fill(id_byte);
+        client->conn_registered = true;
+        auto* raw = client.get();
+        test.reactor->clients_by_conn_.emplace(client->conn_id, token);
+        test.reactor->clients_.emplace(token, std::move(client));
+        ++me.clients;
+        return raw;
+    };
+
+    auto* good = add_client(20202, 0x22);
+    const auto good_conn = good->conn_id;
+
+    const std::vector<Bytes> bad_payloads = {Bytes{}, Bytes{0x01, 0x02, 0x03}};
+    std::uint64_t bad_token = 30303;
+    for (const auto& bad_payload : bad_payloads) {
+        auto* bad = add_client(bad_token, static_cast<std::uint8_t>(bad_token));
+        const auto bad_conn = bad->conn_id;
+        const auto seq_before = me.session->write_seq();
+        const auto dropped_before = me.ans_dropped_other;
+        test.reactor->deliver_payload(me, bad_conn, bad_payload,
+                                      mtdd::Runtime::Impl::Clock::now());
+
+        EXPECT_TRUE(bad->close_requested)
+            << "the client whose answer could not be encoded was not closed";
+        EXPECT_EQ(me.ans_dropped_other, dropped_before + 1);
+        ASSERT_FALSE(me.failure_deferred)
+            << "a client answer encoding error failed the shared ME writer";
+        ASSERT_EQ(me.state, mtdd::Runtime::Impl::MeConn::State::ready);
+        ASSERT_TRUE(me.session && me.session->ready());
+        EXPECT_EQ(me.session->write_seq(), seq_before);
+
+        test.reactor->process_deferred();
+        EXPECT_EQ(test.reactor->clients_.count(bad_token), 0u);
+        EXPECT_EQ(me.clients, 1u) << "closing one client disturbed its siblings";
+        EXPECT_EQ(test.reactor->clients_by_conn_.count(good_conn), 1u);
+        EXPECT_EQ(good->me, &me);
+        EXPECT_FALSE(good->close_requested);
+        ++bad_token;
+    }
+
+    // The sibling still receives a valid answer through the same writer.
+    const Bytes good_payload{0x0a, 0x0b, 0x0c, 0x0d};
+    const auto delivered_before = me.ans_delivered;
+    test.reactor->deliver_payload(me, good_conn, good_payload,
+                                  mtdd::Runtime::Impl::Clock::now());
+    EXPECT_EQ(me.ans_delivered, delivered_before + 1);
+    EXPECT_TRUE(!good->s2c_batch.empty() || !good->out->empty())
+        << "the valid answer was not staged";
+    EXPECT_FALSE(me.failure_deferred);
+
+    test.reactor->close_client(20202);
     test.reactor->remove_target(me.token);
     test.reactor->me_pool_.clear();
 }
@@ -1322,4 +1611,470 @@ TEST(MeAudit, AcceptBudgetPauseCountsTransitionsNotReevaluations) {
     test.reactor->update_listener_interest();
     EXPECT_EQ(refusals(), 2U);
     test.reactor->budget_used_ = 0;
+}
+
+// server_hello_delay_*: a held ServerHello blocks reading, is released by its
+// own deadline kind, and a client closed while it is held leaves no deadline,
+// no budget and no object behind.
+namespace {
+
+mtdd::Runtime::Impl::Client& add_held_hello_client(AuditReactor& test, mtdd::io::UniqueFd& peer,
+                                                   const Bytes& hello,
+                                                   mtdd::Runtime::Impl::Clock::time_point due) {
+    using Impl = mtdd::Runtime::Impl;
+    auto& client = add_handshaking_client(test, peer);
+    client.out.emplace(test.config.connection_queue_bytes);
+    client.phase = Impl::Client::Phase::tls_handshake;
+    client.held_server_hello = hello;
+    client.deadline_kind = Impl::Client::DeadlineKind::server_hello_delay;
+    test.reactor->deadlines_.set(client.token, due);
+    test.reactor->reaccount(client);
+    test.reactor->update_client_interest(client);
+    return client;
+}
+
+int readable_bytes(int fd) {
+    int pending = 0;
+    if (::ioctl(fd, FIONREAD, &pending) != 0) return -1;
+    return pending;
+}
+
+}  // namespace
+
+TEST(MeAudit, HeldServerHelloStopsReadingUntilItsDeadlineReleasesIt) {
+    AuditReactor test("held-hello");
+    using Impl = mtdd::Runtime::Impl;
+    const auto now = Impl::Clock::now();
+    const std::size_t budget_before = test.reactor->budget_used_;
+    mtdd::io::UniqueFd peer;
+    Bytes hello(3000, 0x5a);
+    hello[0] = 0x16;
+    const auto due = now + std::chrono::milliseconds(200);
+    auto& client = add_held_hello_client(test, peer, hello, due);
+    const std::uint64_t token = client.token;
+    EXPECT_EQ(client.armed & EPOLLIN, 0U) << "a held hello stops reading";
+    EXPECT_EQ(client.armed & EPOLLOUT, 0U) << "and has nothing to write yet";
+    EXPECT_GE(test.reactor->budget_used_, budget_before + hello.size());
+
+    // Bytes the client pipelines behind its hello stay in the kernel.
+    const std::array<std::uint8_t, 6> ccs{0x14, 0x03, 0x03, 0x00, 0x01, 0x01};
+    ASSERT_EQ(::send(peer.get(), ccs.data(), ccs.size(), MSG_NOSIGNAL),
+              static_cast<ssize_t>(ccs.size()));
+    test.reactor->read_client(client, now);
+    EXPECT_EQ(readable_bytes(client.fd.get()), static_cast<int>(ccs.size()));
+    EXPECT_EQ(readable_bytes(peer.get()), 0);
+
+    test.reactor->on_client_deadline(client, due);
+    ASSERT_NE(test.reactor->clients_.find(token), test.reactor->clients_.end());
+    EXPECT_TRUE(client.held_server_hello.empty());
+    EXPECT_EQ(client.held_server_hello.capacity(), 0U);
+    EXPECT_EQ(client.deadline_kind, Impl::Client::DeadlineKind::handshake);
+    EXPECT_EQ(test.reactor->deadlines_.next(), due + test.config.handshake_timeout);
+    EXPECT_NE(client.armed & EPOLLIN, 0U) << "reading resumes";
+    Bytes received(hello.size());
+    ASSERT_EQ(::recv(peer.get(), received.data(), received.size(), MSG_DONTWAIT),
+              static_cast<ssize_t>(hello.size()));
+    EXPECT_EQ(received, hello);
+    test.reactor->close_client(token);
+    EXPECT_EQ(test.reactor->budget_used_, budget_before);
+}
+
+TEST(MeAudit, ClientClosedWhileItsHelloIsHeldLeavesNothingBehind) {
+    AuditReactor test("held-hello-close");
+    using Impl = mtdd::Runtime::Impl;
+    const auto now = Impl::Clock::now();
+    const std::size_t budget_before = test.reactor->budget_used_;
+    const std::size_t deadlines_before = test.reactor->deadlines_.size();
+    mtdd::io::UniqueFd peer;
+    auto& client = add_held_hello_client(test, peer, Bytes(2000, 0x16),
+                                         now + std::chrono::milliseconds(500));
+    const std::uint64_t token = client.token;
+    EXPECT_EQ(test.reactor->deadlines_.size(), deadlines_before + 1);
+
+    peer.reset();  // the client is gone during the delay
+    test.reactor->handle_client(client, EPOLLHUP | EPOLLRDHUP, now);
+    EXPECT_EQ(test.reactor->clients_.find(token), test.reactor->clients_.end());
+    EXPECT_EQ(test.reactor->deadlines_.size(), deadlines_before);
+    const auto due = test.reactor->deadlines_.due(now + std::chrono::hours(1));
+    EXPECT_EQ(std::find(due.begin(), due.end(), token), due.end());
+    EXPECT_EQ(test.reactor->budget_used_, budget_before);
+}
+
+// ---------------------------------------------------------------------------
+// Process-wide ME writer cap (me_connections_per_dc_total)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// N reactors sharing one SharedState and one Statistics, as RuntimeState
+// builds them. Dials go to 127.0.0.1:1 (refused): the members stay in their
+// pools in retry backoff, which is exactly the slot-holding state under test.
+class CapReactors {
+public:
+    CapReactors(std::size_t count, std::uint32_t cap) {
+        static std::uint64_t sequence = 0;
+        path_ = std::filesystem::temp_directory_path() /
+                ("mtdd-me-cap-" + std::to_string(::getpid()) + "-" +
+                 std::to_string(sequence++));
+        std::filesystem::create_directories(path_);
+        config.proxy_host = "127.0.0.1";
+        config.proxy_port = 0;
+        config.ad_tag.fill(1);
+        config.max_frame_bytes = 4096;
+        config.connection_queue_bytes = 4096;
+        config.global_buffer_bytes = 1U << 20;
+        config.me_connections_per_dc = 8;
+        config.me_connections_per_dc_total = cap;
+        config.me_config_path = path_ / "absent-me-config";
+        config.me_secret_path = path_ / "absent-me-secret";
+        auto opened = mtdd::control::UserStore::open((path_ / "users.json").string());
+        if (!opened) throw std::runtime_error("open test store");
+        store = std::make_unique<mtdd::control::UserStore>(std::move(opened).value());
+        metadata = std::make_unique<mtdd::MetadataProvider>(config);
+        shared = std::make_shared<mtdd::detail::SharedState>(count, config.global_buffer_bytes);
+        shared->me_connections_per_dc_total.store(cap);
+        for (std::size_t index = 0; index < count; ++index) {
+            reactors.push_back(std::make_unique<mtdd::Runtime::Impl>(
+                config, *store, stats, *metadata, barrier, shared, index, false, index == 0));
+            reactors.back()->metadata_snapshot_ = me_metadata(1);
+        }
+    }
+    ~CapReactors() {
+        reactors.clear();
+        metadata.reset();
+        store.reset();
+        std::error_code ec;
+        std::filesystem::remove(path_ / "users.json", ec);
+        std::filesystem::remove(path_, ec);
+    }
+    CapReactors(const CapReactors&) = delete;
+    CapReactors& operator=(const CapReactors&) = delete;
+
+    mtdd::Runtime::Impl& at(std::size_t index) { return *reactors.at(index); }
+    std::size_t pool_size(std::size_t index) {
+        auto& pools = at(index).me_pool_;
+        const auto found = pools.find(2);
+        return found == pools.end() ? 0 : found->second.conns.size();
+    }
+    // The shared counter, its statistics mirror and the per-reactor pools
+    // must agree at every step: a mismatch is a leaked or double-freed slot.
+    std::uint64_t slots() {
+        const std::uint64_t counted = shared->me_writers_of(2);
+        std::uint64_t pooled = 0;
+        for (std::size_t index = 0; index < reactors.size(); ++index) {
+            if (reactors[index]) pooled += pool_size(index);
+        }
+        EXPECT_EQ(counted, pooled) << "slot count diverged from the pools";
+        EXPECT_EQ(stats.snapshot().me_dcs.at("2").writer_slots, counted)
+            << "the exported gauge diverged from the cap counter";
+        return counted;
+    }
+    std::uint64_t refusals() {
+        return stats.snapshot().me_dcs.at("2").writer_cap_refusals_total;
+    }
+
+    std::filesystem::path path_;
+    mtdd::Config config;
+    mtdd::control::Statistics stats{100};
+    mtdd::RevisionBarrier barrier;
+    std::unique_ptr<mtdd::control::UserStore> store;
+    std::unique_ptr<mtdd::MetadataProvider> metadata;
+    std::shared_ptr<mtdd::detail::SharedState> shared;
+    std::vector<std::unique_ptr<mtdd::Runtime::Impl>> reactors;
+};
+
+void want_writers(mtdd::Runtime::Impl& reactor, std::size_t target,
+                  mtdd::Runtime::Impl::Time now) {
+    auto& pool = reactor.me_pool_[2];
+    pool.scale_target = target;
+    (void)reactor.ensure_me(2, now);
+}
+
+} // namespace
+
+TEST(MeWriterCap, CapIsSharedAcrossReactorsAndEachKeepsItsFloor) {
+    CapReactors test(2, 3);
+    const auto now = mtdd::Runtime::Impl::Clock::now();
+    // Reactor 0: floor (exempt) plus two capped writers; the fourth is refused.
+    want_writers(test.at(0), 4, now);
+    EXPECT_EQ(test.pool_size(0), 3U);
+    EXPECT_EQ(test.slots(), 3U);
+    EXPECT_EQ(test.refusals(), 1U);
+    // Reactor 1 finds the cap exhausted but still gets its floor writer.
+    want_writers(test.at(1), 4, now);
+    EXPECT_EQ(test.pool_size(1), 1U) << "a reactor was starved by the shared cap";
+    EXPECT_EQ(test.slots(), 4U);
+    EXPECT_EQ(test.refusals(), 2U);
+    // Client attaches and housekeeping ticks within the retry interval neither
+    // dial nor count another refusal.
+    (void)test.at(1).ensure_me(2, now);
+    (void)test.at(1).ensure_me(2, now + std::chrono::milliseconds(500));
+    EXPECT_EQ(test.refusals(), 2U);
+    EXPECT_EQ(test.pool_size(1), 1U);
+    (void)test.at(1).ensure_me(2, now + mtdd::detail::kMeCapRetry);
+    EXPECT_EQ(test.refusals(), 3U);
+
+    const auto metrics = test.stats.prometheus_text();
+    EXPECT_NE(metrics.find("mtdd_me_writer_slots{dc=\"2\"} 4\n"), std::string::npos);
+    EXPECT_NE(metrics.find("mtdd_me_writer_cap_refusals_total{dc=\"2\"} 3\n"), std::string::npos);
+}
+
+TEST(MeWriterCap, FloorsAreExemptEvenWhenTheyExceedTheCap) {
+    CapReactors test(3, 1);
+    const auto now = mtdd::Runtime::Impl::Clock::now();
+    for (std::size_t index = 0; index < 3; ++index) want_writers(test.at(index), 2, now);
+    for (std::size_t index = 0; index < 3; ++index) EXPECT_EQ(test.pool_size(index), 1U);
+    EXPECT_EQ(test.slots(), 3U);
+}
+
+TEST(MeWriterCap, ZeroCapKeepsThePerReactorLimitOnly) {
+    CapReactors test(2, 0);
+    const auto now = mtdd::Runtime::Impl::Clock::now();
+    want_writers(test.at(0), 3, now);
+    want_writers(test.at(1), 3, now);
+    EXPECT_EQ(test.pool_size(0), 3U);
+    EXPECT_EQ(test.pool_size(1), 3U);
+    EXPECT_EQ(test.slots(), 6U) << "slots are still counted without a cap";
+    EXPECT_EQ(test.refusals(), 0U);
+}
+
+TEST(MeWriterCap, RetiredDrainedAndFailedWritersReturnTheirSlots) {
+    CapReactors test(2, 3);
+    using Impl = mtdd::Runtime::Impl;
+    auto now = Impl::Clock::now();
+    want_writers(test.at(0), 3, now);
+    want_writers(test.at(1), 3, now);
+    ASSERT_EQ(test.pool_size(0), 3U);
+    ASSERT_EQ(test.pool_size(1), 1U);
+    ASSERT_EQ(test.slots(), 4U);
+    auto& pool = test.at(0).me_pool_[2];
+
+    // Metadata-style drain: retired at zero clients by the reaper.
+    Impl::MeConn* drained = pool.conns.back().get();
+    drained->draining = true;
+    drained->draining_deadline = now + std::chrono::hours(1);
+    test.at(0).reap_me_pool(now);
+    EXPECT_EQ(test.slots(), 3U);
+
+    // Failure of a draining writer: it never reconnects and the reaper frees it.
+    Impl::MeConn* failing = pool.conns.back().get();
+    failing->draining = true;
+    failing->draining_deadline = now + std::chrono::hours(1);
+    failing->state = Impl::MeConn::State::connecting;
+    test.at(0).fail_me(*failing, now);
+    test.at(0).reap_me_pool(now);
+    EXPECT_EQ(test.slots(), 2U);
+
+    // The freed capacity is usable by the other reactor (after its retry gate).
+    now += mtdd::detail::kMeCapRetry;
+    (void)test.at(1).ensure_me(2, now);
+    EXPECT_EQ(test.pool_size(1), 2U);
+    EXPECT_EQ(test.slots(), 3U);
+
+    // Scale-down drain: the victim leaves once its queues are empty.
+    auto& other = test.at(1).me_pool_[2];
+    for (auto& member : other.conns) member->state = Impl::MeConn::State::ready;
+    other.scale_target = 2;
+    test.at(1).config_.me_clients_per_writer = 10;
+    test.at(1).scale_me_pool(2, now + std::chrono::seconds(20));
+    test.at(1).scale_me_pool(2, now + std::chrono::seconds(30));
+    test.at(1).scale_me_pool(2, now + std::chrono::seconds(400));
+    test.at(1).reap_me_pool(now + std::chrono::seconds(401));
+    EXPECT_EQ(test.pool_size(1), 1U) << "the scale-down victim was not retired";
+    EXPECT_EQ(test.slots(), 2U);
+
+    // Reactor teardown (finalize) returns every slot it held.
+    test.reactors[0].reset();
+    EXPECT_EQ(test.shared->me_writers_of(2), 1U);
+    EXPECT_EQ(test.stats.snapshot().me_dcs.at("2").writer_slots, 1U);
+    test.reactors[1].reset();
+    EXPECT_EQ(test.shared->me_writers_of(2), 0U);
+    EXPECT_EQ(test.stats.snapshot().me_dcs.at("2").writer_slots, 0U);
+}
+
+TEST(MeWriterCap, SuccessorReplacesOneForOneUnderAFullCap) {
+    CapReactors test(1, 3);
+    using Impl = mtdd::Runtime::Impl;
+    const auto now = Impl::Clock::now();
+    auto& reactor = test.at(0);
+    want_writers(reactor, 3, now);
+    auto& pool = reactor.me_pool_[2];
+    ASSERT_EQ(pool.conns.size(), 3U);
+    ASSERT_EQ(test.slots(), 3U);
+    // The working generation is serving; a metadata change asks for a successor.
+    pool.serving_generation = pool.desired_generation;
+    for (auto& member : pool.conns) {
+        member->state = Impl::MeConn::State::ready;
+        member->clients = 1;
+    }
+    reactor.advance_me_generation(2, now);
+    const auto successors = static_cast<std::size_t>(std::count_if(
+        pool.conns.begin(), pool.conns.end(),
+        [&](const std::unique_ptr<Impl::MeConn>& member) {
+            return member->generation == pool.desired_generation;
+        }));
+    EXPECT_EQ(successors, 3U) << "replacement stalled at the cap";
+    EXPECT_EQ(test.slots(), 6U);
+    EXPECT_EQ(test.refusals(), 0U);
+    // Growth beyond the replaced size is capped again.
+    pool.scale_target = 4;
+    (void)reactor.ensure_me(2, now);
+    EXPECT_EQ(test.slots(), 6U);
+    EXPECT_EQ(test.refusals(), 1U);
+    for (auto& member : pool.conns) member->clients = 0;
+}
+
+TEST(MeWriterCap, ReloadedCapAppliesToTheNextDial) {
+    CapReactors test(1, 0);
+    using Impl = mtdd::Runtime::Impl;
+    auto now = Impl::Clock::now();
+    auto& reactor = test.at(0);
+    want_writers(reactor, 2, now);
+    ASSERT_EQ(test.slots(), 2U);
+    // Lowering the cap closes nothing, but blocks growth.
+    test.shared->me_connections_per_dc_total.store(1);
+    want_writers(reactor, 4, now);
+    EXPECT_EQ(test.slots(), 2U);
+    EXPECT_EQ(test.refusals(), 1U);
+    // Raising it lets the pool grow at the next allowed dial.
+    test.shared->me_connections_per_dc_total.store(3);
+    now += mtdd::detail::kMeCapRetry;
+    (void)reactor.ensure_me(2, now);
+    EXPECT_EQ(test.slots(), 3U);
+    // Removing it (0) lifts the gate at once.
+    test.shared->me_connections_per_dc_total.store(0);
+    (void)reactor.ensure_me(2, now);
+    EXPECT_EQ(test.slots(), 4U);
+}
+
+// ---------------------------------------------------------------------------
+// IPv6 Middle-End endpoints (me_ipv6)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+std::shared_ptr<mtdd::MeMetadata> dual_metadata() {
+    auto snapshot = std::make_shared<mtdd::MeMetadata>();
+    snapshot->endpoints.push_back({2, "127.0.0.1", 1});
+    snapshot->endpoints.push_back({4, "127.0.0.1", 1});
+    snapshot->endpoints_v6.push_back({2, "::1", 1});
+    snapshot->endpoints_v6.push_back({5, "::1", 1});
+    snapshot->secret.assign(128, 7);
+    return snapshot;
+}
+
+using Hosts = std::vector<std::string>;
+
+Hosts dial_hosts(mtdd::Runtime::Impl& reactor, std::int16_t dc, mtdd::Runtime::Impl::Time now) {
+    std::vector<mtdd::MeEndpoint> out;
+    Hosts hosts;
+    if (!reactor.me_dial_candidates(dc, now, out)) return hosts;
+    for (const auto& endpoint : out) hosts.push_back(endpoint.host);
+    return hosts;
+}
+
+} // namespace
+
+TEST(MeIpv6, OffIgnoresTheIpv6List) {
+    AuditReactor test("v6-off");
+    const auto now = mtdd::Runtime::Impl::Clock::now();
+    test.reactor->config_.me_ipv6 = mtdd::Config::MeIpv6::off;
+    test.reactor->metadata_snapshot_ = dual_metadata();
+    EXPECT_EQ(dial_hosts(*test.reactor, 2, now), Hosts{"127.0.0.1"});
+    EXPECT_TRUE(dial_hosts(*test.reactor, 5, now).empty()) << "an IPv6-only DC appeared";
+}
+
+TEST(MeIpv6, AutoPrefersIpv4AndUsesIpv6OnlyWithoutIt) {
+    AuditReactor test("v6-auto");
+    const auto now = mtdd::Runtime::Impl::Clock::now();
+    ASSERT_EQ(test.reactor->config_.me_ipv6, mtdd::Config::MeIpv6::automatic);
+    test.reactor->metadata_snapshot_ = dual_metadata();
+    EXPECT_EQ(dial_hosts(*test.reactor, 2, now), Hosts{"127.0.0.1"});
+    EXPECT_EQ(dial_hosts(*test.reactor, 4, now), Hosts{"127.0.0.1"});
+    EXPECT_EQ(dial_hosts(*test.reactor, 5, now), Hosts{"::1"});
+}
+
+TEST(MeIpv6, OnPrefersIpv6AndFallsBackToIpv4WithoutIt) {
+    AuditReactor test("v6-on");
+    const auto now = mtdd::Runtime::Impl::Clock::now();
+    test.reactor->config_.me_ipv6 = mtdd::Config::MeIpv6::on;
+    test.reactor->metadata_snapshot_ = dual_metadata();
+    EXPECT_EQ(dial_hosts(*test.reactor, 2, now), Hosts{"::1"});
+    EXPECT_EQ(dial_hosts(*test.reactor, 4, now), Hosts{"127.0.0.1"});
+}
+
+TEST(MeIpv6, RepeatedIpv4FailuresMoveDialsToIpv6ForABoundedWindow) {
+    AuditReactor test("v6-failover");
+    using Impl = mtdd::Runtime::Impl;
+    const auto now = Impl::Clock::now();
+    test.reactor->metadata_snapshot_ = dual_metadata();
+    auto& pool = test.reactor->me_pool_[2];
+    Impl::MeConn me;
+    me.dc = 2;
+    me.dialed_v6 = false;
+    // A success in between resets the streak.
+    test.reactor->note_me_dial_result(me, false, now);
+    test.reactor->note_me_dial_result(me, false, now);
+    test.reactor->note_me_dial_result(me, true, now);
+    test.reactor->note_me_dial_result(me, false, now);
+    test.reactor->note_me_dial_result(me, false, now);
+    EXPECT_EQ(dial_hosts(*test.reactor, 2, now), Hosts{"127.0.0.1"});
+    // IPv6 outcomes never steer the IPv4 preference.
+    me.dialed_v6 = true;
+    test.reactor->note_me_dial_result(me, false, now);
+    EXPECT_EQ(dial_hosts(*test.reactor, 2, now), Hosts{"127.0.0.1"});
+    me.dialed_v6 = false;
+    test.reactor->note_me_dial_result(me, false, now);
+    EXPECT_EQ(dial_hosts(*test.reactor, 2, now), Hosts{"::1"});
+    EXPECT_EQ(test.stats.snapshot().me_dcs.at("2").family_fallbacks_total, 1U);
+    EXPECT_EQ(pool.family_failures, 0U);
+    // Late IPv4 failures inside the window do not extend it.
+    test.reactor->note_me_dial_result(me, false, now + std::chrono::seconds(1));
+    EXPECT_EQ(pool.family_fallback_until, now + mtdd::detail::kMeFamilyFallbackWindow);
+    // The preferred family is tried again once the window ends.
+    const auto later = now + mtdd::detail::kMeFamilyFallbackWindow;
+    EXPECT_EQ(dial_hosts(*test.reactor, 2, later), Hosts{"127.0.0.1"});
+    EXPECT_EQ(test.stats.snapshot().me_dcs.at("2").family_fallbacks_total, 1U);
+}
+
+TEST(MeIpv6, FailuresWithoutTheOtherFamilyDoNotOpenAWindow) {
+    AuditReactor test("v6-no-other");
+    using Impl = mtdd::Runtime::Impl;
+    const auto now = Impl::Clock::now();
+    test.reactor->metadata_snapshot_ = dual_metadata();
+    auto& pool = test.reactor->me_pool_[4];
+    Impl::MeConn me;
+    me.dc = 4;
+    for (unsigned i = 0; i < mtdd::detail::kMeFamilyFailover * 2; ++i) {
+        test.reactor->note_me_dial_result(me, false, now);
+    }
+    EXPECT_EQ(pool.family_fallback_until, Impl::Time{});
+    EXPECT_EQ(test.stats.snapshot().me_dcs.at("4").family_fallbacks_total, 0U);
+}
+
+TEST(MeIpv6, FailedIpv4DialsOfAPoolSwitchItsWritersToIpv6) {
+    AuditReactor test("v6-dial");
+    using Impl = mtdd::Runtime::Impl;
+    const auto now = Impl::Clock::now();
+    test.reactor->metadata_snapshot_ = dual_metadata();
+    auto& pool = test.reactor->me_pool_[2];
+    pool.scale_target = 1;
+    Impl::MeConn* me = test.reactor->ensure_me(2, now);
+    ASSERT_NE(me, nullptr);
+    EXPECT_FALSE(me->dialed_v6);
+    // Every failed attempt at the refused IPv4 endpoint counts, synchronous
+    // (connect error) or not (fail_me while connecting/handshaking).
+    for (unsigned guard = 0; pool.family_fallback_until == Impl::Time{}; ++guard) {
+        ASSERT_LT(guard, 4U * mtdd::detail::kMeFamilyFailover) << "failures were not counted";
+        ASSERT_FALSE(me->dialed_v6);
+        if (me->state == Impl::MeConn::State::backoff) {
+            test.reactor->connect_me(*me, now);
+        } else {
+            test.reactor->fail_me(*me, now);
+        }
+    }
+    if (me->state != Impl::MeConn::State::backoff) test.reactor->fail_me(*me, now);
+    test.reactor->connect_me(*me, now);
+    EXPECT_TRUE(me->dialed_v6) << "the retry did not move to the IPv6 endpoint";
+    EXPECT_EQ(test.stats.snapshot().me_dcs.at("2").family_fallbacks_total, 1U);
 }

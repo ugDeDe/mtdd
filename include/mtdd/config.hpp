@@ -1,5 +1,6 @@
 #pragma once
 
+#include "mtdd/modes.hpp"
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -33,6 +34,103 @@ struct UpstreamConfig {
     std::vector<std::string> scopes;  // empty: the default scope
 };
 
+// One media shaping rule (config "shaping.media_download" / "media_upload").
+// It applies to media connections (signed DC < 0: file/photo/video transfers)
+// in one direction, selected by `dcs`. Rates are kbit/s, 0 = no limit.
+//   user_kbps   per proxy user, split over the user's active connections in
+//               this class (a user's media_rate_limit_* overrides it);
+//   total_kbps  process-wide, split evenly over the users active in this
+//               class first, then over each user's connections;
+//   burst_kib   bytes a connection that has been quiet may move at full speed
+//               before the rate applies (a user's burst is split over its
+//               active connections). Short transfers such as photos fit in
+//               it; long ones (video, files) settle at the rate. 0 = one
+//               second of the connection's share, at least 64 KiB.
+//   dcs         media DCs this rule covers (-1..-5); empty = every media DC.
+// Rates and burst reload with SIGHUP; a dcs change applies to new connections.
+struct MediaShapingRule {
+    std::uint64_t user_kbps{0};
+    std::uint64_t total_kbps{0};
+    std::uint64_t burst_kib{0};
+    std::vector<std::int16_t> dcs;
+    bool operator==(const MediaShapingRule&) const = default;
+};
+
+// WEB proxy gateway (docs/web-proxy.md). A TLS front (Caddy) sends every
+// request of the WEB hosts as plain HTTP/1.1 to `listen`; authenticated bridge
+// and carrier requests are served here, everything else goes to `decoy`.
+struct WebConfig {
+    bool enabled{false};
+    std::string listen_host{"127.0.0.1"};
+    std::uint16_t listen_port{18080};
+    // Fronts whose single X-Forwarded-For address is the client's.
+    std::vector<std::string> trusted_proxies{"127.0.0.1/32", "::1/128"};
+    // Public hostnames (lowercase); default: tls_domain.
+    std::vector<std::string> hosts;
+    std::string base_path;
+    // Carrier of new sessions: "websocket" (the bridge falls back to https
+    // when the socket does not open) or "https".
+    std::string carrier{"websocket"};
+    // Users allowed on WEB; empty = every enabled user.
+    std::vector<std::string> users;
+    std::string decoy_host{"127.0.0.1"};
+    std::uint16_t decoy_port{0};
+    std::filesystem::path token_key_path;
+    // Native TLS front (stage 4): mtdd ends TLS for the WEB hosts itself with
+    // this certificate (PEM chain, key) and moves the session into kernel
+    // TLS. Empty = the TLS front (Caddy) behind masking does it. Reloaded when
+    // the files change. Needs the kernel "tls" module; without it mtdd logs
+    // that and keeps masking.
+    std::filesystem::path tls_cert_path;
+    std::filesystem::path tls_key_path;
+    std::chrono::seconds long_poll{25};
+    std::chrono::seconds reconnect_grace{120};
+    std::size_t batch_bytes{2U << 20};
+    // 0 = no limit (the default: one shared secret may serve tens of
+    // thousands of people; memory and max_connections bound the rest).
+    std::size_t max_sessions{0};
+    std::size_t max_sessions_per_user{0};
+    std::size_t max_streams_per_session{64};
+    // WebSocket rotation (carrier v2): the bridge replaces its WebSocket with
+    // a new one after a volume drawn from [min, max] KiB (both directions)
+    // or an age drawn from [min, max] seconds, whichever comes first, in a
+    // pause of the traffic when there is one. The new socket opens before
+    // the old one goes; nothing is lost or repeated for the app. max 0 (the
+    // default) = off; max defaults to min.
+    std::uint64_t rotate_kib_min{0};
+    std::uint64_t rotate_kib_max{0};
+    std::chrono::seconds rotate_seconds_min{0};
+    std::chrono::seconds rotate_seconds_max{0};
+    // Carrier v2 padding: every message shorter than this grows to the next
+    // power of two from 128 bytes (both directions), so record sizes no
+    // longer follow MTProto message sizes. 0 (the default) = off; else
+    // 128..16384, a power of two.
+    std::size_t pad_bucket_max{0};
+    // Carrier v2 coalescing: a small downlink (or uplink, at the bridge)
+    // waits up to this long for more, so bursts of small messages leave as
+    // fewer, larger records. Adds that much latency to lone small messages.
+    // 0 (the default) = off, at most 50.
+    std::chrono::milliseconds coalesce{0};
+};
+
+struct ShapingConfig {
+    MediaShapingRule media_download;  // Telegram -> client
+    MediaShapingRule media_upload;    // client -> Telegram
+    bool operator==(const ShapingConfig&) const = default;
+};
+
+// Parses a "shaping" object (the config key, or a PATCH /v1/shaping body).
+// Rules and fields that `value` leaves out keep their values from `base`; a
+// given "dcs" replaces the list. Throws std::invalid_argument with the
+// offending key on a bad value.
+ShapingConfig parse_shaping(const nlohmann::json& value, const ShapingConfig& base = {});
+// {"media_download": {user_kbps, total_kbps, burst_kib, dcs}, "media_upload": ...}
+nlohmann::json shaping_view(const ShapingConfig& shaping);
+
+inline constexpr std::uint64_t kMaxShapingRateKbps = 100'000'000;
+inline constexpr std::uint64_t kMinShapingBurstKib = 16;
+inline constexpr std::uint64_t kMaxShapingBurstKib = 1024 * 1024;
+
 struct Config {
     std::string proxy_host{"127.0.0.1"};
     std::uint16_t proxy_port{14443};
@@ -51,6 +149,10 @@ struct Config {
     std::vector<std::string> proxy_protocol_allow{"127.0.0.0/8", "::1"};
     std::string fallback_host{"127.0.0.1"};
     std::uint16_t fallback_port{0}; // Nonzero pins the masking relay to this target.
+    // Begin every masking connection to the fixed fallback target with a PROXY
+    // protocol v2 header naming the client, so a local site (for example the
+    // TLS front of the WEB proxy) sees real addresses. Requires fallback_port.
+    bool fallback_proxy_protocol{false};
     // Probe masking on by default: unrecognised ClientHellos are relayed to the
     // real server of the probed SNI name when it belongs to tls_domain.
     bool masking{true};
@@ -67,6 +169,10 @@ struct Config {
     std::string metrics_token_env;
     std::vector<std::string> metrics_allow{"127.0.0.0/8", "::1"};
     std::string tls_domain;
+    // Connection modes the server offers (kModeEe | kModeDd | kModeWeb, see
+    // modes.hpp; config key "modes": ["ee", "dd", "web"]). Without the key:
+    // ee, plus web when web.enabled. With it, web.enabled follows it.
+    std::uint8_t modes{kModeEe};
     std::array<std::uint8_t, 16> ad_tag{};
     // Outbound upstreams; empty means one plain direct upstream.
     std::vector<UpstreamConfig> upstreams;
@@ -89,6 +195,18 @@ struct Config {
     std::uint64_t unique_ip_min_bytes{1024 * 1024};
     std::filesystem::path me_config_path;
     std::filesystem::path me_secret_path;
+    // IPv6 Middle-End endpoints (getProxyConfigV6):
+    //   off   only the IPv4 list (getProxyConfig), as before;
+    //   auto  also load the IPv6 list; a DC dials IPv6 only when it has no
+    //         IPv4 endpoint or its IPv4 dials keep failing (see me.cpp);
+    //   on    IPv6 first, IPv4 as the fallback by the same rule.
+    // A failed IPv6 list never fails a metadata refresh: the previous IPv6
+    // list (or none) is kept.
+    enum class MeIpv6 : std::uint8_t { off, automatic, on };
+    MeIpv6 me_ipv6{MeIpv6::automatic};
+    // Local IPv6 list instead of the download (like me_config_path). With
+    // me_config_path set and this empty, no IPv6 list is used.
+    std::filesystem::path me_config_v6_path;
     std::uint32_t workers{0};
     // Zero means unlimited; set a positive value to enforce a global cap.
     std::uint32_t max_connections{0};
@@ -99,6 +217,11 @@ struct Config {
     // reactors keep their caches instead of migrating.
     bool cpu_affinity{true};
     std::uint32_t me_connections_per_dc{16};
+    // Process-wide ME writers per signed DC across all reactors, 1..1024;
+    // 0 = no process-wide cap. Each reactor's first writer of a DC (and of a
+    // metadata successor generation) is exempt, so no reactor is starved.
+    // Reloadable with SIGHUP.
+    std::uint32_t me_connections_per_dc_total{0};
     std::uint32_t me_clients_per_writer{400};
     // Zero means unlimited; set a positive value to cap pending handshakes.
     std::uint32_t max_handshakes{0};
@@ -110,6 +233,61 @@ struct Config {
     std::size_t global_buffer_bytes{256 * 1024 * 1024};
     bool global_buffer_auto{false};
     std::chrono::seconds handshake_timeout{15};
+    // Accepted |server clock - ClientHello timestamp|, seconds. 0 ignores the
+    // client timestamp entirely (replay protection then rests on the replay
+    // cache alone, with a fixed one-hour retention).
+    std::uint32_t client_clock_skew_seconds{120};
+    // FakeTLS ServerHello held back by a uniform draw from this inclusive
+    // range, as a real server answers only after its own key exchange and
+    // signature. 0/0 (the default) answers at once: every Telegram connection
+    // pays the delay. At most kMaxServerHelloDelay, min <= max; the maximum
+    // defaults to the minimum.
+    std::chrono::milliseconds server_hello_delay_min{0};
+    std::chrono::milliseconds server_hello_delay_max{0};
+    static constexpr std::chrono::milliseconds kMaxServerHelloDelay{1000};
+    // With both bounds at 0 (the default), hold the ServerHello for the
+    // processing time measured on the real server of the client's masked
+    // tls_domain (its p25..p75, at most kMaxAutoServerHelloDelay); a domain not
+    // measured yet answers at once. Manual bounds above 0 always win.
+    bool server_hello_delay_auto{true};
+    static constexpr std::chrono::milliseconds kMaxAutoServerHelloDelay{100};
+    // Upper bound of the random padding on FakeTLS answers relayed from the
+    // Middle-End (padded intermediate), 0..15. Telegram DCs themselves pad
+    // encrypted frames with 0..15 bytes, which every client accepts; 3 restores
+    // the historical 0..3. Direct routes relay the DC's own framing untouched.
+    std::uint32_t s2c_padding_max_bytes{15};
+    // With masking on, a ClientHello still incomplete this long after accept
+    // (nothing sent, or a partial record) is handed to the real site with the
+    // bytes received so far, so the site's own timeouts and close decide what
+    // the visitor sees instead of a fixed handshake_timeout close by mtdd.
+    // Telegram sends its ClientHello right after connect. 0 = off (wait
+    // handshake_timeout, then close); at or above handshake_timeout = off.
+    std::chrono::milliseconds hello_masking_timeout{5000};
+    // Pause in the middle of the ClientHello (TCP flow control). The listener
+    // gets the smallest receive buffer the kernel allows, so the SYN-ACK
+    // offers a ~1.1 KB window and the first ClientHello bytes fill it: the
+    // client's stack then sees a zero window and waits. Each connection is
+    // left unread for a delay drawn from [min, max]; then its buffer is
+    // enlarged and read, the window opens and the client sends the rest. A
+    // ClientHello that fits the first window (the 517-byte record) is only
+    // delayed. Costs: every connection's window scale is 0 (client->proxy
+    // window at most 64 KiB, upload <= 64 KiB per RTT) and the SYN-ACK window
+    // is unusual. Handshake and masking timeouts start when the pause ends.
+    // max 0 (the default) = off; max defaults to min.
+    std::chrono::milliseconds hello_hold_min{0};
+    std::chrono::milliseconds hello_hold_max{0};
+    static constexpr std::chrono::milliseconds kMaxHelloHold{5000};
+    // Relay session lifetime. Each session draws its own lifetime uniformly
+    // from [min, max] when it starts relaying; past it, the session is closed
+    // as soon as it has been silent for relay_max_age_idle (no bytes either
+    // way, no request awaiting its answer, nothing queued), so a transfer is
+    // never cut. Closes of one client address are spaced 30..90 s apart, so a
+    // device's connections are retired one by one. Hours-long TLS sessions
+    // with periodic pings are rare for HTTPS; the client reconnects. max 0
+    // (the default) = off; max defaults to min.
+    std::chrono::seconds relay_max_age_min{0};
+    std::chrono::seconds relay_max_age_max{0};
+    std::chrono::seconds relay_max_age_idle{5};
     std::chrono::seconds idle_timeout{1800};
     std::chrono::seconds shutdown_timeout{10};
     // Client socket liveness. Keepalive probes start after this much silence
@@ -118,11 +296,10 @@ struct Config {
     // them a vanished mobile client holds its slot until idle_timeout.
     std::chrono::seconds client_keepalive{60};
     std::chrono::seconds client_ack_timeout{90};
-    // Media shaping for signed DC < 0 (file/photo/video downloads), kbit/s.
-    // Per proxy user across all of its media connections, and a process-wide
-    // cap. 0 disables. Reloadable with SIGHUP.
-    std::uint64_t media_user_rate_kbps{0};
-    std::uint64_t media_total_rate_kbps{0};
+    // Media shaping (see MediaShapingRule). The legacy top-level keys
+    // media_user_rate_kbps / media_total_rate_kbps fill media_download.
+    ShapingConfig shaping;
+    WebConfig web;
     // How long a device's auth key stays listed in the devices gauge after its
     // last connection closed. An idle key never blocks a new device.
     std::chrono::seconds device_window{900};

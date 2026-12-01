@@ -9,6 +9,7 @@
 #include <array>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace mtdd::protocol {
 namespace {
@@ -167,6 +168,35 @@ ProxyHeaderScan scan_v2(std::span<const std::uint8_t> wire) {
 }
 
 }  // namespace
+
+std::vector<std::uint8_t> encode_proxy_v2(const Endpoint& source, const Endpoint& destination) {
+  std::vector<std::uint8_t> out(kV2Signature.begin(), kV2Signature.end());
+  out.push_back(0x21);  // version 2, PROXY
+  const auto put16 = [&out](std::uint16_t value) {
+    out.push_back(static_cast<std::uint8_t>(value >> 8));
+    out.push_back(static_cast<std::uint8_t>(value));
+  };
+  // Mixed families are sent as IPv6 with IPv4-mapped addresses.
+  const bool v6 = source.ipv6 || destination.ipv6;
+  const auto put_address = [&out, v6](const Endpoint& endpoint) {
+    if (!v6) {
+      out.insert(out.end(), endpoint.address.begin(), endpoint.address.begin() + 4);
+    } else if (endpoint.ipv6) {
+      out.insert(out.end(), endpoint.address.begin(), endpoint.address.end());
+    } else {
+      out.insert(out.end(), 10, std::uint8_t{0});
+      out.insert(out.end(), 2, std::uint8_t{0xff});
+      out.insert(out.end(), endpoint.address.begin(), endpoint.address.begin() + 4);
+    }
+  };
+  out.push_back(v6 ? 0x21 : 0x11);  // TCP over IPv6 / IPv4
+  put16(v6 ? 36 : 12);
+  put_address(source);
+  put_address(destination);
+  put16(source.port);
+  put16(destination.port);
+  return out;
+}
 
 ProxyHeaderScan scan_proxy_header(std::span<const std::uint8_t> wire) {
   if (wire.empty()) return need(kFirstRead);

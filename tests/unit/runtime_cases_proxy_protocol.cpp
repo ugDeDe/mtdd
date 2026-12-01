@@ -270,3 +270,57 @@ TEST(ProxyProtocol, LocalHeaderIsNeverScoredAsSuspect) {
     std::this_thread::sleep_for(300ms);
     EXPECT_TRUE(daemon.services.stats.suspects().empty());
 }
+
+// fallback_proxy_protocol: the fixed masking target gets a PROXY v2 header
+// naming the client before any client byte.
+TEST(ProxyProtocol, FallbackHeaderNamesTheClientToTheFixedTarget) {
+    EchoBackend echo;
+    Daemon daemon(1, false, [&](mtdd::Config& config) {
+        config.masking = true;
+        config.fallback_host = "127.0.0.1";
+        config.fallback_port = echo.port();
+        config.fallback_proxy_protocol = true;
+    });
+    const Bytes request = text_bytes("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n");
+    const int fd = connect_loopback(daemon.port());
+    ASSERT_GE(fd, 0);
+    const auto local = mtdd::io::local_endpoint(fd);
+    ASSERT_TRUE(local);
+    ASSERT_TRUE(send_all(fd, request));
+    Bytes expected = mtdd::protocol::encode_proxy_v2(
+        mtdd::protocol::Endpoint::v4({127, 0, 0, 1}, local->port),
+        mtdd::protocol::Endpoint::v4({127, 0, 0, 1}, daemon.port()));
+    ASSERT_EQ(expected.size(), 28U);
+    EXPECT_EQ(mtdd::protocol::scan_proxy_header(expected).status,
+              mtdd::protocol::ProxyHeaderScan::Status::Ok);
+    append(expected, request);
+    Bytes echoed(expected.size());
+    EXPECT_TRUE(recv_exact(fd, echoed.data(), echoed.size(), 3000));
+    EXPECT_EQ(echoed, expected);
+    ::close(fd);
+}
+
+TEST(ProxyProtocol, FallbackHeaderCarriesTheAddressFromTheFront) {
+    EchoBackend echo;
+    Daemon daemon(1, false, [&](mtdd::Config& config) {
+        enable_proxy_protocol(config);
+        config.masking = true;
+        config.fallback_host = "127.0.0.1";
+        config.fallback_port = echo.port();
+        config.fallback_proxy_protocol = true;
+    });
+    const Bytes request = text_bytes("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n");
+    Bytes wire = text_bytes("PROXY TCP4 192.0.2.44 127.0.0.1 41000 443\r\n");
+    append(wire, request);
+    const int fd = connect_loopback(daemon.port());
+    ASSERT_GE(fd, 0);
+    ASSERT_TRUE(send_all(fd, wire));
+    Bytes expected = mtdd::protocol::encode_proxy_v2(
+        mtdd::protocol::Endpoint::v4({192, 0, 2, 44}, 41000),
+        mtdd::protocol::Endpoint::v4({127, 0, 0, 1}, daemon.port()));
+    append(expected, request);
+    Bytes echoed(expected.size());
+    EXPECT_TRUE(recv_exact(fd, echoed.data(), echoed.size(), 3000));
+    EXPECT_EQ(echoed, expected);
+    ::close(fd);
+}

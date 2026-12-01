@@ -446,17 +446,20 @@ TEST(FakeTls, ServerHelloNonPqGolden) {
   ASSERT_EQ(validate_client_hello(rec, kSecret, kNow, 120, info), HelloStatus::Ok);
   CountingRng rng;
   auto sh = build_server_hello(info, rng.fn());
-  ASSERT_EQ(sh.size(), 3016u);
+  // Golden recomputed independently (pure-Python RFC 7748 X25519 + hashlib/
+  // hmac): the key share is X25519(first 32 random bytes), the AppData body
+  // length is 2500 + (next 4 bytes, big-endian) % 1120 = 2935.
+  ASSERT_EQ(sh.size(), 3073u);
   EXPECT_EQ(crypto::sha256(sh),
-            arr<32>(from_hex("36409ca31d0e7cdc7da0f2570151fe82ff29fc56b50eb477497d34c9b3d88c77")));
+            arr<32>(from_hex("6760781f0ed89ed8fb9a1a7283077480b4be78844a6467dab60ab5b69231d69f")));
   auto prefix = from_hex(
-      "160303007a0200007603031dd1e689041d5d338af0012d3b4ba92b0961d54a22f809853eb00d2921124d0620"
+      "160303007a0200007603038d78c33f9f1c589f4aeb793070de77034f89bd8836c01621fee4db7205002a8b20"
       "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f130100002e002b00020304"
-      "00330024001d0020303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f14030300"
-      "01011703030b3e101112131415161718191a1b1c1d1e1f202122232425");
+      "00330024001d002034e42d4af5ef94a07a3a84201b889d4cd1a743cb27b11b6a10438a8feb8e584714030300"
+      "01011703030b772c2d2e2f303132333435363738393a3b");
   EXPECT_TRUE(std::equal(prefix.begin(), prefix.end(), sh.begin()));
   expect_bytes(std::span<const std::uint8_t>(sh).subspan(11, 32),
-               from_hex("1dd1e689041d5d338af0012d3b4ba92b0961d54a22f809853eb00d2921124d06"));
+               from_hex("8d78c33f9f1c589f4aeb793070de77034f89bd8836c01621fee4db7205002a8b"));
 
   // Client-side verification described by the reference: HMAC over
   // digest || response-with-zeroed-server-random.
@@ -475,12 +478,12 @@ TEST(FakeTls, ServerHelloPqStructure) {
   EXPECT_TRUE(info.offers_pq);
   CountingRng rng;
   auto sh = build_server_hello(info, rng.fn());
-  ASSERT_EQ(sh.size(), 4104u);
+  ASSERT_EQ(sh.size(), 4161u);  // AppData body 2935, drawn from CountingRng
   EXPECT_EQ(rd16be(sh, 3), 1210);   // ServerHello record payload
   EXPECT_EQ(rd16be(sh, 91), 0x11ec);
   EXPECT_EQ(rd16be(sh, 93), 1120);  // server share = ML-KEM ciphertext 1088 + X25519 32
   EXPECT_EQ(sh[1215], 0x14);        // CCS
-  EXPECT_EQ(rd16be(sh, 1224), 2878);  // AppData body length
+  EXPECT_EQ(rd16be(sh, 1224), 2935);  // AppData body length
   Bytes zeroed = sh;
   std::fill(zeroed.begin() + 11, zeroed.begin() + 43, 0);
   auto expect = crypto::hmac_sha256(info.secret, cat({Bytes(info.digest.begin(), info.digest.end()), zeroed}));
@@ -705,7 +708,7 @@ TEST(FakeTls, FusedTransportSendMatchesTwoStepSend) {
     return conn;
   };
 
-  for (const std::size_t size : {4u, 12u, 4096u, 16384u, 20000u, 65536u}) {
+  for (const std::size_t size : {4u, 12u, 4096u, 16384u, 16392u, 16396u, 20000u, 65536u}) {
     for (std::uint64_t seed : {0u, 1u, 2u, 3u}) {
       Bytes payload(size);
       for (std::size_t i = 0; i < payload.size(); ++i) {
@@ -1010,7 +1013,7 @@ TEST(Transport, SecurePaddingAndEncoding) {
   ASSERT_GE(wire.size(), 8u);
   std::uint32_t declared = rd32(wire);
   EXPECT_GE(declared, 4u);
-  EXPECT_LE(declared, 7u);
+  EXPECT_LE(declared, 4u + kSecureMaxPadding);
   TransportDecoder dec({tag, 1 << 20});
   std::vector<TransportDecoder::Message> msgs;
   // Split every boundary.
@@ -1021,6 +1024,69 @@ TEST(Transport, SecurePaddingAndEncoding) {
   Bytes ack;
   encode_quick_ack(tag, {1, 2, 3, 4}, ack);
   EXPECT_EQ(ack, from_hex("01020304"));
+}
+
+TEST(Transport, SecurePaddingSpansZeroToFifteenUniformly) {
+  // Telegram DCs pad encrypted s2c frames with 0..15 bytes, so clients accept
+  // it. Every padding length must occur equally often over all random bytes,
+  // so small solo records do not cluster at (len - 28) % 16 in {12..15}.
+  const Bytes msg(24 + 16, 0x5a);
+  std::array<std::size_t, kSecureMaxPadding + 1> seen{};
+  for (unsigned value = 0; value < 256; ++value) {
+    bool first = true;
+    const RandomFn random([&](std::span<std::uint8_t> out) {
+      for (auto& byte : out) byte = first ? static_cast<std::uint8_t>(value) : 0xa5;
+      first = false;
+    });
+    Bytes wire;
+    encode_transport_message(ProtoTag::Secure, msg, wire, &random);
+    const std::uint32_t declared = rd32(wire);
+    ASSERT_GE(declared, msg.size());
+    const std::size_t padding = declared - msg.size();
+    ASSERT_LE(padding, kSecureMaxPadding);
+    EXPECT_EQ(padding, value % (kSecureMaxPadding + 1));
+    EXPECT_EQ(wire.size(), 4 + declared);
+    ++seen[padding];
+
+    TransportDecoder dec({ProtoTag::Secure, 1 << 20});
+    std::vector<TransportDecoder::Message> msgs;
+    ASSERT_EQ(dec.feed(wire, msgs), Status::Ok);
+    ASSERT_EQ(msgs.size(), 1u);
+    // Like tdlib, the decoder trims only len % 4; whole padding words stay
+    // in the payload and MTProto drops them (tdlib: size & 15 before decrypt).
+    EXPECT_EQ(Bytes(msgs[0].data.begin(),
+                    msgs[0].data.begin() + static_cast<std::ptrdiff_t>(msg.size())),
+              msg);
+  }
+  for (std::size_t padding = 0; padding < seen.size(); ++padding) {
+    EXPECT_EQ(seen[padding], 256u / seen.size()) << "padding=" << padding;
+  }
+}
+
+TEST(Transport, TransportCodesKeepAtMostThreePaddingBytes) {
+  // A 4-byte -404 must stay below the clients' error-code size thresholds
+  // (tdlib < 16, tdesktop < 12 bytes); real MTProto messages (>= 24) get 0..15.
+  static_assert(secure_padding_limit(4, 15) == 3);
+  static_assert(secure_padding_limit(20, 15) == 3);
+  static_assert(secure_padding_limit(24, 15) == 15);
+  static_assert(secure_padding_limit(24, 3) == 3);
+  static_assert(secure_padding_limit(4, 0) == 0);
+  static_assert(secure_padding_limit(64, 99) == 15);
+  for (const std::size_t size : {4u, 8u, 12u, 16u, 20u}) {
+    std::size_t largest = 0;
+    for (unsigned value = 0; value < 256; ++value) {
+      bool first = true;
+      const RandomFn random([&](std::span<std::uint8_t> out) {
+        for (auto& byte : out) byte = first ? static_cast<std::uint8_t>(value) : 0x5a;
+        first = false;
+      });
+      const Bytes code(size, 0xff);
+      Bytes wire;
+      encode_transport_message(ProtoTag::Secure, code, wire, &random);
+      largest = std::max<std::size_t>(largest, rd32(wire) - size);
+    }
+    EXPECT_EQ(largest, kTransportCodeMaxPadding) << "size=" << size;
+  }
 }
 
 TEST(Transport, RejectsMalformedAndUnsupported) {
@@ -1043,6 +1109,160 @@ TEST(Transport, RejectsMalformedAndUnsupported) {
     std::vector<TransportDecoder::Message> msgs;
     EXPECT_EQ(dec.feed(wire, msgs), Status::ProtocolError);  // all padding
   }
+}
+
+// ---------------------------------------------------------------------------
+// Raw obfuscated2 mode (WEB proxy logical streams): no TLS layer at all.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+FakeTlsConnection raw_conn(bool allow_intermediate, CountingRng& rng) {
+  FakeTlsConnection::Config cfg;
+  cfg.secret = kSecret;
+  cfg.random = rng.fn();
+  cfg.raw_obfuscation = true;
+  cfg.allow_intermediate = allow_intermediate;
+  return FakeTlsConnection(cfg);
+}
+
+}  // namespace
+
+TEST(RawObfuscation, StartsInObfuscationAndDecryptsEverySplit) {
+  const auto obf = make_client_obfuscation(kSecret, 0xdddddddd, 2);
+  Bytes payload(300);
+  for (std::size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<std::uint8_t>(i * 13);
+  Bytes encrypted = payload;
+  crypto::AesCtr client_enc(obf.dec_key, obf.dec_iv);
+  client_enc.skip(64);
+  client_enc.apply(encrypted);
+  const Bytes wire = cat({obf.wire, encrypted});
+
+  for (std::size_t split = 0; split <= wire.size(); ++split) {
+    CountingRng rng;
+    auto conn = raw_conn(false, rng);
+    ASSERT_EQ(conn.state(), FakeTlsConnection::State::Obfuscation);
+    std::vector<std::uint8_t> to_client, plain;
+    const auto first = std::span<const std::uint8_t>(wire).first(split);
+    const auto second = std::span<const std::uint8_t>(wire).subspan(split);
+    const Status a = conn.feed(first, to_client, plain);
+    EXPECT_EQ(a, split >= 64 ? Status::Ok : Status::NeedMoreData) << "split=" << split;
+    const Status b = conn.feed(second, to_client, plain);
+    if (!second.empty()) {
+      EXPECT_EQ(b, Status::Ok) << "split=" << split;
+    }
+    EXPECT_TRUE(to_client.empty()) << "raw mode never writes a handshake reply";
+    EXPECT_EQ(conn.state(), FakeTlsConnection::State::Ready);
+    EXPECT_EQ(conn.proto_tag(), ProtoTag::Secure);
+    EXPECT_EQ(conn.dc_id(), 2);
+    EXPECT_EQ(plain, payload) << "split=" << split;
+    EXPECT_EQ(conn.replay_key(), obfuscation_replay_key(obf.wire));
+  }
+}
+
+TEST(RawObfuscation, IntermediateTagOnlyWhenAllowed) {
+  const auto obf = make_client_obfuscation(kSecret, 0xeeeeeeee, 4);
+  {
+    CountingRng rng;
+    auto conn = raw_conn(true, rng);
+    std::vector<std::uint8_t> to_client, plain;
+    EXPECT_EQ(conn.feed(obf.wire, to_client, plain), Status::Ok);
+    EXPECT_EQ(conn.proto_tag(), ProtoTag::Intermediate);
+  }
+  {
+    CountingRng rng;
+    auto conn = raw_conn(false, rng);
+    std::vector<std::uint8_t> to_client, plain;
+    EXPECT_EQ(conn.feed(obf.wire, to_client, plain), Status::ProtocolError);
+    EXPECT_EQ(conn.state(), FakeTlsConnection::State::Failed);
+  }
+  // Abridged and a wrong secret are refused in every mode.
+  for (const bool allow : {false, true}) {
+    CountingRng rng;
+    auto conn = raw_conn(allow, rng);
+    std::vector<std::uint8_t> to_client, plain;
+    EXPECT_EQ(conn.feed(make_client_obfuscation(kSecret, 0xefefefef, 2).wire, to_client, plain),
+              Status::ProtocolError);
+    A16 wrong = kSecret;
+    wrong[0] ^= 1;
+    CountingRng rng2;
+    auto other = raw_conn(allow, rng2);
+    EXPECT_EQ(other.feed(make_client_obfuscation(wrong, 0xdddddddd, 2).wire, to_client, plain),
+              Status::ProtocolError);
+  }
+}
+
+TEST(RawObfuscation, FakeTlsModeStillRefusesIntermediate) {
+  // allow_intermediate is a raw-mode switch only.
+  const auto obf = make_client_obfuscation(kSecret, 0xeeeeeeee, 2);
+  FakeTlsConnection::Config cfg;
+  cfg.secret = kSecret;
+  CountingRng rng;
+  cfg.random = rng.fn();
+  cfg.clock = [] { return kNow; };
+  cfg.allow_intermediate = true;
+  FakeTlsConnection conn(cfg);
+  std::vector<std::uint8_t> to_client, plain;
+  const Bytes wire = cat({from_hex(kClientHelloHex), tls_wrap(0x14, from_hex("01")),
+                          tls_wrap(0x17, obf.wire)});
+  EXPECT_EQ(conn.feed(wire, to_client, plain), Status::ProtocolError);
+}
+
+TEST(RawObfuscation, SendWritesBareCiphertextAndClosesOpenRecord) {
+  const auto obf = make_client_obfuscation(kSecret, 0xdddddddd, 2);
+  for (const std::size_t size : {4u, 16384u, 16388u, 70000u}) {
+    Bytes payload(size);
+    for (std::size_t i = 0; i < payload.size(); ++i) {
+      payload[i] = static_cast<std::uint8_t>(i * 7 + size);
+    }
+    CountingRng rng_a;
+    auto conn_a = raw_conn(false, rng_a);
+    CountingRng rng_b;
+    auto conn_b = raw_conn(false, rng_b);
+    std::vector<std::uint8_t> to_client, plain;
+    ASSERT_EQ(conn_a.feed(obf.wire, to_client, plain), Status::Ok);
+    ASSERT_EQ(conn_b.feed(obf.wire, to_client, plain), Status::Ok);
+
+    // Two-step: frame, then send(). Fused: send_transport_message(). Both
+    // are bare AES-CTR over the frame, with no TLS record headers.
+    CountingRng frame_rng;
+    frame_rng.total = 5;
+    const auto frame_fn = frame_rng.fn();
+    Bytes frame;
+    encode_transport_message(ProtoTag::Secure, payload, frame, &frame_fn);
+    Bytes out_a;
+    std::size_t open_a = 0;
+    ASSERT_EQ(conn_a.send(frame, out_a, &open_a), Status::Ok);
+    EXPECT_EQ(open_a, FakeTlsConnection::kNoOpenRecord);
+    CountingRng fused_rng;
+    fused_rng.total = 5;
+    Bytes out_b;
+    std::size_t open_b = 0;
+    ASSERT_EQ(conn_b.send_transport_message(ProtoTag::Secure, payload, out_b, fused_rng.fn(), &open_b),
+              Status::Ok);
+    EXPECT_EQ(open_b, FakeTlsConnection::kNoOpenRecord);
+    EXPECT_EQ(out_a, out_b) << "size=" << size;
+    ASSERT_EQ(out_a.size(), frame.size());
+    crypto::AesCtr client_dec(obf.enc_key, obf.enc_iv);
+    client_dec.apply(out_a);
+    EXPECT_EQ(out_a, frame) << "size=" << size;
+  }
+}
+
+TEST(RawObfuscation, PlaintextLimitAndNoSendBeforeReady) {
+  FakeTlsConnection::Config cfg;
+  cfg.secret = kSecret;
+  CountingRng rng;
+  cfg.random = rng.fn();
+  cfg.raw_obfuscation = true;
+  cfg.max_pending_plaintext = 64;
+  FakeTlsConnection conn(cfg);
+  Bytes out;
+  EXPECT_EQ(conn.send(Bytes(4, 1), out), Status::ProtocolError);
+  const auto obf = make_client_obfuscation(kSecret, 0xdddddddd, 2);
+  std::vector<std::uint8_t> to_client, plain;
+  const Bytes wire = cat({obf.wire, Bytes(65, 0)});
+  EXPECT_EQ(conn.feed(wire, to_client, plain), Status::ProtocolError);
 }
 
 }  // namespace mtdd::protocol

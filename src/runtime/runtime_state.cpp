@@ -10,10 +10,12 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cctype>
 #include <array>
 #include <cerrno>
 #include <cstring>
 #include <exception>
+#include <iostream>
 #include <stdexcept>
 #include <system_error>
 #include <string>
@@ -33,6 +35,11 @@ std::vector<int> allowed_cpus() {
         if (CPU_ISSET(cpu, &set)) cpus.push_back(cpu);
     }
     return cpus;
+}
+
+// Thread name for top -H and /proc (15 characters at most).
+void name_current_thread(const std::string& name) noexcept {
+    (void)::pthread_setname_np(::pthread_self(), name.substr(0, 15).c_str());
 }
 
 // Best effort: a refused pin (container policy, CPU hot-unplug) only loses
@@ -91,7 +98,8 @@ Runtime::RuntimeState::RuntimeState(const Config& config,
     shared = std::make_shared<detail::SharedState>(workers, per_worker_budget);
     shared->me_clients_per_writer.store(config.me_clients_per_writer, std::memory_order_relaxed);
     shared->me_connections_per_dc.store(config.me_connections_per_dc, std::memory_order_relaxed);
-    set_media_limits(config.media_user_rate_kbps, config.media_total_rate_kbps);
+    set_me_writer_cap(config.me_connections_per_dc_total);
+    set_shaping(config.shaping);
 
     // Prime the process CSPRNG on the constructing thread before any reactor
     // thread exists. OpenSSL 3 performs a one-time DRBG setup on the first
@@ -105,6 +113,40 @@ Runtime::RuntimeState::RuntimeState(const Config& config,
         protocol::crypto::secure_zero(warm);
     }
 
+    // FakeTLS answers with one encrypted record after the ServerHello (the
+    // Telegram apps verify exactly that); the real TLS server of a WEB host
+    // (mtdd's own OpenSSL front, or Caddy/Go) sends one record per handshake
+    // message. On a shared name an active check tells the two apart.
+    if (config.web.enabled && !config.tls_domain.empty()) {
+        std::string domain = config.tls_domain;
+        std::transform(domain.begin(), domain.end(), domain.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (std::find(config.web.hosts.begin(), config.web.hosts.end(), domain) != config.web.hosts.end()) {
+            std::cerr << "mtdd: web: tls_domain " << domain
+                      << " is also a WEB host: FakeTLS (ee) links there answer with one encrypted "
+                         "record, the host's real TLS server with several, and an active check "
+                         "tells them apart. Give FakeTLS another tls_domain (a site whose server "
+                         "sends its flight in one record) and keep this host for WEB\n";
+        }
+    }
+    // Native TLS front: certificate loaded and the kernel can take the keys.
+    if (config.web.enabled && !config.web.tls_cert_path.empty()) {
+        if (!detail::ktls_supported()) {
+            std::cerr << "mtdd: web: kernel TLS is unavailable (load the \"tls\" module: "
+                         "modprobe tls); the TLS front behind masking keeps serving WEB\n";
+        } else {
+            auto front = std::make_unique<detail::WebTlsFront>();
+            front->contexts = std::make_unique<detail::TlsContextHolder>(config.web.tls_cert_path,
+                                                                         config.web.tls_key_path);
+            if (!front->contexts->loaded()) {
+                throw std::invalid_argument(front->contexts->last_error());
+            }
+            front->hosts = config.web.hosts;
+            shared->web_tls = std::move(front);
+            std::cerr << "mtdd: web: native TLS with kernel TLS for " << config.web.hosts.size()
+                      << " host(s)\n";
+        }
+    }
     masking_dns = std::make_unique<detail::MaskingResolver>(config, users);
     Config reactor_config = config;
     reactor_config.global_buffer_bytes = per_worker_budget;
@@ -121,6 +163,9 @@ Runtime::RuntimeState::RuntimeState(const Config& config,
             true, false));
         reactors.back()->masking_dns_ = masking_dns.get();
     }
+    // The native TLS front's hosts: FakeTLS mirrors the server this process
+    // itself runs for them, measured on loopback.
+    if (shared->web_tls) masking_dns->set_self_probe(config.web.hosts, bound);
     // Only publish the worker layout once every reactor exists: a listener-bind
     // failure above must not leave Statistics/RevisionBarrier configured for
     // reactors that were never created (their ack would never arrive).
@@ -136,6 +181,23 @@ Runtime::RuntimeState::RuntimeState(const Config& config,
             }
             return out;
         });
+    // masking_dns outlives the lister: the destructor clears it first.
+    statistics.set_server_timing_lister([resolver = masking_dns.get()]() {
+        std::vector<control::Statistics::ServerTimingInfo> out;
+        for (const auto& [domain, profile] : resolver->server_profiles()) {
+            control::Statistics::ServerTimingInfo info;
+            info.domain = domain;
+            if (const auto& timing = profile.timing) {
+                info.low_us = static_cast<std::uint64_t>(timing->low.count());
+                info.median_us = static_cast<std::uint64_t>(timing->median.count());
+                info.high_us = static_cast<std::uint64_t>(timing->high.count());
+                info.samples = static_cast<std::uint64_t>(timing->samples);
+            }
+            info.flight_records = static_cast<std::uint64_t>(profile.flight_records);
+            out.push_back(std::move(info));
+        }
+        return out;
+    });
     if (config.suspects) {
         statistics.set_suspect_lister(
             [weak = std::weak_ptr<detail::SharedState>(shared),
@@ -159,6 +221,7 @@ Runtime::RuntimeState::~RuntimeState() {
     if (statistics_) {
         statistics_->set_device_lister({});
         statistics_->set_suspect_lister({});
+        statistics_->set_server_timing_lister({});
     }
     request_stop();
     {
@@ -224,6 +287,7 @@ void Runtime::RuntimeState::run_impl() {
             const int cpu = cpus.empty() ? -1 : cpus[index];
             threads.emplace_back([this, index, cpu, &record] {
                 if (cpu >= 0) pin_current_thread(cpu);
+                name_current_thread("mtdd-r" + std::to_string(index));
                 try {
                     reactors[index]->run();
                 } catch (...) {
@@ -242,6 +306,8 @@ void Runtime::RuntimeState::run_impl() {
         throw;
     }
     if (!cpus.empty()) pin_current_thread(cpus.front());
+    // Reactor 0 runs on the caller's thread (the main thread in production):
+    // it keeps the process name, so pidof and ps still find "mtdd".
     try {
         reactors.front()->run();
     } catch (...) {
@@ -308,10 +374,19 @@ void Runtime::RuntimeState::set_tunables(std::uint32_t me_clients_per_writer,
     shared->tunables_generation.fetch_add(1, std::memory_order_release);
 }
 
-void Runtime::RuntimeState::set_media_limits(std::uint64_t user_kbps,
-                                             std::uint64_t total_kbps) noexcept {
-    // kbit/s -> bytes/s.
-    shared->set_media_rates(user_kbps * 125U, total_kbps * 125U);
+void Runtime::RuntimeState::set_me_writer_cap(std::uint32_t me_connections_per_dc_total) {
+    if (me_connections_per_dc_total > 1024) {
+        throw std::invalid_argument("me_connections_per_dc_total must be 0 or 1..1024");
+    }
+    // Read by every reactor at its next capped dial. Writers above a lowered
+    // cap are not closed: they leave through scale-down or replacement, and
+    // no capped dial succeeds until the total is below the new cap.
+    shared->me_connections_per_dc_total.store(me_connections_per_dc_total,
+                                              std::memory_order_relaxed);
+}
+
+void Runtime::RuntimeState::set_shaping(const ShapingConfig& shaping) noexcept {
+    shared->set_shaping(shaping);
 }
 
 void Runtime::RuntimeState::set_ad_tag(const std::array<std::uint8_t, 16>& tag) {
@@ -346,12 +421,55 @@ void Runtime::set_tunables(std::uint32_t me_clients_per_writer,
     state_->set_tunables(me_clients_per_writer, me_connections_per_dc);
 }
 
+void Runtime::set_me_writer_cap(std::uint32_t me_connections_per_dc_total) {
+    state_->set_me_writer_cap(me_connections_per_dc_total);
+}
+
 void Runtime::on_reload(std::function<void()> hook) { state_->on_reload(std::move(hook)); }
 
 void Runtime::set_ad_tag(const std::array<std::uint8_t, 16>& tag) { state_->set_ad_tag(tag); }
 
-void Runtime::set_media_limits(std::uint64_t user_kbps, std::uint64_t total_kbps) noexcept {
-    state_->set_media_limits(user_kbps, total_kbps);
+bool Runtime::RuntimeState::inject_web_stream(io::UniqueFd fd, io::Endpoint peer,
+                                              std::string user, WebSecretMode mode) {
+    if (reactors.empty() || !fd.valid()) return false;
+    const std::size_t index =
+        next_web_reactor.fetch_add(1, std::memory_order_relaxed) % reactors.size();
+    return reactors[index]->post_web_stream(
+        Impl::WebStreamHandoff{std::move(fd), std::move(peer), std::move(user), mode});
+}
+
+bool Runtime::RuntimeState::set_web_tls_sink(Runtime::WebTlsSink sink) {
+    if (!shared->web_tls) return false;
+    shared->web_tls->sink = std::move(sink);
+    return true;
+}
+
+bool Runtime::set_web_tls_sink(WebTlsSink sink) { return state_->set_web_tls_sink(std::move(sink)); }
+
+bool Runtime::inject_web_stream(io::UniqueFd fd, io::Endpoint peer, std::string user,
+                                WebSecretMode mode) {
+    return state_->inject_web_stream(std::move(fd), std::move(peer), std::move(user), mode);
+}
+
+void Runtime::set_shaping(const ShapingConfig& shaping) noexcept {
+    state_->set_shaping(shaping);
+}
+
+ShapingState Runtime::shaping_state() const noexcept {
+    const auto read = [](const detail::SharedState::MediaShaping& media) {
+        ShapingClassState out;
+        out.active_users = std::max<std::int64_t>(
+            media.active_users.load(std::memory_order_relaxed), 0);
+        out.heavy_users = std::max<std::int64_t>(
+            media.heavy_users.load(std::memory_order_relaxed), 0);
+        out.light_bytes_per_sec = static_cast<std::uint64_t>(std::max<std::int64_t>(
+            media.light_bytes.load(std::memory_order_relaxed), 0));
+        return out;
+    };
+    ShapingState state;
+    state.media_upload = read(state_->shared->media[0]);
+    state.media_download = read(state_->shared->media[1]);
+    return state;
 }
 
 std::uint16_t Runtime::port() const noexcept { return state_->port(); }

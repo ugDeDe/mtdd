@@ -37,7 +37,7 @@ using ClockFn = std::function<std::int64_t()>;
 RandomFn system_random();
 // Same CSPRNG, served from a private 16 KiB block refilled with one RAND_bytes
 // call. OpenSSL's RAND_bytes checks getpid() for fork safety on every call
-// (a real system call under musl); per-message padding asked for 1-3 bytes at
+// (a real system call under musl); per-message padding asked for 1-15 bytes at
 // a time and each handshake for ~3 KiB. Requests above 4 KiB bypass the block.
 // Not thread-safe: give each reactor its own instance.
 RandomFn buffered_random();
@@ -45,6 +45,29 @@ RandomFn buffered_random();
 inline constexpr std::size_t kObfuscationHandshakeSize = 64;
 inline constexpr std::size_t kFakeTlsMaxClientHello = 4096;
 inline constexpr std::size_t kFakeTlsMaxRecordBody = 16384 + 256;
+// Largest server->client ApplicationData body mtdd writes: a full TLS 1.3 AEAD
+// record (2^14 plaintext + inner content type + 16-byte tag). A bare 16384 is a
+// length no real TLS 1.2/1.3 AEAD server ever emits. Clients accept bodies up
+// to the 16-bit length field (tdlib, tdesktop) or 64 KiB (Android).
+inline constexpr std::size_t kFakeTlsServerRecordBody = 16384 + 1 + 16;
+// Secure (padded intermediate) s2c padding is 0..kSecureMaxPadding random
+// bytes. Telegram DCs send 0..15 on encrypted frames, so every client accepts
+// it; 0..3 would leave small solo records with (len - 28) % 16 in {12..15}.
+inline constexpr std::size_t kSecureMaxPadding = 15;
+// Payloads shorter than the smallest MTProto message (auth_key_id + msg_key or
+// msg_id + length + body: 24 bytes) are transport codes such as -404. Clients
+// tell them apart by total packet size (tdlib: < 16 bytes, tdesktop: < 12), so
+// they keep the historical 0..3 padding: more would turn a code into a broken
+// "encrypted message".
+inline constexpr std::size_t kMinMtprotoMessage = 24;
+inline constexpr std::size_t kTransportCodeMaxPadding = 3;
+inline constexpr std::size_t secure_padding_limit(std::size_t payload_size,
+                                                  std::size_t configured) noexcept {
+  const std::size_t limit = configured < kSecureMaxPadding ? configured : kSecureMaxPadding;
+  return payload_size < kMinMtprotoMessage && limit > kTransportCodeMaxPadding
+             ? kTransportCodeMaxPadding
+             : limit;
+}
 inline constexpr std::size_t kAdTagSize = 16;
 inline constexpr std::size_t kMiddleEndDefaultMaxFrame = 1u << 24;
 // X25519MLKEM768 key_share sizes: ML-KEM-768 public key 1184 + X25519 32 for
@@ -131,6 +154,9 @@ std::uint32_t crc32c(std::span<const std::uint8_t> data);
 // should call crc32c().
 std::uint32_t crc32c_portable(std::span<const std::uint8_t> data);
 bool constant_time_equal(std::span<const std::uint8_t> a, std::span<const std::uint8_t> b);
+// RFC 7748 X25519 public key of `private_key` (OpenSSL clamps the scalar).
+// Costs one scalar multiplication (~25 us); hot paths use pre-generated keys.
+std::array<std::uint8_t, 32> x25519_public_key(std::span<const std::uint8_t, 32> private_key);
 void secure_zero(std::span<std::uint8_t> data);
 void secure_zero(void* data, std::size_t size);
 
@@ -230,6 +256,11 @@ struct ClientHelloInfo {
   std::uint32_t timestamp{0};
   std::string server_name;  // first host_name SNI entry, empty when absent
   bool offers_pq{false};
+  // A 32-byte X25519 key share is offered (Telegram and browsers send one
+  // next to the X25519MLKEM768 share).
+  bool offers_x25519{false};
+  // TLS 1.3 suites offered, bit i = suite 0x1301 + i (0x1301..0x1305).
+  std::uint8_t tls13_suites{0};
 
   ClientHelloInfo() = default;
   ClientHelloInfo(ClientHelloInfo&&) = default;
@@ -254,9 +285,11 @@ enum class HelloStatus { Ok, NeedMoreData, NotTls, Invalid, Unauthenticated, Clo
 // the 16-byte FakeTLS user secret. The timestamp is masked into digest[28..32].
 // A ClientHello that offers no TLS 1.3 cipher (1301/1302/1303) is Invalid: the
 // ServerHello never invents a cipher the client did not offer.
-// ClockSkew: the HMAC matched but the timestamp is outside +-skew_seconds;
-// `out` then holds only `timestamp` (the client's clock), every other field
-// stays wiped. Any other non-Ok status leaves `out` wiped.
+// The structure is validated before any HMAC: a malformed hello is Invalid
+// whatever its secret. ClockSkew: the HMAC matched but the timestamp is
+// outside +-skew_seconds (skew_seconds == 0 accepts any timestamp); `out` then
+// holds only `timestamp` (the client's clock), every other field stays wiped.
+// Any other non-Ok status leaves `out` wiped.
 HelloStatus validate_client_hello(std::span<const std::uint8_t> record,
                                   std::span<const std::uint8_t, 16> secret,
                                   std::int64_t now_unix, std::uint32_t skew_seconds,
@@ -270,6 +303,48 @@ HelloStatus validate_client_hello(std::span<const std::uint8_t> record,
                                   std::span<const crypto::HmacSha256Key* const> keys,
                                   std::int64_t now_unix, std::uint32_t skew_seconds,
                                   ClientHelloInfo& out, std::size_t& matched);
+
+// Same, with the candidate keys chosen once the hello is parsed: the selector
+// gets the first host_name SNI exactly as sent (empty when absent) and returns
+// the keys to try in order; the span must stay valid until the call returns.
+// It is called at most once, and never for a malformed hello. @p matched is an
+// index into the returned span.
+using HelloKeySelector = std::function<std::span<const crypto::HmacSha256Key* const>(
+    std::string_view server_name)>;
+HelloStatus validate_client_hello(std::span<const std::uint8_t> record,
+                                  const HelloKeySelector& select_keys,
+                                  std::int64_t now_unix, std::uint32_t skew_seconds,
+                                  ClientHelloInfo& out, std::size_t& matched);
+
+// ---------------------------------------------------------------------------
+// JA4 TLS client fingerprint (FoxIO JA4, TCP variant "t"), for diagnostics
+// only. Never computed by validate_client_hello(): the runtime calls
+// client_hello_ja4() lazily, only for hellos it records.
+// ---------------------------------------------------------------------------
+
+// The ClientHello fields JA4 needs, as sent (wire order, GREASE included).
+struct ClientHelloFields {
+  std::uint16_t legacy_version{0};                   // ClientHello.legacy_version
+  std::vector<std::uint16_t> supported_versions;     // extension 0x002b
+  std::vector<std::uint16_t> ciphers;
+  std::vector<std::uint16_t> extensions;             // extension types
+  std::vector<std::uint16_t> signature_algorithms;   // extension 0x000d
+  bool has_alpn{false};                              // extension 0x0010 present
+  std::string alpn_first;                            // first protocol, raw bytes
+};
+
+// Parses exactly one TLS handshake record holding one ClientHello (the
+// reassembly for a split hello). nullopt for anything truncated or malformed;
+// never throws on hostile input.
+[[nodiscard]] std::optional<ClientHelloFields> parse_client_hello_fields(
+    std::span<const std::uint8_t> record);
+
+// JA4 string, always 36 characters: "t13d1516h2_8daaf6152771_e5627efa2ab1".
+// GREASE (0x?a?a) is ignored in every list; empty lists hash to 000000000000.
+[[nodiscard]] std::string ja4(const ClientHelloFields& hello);
+
+// parse_client_hello_fields() + ja4(); nullopt for an unparseable record.
+[[nodiscard]] std::optional<std::string> client_hello_ja4(std::span<const std::uint8_t> record);
 
 // A ClientHello handshake message may arrive split over several consecutive
 // TLS handshake records (DPI-circumvention tools such as ByeDPI --tlsrec or
@@ -333,6 +408,12 @@ struct ProxyHeaderScan {
 // header, a TCP source address with port 0.
 [[nodiscard]] ProxyHeaderScan scan_proxy_header(std::span<const std::uint8_t> wire);
 
+// PROXY protocol v2 header (command PROXY, TCP) naming `source` as the client
+// and `destination` as the address it connected to. A mixed IPv4/IPv6 pair is
+// sent as IPv6 with the IPv4 address mapped.
+[[nodiscard]] std::vector<std::uint8_t> encode_proxy_v2(const Endpoint& source,
+                                                       const Endpoint& destination);
+
 // ---------------------------------------------------------------------------
 // SOCKS5 CONNECT client (RFC 1928; RFC 1929 username/password) for outbound
 // upstreams. A byte state machine: the caller owns the socket, sends what
@@ -379,9 +460,56 @@ class Socks5Client {
   std::string error_;
 };
 
-// Builds ServerHello + CCS + fake encrypted certificate. Uses the classical
-// x25519 template, or the X25519MLKEM768 shape when info.offers_pq is set.
-std::vector<std::uint8_t> build_server_hello(const ClientHelloInfo& info, const RandomFn& random);
+// The ApplicationData record after ServerHello + CCS stands in for the real
+// server's encrypted EncryptedExtensions..Finished flight. Every client accepts
+// exactly one such record (tdlib TlsInit::wait_hello_response, tdesktop
+// TlsSocket::checkHelloParts34, Android ConnectionSocket, iOS MTTcpConnection),
+// and iOS rejects a body above 10 KiB, so the body is at most 10240 bytes.
+// Without a measurement of the real server, the body length is drawn from the
+// reference MTProxy fallback range.
+inline constexpr std::size_t kServerFlightMin = 256;
+inline constexpr std::size_t kServerFlightMax = 10 * 1024;
+inline constexpr std::size_t kServerFlightFallbackMin = 2500;
+inline constexpr std::size_t kServerFlightFallbackMax = 3619;
+
+struct ServerHelloOptions {
+  // Inclusive range of the ApplicationData body length, drawn uniformly per
+  // hello (min == max: exactly that length). 0/0 means unmeasured: the
+  // fallback range. Clamped into [kServerFlightMin, kServerFlightMax].
+  std::size_t app_data_min{0};
+  std::size_t app_data_max{0};
+  // A pre-generated X25519 public key. When absent, a private key is drawn
+  // from the random source and its public key derived in place.
+  std::optional<std::array<std::uint8_t, 32>> x25519_public;
+  // What the real server of the domain answers in its own ServerHello (the
+  // masking probe measures it); the defaults are the unmeasured answer.
+  // The suite it picks from the Chrome/Telegram order 1301:1302:1303; used
+  // only when this client offered it. 0: echo the client's first suite.
+  std::uint16_t cipher{0};
+  // key_share(51) before supported_versions(43), as BoringSSL/Cloudflare
+  // order them; false: 43 then 51, as OpenSSL and Go do.
+  bool key_share_first{false};
+  // The server answers X25519 even when X25519MLKEM768 is offered too (it
+  // does not support or does not prefer it). Applies only when the client
+  // also offered an X25519 share; a PQ-only client still gets the PQ shape.
+  bool decline_pq{false};
+};
+
+// Builds ServerHello + CCS + fake encrypted flight. Uses the classical
+// x25519 template, or the X25519MLKEM768 shape when info.offers_pq is set
+// (and the options do not decline it). The X25519 share (the whole classical
+// share, the last 32 bytes of the PQ one) is always a real X25519 public key;
+// the ML-KEM ciphertext part is random.
+//
+// The Telegram clients never parse the ServerHello body: tdlib
+// TlsInit::wait_hello_response (and tdesktop's TlsSocket checkHelloParts12/
+// checkHelloParts34/checkHelloDigest alike) check only the record prefixes
+// 16 03 03 <len>, then 14 03 03 00 01 01 17 03 03 <len>, and the HMAC over
+// client_random || response with the server random zeroed. Cipher, extension
+// order and group can therefore follow the real server freely: the record
+// lengths are recomputed and the HMAC covers the bytes as sent.
+std::vector<std::uint8_t> build_server_hello(const ClientHelloInfo& info, const RandomFn& random,
+                                             const ServerHelloOptions& options = {});
 
 // ---------------------------------------------------------------------------
 // MTProto obfuscation (obfuscated2)
@@ -439,6 +567,19 @@ class FakeTlsConnection {
     std::size_t max_client_hello{kFakeTlsMaxClientHello};
     std::size_t max_record_body{kFakeTlsMaxRecordBody};
     std::size_t max_pending_plaintext{1u << 20};
+    // Upper bound of the random Secure padding send_transport_message() adds
+    // (clamped to kSecureMaxPadding). 3 restores the historical 0..3.
+    std::size_t secure_max_padding{kSecureMaxPadding};
+    ServerHelloOptions server_hello;
+    // Raw obfuscated2 stream, no TLS layer (a WEB proxy logical stream): the
+    // connection starts in State::Obfuscation, feed() takes the 64-byte init
+    // and then plain AES-CTR ciphertext, send()/send_transport_message()
+    // append ciphertext without record headers and leave open_record at
+    // kNoOpenRecord. The ClientHello fields above are unused.
+    bool raw_obfuscation{false};
+    // Raw mode only: also accept the intermediate tag (0xeeeeeeee) besides
+    // secure (0xdddddddd). A `dd` secret mode forbids it.
+    bool allow_intermediate{false};
   };
 
   enum class State { ClientHello, Obfuscation, Ready, Closed, Failed };
@@ -465,14 +606,15 @@ class FakeTlsConnection {
               std::vector<std::uint8_t>& plaintext_out);
 
   // Encrypts and TLS-frames payload for the client, appending to to_client.
-  // Splits into <=16 KiB application-data records.
+  // Splits into application-data records of at most kFakeTlsServerRecordBody.
   //
   // Record coalescing: when @p open_record is non-null and holds the offset of
   // the last ApplicationData record header in @p to_client (kNoOpenRecord when
   // there is none), bytes are first appended to that record's body until it
-  // reaches 16 KiB, then new records follow. On return it names the last record
-  // written. AES-CTR is a continuous stream, so the client decodes extended and
-  // fresh records identically; this only removes per-message record headers.
+  // reaches kFakeTlsServerRecordBody, then new records follow. On return it
+  // names the last record written. AES-CTR is a continuous stream, so the
+  // client decodes extended and fresh records identically; this only removes
+  // per-message record headers.
   static constexpr std::size_t kNoOpenRecord = static_cast<std::size_t>(-1);
   Status send(std::span<const std::uint8_t> plaintext, std::vector<std::uint8_t>& to_client,
               std::size_t* open_record = nullptr);
@@ -492,7 +634,8 @@ class FakeTlsConnection {
   std::int16_t dc_id() const;
   const ClientHelloInfo& client_hello() const;
   // SHA-256(raw obfuscation handshake[8..56]); all-zero until state()==Ready.
-  // Prefer client_hello().canonical_hmac for the TLS replay decision.
+  // Prefer client_hello().canonical_hmac for the TLS replay decision; in raw
+  // mode this is the only replay key.
   std::array<std::uint8_t, 32> replay_key() const;
   std::string_view error() const;
   // Allocated capacity (bytes), not length, for aggregate budget accounting.
@@ -539,8 +682,8 @@ class TransportDecoder {
   Bytes buffer_;
 };
 
-// Appends one framed server->client message. For Secure, 0..3 random padding
-// bytes are added when `random` is non-null (zero padding otherwise).
+// Appends one framed server->client message. For Secure, 0..kSecureMaxPadding
+// random padding bytes are added when `random` is non-null (zero otherwise).
 void encode_transport_message(ProtoTag tag, std::span<const std::uint8_t> data,
                               std::vector<std::uint8_t>& out, const RandomFn* random = nullptr);
 void encode_quick_ack(ProtoTag tag, std::array<std::uint8_t, 4> confirm,

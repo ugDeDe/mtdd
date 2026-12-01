@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -131,6 +132,12 @@ public:
 
     /// Flushes with a budget equal to the currently pending byte count.
     [[nodiscard]] FlushResult flush_to(int fd) { return flush_to(fd, bytes_); }
+
+    /// Hands pending bytes, front first and one contiguous span at a time, to
+    /// @p sink, which returns how many it took (fewer stops the drain). At
+    /// most @p byte_budget bytes. Returns the bytes taken.
+    std::size_t drain_to(const std::function<std::size_t(std::span<const std::uint8_t>)>& sink,
+                         std::size_t byte_budget);
 
     [[nodiscard]] std::size_t bytes() const noexcept { return bytes_; }
     [[nodiscard]] std::size_t max_bytes() const noexcept { return max_bytes_; }

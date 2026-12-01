@@ -143,6 +143,27 @@ void ByteQueue::trim_to(std::size_t target) noexcept {
     bytes_ = target;
 }
 
+std::size_t ByteQueue::drain_to(const std::function<std::size_t(std::span<const std::uint8_t>)>& sink,
+                               std::size_t byte_budget) {
+    std::size_t taken = 0;
+    while (bytes_ != 0 && taken < byte_budget && !chunks_.empty()) {
+        Chunk& front = chunks_.front();
+        const std::size_t available = front.data.size() - front.offset;
+        const std::size_t offer = std::min(available, byte_budget - taken);
+        if (offer == 0) {
+            consume(0);
+            break;
+        }
+        const std::size_t accepted =
+            std::min(offer, sink(std::span<const std::uint8_t>(front.data.data() + front.offset, offer)));
+        if (accepted == 0) break;
+        consume(accepted);
+        taken += accepted;
+        if (accepted < offer) break;
+    }
+    return taken;
+}
+
 FlushResult ByteQueue::flush_to(int fd, std::size_t byte_budget) {
     FlushResult result;
     if (bytes_ == 0) {

@@ -3,6 +3,8 @@
 #include "mtdd/metadata.hpp"
 #include "mtdd/runtime.hpp"
 #include "mtdd/runtime_support.hpp"
+#include "mtdd/web_gateway.hpp"
+#include "shaping_override.hpp"
 
 #include <pthread.h>
 #include <signal.h>
@@ -118,19 +120,40 @@ int serve(const mtdd::Config& config, const std::filesystem::path& config_path) 
     mtdd::control::Statistics stats;
     stats.set_build_info(MTDD_VERSION);
     stats.enable_ip_history(config.unique_ip_stats_path.string());
+    // Pool profile (/v1/pool) and its history live next to the IP history.
+    stats.pool().open(config.unique_ip_stats_path);
     mtdd::MetadataProvider metadata{config};
     mtdd::Runtime runtime{config, users, stats, metadata, applied};
+    // Media shaping: the config file's rules, or a live API override
+    // (PATCH/DELETE /v1/shaping) that a reload does not replace.
+    mtdd::ShapingOverride shaping{config.shaping, [&runtime](const mtdd::ShapingConfig& rules) {
+                                      runtime.set_shaping(rules);
+                                  }};
     // systemctl reload mtdd (SIGHUP): re-read the file and apply the settings
     // that can change without dropping clients. Others need a restart.
-    runtime.on_reload([&runtime, config_path] {
+    runtime.on_reload([&runtime, &shaping, config_path] {
         try {
             const auto fresh = mtdd::Config::load(config_path);
             runtime.set_tunables(fresh.me_clients_per_writer, fresh.me_connections_per_dc);
-            runtime.set_media_limits(fresh.media_user_rate_kbps, fresh.media_total_rate_kbps);
+            runtime.set_me_writer_cap(fresh.me_connections_per_dc_total);
+            if (shaping.reload(fresh.shaping))
+                std::cerr << "mtdd: shaping override from the API stays in effect; the reloaded "
+                             "rules apply after DELETE /v1/shaping\n";
+            const auto rule = [](const mtdd::MediaShapingRule& r) {
+                std::string out = "user_kbps=" + std::to_string(r.user_kbps) +
+                                  " total_kbps=" + std::to_string(r.total_kbps) +
+                                  " burst_kib=" + std::to_string(r.burst_kib) + " dcs=";
+                if (r.dcs.empty()) out += "all";
+                for (std::size_t i = 0; i < r.dcs.size(); ++i) {
+                    out += (i == 0 ? "" : ",") + std::to_string(r.dcs[i]);
+                }
+                return out;
+            };
             std::cerr << "mtdd: reloaded me_clients_per_writer=" << fresh.me_clients_per_writer
                       << " me_connections_per_dc=" << fresh.me_connections_per_dc
-                      << " media_user_rate_kbps=" << fresh.media_user_rate_kbps
-                      << " media_total_rate_kbps=" << fresh.media_total_rate_kbps << '\n';
+                      << " me_connections_per_dc_total=" << fresh.me_connections_per_dc_total
+                      << " media_download{" << rule(fresh.shaping.media_download) << "}"
+                      << " media_upload{" << rule(fresh.shaping.media_upload) << "}\n";
         } catch (const std::exception& error) {
             std::cerr << "mtdd: reload rejected, keeping current settings: " << error.what()
                       << '\n';
@@ -145,6 +168,13 @@ int serve(const mtdd::Config& config, const std::filesystem::path& config_path) 
     http.public_host = config.public_host;
     http.public_port = config.public_port;
     http.tls_domain = config.tls_domain;
+    if (config.web.enabled) {
+        http.web_hosts = config.web.hosts;
+        http.web_base_path = config.web.base_path;
+        http.web_users = config.web.users;
+        http.web_carrier = config.web.carrier;
+    }
+    http.modes = config.modes;
     http.config_json = config.public_view().dump();
     http.system_info_json =
         nlohmann::json{{"workers_configured", config.workers},
@@ -158,6 +188,31 @@ int serve(const mtdd::Config& config, const std::filesystem::path& config_path) 
             return true;
         } catch (const std::exception&) {
             return false;
+        }
+    };
+    http.shaping_view_hook = [&runtime, &shaping] {
+        const auto state = runtime.shaping_state();
+        const auto counters = [](const mtdd::ShapingClassState& c) {
+            return nlohmann::json{{"active_users", c.active_users},
+                                  {"heavy_users", c.heavy_users},
+                                  {"light_bytes_per_sec", c.light_bytes_per_sec}};
+        };
+        auto view = shaping.view();
+        view["state"] = {{"media_download", counters(state.media_download)},
+                         {"media_upload", counters(state.media_upload)}};
+        return view.dump();
+    };
+    http.shaping_update_hook = [&shaping](const std::optional<std::string>& patch) -> std::string {
+        try {
+            if (!patch) {
+                shaping.reset();
+                return {};
+            }
+            shaping.patch(nlohmann::json::parse(*patch));
+            return {};
+        } catch (const std::exception& error) {
+            const std::string message = error.what();
+            return message.empty() ? std::string{"invalid shaping rules"} : message;
         }
     };
     std::optional<mtdd::control::ControlServer> management;
@@ -189,10 +244,58 @@ int serve(const mtdd::Config& config, const std::filesystem::path& config_path) 
         }
         metrics_endpoint = config.metrics_host + ':' + std::to_string(scraping.value());
     }
+    // WEB proxy gateway (docs/web-proxy.md): its event loops run on the
+    // reactors, set up before run().
+    std::unique_ptr<mtdd::web::Gateway> web_gateway;
+    if (config.web.enabled) {
+        mtdd::web::GatewayDeps deps;
+        deps.open = [&runtime](std::size_t index, mtdd::WebStreamPort& port, mtdd::io::Endpoint peer,
+                               std::string user, mtdd::WebSecretMode mode) {
+            return runtime.open_web_stream(index, port, std::move(peer), std::move(user), mode);
+        };
+        deps.loops = runtime.worker_count();
+        deps.users = &users;
+        web_gateway = std::make_unique<mtdd::web::Gateway>(config, std::move(deps));
+        runtime.set_web_driver(web_gateway->driver());
+        if (runtime.set_web_tls_sink([gateway = web_gateway.get()](mtdd::io::UniqueFd fd,
+                                                                    mtdd::io::Endpoint peer) {
+                gateway->adopt(std::move(fd), std::move(peer));
+            })) {
+            std::cerr << "mtdd: web: native TLS front active\n";
+        }
+        stats.set_web_lister([gateway = web_gateway.get()] {
+            const auto c = gateway->counters();
+            mtdd::control::Statistics::WebStats out;
+            out.bridge_pages = c.bridge_pages;
+            out.sessions_created = c.sessions_created;
+            out.sessions_live = c.sessions_live;
+            out.sessions_websocket = c.sessions_websocket;
+            out.streams_live = c.streams_live;
+            out.stream_refused = c.stream_refused;
+            out.decoy_requests = c.decoy_requests;
+            out.local_404 = c.local_404;
+            out.ws_resumes = c.ws_resumes;
+            out.ws_rotations = c.ws_rotations;
+            for (std::size_t i = 0; i < c.session_ends.size(); ++i) {
+                out.session_ends.emplace_back(mtdd::web::kSessionEndNames[i], c.session_ends[i]);
+            }
+            for (std::size_t i = 0; i < c.misses.size(); ++i) {
+                out.local_404_reasons.emplace_back(mtdd::web::kMissNames[i], c.misses[i]);
+            }
+            return out;
+        });
+    }
     std::cerr << "mtdd " << MTDD_VERSION << ": proxy=" << config.proxy_host << ':' << runtime.port()
               << " management=" << management_endpoint
-              << " metrics=" << metrics_endpoint << '\n';
+              << " metrics=" << metrics_endpoint
+              << (web_gateway ? " web=" + config.web.listen_host + ':' + std::to_string(web_gateway->port())
+                              : std::string{})
+              << '\n';
     const auto stop_listeners = [&] {
+        if (web_gateway) {
+            stats.set_web_lister(nullptr);  // before the gateway it reads goes away
+            web_gateway->stop();
+        }
         if (exporter) exporter->stop();
         if (management) management->stop();
     };
