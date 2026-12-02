@@ -431,7 +431,8 @@ void parse_web(const nlohmann::json& value, Config& config, const std::filesyste
         "enabled", "listen", "trusted_proxies", "hosts", "base_path", "carrier", "users", "decoy",
         "token_key_path", "tls_cert_path", "tls_key_path", "long_poll_seconds", "reconnect_grace_seconds", "batch_bytes",
         "max_sessions", "max_sessions_per_user", "max_streams_per_session", "rotate_kib_min", "rotate_kib_max",
-        "rotate_seconds_min", "rotate_seconds_max", "pad_bucket_max_bytes", "coalesce_ms"};
+        "rotate_seconds_min", "rotate_seconds_max", "pad_bucket_max_bytes", "coalesce_ms", "stall_seconds",
+        "stall_rotate_seconds_min", "stall_rotate_seconds_max"};
     for (const auto& [key, field] : value.items()) {
         (void)field;
         if (!allowed.contains(key)) throw std::invalid_argument("unknown web option: " + key);
@@ -499,6 +500,14 @@ void parse_web(const nlohmann::json& value, Config& config, const std::filesyste
     range("rotate_seconds_min", "rotate_seconds_max", 1, 86400, seconds_min, seconds_max);
     web.rotate_seconds_min = std::chrono::seconds(seconds_min);
     web.rotate_seconds_max = std::chrono::seconds(seconds_max);
+    web.stall = std::chrono::seconds(number(value, "stall_seconds", 10, 0, 120));
+    if (web.stall.count() != 0 && web.stall.count() < 3)
+        throw std::invalid_argument("web.stall_seconds must be 0 or 3..120");
+    std::uint64_t stall_min = 30, stall_max = 90;
+    if (value.contains("stall_rotate_seconds_min") || value.contains("stall_rotate_seconds_max"))
+        range("stall_rotate_seconds_min", "stall_rotate_seconds_max", 1, 86400, stall_min, stall_max);
+    web.stall_rotate_seconds_min = std::chrono::seconds(stall_min);
+    web.stall_rotate_seconds_max = std::chrono::seconds(stall_max);
     web.pad_bucket_max = number(value, "pad_bucket_max_bytes", 0, 0, 16384);
     if (web.pad_bucket_max != 0 && (web.pad_bucket_max < 128 || (web.pad_bucket_max & (web.pad_bucket_max - 1)) != 0))
         throw std::invalid_argument("web.pad_bucket_max_bytes must be 0 or a power of two from 128 to 16384");
@@ -981,7 +990,10 @@ nlohmann::json Config::public_view() const {
           {"rotate_seconds_min", web.rotate_seconds_min.count()},
           {"rotate_seconds_max", web.rotate_seconds_max.count()},
           {"pad_bucket_max_bytes", web.pad_bucket_max},
-          {"coalesce_ms", web.coalesce.count()}}},
+          {"coalesce_ms", web.coalesce.count()},
+          {"stall_seconds", web.stall.count()},
+          {"stall_rotate_seconds_min", web.stall_rotate_seconds_min.count()},
+          {"stall_rotate_seconds_max", web.stall_rotate_seconds_max.count()}}},
         {"device_window_seconds", device_window.count()}};
 }
 

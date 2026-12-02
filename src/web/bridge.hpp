@@ -23,6 +23,8 @@ struct BridgeOptions {
     std::uint64_t rotate_seconds_min{0}, rotate_seconds_max{0};
     std::uint64_t pad_bucket_max{0};  // 0 = no padding
     std::uint64_t coalesce_ms{0};     // 0 = send at once
+    std::uint64_t stall_seconds{0};   // 0 = only the silence watchdog
+    std::uint64_t stall_rotate_seconds_min{0}, stall_rotate_seconds_max{0};  // 0 = off
 };
 
 // `bootstrap`: base64url bootstrap token; `base`: "/" or "/<base_path>/";

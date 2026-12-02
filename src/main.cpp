@@ -276,6 +276,7 @@ int serve(const mtdd::Config& config, const std::filesystem::path& config_path) 
             out.local_404 = c.local_404;
             out.ws_resumes = c.ws_resumes;
             out.ws_rotations = c.ws_rotations;
+            out.stalled = c.stalled;
             for (std::size_t i = 0; i < c.session_ends.size(); ++i) {
                 out.session_ends.emplace_back(mtdd::web::kSessionEndNames[i], c.session_ends[i]);
             }

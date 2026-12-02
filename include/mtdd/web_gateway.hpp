@@ -14,6 +14,7 @@
 #include "mtdd/web.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -49,11 +50,12 @@ enum class SessionEnd : std::uint8_t {
     revoked,          // the user was disabled, deleted or rotated
     protocol_error,   // bad relay frames, sequence or cursor
     shutdown,
+    ws_stalled,       // sent data unacknowledged for web.stall: a frozen path
     count
 };
 inline constexpr std::array<const char*, static_cast<std::size_t>(SessionEnd::count)> kSessionEndNames{
     "ws_closed", "ws_error", "ws_ping_timeout", "ws_protocol", "deleted",
-    "https_idle", "revoked", "protocol_error", "shutdown"};
+    "https_idle", "revoked", "protocol_error", "shutdown", "ws_stalled"};
 
 // Why an authentic credential got the local 404.
 enum class Miss : std::uint8_t {
@@ -80,9 +82,23 @@ struct GatewayCounters {
     std::uint64_t handoffs{0};    // requests moved to the event loop owning their token
     std::uint64_t ws_resumes{0};  // v2 sessions continued on a new WebSocket after a loss
     std::uint64_t ws_rotations{0};  // v2 WebSockets replaced as planned (web.rotate_*)
+    std::uint64_t stalled{0};       // carrier sockets dropped as frozen (web.stall)
     std::array<std::uint64_t, static_cast<std::size_t>(SessionEnd::count)> session_ends{};
     std::array<std::uint64_t, static_cast<std::size_t>(Miss::count)> misses{};
 };
+
+// One frozen-path check of a carrier socket (TCP_INFO fields). The kernel
+// is backing off (retransmitting data, or probing a zero window, where
+// nothing counts as unacknowledged) and no ACK came within the last second:
+// `since` starts (or keeps) the stall; anything else clears it. True once
+// the stall has lasted `stall`. A live peer answers retransmissions and
+// window probes alike, so backoff with no ACK means it cannot be reached.
+struct TcpProgress {
+    std::uint32_t backoff{0};      // tcpi_backoff
+    std::uint32_t last_ack_ms{0};  // tcpi_last_ack_recv
+};
+bool stall_step(const TcpProgress& progress, std::chrono::steady_clock::time_point now,
+                std::chrono::steady_clock::time_point& since, std::chrono::seconds stall);
 
 class Gateway {
 public:

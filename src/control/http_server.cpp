@@ -538,7 +538,8 @@ struct ControlServer::Impl {
                        {"decoy_requests", web->decoy_requests},
                        {"local_404", web->local_404},
                        {"ws_resumes", web->ws_resumes},
-                       {"ws_rotations", web->ws_rotations}};
+                       {"ws_rotations", web->ws_rotations},
+                       {"stalled", web->stalled}};
       json ends = json::object();
       for (const auto& [reason, count] : web->session_ends) ends[reason] = count;
       data["stats"]["session_ends"] = std::move(ends);

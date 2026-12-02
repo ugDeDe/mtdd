@@ -657,6 +657,40 @@ TEST(Config, WebPaddingAndCoalescingDefaultOffAndValidate) {
     }
 }
 
+TEST(Config, WebStallDetectionIsOnByDefaultAndValidates) {
+    auto value = minimal_config();
+    value["web"] = {{"enabled", true}, {"decoy", "127.0.0.1:18081"}};
+    const auto defaults = mtdd::Config::parse(value, "/work");
+    EXPECT_EQ(defaults.web.stall.count(), 10);
+    EXPECT_EQ(defaults.web.stall_rotate_seconds_min.count(), 30);
+    EXPECT_EQ(defaults.web.stall_rotate_seconds_max.count(), 90);
+    EXPECT_EQ(defaults.public_view().at("web").at("stall_seconds"), 10);
+    value["web"]["stall_seconds"] = 0;
+    value["web"]["stall_rotate_seconds_min"] = 0;
+    const auto off = mtdd::Config::parse(value, "/work");
+    EXPECT_EQ(off.web.stall.count(), 0);
+    EXPECT_EQ(off.web.stall_rotate_seconds_max.count(), 0);  // max defaults to min
+    value["web"]["stall_seconds"] = 5;
+    value["web"]["stall_rotate_seconds_min"] = 20;
+    value["web"]["stall_rotate_seconds_max"] = 40;
+    const auto custom = mtdd::Config::parse(value, "/work");
+    EXPECT_EQ(custom.web.stall.count(), 5);
+    EXPECT_EQ(custom.web.stall_rotate_seconds_min.count(), 20);
+    EXPECT_EQ(custom.web.stall_rotate_seconds_max.count(), 40);
+    for (const auto& [key, number] : std::vector<std::pair<const char*, int>>{
+             {"stall_seconds", 2}, {"stall_seconds", 121}, {"stall_rotate_seconds_max", 86401}}) {
+        auto broken = minimal_config();
+        broken["web"] = {{"enabled", true}, {"decoy", "127.0.0.1:18081"}, {key, number}};
+        EXPECT_THROW(mtdd::Config::parse(broken, "/work"), std::invalid_argument) << key << "=" << number;
+    }
+    auto reversed = minimal_config();
+    reversed["web"] = {{"enabled", true},
+                       {"decoy", "127.0.0.1:18081"},
+                       {"stall_rotate_seconds_min", 60},
+                       {"stall_rotate_seconds_max", 30}};
+    EXPECT_THROW(mtdd::Config::parse(reversed, "/work"), std::invalid_argument);
+}
+
 TEST(Config, FallbackProxyProtocolNeedsAFixedTarget) {
     EXPECT_FALSE(mtdd::Config::parse(minimal_config(), "/work").fallback_proxy_protocol);
     auto value = minimal_config();

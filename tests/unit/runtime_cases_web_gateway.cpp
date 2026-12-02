@@ -1004,6 +1004,11 @@ void run_bridge_under_node(const std::string& carrier, const std::string& bounda
             web.pad_bucket_max = 1024;
             web.coalesce = 10ms;
         }
+        if (scenario == "freeze") {
+            web.stall = 3s;
+            web.stall_rotate_seconds_min = 1s;
+            web.stall_rotate_seconds_max = 1s;
+        }
     });
     Bytes dd{0xdd};
     const auto secret = secret_bytes();
@@ -1020,6 +1025,10 @@ void run_bridge_under_node(const std::string& carrier, const std::string& bounda
     EXPECT_TRUE(h.dc.header_ok());
     if (scenario == "resume") {
         EXPECT_EQ(h.gateway->counters().ws_resumes, 1U);
+    }
+    if (scenario == "freeze") {
+        EXPECT_EQ(h.gateway->counters().ws_resumes, 1U);
+        EXPECT_GE(h.gateway->counters().ws_rotations, 1U);
     }
     if (rotate) {
         EXPECT_GE(h.gateway->counters().ws_rotations, 1U);
@@ -1042,6 +1051,30 @@ TEST(WebGateway, BridgeScriptRotatesItsWebSocket) { run_bridge_under_node("webso
 
 TEST(WebGateway, BridgeScriptResumesALostWebSocket) {
     run_bridge_under_node("websocket", "webview", "resume");
+}
+
+TEST(WebGateway, BridgeScriptLeavesAFrozenWebSocketAndRotatesAfterwards) {
+    run_bridge_under_node("websocket", "webview", "freeze");
+}
+
+TEST(WebGateway, StallNeedsBackoffWithoutAcksForTheWholePeriod) {
+    using mtdd::web::TcpProgress;
+    const auto t0 = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point since{};
+    // Retransmitting data or probing a zero window: both back off.
+    const TcpProgress frozen{2, 5000};
+    // The first frozen sample starts the clock; the stall counts from there.
+    EXPECT_FALSE(mtdd::web::stall_step(frozen, t0, since, 10s));
+    EXPECT_EQ(since, t0);
+    EXPECT_FALSE(mtdd::web::stall_step(frozen, t0 + 9s, since, 10s));
+    EXPECT_TRUE(mtdd::web::stall_step(frozen, t0 + 10s, since, 10s));
+    // Any sign of life clears it: no backoff, or an ACK within the last
+    // second (a live peer answers window probes too).
+    for (const TcpProgress alive : {TcpProgress{0, 5000}, TcpProgress{2, 400}}) {
+        std::chrono::steady_clock::time_point started = t0;
+        EXPECT_FALSE(mtdd::web::stall_step(alive, t0 + 20s, started, 10s));
+        EXPECT_EQ(started, std::chrono::steady_clock::time_point{});
+    }
 }
 
 TEST(WebGateway, BridgeScriptServesTheLoopbackParentBoundary) {

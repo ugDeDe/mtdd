@@ -10,6 +10,10 @@
 // stream must then come back over the bridge's next WebSocket. `rotate`
 // (server rotates every second) waits past a rotation, then does the same.
 // `shape` (padding to 1024, 10 ms coalescing) checks the bridge's sizes.
+// `freeze` (server stall 3 s, stall rotation 1 s) freezes the bridge's
+// WebSocket like a mobile network does: nothing passes either way and no
+// close arrives. The bridge must notice, resume on a new socket, and then
+// rotate by age.
 import crypto from 'node:crypto';
 
 const [port, capability, secretHex, payloadSize, boundary = 'webview', scenario = ''] = process.argv.slice(2);
@@ -53,9 +57,15 @@ globalThis.WebSocket = class extends RealWebSocket {
   constructor(url, protocols) {
     super(url.replace('wss://', 'ws://'), protocols);
     sockets.push(this);
+    this.frozen = false;
+    this.handler = null;
     this.addEventListener('open', () => { carrier = 'websocket'; });
+    this.addEventListener('message', (event) => { if (!this.frozen && this.handler) this.handler(event); });
   }
+  get onmessage() { return this.handler; }
+  set onmessage(fn) { this.handler = fn; }
   send(data) {
+    if (this.frozen) return;  // swallowed by the network, no error
     sentSizes.push(data.byteLength);
     super.send(data);
   }
@@ -164,6 +174,26 @@ if (scenario === 'resume') {
   send(buffer(frame(0x02, 1, c2s.update(next))));
   await echo(again);
   if (sockets.length < 2) fail('the bridge did not reconnect');
+}
+if (scenario === 'freeze') {
+  if (carrier !== 'websocket' || sockets.length !== 1) fail('no WebSocket to freeze');
+  sockets[0].frozen = true;
+  const again = crypto.randomBytes(4096);
+  const next = Buffer.alloc(4 + again.length);
+  next.writeUInt32LE(again.length, 0);
+  again.copy(next, 4);
+  const started = Date.now();
+  send(buffer(frame(0x02, 1, c2s.update(next))));
+  await echo(again);
+  const took = Date.now() - started;
+  if (sockets.length < 2) fail('the bridge did not leave the frozen socket');
+  if (sockets[1].protocol.endsWith('.r')) fail('the first replacement must be a resume, not a rotation');
+  if (took > 8000) fail('a frozen path took ' + took + ' ms to notice');
+  // Frozen once: the session now rotates by age (1 s here).
+  const count = sockets.length;
+  await new Promise((resolve) => setTimeout(resolve, 2500));
+  if (sockets.length <= count || !sockets.slice(count).some((s) => s.protocol.endsWith('.r')))
+    fail('no age rotation after the stall');
 }
 if (scenario === 'rotate') {
   await new Promise((resolve) => setTimeout(resolve, 2500));

@@ -332,7 +332,7 @@ WINDOW, а `want_input()` приходит, когда ядро снова чи�
   причиной `client_eof`, отдельной причины для WEB нет. Счётчик
   `mtdd_web_session_ends_total{reason}`: `ws_closed`, `ws_error`,
   `ws_ping_timeout`, `ws_protocol`, `deleted`, `https_idle`, `revoked`,
-  `protocol_error`, `shutdown`. Сессия v2, не дождавшаяся нового WebSocket,
+  `protocol_error`, `shutdown`, `ws_stalled`. Сессия v2, не дождавшаяся нового WebSocket,
   считается по тому, как ушёл её последний WebSocket.
 
 ### Транспорт https
@@ -396,6 +396,27 @@ ACK    0x02 | ack:u64 | pad:u16 | pad байт
 - Тишина: сервер шлёт `ACK` не реже раза в `web.long_poll_seconds`; мост,
   не получивший ничего `2 × long_poll + 10` с, закрывает WebSocket и
   переподключается. Сервер по-прежнему пингует молчащего клиента.
+- **Замерзший путь** (`web.stall_seconds`, по умолчанию 10 с). На мобильных
+  сетях РФ соединение может «замерзнуть»: после некоторого объёма или времени
+  пакеты пропадают в обе стороны, RST и FIN не приходят, TCP ретрансмитит
+  минутами (на сервере 1 декабря 2026 это видно по `ss`: соединения одного
+  клиента МТС замирали раз за разом на ~15 КБ). Тишина в 60 с ловит это
+  слишком поздно, и приложение всё это время показывает Connecting. Сервер
+  подтверждает каждое сообщение моста за доли секунды, поэтому мост, чьё
+  отправленное ждёт подтверждения дольше `stall_seconds` (плюс время на
+  отправку буфера по 32 КБ/с) при полной тишине, бросает сокет, не дожидаясь
+  закрытия (оно не пройдёт), и продолжает сессию на новом. Проб нет: Telegram
+  сам шлёт запросы и пинги, так что простаивающее соединение не будит радио.
+  Сервер раз в секунду смотрит `TCP_INFO` всех сокетов транспорта (WebSocket,
+  `/down`, HTTPS между запросами; кроме соединений сайта-приманки): ядро
+  повторяет отправку или пробы нулевого окна (`backoff`), ACK не было больше
+  секунды — и так `stall_seconds` подряд — сокет закрывается (причина
+  `ws_stalled`, счётчик `mtdd_web_stalled_total`); `TCP_USER_TIMEOUT`
+  = 3 × `stall_seconds` — запасной вариант в ядре. За фронтом (Caddy) сервер
+  видит только петлевое соединение, там работает лишь сторона моста.
+- **Ротация после замерзания** (`web.stall_rotate_seconds_*`, 30–90 с). После
+  первого замерзания мост до конца сессии меняет WebSocket и по возрасту:
+  сеть, заморозившая одно соединение, обычно морозит и следующее.
 - v1 к сессии v2 не подключается (404), v2 не вытесняет живой v1.
 - **Ротация** (`web.rotate_kib_*`, `web.rotate_seconds_*`, по умолчанию
   выключена). Каждому WebSocket мост тянет случайные порог объёма (в обе
@@ -519,7 +540,7 @@ base path.
 - Метрики: `mtdd_web_bridge_pages_total`, `mtdd_web_sessions_created_total`,
   `mtdd_web_sessions{carrier}`, `mtdd_web_streams`,
   `mtdd_web_streams_refused_total`, `mtdd_web_ws_resumes_total`,
-  `mtdd_web_ws_rotations_total`, `mtdd_web_session_ends_total{reason}`,
+  `mtdd_web_ws_rotations_total`, `mtdd_web_stalled_total`, `mtdd_web_session_ends_total{reason}`,
   `mtdd_web_decoy_requests_total`, `mtdd_web_local_404_total`,
   `mtdd_web_local_404_reasons_total{reason}`; описание — в
   [METRICS.md](METRICS.md#web-прокси). Логические потоки входят в

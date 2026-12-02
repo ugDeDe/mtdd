@@ -111,6 +111,20 @@ struct WebConfig {
     // fewer, larger records. Adds that much latency to lone small messages.
     // 0 (the default) = off, at most 50.
     std::chrono::milliseconds coalesce{0};
+    // Frozen carrier detection. Some mobile networks freeze a TLS connection
+    // in place: packets vanish both ways, no RST, and TCP retransmits for
+    // minutes. When data has waited this long without an acknowledgment, the
+    // bridge drops its WebSocket and resumes on a new one, and the gateway
+    // drops a socket whose sent data the client has not acknowledged for as
+    // long (TCP_INFO), with TCP_USER_TIMEOUT as the backstop. 0 = off; else
+    // 3..120.
+    std::chrono::seconds stall{10};
+    // After a frozen carrier the bridge also replaces its WebSocket by age,
+    // drawn from [min, max] seconds, for the rest of the session: a network
+    // that froze one connection tends to freeze the next. max 0 = off; max
+    // defaults to min.
+    std::chrono::seconds stall_rotate_seconds_min{30};
+    std::chrono::seconds stall_rotate_seconds_max{90};
 };
 
 struct ShapingConfig {

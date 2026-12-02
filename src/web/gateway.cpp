@@ -19,6 +19,8 @@
 
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
@@ -192,6 +194,7 @@ struct AtomicCounters {
     std::atomic<std::uint64_t> handoffs{0};
     std::atomic<std::uint64_t> ws_resumes{0};
     std::atomic<std::uint64_t> ws_rotations{0};
+    std::atomic<std::uint64_t> stalled{0};
     std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(SessionEnd::count)> session_ends{};
     std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(Miss::count)> misses{};
 };
@@ -302,6 +305,9 @@ struct Loop {
         Clock::time_point last_rx{};
         Clock::time_point last_tx{};  // last carrier message (v2 heartbeat)
         bool ping_sent{false};
+        // Since when the client has acknowledged nothing while data waits
+        // and TCP retransmits (epoch = not stalling).
+        Clock::time_point stall_since{};
         bool v2{false};               // resumable carrier protocol (tproxy-v2)
         std::uint64_t ws_ack{0};      // v2: the client's last downlink batch
         bool ws_rotation{false};      // v2: a planned replacement (".r")
@@ -560,6 +566,7 @@ struct Loop {
             conn->started = now;
             conn->last_io = now;
             conn->in = std::move(item.prefix);
+            arm_user_timeout(conn->fd.get());
             add(conn->fd.get(), tag(kConnKind, conn->id), EPOLLIN | EPOLLRDHUP);
             conn->armed = EPOLLIN | EPOLLRDHUP;
             if (item.native) counters.native_tls.fetch_add(1, std::memory_order_relaxed);
@@ -602,6 +609,7 @@ struct Loop {
             }
             conn->started = now;
             conn->last_io = now;
+            arm_user_timeout(fd);
             add(fd, tag(kConnKind, conn->id), EPOLLIN | EPOLLRDHUP);
             conn->armed = EPOLLIN | EPOLLRDHUP;
             conns.emplace(conn->id, std::move(conn));
@@ -988,6 +996,9 @@ struct Loop {
         options.rotate_seconds_max = static_cast<std::uint64_t>(web.rotate_seconds_max.count());
         options.pad_bucket_max = web.pad_bucket_max;
         options.coalesce_ms = static_cast<std::uint64_t>(web.coalesce.count());
+        options.stall_seconds = static_cast<std::uint64_t>(web.stall.count());
+        options.stall_rotate_seconds_min = static_cast<std::uint64_t>(web.stall_rotate_seconds_min.count());
+        options.stall_rotate_seconds_max = static_cast<std::uint64_t>(web.stall_rotate_seconds_max.count());
         const auto page = bridge_page(token, base, host, base64url(nonce_bytes), options);
         HttpResponse response;
         response.status = 200;
@@ -1882,8 +1893,45 @@ struct Loop {
         dead.clear();
     }
 
+    // Backstop for a frozen path: the kernel gives up on data unacknowledged
+    // for three stall periods (the check below usually acts first).
+    void arm_user_timeout(int fd) const {
+        if (web.stall.count() == 0) return;
+        const auto ms = static_cast<unsigned>(std::chrono::duration_cast<std::chrono::milliseconds>(3 * web.stall).count());
+        (void)::setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &ms, sizeof(ms));
+    }
+
+    // A frozen path: TCP has backed off (retransmissions or zero-window
+    // probes) and no ACK has come for web.stall. Some mobile networks freeze a connection this
+    // way, silently and in both directions; a v2 bridge resumes on a new
+    // socket, which reaches us while this one would still look alive.
+    bool stalled(Conn& conn, Clock::time_point now) const {
+        tcp_info info{};
+        socklen_t length = sizeof(info);
+        if (::getsockopt(conn.fd.get(), IPPROTO_TCP, TCP_INFO, &info, &length) != 0) return false;
+        const TcpProgress progress{info.tcpi_backoff, info.tcpi_last_ack_recv};
+        return stall_step(progress, now, conn.stall_since, web.stall);
+    }
+
+    void drop_stalled(Clock::time_point now) {
+        if (web.stall.count() == 0 || now < next_stall_check) return;
+        next_stall_check = now + std::chrono::seconds(1);
+        for (auto& [id, conn_ptr] : conns) {
+            Conn& conn = *conn_ptr;
+            // Every carrier state: a WebSocket, a held /down, and an HTTPS
+            // connection between or inside requests. The decoy site's
+            // connections keep their own timing.
+            if (conn.state == Conn::State::decoy || conn.state == Conn::State::closing) continue;
+            if (!conn.fd.valid() || !stalled(conn, now)) continue;
+            counters.stalled.fetch_add(1, std::memory_order_relaxed);
+            if (conn.state == Conn::State::websocket) conn.end = SessionEnd::ws_stalled;
+            drop(conn);
+        }
+    }
+
     void housekeeping(Clock::time_point now) {
         refresh_users();
+        drop_stalled(now);
         purge_bootstraps(now);
         std::vector<std::string> expired;
         for (auto& [token, session] : sessions) {
@@ -1963,6 +2011,7 @@ struct Loop {
     std::deque<std::pair<Clock::time_point, std::string>> holds;
     std::uint16_t bound_port{0};
     Clock::time_point next_tick{};
+    Clock::time_point next_stall_check{};
     bool shut{false};  // guarded by adopt_mutex for post()
     std::atomic<std::uint64_t> live_sessions{0};
     std::atomic<std::uint64_t> live_websocket{0};
@@ -2059,11 +2108,25 @@ GatewayCounters Gateway::counters() const {
     out.handoffs = c.handoffs.load(std::memory_order_relaxed);
     out.ws_resumes = c.ws_resumes.load(std::memory_order_relaxed);
     out.ws_rotations = c.ws_rotations.load(std::memory_order_relaxed);
+    out.stalled = c.stalled.load(std::memory_order_relaxed);
     for (std::size_t i = 0; i < out.session_ends.size(); ++i) {
         out.session_ends[i] = c.session_ends[i].load(std::memory_order_relaxed);
     }
     for (std::size_t i = 0; i < out.misses.size(); ++i) out.misses[i] = c.misses[i].load(std::memory_order_relaxed);
     return out;
+}
+
+bool stall_step(const TcpProgress& progress, std::chrono::steady_clock::time_point now,
+                std::chrono::steady_clock::time_point& since, std::chrono::seconds stall) {
+    if (progress.backoff == 0 || progress.last_ack_ms < 1000) {
+        since = {};
+        return false;
+    }
+    if (since == std::chrono::steady_clock::time_point{}) {
+        since = now;
+        return false;
+    }
+    return now - since >= stall;
 }
 
 }  // namespace mtdd::web

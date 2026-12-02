@@ -25,7 +25,7 @@ namespace {
 
 constexpr std::string_view kScript = R"JS((()=>{'use strict';
 const S={token:null,closed:false,started:false,queue:[],queued:0,ws:null,upSeq:0,cursor:0,
- downSeq:0,ackedDown:0,recvSinceAck:0,sent:[],sentBytes:0,wsOpened:false,retryUntil:0,retryDelay:250,next:null,rotateAfter:0,holdUntil:0};
+ downSeq:0,ackedDown:0,recvSinceAck:0,sent:[],sentBytes:0,wsOpened:false,retryUntil:0,retryDelay:250,next:null,rotateAfter:0,holdUntil:0,stalled:false};
 const MAX_PAYLOAD=1048576,MAX_BATCH=1048576,MAX_QUEUED=32*1048576,MAX_SENT=16*1048576,ACK_BYTES=524288;
 const put64=(v,o,x)=>{v.setUint32(o,Math.floor(x/4294967296));v.setUint32(o+4,x>>>0);};
 const get64=(v,o)=>v.getUint32(o)*4294967296+v.getUint32(o+4);
@@ -131,6 +131,15 @@ const startHttps=()=>{
 // volume or age drawn per socket, in a pause of the traffic if one comes
 // within 10 s, a new socket opens next to the current one (marked ".r") and
 // takes over once open; the server drops the old one at the upgrade.
+//
+// Frozen path (CFG.st s, 0 = off): some networks freeze a connection in
+// place, with no RST and no FIN. The server acknowledges every batch within
+// a fraction of a second, so a batch that has waited CFG.st seconds (plus
+// time to drain what is in flight at 32 KB/s), with nothing received
+// meanwhile, means a dead path: the socket is abandoned at once (closing it
+// would wait for a handshake that cannot pass) and a new one resumes the
+// session. From then on the session also rotates by age (CFG.sr, seconds),
+// since that network tends to freeze the next connection too.
 const draw=(lo,hi)=>lo+Math.random()*(hi-lo);
 // Padding (CFG.pad, 0 = off): a message shorter than CFG.pad grows to the
 // next power of two from 128. Coalescing (CFG.co ms, 0 = off): a small
@@ -148,9 +157,10 @@ const reconnect=()=>{
  setTimeout(()=>{if(!S.closed&&!S.ws)startWs();},d);
 };
 const startWs=rotating=>{
- let opened=false,ws,ackTimer=null,watch=null,lastRx=0,lastIo=0,born=0,bytes=0,dueAt=0;
+ let opened=false,ws,ackTimer=null,watch=null,lastRx=0,lastIo=0,born=0,bytes=0,dueAt=0,busyAt=0;
  const limitBytes=CFG.rot[1]?draw(CFG.rot[0],CFG.rot[1])*1024:Infinity;
- const limitMs=CFG.rot[3]?draw(CFG.rot[2],CFG.rot[3])*1000:Infinity;
+ const limitMs=Math.min(CFG.rot[3]?draw(CFG.rot[2],CFG.rot[3])*1000:Infinity,
+  S.stalled&&CFG.sr&&CFG.sr[1]?draw(CFG.sr[0],CFG.sr[1])*1000:Infinity);
  try{ws=new WebSocket('wss://'+location.host+api('ws'),['tproxy-v2.'+S.token+'.'+S.downSeq+(rotating?'.r':''),'tproxy-gone']);}
  catch(e){if(rotating)return;if(S.wsOpened)reconnect();else startHttps();return;}
  ws.binaryType='arraybuffer';
@@ -163,6 +173,14 @@ const startWs=rotating=>{
   const pad=padFor(11),b=new ArrayBuffer(11+pad),v=new DataView(b);
   v.setUint8(0,2);put64(v,1,S.downSeq);v.setUint16(9,pad);
   S.ackedDown=S.downSeq;S.recvSinceAck=0;ws.send(b);io(b.byteLength);
+ };
+ // A dead path: leave the socket to the browser and resume on a new one.
+ const abandon=()=>{
+  if(watch){clearInterval(watch);watch=null;}
+  if(ackTimer){clearTimeout(ackTimer);ackTimer=null;}
+  if(S.ws!==ws){try{ws.close()}catch(e){}return;}
+  S.ws=null;try{ws.close()}catch(e){}
+  if(!S.closed&&!S.next)reconnect();
  };
  const rotateDue=now=>{
   if(S.next||S.closed||now<S.rotateAfter||(bytes<limitBytes&&now-born<limitMs))return false;
@@ -179,11 +197,14 @@ const startWs=rotating=>{
   }
   opened=true;S.wsOpened=true;clearTimeout(timer);
   born=lastIo=lastRx=Date.now();
-  for(const m of S.sent){ws.send(m.buf);io(m.buf.byteLength);}
+  for(const m of S.sent){m.at=born;ws.send(m.buf);io(m.buf.byteLength);}
   // The server speaks at least every poll period: silence means a dead path.
   watch=setInterval(()=>{
    const now=Date.now();
-   if(now-lastRx>(2*CFG.poll+10)*1000){try{ws.close()}catch(e){}return;}
+   if(ws.bufferedAmount>0)busyAt=now;
+   if(now-lastRx>(2*CFG.poll+10)*1000){abandon();return;}
+   if(CFG.st&&S.ws===ws&&S.sent.length&&
+      now-Math.max(S.sent[0].at,busyAt,lastRx)>CFG.st*1000+S.sentBytes/32){S.stalled=true;abandon();return;}
    if(S.ws===ws&&rotateDue(now))startWs(true);
   },250);
   pump();
@@ -237,7 +258,7 @@ const startWs=rotating=>{
    const body=takeBatch(),pad=padFor(19+body.length),buf=new ArrayBuffer(19+body.length+pad),v=new DataView(buf);
    v.setUint8(0,1);put64(v,1,++S.upSeq);put64(v,9,S.downSeq);v.setUint16(17,pad);new Uint8Array(buf,19).set(body);
    S.ackedDown=S.downSeq;S.recvSinceAck=0;
-   S.sent.push({seq:S.upSeq,buf});S.sentBytes+=buf.byteLength;ws.send(buf);io(buf.byteLength);
+   S.sent.push({seq:S.upSeq,buf,at:Date.now()});S.sentBytes+=buf.byteLength;ws.send(buf);io(buf.byteLength);
   }
   if(S.queue.length&&S.sentBytes<MAX_SENT)setTimeout(pump,50);
  };
@@ -312,7 +333,10 @@ BridgePage bridge_page(std::string_view bootstrap, std::string_view base, std::s
     config += "\",poll:" + std::to_string(options.long_poll_seconds) + ",rot:[" +
               std::to_string(options.rotate_kib_min) + "," + std::to_string(options.rotate_kib_max) + "," +
               std::to_string(options.rotate_seconds_min) + "," + std::to_string(options.rotate_seconds_max) +
-              "],pad:" + std::to_string(options.pad_bucket_max) + ",co:" + std::to_string(options.coalesce_ms) + "};";
+              "],pad:" + std::to_string(options.pad_bucket_max) + ",co:" + std::to_string(options.coalesce_ms) +
+              ",st:" + std::to_string(options.stall_seconds) + ",sr:[" +
+              std::to_string(options.stall_rotate_seconds_min) + "," +
+              std::to_string(options.stall_rotate_seconds_max) + "]};";
     page.html = "<!doctype html><html><head><meta charset=\"utf-8\"><title></title></head><body><script nonce=\"";
     page.html.append(nonce);
     page.html += "\">";

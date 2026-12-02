@@ -189,8 +189,9 @@ IPv6 считаются по `/64`. «Видели» (`seen`) — адрес п�
 | `mtdd_web_streams` | gauge | Живые логические потоки |
 | `mtdd_web_streams_refused_total` | counter | `OPEN`, отклонённые ядром или лимитом |
 | `mtdd_web_ws_resumes_total` | counter | Сессии v2, продолженные на новом WebSocket после обрыва |
-| `mtdd_web_ws_rotations_total` | counter | Плановые замены WebSocket (`web.rotate_*`) |
-| `mtdd_web_session_ends_total{reason}` | counter | Завершённые сессии: `ws_closed`, `ws_error`, `ws_ping_timeout`, `ws_protocol`, `deleted`, `https_idle`, `revoked`, `protocol_error`, `shutdown`; серии появляются после первого события |
+| `mtdd_web_ws_rotations_total` | counter | Плановые замены WebSocket (`web.rotate_*` и ротация после замерзания); после замерзания мост переподключается как после обрыва, это считает `mtdd_web_ws_resumes_total` |
+| `mtdd_web_stalled_total` | counter | Сокеты транспорта WEB (WebSocket, `/down`, HTTPS), закрытые сервером как замерзшие (`web.stall_seconds`: нет ACK при идущих ретрансмитах или пробах нулевого окна) |
+| `mtdd_web_session_ends_total{reason}` | counter | Завершённые сессии: `ws_closed`, `ws_error`, `ws_ping_timeout`, `ws_protocol`, `deleted`, `https_idle`, `revoked`, `protocol_error`, `shutdown`, `ws_stalled` (последний WebSocket сессии закрыт как замерзший, и мост не вернулся); серии появляются после первого события |
 | `mtdd_web_decoy_requests_total` | counter | Запросы, переданные сайту-приманке |
 | `mtdd_web_local_404_total` | counter | Запросы с подлинными учётными данными, получившие локальный 404 |
 | `mtdd_web_local_404_reasons_total{reason}` | counter | Причины локального 404: `session_gone`, `bootstrap_spent`, `ws_taken`, `bad_request`, `leak` |
