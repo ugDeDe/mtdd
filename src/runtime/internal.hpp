@@ -1517,6 +1517,9 @@ struct Runtime::Impl {
         bool handshake_pending{false};
         // Unread on purpose until its hello_hold deadline (hello_hold_*_ms).
         bool hello_hold{false};
+        // Bytes of the first answer still to leave chopped
+        // (server_hello_chop_bytes); 0 = written normally.
+        std::uint32_t chop_left{0};
         bool draining{false};
         bool budget_paused{false};
         // Set when the budget paused this client's reads before its handshake
@@ -2060,6 +2063,9 @@ struct Runtime::Impl {
     void release_hello_hold(Client& client, Time now);
     void arm_hello_deadlines(Client& client, Time now);
     void pump_client_out(Client& client);
+    // Writes client.out to the client socket: the first answer chopped
+    // (server_hello_chop_*), then batches as usual.
+    io::FlushResult flush_client_out(Client& client);
     bool push_client_wire(Client& client, std::span<const std::uint8_t> wire,
                           bool rearm_interest = true);
     bool client_wants_write(const Client& client) const noexcept;

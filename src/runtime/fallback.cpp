@@ -786,7 +786,7 @@ void Runtime::Impl::pump_fallback_b2c(Client& client) {
     const std::uint64_t token = client.token;
     if (client.out && client.fd.valid()) {
         while (!client.out->empty()) {
-            const auto result = client.out->flush_to(client.fd.get(), detail::kWriteBatch);
+            const auto result = flush_client_out(client);
             if (result.status == io::FlushStatus::error) {
                 close_client(token);
                 return;

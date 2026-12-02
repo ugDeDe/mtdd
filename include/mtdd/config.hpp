@@ -270,6 +270,15 @@ struct Config {
     // encrypted frames with 0..15 bytes, which every client accepts; 3 restores
     // the historical 0..3. Direct routes relay the DC's own framing untouched.
     std::uint32_t s2c_padding_max_bytes{15};
+    // Chopped first answer: the first server_hello_chop_limit_bytes the proxy
+    // sends on each accepted connection (ServerHello, the rest of the TLS
+    // flight, a masked site's answer alike) leave in writes of at most
+    // server_hello_chop_bytes, each its own TCP segment (MSG_EOR keeps the
+    // kernel from merging them), so no packet carries a whole ServerHello
+    // record for a DPI that matches it in the first packet of the answer.
+    // 0 (the default) = off; else 16..1400. The limit is 1..65536 bytes.
+    std::uint32_t server_hello_chop_bytes{0};
+    std::uint32_t server_hello_chop_limit_bytes{8192};
     // With masking on, a ClientHello still incomplete this long after accept
     // (nothing sent, or a partial record) is handed to the real site with the
     // bytes received so far, so the site's own timeouts and close decide what

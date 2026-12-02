@@ -691,6 +691,26 @@ TEST(Config, WebStallDetectionIsOnByDefaultAndValidates) {
     EXPECT_THROW(mtdd::Config::parse(reversed, "/work"), std::invalid_argument);
 }
 
+TEST(Config, ServerHelloChopIsOffByDefaultAndBounded) {
+    const auto defaults = mtdd::Config::parse(minimal_config(), "/work");
+    EXPECT_EQ(defaults.server_hello_chop_bytes, 0U);
+    EXPECT_EQ(defaults.server_hello_chop_limit_bytes, 8192U);
+    auto value = minimal_config();
+    value["server_hello_chop_bytes"] = 92;
+    value["server_hello_chop_limit_bytes"] = 4096;
+    const auto on = mtdd::Config::parse(value, "/work");
+    EXPECT_EQ(on.server_hello_chop_bytes, 92U);
+    EXPECT_EQ(on.server_hello_chop_limit_bytes, 4096U);
+    EXPECT_EQ(on.public_view().at("server_hello_chop_bytes"), 92);
+    for (const auto& [key, number] : std::vector<std::pair<const char*, int>>{
+             {"server_hello_chop_bytes", 8}, {"server_hello_chop_bytes", 1401},
+             {"server_hello_chop_limit_bytes", 0}, {"server_hello_chop_limit_bytes", 65537}}) {
+        auto broken = minimal_config();
+        broken[key] = number;
+        EXPECT_THROW(mtdd::Config::parse(broken, "/work"), std::invalid_argument) << key << "=" << number;
+    }
+}
+
 TEST(Config, FallbackProxyProtocolNeedsAFixedTarget) {
     EXPECT_FALSE(mtdd::Config::parse(minimal_config(), "/work").fallback_proxy_protocol);
     auto value = minimal_config();

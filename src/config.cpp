@@ -533,7 +533,7 @@ Config Config::parse(const nlohmann::json& value, const std::filesystem::path& b
         "workers", "max_connections", "max_handshakes", "max_frame_bytes", "connection_queue_bytes",
         "global_buffer_bytes", "handshake_timeout_seconds", "client_clock_skew_seconds", "idle_timeout_seconds", "shutdown_timeout_seconds",
         "server_hello_delay_min_ms", "server_hello_delay_max_ms", "server_hello_delay_auto",
-        "s2c_padding_max_bytes", "hello_masking_timeout_ms", "hello_hold_min_ms", "hello_hold_max_ms", "relay_max_age_min_seconds",
+        "s2c_padding_max_bytes", "server_hello_chop_bytes", "server_hello_chop_limit_bytes", "hello_masking_timeout_ms", "hello_hold_min_ms", "hello_hold_max_ms", "relay_max_age_min_seconds",
         "relay_max_age_max_seconds", "relay_max_age_idle_seconds", "metadata_refresh_seconds", "fallback_host", "fallback_port", "fallback_proxy_protocol", "masking", "unique_ip_stats_path", "usage_state_path",
         "direct_fallback_enabled", "direct_fallback_dcs", "me_connections_per_dc",
         "me_clients_per_writer", "client_keepalive_seconds", "client_ack_timeout_seconds",
@@ -751,6 +751,12 @@ Config Config::parse(const nlohmann::json& value, const std::filesystem::path& b
     config.server_hello_delay_auto = boolean(value, "server_hello_delay_auto", true);
     config.s2c_padding_max_bytes = static_cast<std::uint32_t>(
         number(value, "s2c_padding_max_bytes", config.s2c_padding_max_bytes, 0, 15));
+    config.server_hello_chop_bytes = static_cast<std::uint32_t>(
+        number(value, "server_hello_chop_bytes", config.server_hello_chop_bytes, 0, 1400));
+    if (config.server_hello_chop_bytes != 0 && config.server_hello_chop_bytes < 16)
+        throw std::invalid_argument("server_hello_chop_bytes must be 0 or 16..1400");
+    config.server_hello_chop_limit_bytes = static_cast<std::uint32_t>(
+        number(value, "server_hello_chop_limit_bytes", config.server_hello_chop_limit_bytes, 1, 65536));
     config.hello_masking_timeout = std::chrono::milliseconds(
         number(value, "hello_masking_timeout_ms", config.hello_masking_timeout.count(), 0, 60000));
     const auto max_hold = static_cast<std::uint64_t>(Config::kMaxHelloHold.count());
@@ -948,6 +954,8 @@ nlohmann::json Config::public_view() const {
         {"server_hello_delay_max_ms", server_hello_delay_max.count()},
         {"server_hello_delay_auto", server_hello_delay_auto},
         {"s2c_padding_max_bytes", s2c_padding_max_bytes},
+        {"server_hello_chop_bytes", server_hello_chop_bytes},
+        {"server_hello_chop_limit_bytes", server_hello_chop_limit_bytes},
         {"hello_masking_timeout_ms", hello_masking_timeout.count()},
         {"hello_hold_min_ms", hello_hold_min.count()},
         {"hello_hold_max_ms", hello_hold_max.count()},

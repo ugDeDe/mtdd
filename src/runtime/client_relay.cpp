@@ -96,6 +96,52 @@ bool Runtime::Impl::push_client_wire(Client& client, std::span<const std::uint8_
     return true;
 }
 
+io::FlushResult Runtime::Impl::flush_client_out(Client& client) {
+    const int fd = client.fd.get();
+    if (client.chop_left == 0 || config_.server_hello_chop_bytes == 0) {
+        return client.out->flush_to(fd, detail::kWriteBatch);
+    }
+    // One send() per piece with MSG_EOR: the kernel neither appends the next
+    // piece to this skb nor autocorks it, so each leaves as its own segment.
+    io::FlushResult result;
+    bool stopped = false;
+    const std::size_t piece_max = config_.server_hello_chop_bytes;
+    result.bytes_written = client.out->drain_to(
+        [&](std::span<const std::uint8_t> data) {
+            std::size_t done = 0;
+            while (done < data.size() && client.chop_left != 0) {
+                const std::size_t piece =
+                    std::min({piece_max, data.size() - done, static_cast<std::size_t>(client.chop_left)});
+                const ssize_t sent = ::send(fd, data.data() + done, piece, MSG_NOSIGNAL | MSG_DONTWAIT | MSG_EOR);
+                if (sent < 0) {
+                    if (errno == EINTR) continue;
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                        result.status = io::FlushStatus::would_block;
+                    } else {
+                        result.status = io::FlushStatus::error;
+                        result.error = errno;
+                    }
+                    stopped = true;
+                    break;
+                }
+                done += static_cast<std::size_t>(sent);
+                client.chop_left -= static_cast<std::uint32_t>(sent);
+                if (static_cast<std::size_t>(sent) < piece) {
+                    result.status = io::FlushStatus::would_block;
+                    stopped = true;
+                    break;
+                }
+            }
+            return done;
+        },
+        std::min<std::size_t>(client.out->bytes(), client.chop_left));
+    if (stopped || client.out->empty()) return result;
+    // The chopped prefix is out; the rest of the queue goes as usual.
+    auto rest = client.out->flush_to(fd, detail::kWriteBatch);
+    rest.bytes_written += result.bytes_written;
+    return rest;
+}
+
 void Runtime::Impl::pump_client_out(Client& client) {
     if (!client.out) return;
     while (client.s2c_offset < client.s2c_wire.size()) {
@@ -137,7 +183,7 @@ void Runtime::Impl::pump_client_out(Client& client) {
             client.out->bytes());
         if (moved > 0) touch(client, Clock::now());
     } else if (!client.out->empty()) {
-        const auto result = client.out->flush_to(client.fd.get(), detail::kWriteBatch);
+        const auto result = flush_client_out(client);
         if (result.status == io::FlushStatus::error) {
             close_client(client.token, result.error == ETIMEDOUT
                                            ? control::RelayCloseReason::client_timeout
@@ -181,7 +227,8 @@ bool Runtime::Impl::finish_s2c_batch(Client& client, bool write_now) {
                 pending = pending.subspan(take);
                 touch(client, Clock::now());
             }
-        } else if (write_now && client.out->empty() && client.s2c_offset >= client.s2c_wire.size()) {
+        } else if (write_now && client.out->empty() && client.s2c_offset >= client.s2c_wire.size() &&
+                   client.chop_left == 0) {
             // Nothing queued ahead: send straight from the batch instead of
             // copying every byte into the queue first. Only the unsent tail
             // (EAGAIN/partial write) is queued, and EPOLLOUT covers it.
