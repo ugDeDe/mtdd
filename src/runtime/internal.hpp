@@ -2555,8 +2555,14 @@ struct Runtime::Impl::PipeStream final : WebStream {
         if (!dead) impl->pipe_output(token);
     }
     void close() override {
-        if (dead) return;
+        // The gateway is forgetting its port (it frees it right after this
+        // call), so the port must never be called again, even when the core
+        // ended the stream first and it still waits in dead_pipes_ to tell
+        // the port: deliver_web_events() would call a freed object. Both ends
+        // closing in one reactor iteration did exactly that (SIGSEGV in
+        // deliver_web_events).
         closed_by_gateway = true;
+        if (dead) return;
         impl->pipe_close(token);
     }
 
