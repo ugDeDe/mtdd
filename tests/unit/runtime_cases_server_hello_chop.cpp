@@ -1,6 +1,9 @@
 #include "../support/runtime_fixture.hpp"
 
-#include <netinet/tcp.h>
+namespace mtdd_test {
+// runtime_cases_server_hello_chop_tcp.cpp
+std::uint32_t tcp_segments_in(int fd);
+}  // namespace mtdd_test
 
 // ---------------------------------------------------------------------------
 // server_hello_chop_bytes: the first answer on each connection leaves in small
@@ -30,12 +33,7 @@ std::size_t read_flight(int fd) {
     return total;
 }
 
-std::uint32_t segments_in(int fd) {
-    tcp_info info{};
-    socklen_t length = sizeof(info);
-    if (::getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &length) != 0) return 0;
-    return info.tcpi_segs_in;
-}
+std::uint32_t segments_in(int fd) { return mtdd_test::tcp_segments_in(fd); }
 
 struct Flight {
     std::size_t bytes{0};
