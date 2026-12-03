@@ -276,5 +276,23 @@ TEST(WebRtcPeer, NamesWhyNoPathWasSelected) {
     unselected.tick(t0 + 16s);
     EXPECT_EQ(unselected.failure(), Peer::Failure::ice);
 }
+
+TEST(WebRtcUdp, SharedSocketsGetLargerKernelBuffersThanTheDefault) {
+    const int plain = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    ASSERT_GE(plain, 0);
+    int defaults[2]{};
+    socklen_t size = sizeof(int);
+    ASSERT_EQ(::getsockopt(plain, SOL_SOCKET, SO_RCVBUF, &defaults[0], &size), 0);
+    ASSERT_EQ(::getsockopt(plain, SOL_SOCKET, SO_SNDBUF, &defaults[1], &size), 0);
+    ::close(plain);
+
+    Udp socket("127.0.0.1", 0);
+    int buffers[2]{};
+    ASSERT_EQ(::getsockopt(socket.fd(), SOL_SOCKET, SO_RCVBUF, &buffers[0], &size), 0);
+    ASSERT_EQ(::getsockopt(socket.fd(), SOL_SOCKET, SO_SNDBUF, &buffers[1], &size), 0);
+    // Even capped by net.core.*mem_max the kernel doubles the request.
+    EXPECT_GT(buffers[0], defaults[0]);
+    EXPECT_GT(buffers[1], defaults[1]);
+}
 }
 #endif

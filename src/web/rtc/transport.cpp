@@ -23,6 +23,11 @@ namespace {
 constexpr std::uint16_t kSctpPort = 5000;
 constexpr int kDatagram = 1200;
 constexpr int kSctpMtu = 1100;
+constexpr std::uint32_t kSctpInitialWindow = 10;  // packets
+// Kernel buffers of each shared UDP socket: every association on the port
+// shares them, so the 208 KiB default drops bursts. Capped by
+// net.core.rmem_max/wmem_max unless the process has CAP_NET_ADMIN.
+constexpr int kUdpBuffer = 4 << 20;
 constexpr std::size_t kPacketQueue = 512;
 constexpr std::uint32_t kBinaryPpid = 53;
 constexpr auto kConnectTimeout = std::chrono::seconds(15);
@@ -270,6 +275,10 @@ Udp::Udp(std::string_view ip, std::uint16_t port) : impl_(std::make_unique<Impl>
         ::getsockname(fd(), reinterpret_cast<sockaddr*>(&address), &size) != 0)
         throw std::system_error(errno, std::generic_category(), "bind WebRTC UDP socket");
     impl_->port = ntohs(address.sin_port);
+    for (const auto [force, plain] : {std::pair{SO_RCVBUFFORCE, SO_RCVBUF}, std::pair{SO_SNDBUFFORCE, SO_SNDBUF}}) {
+        if (::setsockopt(fd(), SOL_SOCKET, force, &kUdpBuffer, sizeof(kUdpBuffer)) != 0)
+            (void)::setsockopt(fd(), SOL_SOCKET, plain, &kUdpBuffer, sizeof(kUdpBuffer));
+    }
 }
 
 Udp::~Udp() = default;
@@ -319,7 +328,16 @@ Context::Context(std::size_t sctp_buffer) : impl_(std::make_unique<Impl>()) {
                        [](int, X509_STORE_CTX*) { return 1; });  // verify against the offer after handshake
     SSL_CTX_set_cookie_generate_cb(ctx.get(), make_cookie);
     SSL_CTX_set_cookie_verify_cb(ctx.get(), verify_cookie);
-    std::call_once(sctp_init, [] { usrsctp_init_nothreads(0, sctp_output, nullptr); });
+    std::call_once(sctp_init, [] {
+        usrsctp_init_nothreads(0, sctp_output, nullptr);
+        // The default RFC 2581 control halves the window on a loss and then
+        // grows it by one 1100-byte packet per RTT: on lossy mobile paths
+        // around 100 ms a channel saws between ~1 and ~2.4 MB/s. H-TCP
+        // regrows the window much faster after a loss; a 10-packet initial
+        // window (RFC 6928) shortens the start.
+        usrsctp_sysctl_set_sctp_default_cc_module(SCTP_CC_HTCP);
+        usrsctp_sysctl_set_sctp_initial_cwnd(kSctpInitialWindow);
+    });
 }
 
 Context::~Context() = default;
