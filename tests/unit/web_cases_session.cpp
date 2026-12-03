@@ -416,5 +416,107 @@ TEST(WebSession, V2PaddedMessagesBothWays) {
     EXPECT_EQ(big.size(), 19U + 8U + 5000U) << "above the cap: no padding";
 }
 
+TEST(WebSession, StripedUplinkKeepsBatchesAheadOfAGap) {
+    SessionLimits limits;
+    limits.reorder_bytes = 1000;
+    Harness h(limits);
+    ASSERT_EQ(h.session.apply_message(v2_batch(1, 0, frames({{FrameType::open, 1, {}}}))), Session::Uplink::ok);
+    // Batches 3 and 4 overtake batch 2 on faster sockets: kept, not applied.
+    ASSERT_EQ(h.session.apply_message(v2_batch(3, 0, frames({{FrameType::data, 1, Bytes(30, 3)}}))),
+              Session::Uplink::ok);
+    ASSERT_EQ(h.session.apply_message(v2_batch(4, 0, frames({{FrameType::data, 1, Bytes(40, 4)}}))),
+              Session::Uplink::ok);
+    EXPECT_EQ(h.session.last_up_seq(), 1U) << "the acknowledgment stops at the gap";
+    EXPECT_EQ(h.session.uplink_pending(), 0U);
+    EXPECT_GT(h.session.early_bytes(), 0U);
+    // A copy of a kept batch is not kept twice.
+    const std::size_t kept = h.session.early_bytes();
+    ASSERT_EQ(h.session.apply_message(v2_batch(3, 0, frames({{FrameType::data, 1, Bytes(30, 3)}}))),
+              Session::Uplink::ok);
+    EXPECT_EQ(h.session.early_bytes(), kept);
+    // Batch 2 fills the gap: 2, 3 and 4 apply in order.
+    ASSERT_EQ(h.session.apply_message(v2_batch(2, 0, frames({{FrameType::data, 1, Bytes(20, 2)}}))),
+              Session::Uplink::ok);
+    EXPECT_EQ(h.session.last_up_seq(), 4U);
+    EXPECT_EQ(h.session.early_bytes(), 0U);
+    const auto pending = h.session.uplink(1);
+    ASSERT_EQ(pending.size(), 90U);
+    EXPECT_EQ(pending[0], 2);
+    EXPECT_EQ(pending[20], 3);
+    EXPECT_EQ(pending[50], 4);
+}
+
+TEST(WebSession, StripedUplinkDropsWhatDoesNotFitAndWaitsForRoom) {
+    SessionLimits limits;
+    limits.reorder_bytes = 100;
+    limits.uplink_bytes = 60;
+    Harness h(limits);
+    ASSERT_EQ(h.session.apply_message(v2_batch(1, 0, frames({{FrameType::open, 1, {}}}))), Session::Uplink::ok);
+    ASSERT_EQ(h.session.apply_message(v2_batch(3, 0, frames({{FrameType::data, 1, Bytes(50, 3)}}))),
+              Session::Uplink::ok);
+    // No room to keep batch 4: dropped unacknowledged (the client resends).
+    ASSERT_EQ(h.session.apply_message(v2_batch(4, 0, frames({{FrameType::data, 1, Bytes(80, 4)}}))),
+              Session::Uplink::ok);
+    // Batch 2 applies, batch 3 waits for uplink room: the ack stops at 2.
+    ASSERT_EQ(h.session.apply_message(v2_batch(2, 0, frames({{FrameType::data, 1, Bytes(20, 2)}}))),
+              Session::Uplink::ok);
+    EXPECT_EQ(h.session.last_up_seq(), 2U);
+    EXPECT_EQ(h.session.drain_early(), Session::Uplink::retry);
+    h.session.uplink_written(1, 20);
+    EXPECT_EQ(h.session.drain_early(), Session::Uplink::ok);
+    EXPECT_EQ(h.session.last_up_seq(), 3U);
+    // Without reordering a gap is still fatal.
+    Harness strict;
+    ASSERT_EQ(strict.session.apply_message(v2_batch(1, 0, {})), Session::Uplink::ok);
+    EXPECT_EQ(strict.session.apply_message(v2_batch(3, 0, {})), Session::Uplink::fail);
+}
+
+TEST(WebSession, StripedDownlinkTracksCarriersAndOrphans) {
+    SessionLimits limits;
+    limits.data_frame = 1000;
+    Harness h(limits);
+    ASSERT_EQ(h.session.apply_message(v2_batch(1, 0, frames({{FrameType::open, 1, {}}}))), Session::Uplink::ok);
+    const auto t0 = std::chrono::steady_clock::now();
+    h.session.push_downlink(1, Bytes(3000, 0x44));
+    // Small frames, and a message stops at max_bytes.
+    Bytes a;
+    h.session.append_message(a, 101, t0, 2100);
+    const auto first = parse_all(std::span<const std::uint8_t>(a).subspan(kMessageBatchHeader));
+    ASSERT_EQ(first.size(), 2U);
+    EXPECT_EQ(first[0].payload.size(), 1000U);
+    Bytes b;
+    h.session.append_message(b, 202, t0 + std::chrono::milliseconds(5), 2100);
+    EXPECT_EQ(h.session.inflight(101), a.size());
+    EXPECT_EQ(h.session.inflight(202), b.size());
+    auto head = h.session.oldest_unacked();
+    ASSERT_TRUE(head.has_value());
+    EXPECT_EQ(head->carrier, 101U);
+    EXPECT_EQ(head->at, t0);
+
+    // Socket 101 goes: its batch is an orphan until it goes out again.
+    h.session.orphan(101);
+    EXPECT_TRUE(h.session.has_orphans());
+    EXPECT_EQ(h.session.inflight(101), 0U);
+    EXPECT_EQ(h.session.oldest_unacked()->carrier, 0U);
+    Bytes again;
+    h.session.resend_orphan(again, 202, t0 + std::chrono::seconds(1));
+    EXPECT_EQ(again, a) << "byte for byte, same seq";
+    EXPECT_FALSE(h.session.has_orphans());
+    EXPECT_EQ(h.session.inflight(202), a.size() + b.size());
+    EXPECT_EQ(h.session.oldest_unacked()->carrier, 202U);
+
+    // The acknowledgment releases both.
+    ASSERT_EQ(h.session.apply_message(v2_ack(2)), Session::Uplink::ok);
+    EXPECT_EQ(h.session.inflight(202), 0U);
+    EXPECT_FALSE(h.session.oldest_unacked().has_value());
+    // An orphan acknowledged before it went again is forgotten too.
+    h.session.push_downlink(1, Bytes(10, 1));
+    Bytes c;
+    h.session.append_message(c, 303, t0, 2100);
+    h.session.orphan(303);
+    ASSERT_EQ(h.session.apply_message(v2_ack(3)), Session::Uplink::ok);
+    EXPECT_FALSE(h.session.has_orphans());
+}
+
 }  // namespace
 }  // namespace mtdd::web

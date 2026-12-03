@@ -14,6 +14,11 @@
 // WebSocket like a mobile network does: nothing passes either way and no
 // close arrives. The bridge must notice, resume on a new socket, and then
 // rotate by age.
+// `stripes` (3 sockets, 8..12 KiB each) checks that every socket is a
+// striped one and none carried much more than its limit, and that sockets
+// were replaced along the way. `stripes-freeze` (resend after 500 ms)
+// freezes every open socket mid-session: the next message must come back
+// over new sockets.
 import crypto from 'node:crypto';
 
 const [port, capability, secretHex, payloadSize, boundary = 'webview', scenario = ''] = process.argv.slice(2);
@@ -56,17 +61,26 @@ const sentSizes = [];
 globalThis.WebSocket = class extends RealWebSocket {
   constructor(url, protocols) {
     super(url.replace('wss://', 'ws://'), protocols);
+    this.asked = Array.isArray(protocols) ? protocols[0] : protocols;
     sockets.push(this);
     this.frozen = false;
     this.handler = null;
+    this.carried = 0;  // message bytes both ways
+    this.received = 0;  // from the server
     this.addEventListener('open', () => { carrier = 'websocket'; });
-    this.addEventListener('message', (event) => { if (!this.frozen && this.handler) this.handler(event); });
+    this.addEventListener('message', (event) => {
+      if (this.frozen || !this.handler) return;
+      this.carried += event.data.byteLength;
+      this.received += event.data.byteLength;
+      this.handler(event);
+    });
   }
   get onmessage() { return this.handler; }
   set onmessage(fn) { this.handler = fn; }
   send(data) {
     if (this.frozen) return;  // swallowed by the network, no error
     sentSizes.push(data.byteLength);
+    this.carried += data.byteLength;
     super.send(data);
   }
 };
@@ -194,6 +208,41 @@ if (scenario === 'freeze') {
   await new Promise((resolve) => setTimeout(resolve, 2500));
   if (sockets.length <= count || !sockets.slice(count).some((s) => s.protocol.endsWith('.r')))
     fail('no age rotation after the stall');
+}
+const roundTrip = async (size) => {
+  const again = crypto.randomBytes(size);
+  const next = Buffer.alloc(4 + again.length);
+  next.writeUInt32LE(again.length, 0);
+  again.copy(next, 4);
+  send(buffer(frame(0x02, 1, c2s.update(next))));
+  await echo(again);
+};
+if (scenario === 'stripes' || scenario === 'stripes-freeze') {
+  if (carrier !== 'websocket') fail('no WebSocket');
+  if (!sockets.every((s) => s.asked.endsWith('.s'))) fail('a socket without .s');
+  if (scenario === 'stripes-freeze') {
+    const live = sockets.filter((s) => s.readyState === 1);
+    if (!live.length) fail('no open socket to freeze');
+    const before = sockets.length;
+    for (const s of live) s.frozen = true;
+    const started = Date.now();
+    await roundTrip(20000);
+    const took = Date.now() - started;
+    if (sockets.length <= before) fail('no new socket after the freeze');
+    if (took > 8000) fail('frozen sockets took ' + took + ' ms to route around');
+  } else {
+    await roundTrip(30000);
+  }
+  // 8..12 KiB per socket. The server bounds what it sends (a message may
+  // start just below the limit: one more 4 KiB frame). Both ends write at
+  // once, each counting both ways, so the total can run past the limit
+  // during that race, but not far.
+  const counted = sockets.filter((s) => !s.frozen);
+  const down = Math.max(...counted.map((s) => s.received));
+  if (down > 18 * 1024) fail('a socket received ' + down + ' bytes');
+  const both = Math.max(...counted.map((s) => s.carried));
+  if (both > 36 * 1024) fail('a socket carried ' + both + ' bytes');
+  if (sockets.length < 6) fail('only ' + sockets.length + ' sockets for this much traffic');
 }
 if (scenario === 'rotate') {
   await new Promise((resolve) => setTimeout(resolve, 2500));

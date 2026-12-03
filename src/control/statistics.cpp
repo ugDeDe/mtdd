@@ -1712,15 +1712,67 @@ std::string Statistics::prometheus_text() const {
     append_metric(out, "mtdd_web_bridge_pages_total", "", web->bridge_pages);
     append_metric(out, "mtdd_web_sessions_created_total", "", web->sessions_created);
     append_metric(out, "mtdd_web_sessions", "carrier=\"websocket\"", web->sessions_websocket);
+    append_metric(out, "mtdd_web_sessions", "carrier=\"webrtc\"", web->sessions_webrtc);
     append_metric(out, "mtdd_web_sessions", "carrier=\"https\"",
-                  web->sessions_live - std::min(web->sessions_live, web->sessions_websocket));
+                  web->sessions_live - std::min(web->sessions_live, web->sessions_websocket + web->sessions_webrtc));
     append_metric(out, "mtdd_web_streams", "", web->streams_live);
     append_metric(out, "mtdd_web_streams_refused_total", "", web->stream_refused);
     append_metric(out, "mtdd_web_decoy_requests_total", "", web->decoy_requests);
     append_metric(out, "mtdd_web_local_404_total", "", web->local_404);
     append_metric(out, "mtdd_web_ws_resumes_total", "", web->ws_resumes);
     append_metric(out, "mtdd_web_ws_rotations_total", "", web->ws_rotations);
+    append_metric(out, "mtdd_web_rtc_offers_total", "", web->rtc_offers);
+    append_metric(out, "mtdd_web_rtc_established_total", "", web->rtc_established);
+    append_metric(out, "mtdd_web_rtc_fallbacks_total", "", web->rtc_fallbacks);
+    append_metric(out, "mtdd_web_rtc_returns_total", "", web->rtc_returns);
+    append_metric(out, "mtdd_web_rtc_path_moves_total", "", web->rtc_path_moves);
+    // Labelled WebRTC series only where it runs (rtc_paths lists its ports).
+    if (!web->rtc_paths.empty()) {
+      // "api.embed" -> api="...",embed="..."
+      const auto kind = [](const std::string& name) {
+        const auto dot = name.find('.');
+        return "api=\"" + name.substr(0, dot) + "\",embed=\"" + name.substr(dot + 1) + "\"";
+      };
+      for (const auto& [name, count] : web->rtc_bridges)
+        append_metric(out, "mtdd_web_rtc_bridges_total", kind(name), count);
+      for (const auto& [name, count] : web->rtc_bridges_live)
+        append_metric(out, "mtdd_web_rtc_bridge_sessions", kind(name), count);
+      for (const auto& [name, count] : web->rtc_channels_live)
+        append_metric(out, "mtdd_web_rtc_channel_sessions", kind(name), count);
+      for (const auto& [name, count] : web->rtc_bridge_ends) {
+        const auto dot = name.find('.');
+        append_metric(out, "mtdd_web_rtc_bridge_ends_total",
+                      "bridge=\"" + name.substr(0, dot) + "\",server=\"" + name.substr(dot + 1) + "\"", count);
+      }
+      for (const auto& [reason, count] : web->rtc_setup_failures)
+        append_metric(out, "mtdd_web_rtc_setup_failures_total", "reason=\"" + reason + "\"", count);
+      for (const auto& [reason, count] : web->rtc_ends)
+        append_metric(out, "mtdd_web_rtc_ends_total", "reason=\"" + reason + "\"", count);
+      for (const auto& [port, count] : web->rtc_paths)
+        append_metric(out, "mtdd_web_rtc_paths_total", "port=\"" + port + "\"", count);
+      std::string typed;
+      for (const auto& h : web->rtc_histograms) {
+        if (h.name != typed) {
+          out << "# TYPE " << h.name << " histogram\n";
+          typed = h.name;
+        }
+        const std::string reason = "reason=\"" + h.reason + "\"";
+        uint64_t total = 0;
+        for (std::size_t i = 0; i < h.counts.size(); ++i) {
+          total += h.counts[i];
+          std::ostringstream le;
+          if (i < h.bounds.size()) le << static_cast<double>(h.bounds[i]) / h.scale;
+          else le << "+Inf";
+          append_metric(out, h.name + "_bucket", reason + ",le=\"" + le.str() + "\"", total);
+        }
+        out << h.name << "_sum{" << reason << "} " << static_cast<double>(h.sum) / h.scale << '\n';
+        append_metric(out, h.name + "_count", reason, total);
+      }
+    }
     append_metric(out, "mtdd_web_stalled_total", "", web->stalled);
+    append_metric(out, "mtdd_web_stripe_sockets_total", "", web->stripe_sockets);
+    append_metric(out, "mtdd_web_stripe_retired_total", "", web->stripe_retired);
+    append_metric(out, "mtdd_web_stripe_frozen_total", "", web->stripe_frozen);
     for (const auto& [reason, count] : web->session_ends) {
       append_metric(out, "mtdd_web_session_ends_total", "reason=\"" + reason + "\"", count);
     }

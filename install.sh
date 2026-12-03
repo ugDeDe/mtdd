@@ -1360,6 +1360,11 @@ hosts = ", ".join(web.get("hosts", [])) or "—"
 base = web.get("base_path") or ""
 row("Хосты", hosts + (" · путь /" + base + "/" if base else ""))
 row("Транспорт", {"websocket": "WebSocket (запасной — HTTPS)", "https": "HTTPS"}.get(web.get("carrier"), web.get("carrier", "?")))
+rtc_listen = settings.get("rtc_listen") if isinstance(settings, dict) else None
+if rtc_listen:
+    ports = [str(a).rsplit(":", 1)[-1] for a in (rtc_listen if isinstance(rtc_listen, list) else [rtc_listen])]
+    row("WebRTC", "включён · UDP {} · адрес {} · возврат через {} с".format(
+        ", ".join(ports), settings.get("rtc_public_ip", "?"), settings.get("rtc_return_seconds", 15)))
 own_tls = bool(settings.get("tls_cert_path"))
 row("TLS", "свой, сессии в ядре (kTLS)" if own_tls else "фронт за маскировкой (Caddy)")
 row("Сайт-приманка", settings.get("decoy", "?"))
@@ -1371,8 +1376,38 @@ elif tls_domain:
 stats = web.get("stats", {})
 live = stats.get("sessions_live", 0)
 ws = stats.get("sessions_websocket", 0)
+rtc = stats.get("sessions_webrtc", 0)
 print()
-row("Сессий", "{} (WebSocket {}, HTTPS {}) · всего создано {}".format(live, ws, max(live - ws, 0), stats.get("sessions_created", 0)))
+row("Сессий", "{} (WebSocket {}, WebRTC {}, HTTPS {}) · всего создано {}".format(
+    live, ws, rtc, max(live - ws - rtc, 0), stats.get("sessions_created", 0)))
+bridges = stats.get("rtc_bridges", {})
+if bridges:
+    ends = stats.get("rtc_ends", {})
+    by_kind = stats.get("rtc_bridges_live", {})
+    on = stats.get("rtc_channels_live", {})
+    capable = sum(v for k, v in by_kind.items() if k.startswith("available"))
+    row("WebRTC сейчас", "{} из {} сессий ({:.0%}) · потолок {} ({:.0%}): у остальных нет API".format(
+        rtc, live, rtc / live if live else 0, capable, capable / live if live else 0)
+        if live else "нет живых сессий")
+    for kind, title in (("available.app", "  Android"), ("absent.app", "  iOS, Desktop WebView"),
+                        ("available.loopback", "  Desktop, iframe"), ("absent.loopback", "  браузер без API")):
+        if bridges.get(kind) or by_kind.get(kind):
+            row(title, "живых {} · на канале {} · всего мостов {}".format(by_kind.get(kind, 0), on.get(kind, 0), bridges.get(kind, 0)))
+    available = sum(v for k, v in bridges.items() if k.startswith("available"))
+    row("WebRTC всего", "API есть у {} из {} мостов · offer {} · каналов {} (повторных {}) · на WebSocket {} · смен пути {}".format(
+        available, sum(bridges.values()), stats.get("rtc_offers", 0),
+        stats.get("rtc_established", 0), stats.get("rtc_returns", 0),
+        stats.get("rtc_fallbacks", 0), stats.get("rtc_path_moves", 0)))
+    failures = {k: v for k, v in stats.get("rtc_setup_failures", {}).items() if v}
+    if failures:
+        row("WebRTC: не встали", ", ".join("{} {}".format(k, v) for k, v in sorted(failures.items(), key=lambda x: -x[1])))
+    ended = {k: v for k, v in ends.items() if v}
+    if ended:
+        row("WebRTC: завершения", ", ".join("{} {}".format(k, v) for k, v in sorted(ended.items(), key=lambda x: -x[1])))
+    left = {k: v for k, v in stats.get("rtc_bridge_ends", {}).items() if v}
+    if left:
+        row("WebRTC: ушёл мост", ", ".join("{} {}".format(k.replace(".", "/"), v)
+                                           for k, v in sorted(left.items(), key=lambda x: -x[1])[:6]))
 row("Потоков", "{} · отказов {}".format(stats.get("streams_live", 0), stats.get("stream_refused", 0)))
 row("Страниц моста", stats.get("bridge_pages", 0))
 row("Запросов к сайту", stats.get("decoy_requests", 0))

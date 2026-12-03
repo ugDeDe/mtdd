@@ -1,8 +1,7 @@
 #pragma once
 
-// The bridge page: served for an authentic capability, it connects the
-// Telegram app's WebView boundary (TelegramWebProxy) to a carrier of this
-// gateway. Its own implementation of WEB proxy protocol v1, client side.
+// The bridge page connects TelegramWebProxy or the Desktop MessagePort to
+// a gateway carrier. It is served only for an authentic capability.
 
 #include <cstdint>
 #include <string>
@@ -25,6 +24,16 @@ struct BridgeOptions {
     std::uint64_t coalesce_ms{0};     // 0 = send at once
     std::uint64_t stall_seconds{0};   // 0 = only the silence watchdog
     std::uint64_t stall_rotate_seconds_min{0}, stall_rotate_seconds_max{0};  // 0 = off
+    // Striping (0 = off): sockets kept open, per-socket volume range (KiB),
+    // how long a batch may wait for its ack before its socket counts as
+    // frozen (ms).
+    std::uint64_t stripes{0};
+    std::uint64_t stripe_kib_min{0}, stripe_kib_max{0};
+    std::uint64_t stripe_resend_ms{0};
+    bool rtc{false};
+    // rtc_return_ms: the first wait after a working channel ends.
+    std::int64_t rtc_delay_ms{0}, rtc_probe_ms{0}, rtc_retry_ms{0}, rtc_return_ms{0};
+    std::uint64_t rtc_attempts{0};
 };
 
 // `bootstrap`: base64url bootstrap token; `base`: "/" or "/<base_path>/";

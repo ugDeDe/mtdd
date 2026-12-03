@@ -17,6 +17,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string_view>
+#include <tuple>
 
 #ifndef MTDD_VERSION
 #define MTDD_VERSION "development"
@@ -276,7 +277,56 @@ int serve(const mtdd::Config& config, const std::filesystem::path& config_path) 
             out.local_404 = c.local_404;
             out.ws_resumes = c.ws_resumes;
             out.ws_rotations = c.ws_rotations;
+            out.sessions_webrtc = c.sessions_webrtc;
+            out.rtc_offers = c.rtc_offers;
+            out.rtc_established = c.rtc_established;
+            out.rtc_fallbacks = c.rtc_fallbacks;
+            out.rtc_returns = c.rtc_returns;
+            out.rtc_path_moves = c.rtc_path_moves;
+            for (std::size_t i = 0; i < c.rtc_bridges.size(); ++i) {
+                out.rtc_bridges.emplace_back(mtdd::web::kRtcBridgeNames[i], c.rtc_bridges[i]);
+                out.rtc_bridges_live.emplace_back(mtdd::web::kRtcBridgeNames[i], c.rtc_bridges_live[i]);
+                out.rtc_channels_live.emplace_back(mtdd::web::kRtcBridgeNames[i], c.rtc_channels_live[i]);
+            }
+            for (std::size_t i = 0; i < c.rtc_ends.size(); ++i) {
+                out.rtc_setup_failures.emplace_back(mtdd::web::kRtcEndNames[i], c.rtc_setup_failures[i]);
+                out.rtc_ends.emplace_back(mtdd::web::kRtcEndNames[i], c.rtc_ends[i]);
+            }
+            for (std::size_t i = 0; i < c.rtc_ports.size(); ++i) {
+                if (c.rtc_ports[i] != 0) out.rtc_paths.emplace_back(std::to_string(c.rtc_ports[i]), c.rtc_paths[i]);
+            }
+            for (std::size_t i = 0; c.rtc_ports[0] != 0 && i < c.rtc_bridge_ends.size(); ++i) {
+                for (std::size_t j = 0; j < c.rtc_bridge_ends[i].size(); ++j) {
+                    if (c.rtc_bridge_ends[i][j] == 0) continue;
+                    out.rtc_bridge_ends.emplace_back(
+                        std::string(mtdd::web::kRtcBridgeEndNames[i]) + "." +
+                            (j < mtdd::web::kRtcEndNames.size() ? mtdd::web::kRtcEndNames[j] : "none"),
+                        c.rtc_bridge_ends[i][j]);
+                }
+            }
+            for (std::size_t i = 0; c.rtc_ports[0] != 0 && i < c.rtc_channel_ends.size(); ++i) {
+                const auto& shape = c.rtc_channel_ends[i];
+                for (const auto& [name, scale, bounds, h] :
+                     {std::tuple{"mtdd_web_rtc_channel_seconds", 1000.0, &mtdd::web::kRtcLifetimeMs, &shape.lifetime_ms},
+                      std::tuple{"mtdd_web_rtc_channel_down_bytes", 1.0, &mtdd::web::kRtcDownBytes, &shape.down_bytes},
+                      std::tuple{"mtdd_web_rtc_channel_silence_seconds", 1000.0, &mtdd::web::kRtcSilenceMs,
+                                 &shape.silence_ms}}) {
+                    out.rtc_histograms.push_back({name, mtdd::web::kRtcEndNames[i], scale,
+                                                  {bounds->begin(), bounds->end()},
+                                                  {h->counts.begin(), h->counts.end()}, h->sum});
+                }
+            }
+            for (std::size_t i = 0; c.rtc_ports[0] != 0 && i < c.rtc_bridge_silence_ms.size(); ++i) {
+                const auto& h = c.rtc_bridge_silence_ms[i];
+                out.rtc_histograms.push_back({"mtdd_web_rtc_bridge_silence_seconds", mtdd::web::kRtcBridgeEndNames[i],
+                                              1000.0,
+                                              {mtdd::web::kRtcSilenceMs.begin(), mtdd::web::kRtcSilenceMs.end()},
+                                              {h.counts.begin(), h.counts.end()}, h.sum});
+            }
             out.stalled = c.stalled;
+            out.stripe_sockets = c.stripe_sockets;
+            out.stripe_retired = c.stripe_retired;
+            out.stripe_frozen = c.stripe_frozen;
             for (std::size_t i = 0; i < c.session_ends.size(); ++i) {
                 out.session_ends.emplace_back(mtdd::web::kSessionEndNames[i], c.session_ends[i]);
             }

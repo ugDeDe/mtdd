@@ -185,12 +185,30 @@ IPv6 считаются по `/64`. «Видели» (`seen`) — адрес п�
 | --- | --- | --- |
 | `mtdd_web_bridge_pages_total` | counter | Выданные страницы моста (подлинный запрос) |
 | `mtdd_web_sessions_created_total` | counter | Созданные сессии |
-| `mtdd_web_sessions{carrier}` | gauge | Живые сессии: `websocket` или `https` |
+| `mtdd_web_sessions{carrier}` | gauge | Живые сессии: `websocket`, `https` или `webrtc` |
 | `mtdd_web_streams` | gauge | Живые логические потоки |
 | `mtdd_web_streams_refused_total` | counter | `OPEN`, отклонённые ядром или лимитом |
 | `mtdd_web_ws_resumes_total` | counter | Сессии v2, продолженные на новом WebSocket после обрыва |
+| `mtdd_web_rtc_bridges_total{api,embed}` | counter | Сессии, мост которых сообщил о WebRTC: `api` — есть ли в документе `RTCPeerConnection` (`available`/`absent`); `embed` — `app` (объект WebView клиента: Android, iOS, Desktop WebView) или `loopback` (iframe в loopback-странице Desktop в системном браузере). `available,app` — Android; `absent,app` — iOS и Desktop WebView. Один раз на сессию; мост сообщает только при включённом WebRTC |
+| `mtdd_web_rtc_bridge_sessions{api,embed}` | gauge | Живые сессии по тем же видам моста: потолок доли WebRTC в снимке |
+| `mtdd_web_rtc_channel_sessions{api,embed}` | gauge | Из них сейчас на канале WebRTC |
+| `mtdd_web_rtc_bridge_ends_total{bridge,server}` | counter | Каналы, которые покинул мост, по его причине и по причине сервера. Мост называет причину в следующем WebSocket (`tproxy-rtc-end.<причина>.<секунды>`): `silent` — сервер молчал `2 × poll + 10` с, `stall` — его отправленное не подтверждено `web.stall_seconds`, `dc_close`/`dc_error` — браузер закрыл канал, `ice_failed` — у браузера отказали проверки согласия, `pc_closed`, `send` — отправка бросила ошибку. `server` — как этот конец увидел сервер (`closed`, `stalled`, `consent`, `resumed` — канал у сервера ещё был жив, `none`). Выводятся только ненулевые пары |
+| `mtdd_web_rtc_bridge_silence_seconds{reason}` | histogram | Сколько сервер молчал на канале по часам моста, когда мост его покинул. Границы как у `mtdd_web_rtc_channel_silence_seconds` |
+| `mtdd_web_rtc_offers_total`, `mtdd_web_rtc_established_total` | counter | Принятые SDP offer и каналы WebRTC, ставшие транспортом сессии |
+| `mtdd_web_rtc_returns_total` | counter | Каналы, установленные снова в сессии, у которой канал уже был (возврат после падения на WebSocket) |
+| `mtdd_web_rtc_setup_failures_total{reason}` | counter | Ассоциации, не ставшие транспортом: `no_udp` (ни одной проверки STUN не дошло — UDP не проходит), `ice` (проверки шли, пара не выбрана), `dtls`, `sctp`, `closed` (мост закрыл), `protocol` (неверная проверка канала), `timeout`, `resumed` (мост вернулся на WebSocket раньше), `session_end` |
+| `mtdd_web_rtc_ends_total{reason}` | counter | Завершения активного канала: те же причины плюс `consent` (выбранный путь перестал отвечать на проверки), `stalled` (`web.stall_seconds`). Причина считается, когда ясен исход: сессия продолжилась на WebSocket — причина канала, сессия закончилась — `session_end` |
+| `mtdd_web_rtc_fallbacks_total` | counter | Активные каналы, после потери которых сессия продолжилась на WebSocket. Обычное завершение сессии сюда не входит |
+| `mtdd_web_rtc_paths_total{port}` | counter | Каналы по UDP-порту первого выбранного пути (`web.rtc_listen`) |
+| `mtdd_web_rtc_path_moves_total` | counter | Переходы канала на другой путь без разрыва: смена NAT-порта, сети или нашего порта |
+| `mtdd_web_rtc_channel_seconds{reason}` | histogram | Время жизни активного канала до конца, по собственной причине канала (до того, как отложенная причина станет `session_end`). Границы 3, 10, 30, 60, 300, 600, 1800, 3600 с |
+| `mtdd_web_rtc_channel_down_bytes{reason}` | histogram | Сколько байт ушло клиенту по каналу (отдано в SCTP). Границы 8, 16, 32, 64, 256 КиБ, 1, 4, 16 МиБ: заморозка на ~15 КБ видна в бакетах 16–32 КиБ |
+| `mtdd_web_rtc_channel_silence_seconds{reason}` | histogram | Сколько браузер молчал к концу канала: время с его последнего датаграммы (STUN или DTLS) по любому пути. Короткая тишина при `stalled` — браузер жив, а данные к нему не доходят (замерзание пути вниз); долгая — клиент пропал (фон, смена сети). Границы 1, 2, 5, 10, 15, 25, 35, 60 с |
 | `mtdd_web_ws_rotations_total` | counter | Плановые замены WebSocket (`web.rotate_*` и ротация после замерзания); после замерзания мост переподключается как после обрыва, это считает `mtdd_web_ws_resumes_total` |
 | `mtdd_web_stalled_total` | counter | Сокеты транспорта WEB (WebSocket, `/down`, HTTPS), закрытые сервером как замерзшие (`web.stall_seconds`: нет ACK при идущих ретрансмитах или пробах нулевого окна) |
+| `mtdd_web_stripe_sockets_total` | counter | WebSocket, присоединившиеся к сессии с расщеплением (`web.stripes`) |
+| `mtdd_web_stripe_retired_total` | counter | Сокеты расщеплённых сессий, выработавшие свой объём (`web.stripe_kib_*`); закрываются кодом 4001 |
+| `mtdd_web_stripe_frozen_total` | counter | Сокеты расщеплённых сессий, брошенные сервером: пакет, которого клиент ждал первым, не подтверждён за `web.stripe_resend_ms`; пакеты ушли по другим сокетам |
 | `mtdd_web_session_ends_total{reason}` | counter | Завершённые сессии: `ws_closed`, `ws_error`, `ws_ping_timeout`, `ws_protocol`, `deleted`, `https_idle`, `revoked`, `protocol_error`, `shutdown`, `ws_stalled` (последний WebSocket сессии закрыт как замерзший, и мост не вернулся); серии появляются после первого события |
 | `mtdd_web_decoy_requests_total` | counter | Запросы, переданные сайту-приманке |
 | `mtdd_web_local_404_total` | counter | Запросы с подлинными учётными данными, получившие локальный 404 |

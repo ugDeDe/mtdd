@@ -4,8 +4,8 @@
 # The build uses $MTDD_STATIC_ROOT (default .local-build/static) and
 # copies the final binary to $MTDD_STATIC_OUTPUT (default build-static/mtdd).
 # It never uses host glibc libraries. It pins and
-# verifies every downloaded archive before extraction, builds the three native
-# dependencies (OpenSSL, libevent, curl) against the musl toolchain sysroot, and
+# verifies every downloaded archive before extraction, builds the native
+# dependencies against the musl toolchain sysroot, and
 # fails unless the produced executable has no PT_INTERP and no DT_NEEDED entry.
 # OpenSSL is always built with thread support and the final binary is gated on
 # real pthread lock calls (see tools/verify-static-locks.sh); a no-threads
@@ -18,6 +18,7 @@
 #   tools/build-static.sh --jobs 4
 #   tools/build-static.sh --jobs4       # same, compact form
 #   MTDD_BUILD_VERSION=1.2.3 tools/build-static.sh   # version embedded in the binary
+#   MTDD_STATIC_WEBRTC=1 tools/build-static.sh       # include WebRTC and usrsctp
 #
 # Requirements on the host: bash, coreutils, curl, tar, xz, sha256sum,
 # cmake >= 3.20, ninja, pkg-config, python3, file, readelf (binutils).
@@ -40,6 +41,7 @@ TOOLCHAIN_ROOT="$ROOT/toolchain"
 JOBS=${MTDD_STATIC_JOBS:-8}
 CLEAN=0
 VERIFY=1
+WEBRTC=${MTDD_STATIC_WEBRTC:-0}
 
 while (($#)); do
     case "$1" in
@@ -102,6 +104,11 @@ CURL_TARBALL=curl-$CURL_VERSION.tar.xz
 CURL_SHA256=8dadd7d2536a314f982ad05a651b713f426bf7d02cc2c76cffb9796f2218e6c5
 CURL_URL=https://github.com/curl/curl/releases/download/curl-8_23_0/$CURL_TARBALL
 
+USRSCTP_VERSION=0.9.5.0
+USRSCTP_TARBALL=usrsctp-$USRSCTP_VERSION.tar.gz
+USRSCTP_SHA256=260107caf318650a57a8caa593550e39bca6943e93f970c80d6c17e59d62cd92
+USRSCTP_URL=https://codeload.github.com/sctplab/usrsctp/tar.gz/refs/tags/$USRSCTP_VERSION
+
 # Allocator: mimalloc's override object is linked ahead of musl libc by
 # default, replacing musl's mallocng — a global malloc lock (futex between
 # reactors) and freed groups unmapped eagerly (~1k mmap/munmap per second
@@ -150,6 +157,7 @@ fetch "$OPENSSL_TARBALL" "$OPENSSL_SHA256" "$OPENSSL_URL"
 fetch "$LIBEVENT_TARBALL" "$LIBEVENT_SHA256" "$LIBEVENT_URL"
 fetch "$CURL_TARBALL" "$CURL_SHA256" "$CURL_URL"
 if ((MIMALLOC)); then fetch "$MIMALLOC_TARBALL" "$MIMALLOC_SHA256" "$MIMALLOC_URL"; fi
+if ((WEBRTC)); then fetch "$USRSCTP_TARBALL" "$USRSCTP_SHA256" "$USRSCTP_URL"; fi
 
 extract() { # extract <tarball> <target-dir> <sentinel-path>
     local tarball=$CACHE/$1 target=$2 sentinel=$3
@@ -168,6 +176,7 @@ extract "$CURL_TARBALL" "$SRC" "$SRC/curl-$CURL_VERSION/configure"
 if ((MIMALLOC)); then
     extract "$MIMALLOC_TARBALL" "$SRC" "$SRC/mimalloc-$MIMALLOC_VERSION/CMakeLists.txt"
 fi
+if ((WEBRTC)); then extract "$USRSCTP_TARBALL" "$SRC" "$SRC/usrsctp-$USRSCTP_VERSION/CMakeLists.txt"; fi
 
 TC_DIR="$TOOLCHAIN_ROOT/$TOOLCHAIN_NAME"
 [[ -d $TC_DIR ]] || die "toolchain directory not found: $TC_DIR"
@@ -335,6 +344,16 @@ build_mimalloc() {
 build_openssl
 build_libevent
 build_curl
+if ((WEBRTC)); then
+    log "building usrsctp $USRSCTP_VERSION (musl)"
+    cmake -S "$SRC/usrsctp-$USRSCTP_VERSION" -B "$BUILD/usrsctp" -G Ninja \
+        -DCMAKE_C_COMPILER="$CC" -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+        -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+        -Dsctp_build_shared_lib=OFF -Dsctp_build_programs=OFF -Dsctp_werror=OFF \
+        >"$LOGS/usrsctp-configure.log" 2>&1
+    cmake --build "$BUILD/usrsctp" -j "$JOBS" >"$LOGS/usrsctp-build.log" 2>&1
+    cmake --install "$BUILD/usrsctp" >>"$LOGS/usrsctp-build.log" 2>&1
+fi
 MIMALLOC_LINK=""
 if ((MIMALLOC)); then
     build_mimalloc
@@ -401,6 +420,7 @@ cmake -S "$REPO_ROOT" -B "$BUILD_DIR" -G Ninja \
     -DOPENSSL_USE_STATIC_LIBS=TRUE \
     -DPKG_CONFIG_EXECUTABLE=/usr/bin/pkg-config \
     -DPKG_CONFIG_ARGN=--static \
+    -DMTDD_WEBRTC="$WEBRTC" \
     -DBUILD_TESTING=OFF \
     ${MTDD_BUILD_VERSION:+-DMTDD_BUILD_VERSION="$MTDD_BUILD_VERSION"} \
     >"$LOGS/cmake-configure.log" 2>&1

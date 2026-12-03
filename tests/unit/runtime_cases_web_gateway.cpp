@@ -937,6 +937,227 @@ TEST(WebGateway, WebSocketV2SessionEndsWhenNoSocketReturns) {
     EXPECT_EQ(status, 404);
 }
 
+namespace {
+
+// A whole server frame (unmasked) from `carry`, if one is there.
+bool take_ws_frame(Bytes& carry, std::uint8_t& opcode, Bytes& payload) {
+    if (carry.size() < 2) return false;
+    std::size_t length = carry[1] & 0x7f;
+    std::size_t header = 2;
+    if (length == 126) {
+        if (carry.size() < 4) return false;
+        length = (static_cast<std::size_t>(carry[2]) << 8) | carry[3];
+        header = 4;
+    } else if (length == 127) {
+        if (carry.size() < 10) return false;
+        length = 0;
+        for (std::size_t i = 2; i < 10; ++i) length = (length << 8) | carry[i];
+        header = 10;
+    }
+    if (carry.size() < header + length) return false;
+    opcode = carry[0] & 0x0f;
+    payload.assign(carry.begin() + static_cast<std::ptrdiff_t>(header),
+                   carry.begin() + static_cast<std::ptrdiff_t>(header + length));
+    carry.erase(carry.begin(), carry.begin() + static_cast<std::ptrdiff_t>(header + length));
+    return true;
+}
+
+// The bridge side of a striped session over raw sockets: keeps sockets
+// open, puts downlink batches back in order and acknowledges on the socket
+// they came by. A frozen socket is neither read nor acknowledged.
+struct StripeClient {
+    struct Sock {
+        int fd{-1};
+        Bytes carry;
+        bool frozen{false};
+    };
+    std::uint16_t port;
+    std::string token;
+    std::vector<Sock> socks;
+    std::uint64_t down_seq{0};
+    std::map<std::uint64_t, Bytes> early;
+    std::vector<int> close_codes;
+    std::function<void(const Bytes&)> on_frames;
+
+    StripeClient(std::uint16_t port_in, std::string token_in) : port(port_in), token(std::move(token_in)) {}
+    ~StripeClient() {
+        for (auto& s : socks) {
+            if (s.fd >= 0) ::close(s.fd);
+        }
+    }
+    StripeClient(const StripeClient&) = delete;
+    StripeClient& operator=(const StripeClient&) = delete;
+
+    bool open() {
+        Sock s;
+        s.fd = open_v2(port, token, down_seq, s.carry, nullptr, ".s");
+        if (s.fd < 0) return false;
+        socks.push_back(std::move(s));
+        return true;
+    }
+    std::size_t live() const {
+        return static_cast<std::size_t>(
+            std::count_if(socks.begin(), socks.end(), [](const Sock& s) { return s.fd >= 0 && !s.frozen; }));
+    }
+    Sock* any_live() {
+        for (auto& s : socks) {
+            if (s.fd >= 0 && !s.frozen) return &s;
+        }
+        return nullptr;
+    }
+    void deliver(std::uint64_t seq, Bytes frames) {
+        if (seq <= down_seq) return;
+        early[seq] = std::move(frames);
+        while (!early.empty() && early.begin()->first == down_seq + 1) {
+            down_seq = early.begin()->first;
+            if (on_frames) on_frames(early.begin()->second);
+            early.erase(early.begin());
+        }
+    }
+    // Keeps `want` sockets, reads what came within 100 ms, acknowledges.
+    void round(std::size_t want) {
+        while (live() < want && open()) {
+        }
+        std::vector<pollfd> pfds;
+        for (const auto& s : socks) {
+            if (s.fd >= 0 && !s.frozen) pfds.push_back({s.fd, POLLIN, 0});
+        }
+        (void)::poll(pfds.data(), pfds.size(), 100);
+        for (auto& s : socks) {
+            if (s.fd < 0 || s.frozen) continue;
+            bool eof = false;
+            for (pollfd p{s.fd, POLLIN, 0}; ::poll(&p, 1, 0) > 0;) {
+                std::array<std::uint8_t, 65536> chunk{};
+                const ssize_t got = ::recv(s.fd, chunk.data(), chunk.size(), 0);
+                if (got <= 0) {
+                    eof = true;
+                    break;
+                }
+                s.carry.insert(s.carry.end(), chunk.begin(), chunk.begin() + got);
+            }
+            std::uint8_t opcode = 0;
+            Bytes payload;
+            bool batches = false;
+            while (take_ws_frame(s.carry, opcode, payload)) {
+                if (opcode == 0x8) {
+                    close_codes.push_back(payload.size() >= 2 ? (payload[0] << 8) | payload[1] : 0);
+                    eof = true;
+                    break;
+                }
+                if (opcode != 0x2 || payload.size() < 19 || payload[0] != 0x01) continue;  // ACK, ping
+                const std::size_t pad = (static_cast<std::size_t>(payload[17]) << 8) | payload[18];
+                deliver(rd64(payload, 1), Bytes(payload.begin() + 19, payload.end() - static_cast<std::ptrdiff_t>(pad)));
+                batches = true;
+            }
+            if (batches && !eof) {
+                Bytes ack{0x02};
+                put64(ack, down_seq);
+                ack.push_back(0);
+                ack.push_back(0);
+                (void)send_all(s.fd, ws_client_frame(0x2, ack));
+            }
+            if (eof) {
+                ::close(s.fd);
+                s.fd = -1;
+            }
+        }
+    }
+};
+
+}  // namespace
+
+TEST(WebGateway, StripedSessionSpreadsReordersAndRoutesAroundAFrozenSocket) {
+    Harness h([](mtdd::WebConfig& web) {
+        web.stripes = 2;
+        web.stripe_kib_min = 8;
+        web.stripe_kib_max = 8;
+        web.stripe_resend = 300ms;
+    });
+    Front front(h.gateway->port());
+    const auto bootstrap = h.bridge(front);
+    Response created;
+    const auto token = h.create(front, bootstrap, created);
+    ASSERT_FALSE(token.empty());
+    StripeClient client(h.gateway->port(), token);
+    ASSERT_TRUE(client.open());
+    ASSERT_TRUE(client.open());
+    {
+        // A single-socket v2 WebSocket never joins a striped session.
+        Bytes other;
+        int status = 0;
+        EXPECT_LT(open_v2(h.gateway->port(), token, 0, other, &status), 0);
+        EXPECT_EQ(status, 404);
+    }
+
+    StreamCrypto stream(2);
+    std::vector<Bytes> echoed;
+    client.on_frames = [&](const Bytes& frames) {
+        for (const auto& frame : frames_of(frames)) {
+            if (frame.type != FrameType::data || frame.stream != 5) continue;
+            EXPECT_LE(frame.payload.size(), 4096U) << "striped downlink uses small frames";
+            Bytes message;
+            if (stream.feed(frame.payload, message)) echoed.push_back(message);
+        }
+    };
+    const auto run_until = [&](std::size_t messages) {
+        const auto deadline = std::chrono::steady_clock::now() + 8s;
+        while (echoed.size() < messages && std::chrono::steady_clock::now() < deadline) client.round(2);
+        return echoed.size() >= messages;
+    };
+
+    // Batch 2 overtakes batch 1 on the other socket: the server waits for
+    // the gap, then applies both in order.
+    const Bytes first(6000, 0x31);
+    const Bytes second(3000, 0x32);
+    Bytes opening = frame_bytes(FrameType::open, 5);
+    append(opening, frame_bytes(FrameType::data, 5, stream.first_bytes(first)));
+    const Bytes following = frame_bytes(FrameType::data, 5, stream.next_bytes(second));
+    ASSERT_TRUE(send_all(client.socks[1].fd, ws_client_frame(0x2, v2_batch(2, 0, following))));
+    std::this_thread::sleep_for(50ms);
+    ASSERT_TRUE(send_all(client.socks[0].fd, ws_client_frame(0x2, v2_batch(1, 0, opening))));
+    ASSERT_TRUE(run_until(2)) << "echoes: " << echoed.size();
+    EXPECT_EQ(echoed[0], first);
+    EXPECT_EQ(echoed[1], second);
+    // 8 KiB per socket: sockets are retired, closed with 4001 once drained,
+    // and replaced.
+    EXPECT_GE(h.gateway->counters().stripe_retired, 1U);
+    const auto deadline = std::chrono::steady_clock::now() + 3s;
+    while (std::find(client.close_codes.begin(), client.close_codes.end(), 4001) == client.close_codes.end() &&
+           std::chrono::steady_clock::now() < deadline) {
+        client.round(2);
+    }
+    EXPECT_NE(std::find(client.close_codes.begin(), client.close_codes.end(), 4001), client.close_codes.end());
+    client.round(2);  // the replacement
+    EXPECT_GE(h.gateway->counters().stripe_sockets, 3U);
+
+    // A fresh socket freezes: it is the least loaded, so the server puts a
+    // batch on it, gets no ack, leaves it and sends the batch again. (The
+    // batch goes up on another fresh socket: one the server is about to
+    // close would lose it, and this client does not resend.)
+    ASSERT_TRUE(client.open());
+    const int sender = client.socks.back().fd;
+    ASSERT_TRUE(client.open());
+    client.socks.back().frozen = true;
+    const Bytes third(12000, 0x33);
+    ASSERT_TRUE(send_all(sender, ws_client_frame(0x2, v2_batch(3, client.down_seq,
+                                                              frame_bytes(FrameType::data, 5,
+                                                                          stream.next_bytes(third))))));
+    const bool third_back = run_until(3);
+    std::string state = "down_seq " + std::to_string(client.down_seq) + ", early " +
+                        std::to_string(client.early.size()) + ", live " + std::to_string(client.live()) +
+                        ", sockets " + std::to_string(client.socks.size()) + ", frozen " +
+                        std::to_string(h.gateway->counters().stripe_frozen) + ", retired " +
+                        std::to_string(h.gateway->counters().stripe_retired) + ", joined " +
+                        std::to_string(h.gateway->counters().stripe_sockets) + ", 404 " +
+                        std::to_string(h.gateway->counters().local_404);
+    ASSERT_TRUE(third_back) << state;
+    EXPECT_EQ(echoed[2], third);
+    EXPECT_GE(h.gateway->counters().stripe_frozen, 1U);
+    EXPECT_EQ(h.gateway->counters().streams_live, 1U);
+    EXPECT_EQ(h.gateway->counters().session_ends[static_cast<std::size_t>(mtdd::web::SessionEnd::protocol_error)],
+              0U);
+}
+
 TEST(WebGateway, UserModesWithoutWebEndTheSessionAndTheBridge) {
     Harness h([](mtdd::WebConfig& web) { web.carrier = "https"; });
     Front front(h.gateway->port());
@@ -1009,6 +1230,19 @@ void run_bridge_under_node(const std::string& carrier, const std::string& bounda
             web.stall_rotate_seconds_min = 1s;
             web.stall_rotate_seconds_max = 1s;
         }
+        if (scenario == "stripes" || scenario == "stripes-freeze") {
+            web.stripes = 3;
+            web.stripe_kib_min = 8;
+            web.stripe_kib_max = 12;
+            web.stripe_resend = 500ms;
+        }
+#ifdef MTDD_WEBRTC
+        if (scenario == "rtc-unavailable") {
+            web.rtc_listen = {{"127.0.0.1", 0}};
+            web.rtc_public_ip = "127.0.0.1";
+            web.rtc_delay = 0s;
+        }
+#endif
     });
     Bytes dd{0xdd};
     const auto secret = secret_bytes();
@@ -1026,6 +1260,14 @@ void run_bridge_under_node(const std::string& carrier, const std::string& bounda
     if (scenario == "resume") {
         EXPECT_EQ(h.gateway->counters().ws_resumes, 1U);
     }
+    if (scenario == "rtc-unavailable") {
+        // The bridge said its document has no RTCPeerConnection, and never offered.
+        // The "port" boundary is Desktop's loopback page: absent.loopback.
+        const auto counters = h.gateway->counters();
+        EXPECT_EQ(counters.rtc_bridges, (std::array<std::uint64_t, 4>{0, 0, 1, 0}));
+        EXPECT_EQ(counters.rtc_bridges_live[2], 0U);  // the session has ended
+        EXPECT_EQ(h.gateway->counters().rtc_offers, 0U);
+    }
     if (scenario == "freeze") {
         EXPECT_EQ(h.gateway->counters().ws_resumes, 1U);
         EXPECT_GE(h.gateway->counters().ws_rotations, 1U);
@@ -1033,6 +1275,11 @@ void run_bridge_under_node(const std::string& carrier, const std::string& bounda
     if (rotate) {
         EXPECT_GE(h.gateway->counters().ws_rotations, 1U);
         EXPECT_EQ(h.gateway->counters().ws_resumes, 0U);
+    }
+    if (scenario == "stripes" || scenario == "stripes-freeze") {
+        EXPECT_GE(h.gateway->counters().stripe_sockets, 6U);
+        EXPECT_GE(h.gateway->counters().stripe_retired, 1U);
+        EXPECT_EQ(h.gateway->counters().ws_rotations, 0U) << "striping replaces rotation";
     }
     // {"t":"close"} from the app deletes the session.
     EXPECT_TRUE(wait_for([&] { return h.gateway->counters().sessions_live == 0; }, 3000ms));
@@ -1042,6 +1289,176 @@ void run_bridge_under_node(const std::string& carrier, const std::string& bounda
 } // namespace
 
 TEST(WebGateway, BridgeScriptRunsEndToEndOverWebSocket) { run_bridge_under_node("websocket"); }
+
+#ifdef MTDD_WEBRTC
+TEST(WebGateway, WebRtcBridgeKeepsWebSocketWhenTheApiIsAbsent) {
+    run_bridge_under_node("websocket", "port", "rtc-unavailable");
+}
+
+TEST(WebGateway, WebRtcOfferRequiresAV2WebSocketAndRateLimitsRetries) {
+    Harness h([](mtdd::WebConfig& web) {
+        web.rtc_listen = {{"127.0.0.1", 0}};
+        web.rtc_public_ip = "127.0.0.1";
+    });
+    Front front(h.gateway->port());
+    Response response;
+    const auto token = h.create(front, h.bridge(front), response);
+    ASSERT_FALSE(token.empty());
+    const std::vector<std::pair<std::string, std::string>> auth{
+        {"Authorization", "Bearer " + token}, {"Content-Type", "application/sdp"}};
+    EXPECT_TRUE(front.request("POST", "/api/v1/rtc", auth, text_of("invalid SDP"), response));
+    EXPECT_EQ(response.status, 404);
+    Bytes carry;
+    mtdd::io::UniqueFd ws(open_v2(h.gateway->port(), token, 0, carry));
+    ASSERT_TRUE(ws);
+    Front signaling(h.gateway->port());
+    EXPECT_TRUE(signaling.request("POST", "/api/v1/rtc", auth, text_of("invalid SDP"), response));
+    EXPECT_EQ(response.status, 404);
+    Front retry(h.gateway->port());
+    EXPECT_TRUE(retry.request("POST", "/api/v1/rtc", auth, text_of("invalid SDP"), response));
+    EXPECT_EQ(response.status, 429);
+    // A failed attempt waits web.rtc_retry; the bridge is told how long.
+    ASSERT_TRUE(response.headers.contains("retry-after"));
+    EXPECT_GE(std::stoi(response.headers["retry-after"]), 299);
+    EXPECT_LE(std::stoi(response.headers["retry-after"]), 300);
+}
+
+namespace {
+
+// Runs web_rtc_peer.py in `mode` against a session of `h`.
+std::string run_rtc_peer(Harness& h, const char* python, const std::string& mode, int& status) {
+    Front front(h.gateway->port());
+    Response created;
+    const auto token = h.create(front, h.bridge(front), created);
+    EXPECT_FALSE(token.empty());
+    const auto script = std::filesystem::path(__FILE__).parent_path().parent_path() / "support" /
+                        "web_rtc_peer.py";
+    return run_command(std::string("\"") + python + "\" \"" + script.string() + "\" " +
+                           std::to_string(h.gateway->port()) + " " + token + " " + mode + " 2>&1",
+                       status);
+}
+
+std::uint64_t sum(const auto& values) {
+    std::uint64_t total = 0;
+    for (const auto value : values) total += value;
+    return total;
+}
+
+}  // namespace
+
+TEST(WebGateway, WebRtcCarrierPromotesResumesAndReturnsToAChannel) {
+    const char* python = std::getenv("MTDD_WEBRTC_TEST_PYTHON");
+    if (!python || !*python) GTEST_SKIP() << "set MTDD_WEBRTC_TEST_PYTHON to a Python with aiortc and aiohttp";
+    Harness h([](mtdd::WebConfig& web) {
+        web.rtc_listen = {{"127.0.0.1", 0}, {"127.0.0.1", 0}};  // two host candidates
+        web.rtc_public_ip = "127.0.0.1";
+        web.rtc_standby = 0s;
+        web.rtc_return = 5s;
+    }, 2);
+    int status = 0;
+    const auto output = run_rtc_peer(h, python, "return", status);
+    EXPECT_EQ(status, 0) << output;
+    EXPECT_NE(output.find("OK return"), std::string::npos) << output;
+    EXPECT_TRUE(h.dc.header_ok());
+    const auto counters = h.gateway->counters();
+    EXPECT_EQ(counters.ws_resumes, 1U);
+    EXPECT_EQ(counters.rtc_bridges[1], 1U);  // available.app
+    EXPECT_EQ(counters.rtc_bridges_live[1], 1U);
+    EXPECT_EQ(counters.rtc_channels_live[1], counters.sessions_webrtc);
+    EXPECT_EQ(counters.rtc_offers, 2U);
+    EXPECT_EQ(counters.rtc_established, 2U);
+    EXPECT_EQ(counters.rtc_returns, 1U);
+    // The first channel ended (the peer closed it) and the session went on
+    // over the WebSocket: one fallback, with its reason.
+    EXPECT_EQ(counters.rtc_fallbacks, 1U);
+    EXPECT_EQ(sum(counters.rtc_ends), 1U);
+    EXPECT_EQ(sum(counters.rtc_setup_failures), 0U);
+    EXPECT_EQ(counters.rtc_paths[0] + counters.rtc_paths[1], 2U);
+    EXPECT_NE(counters.rtc_ports[0], counters.rtc_ports[1]);
+    // The first channel's shape is filed under its own reason.
+    std::uint64_t shaped = 0, down = 0;
+    for (const auto& shape : counters.rtc_channel_ends) {
+        shaped += sum(shape.lifetime_ms.counts);
+        EXPECT_EQ(sum(shape.lifetime_ms.counts), sum(shape.silence_ms.counts));
+        down += shape.down_bytes.sum;
+    }
+    EXPECT_GE(shaped, 1U);
+    EXPECT_GE(down, 40000U);
+}
+
+// Manual: MTDD_WEBRTC_BENCH=<rtc_buffer_kib> prints the rate over a 120 ms RTT.
+TEST(WebGateway, BenchmarkWebRtcRateOverARoundTripOf120Ms) {
+    const char* python = std::getenv("MTDD_WEBRTC_TEST_PYTHON");
+    const char* buffer = std::getenv("MTDD_WEBRTC_BENCH");
+    if (!python || !*python || !buffer || !*buffer) GTEST_SKIP() << "set MTDD_WEBRTC_BENCH and MTDD_WEBRTC_TEST_PYTHON";
+    const auto kib = static_cast<std::size_t>(std::stoul(buffer));
+    Harness h([kib](mtdd::WebConfig& web) {
+        web.rtc_listen = {{"127.0.0.1", 0}};
+        web.rtc_public_ip = "127.0.0.1";
+        web.rtc_standby = 0s;
+        web.rtc_buffer_kib = kib;
+    }, 2);
+    int status = 0;
+    const auto output = run_rtc_peer(h, python, "speed", status);
+    EXPECT_EQ(status, 0) << output;
+    std::printf("rtc_buffer_kib=%zu: %s\n", kib, output.c_str());
+}
+
+TEST(WebGateway, WebRtcChannelFollowsTheBrowserToANewNatPort) {
+    const char* python = std::getenv("MTDD_WEBRTC_TEST_PYTHON");
+    if (!python || !*python) GTEST_SKIP() << "set MTDD_WEBRTC_TEST_PYTHON to a Python with aiortc and aiohttp";
+    Harness h([](mtdd::WebConfig& web) {
+        web.rtc_listen = {{"127.0.0.1", 0}};
+        web.rtc_public_ip = "127.0.0.1";
+        web.rtc_standby = 0s;
+    }, 2);
+    int status = 0;
+    const auto output = run_rtc_peer(h, python, "rebind", status);
+    EXPECT_EQ(status, 0) << output;
+    EXPECT_NE(output.find("OK rebind"), std::string::npos) << output;
+    const auto counters = h.gateway->counters();
+    EXPECT_EQ(counters.rtc_established, 1U);
+    EXPECT_EQ(counters.rtc_path_moves, 1U);
+    EXPECT_EQ(counters.rtc_fallbacks, 0U);
+    EXPECT_EQ(counters.ws_resumes, 0U);
+}
+
+TEST(WebGateway, WebRtcBridgeRunsInDesktopIframe) {
+    const char* python = std::getenv("MTDD_WEBRTC_TEST_PYTHON");
+    if (!python || !std::getenv("MTDD_WEBRTC_TEST_CHROMIUM"))
+        GTEST_SKIP() << "set MTDD_WEBRTC_TEST_PYTHON and MTDD_WEBRTC_TEST_CHROMIUM for Chromium smoke";
+    const auto tls_port = free_port();
+    ASSERT_NE(tls_port, 0);
+    const auto host = "127.0.0.1:" + std::to_string(tls_port);
+    Harness h([&](mtdd::WebConfig& web) {
+        web.hosts = {host};
+        web.rtc_listen = {{"127.0.0.1", 0}};
+        web.rtc_public_ip = "127.0.0.1";
+        web.rtc_delay = 0s;
+        web.rtc_standby = 0s;
+    }, 2);
+    Bytes dd{0xdd};
+    append(dd, secret_bytes());
+    const auto capability = mtdd::web::base64url(mtdd::web::derive_capability(dd, host, ""));
+    const auto script = std::filesystem::path(__FILE__).parent_path().parent_path() / "support" /
+                        "web_rtc_browser.py";
+    int status = 0;
+    const auto output = run_command(std::string("\"") + python + "\" \"" + script.string() + "\" " +
+                                    std::to_string(h.gateway->port()) + " " + std::to_string(tls_port) + " " +
+                                    capability + " 2>&1", status);
+    EXPECT_EQ(status, 0) << output;
+    EXPECT_TRUE(h.dc.header_ok());
+    EXPECT_EQ(h.gateway->counters().rtc_established, 1U);
+    EXPECT_EQ(h.gateway->counters().ws_resumes, 1U);
+    EXPECT_EQ(h.gateway->counters().rtc_bridges[3], 1U);  // available.loopback
+    // The real bridge said why it left the channel (the test closes it).
+    const auto counters = h.gateway->counters();
+    std::uint64_t told = 0;
+    for (const auto& by_server : counters.rtc_bridge_ends) told += sum(by_server);
+    EXPECT_EQ(told, 1U);
+    EXPECT_EQ(sum(counters.rtc_bridge_ends[7]), 0U) << "a reason the server does not know";
+}
+#endif
 
 TEST(WebGateway, BridgeScriptRunsEndToEndOverHttps) { run_bridge_under_node("https"); }
 
@@ -1055,6 +1472,16 @@ TEST(WebGateway, BridgeScriptResumesALostWebSocket) {
 
 TEST(WebGateway, BridgeScriptLeavesAFrozenWebSocketAndRotatesAfterwards) {
     run_bridge_under_node("websocket", "webview", "freeze");
+}
+
+TEST(WebGateway, BridgeScriptStripesOverShortLivedSockets) { run_bridge_under_node("websocket", "webview", "stripes"); }
+
+TEST(WebGateway, BridgeScriptStripesAroundFrozenSockets) {
+    run_bridge_under_node("websocket", "webview", "stripes-freeze");
+}
+
+TEST(WebGateway, BridgeScriptStripesThroughTheLoopbackParent) {
+    run_bridge_under_node("websocket", "port", "stripes");
 }
 
 TEST(WebGateway, StallNeedsBackoffWithoutAcksForTheWholePeriod) {

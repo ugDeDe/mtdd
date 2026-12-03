@@ -539,10 +539,39 @@ struct ControlServer::Impl {
                        {"local_404", web->local_404},
                        {"ws_resumes", web->ws_resumes},
                        {"ws_rotations", web->ws_rotations},
-                       {"stalled", web->stalled}};
+                       {"sessions_webrtc", web->sessions_webrtc},
+                       {"rtc_offers", web->rtc_offers},
+                       {"rtc_established", web->rtc_established},
+                       {"rtc_fallbacks", web->rtc_fallbacks},
+                       {"rtc_returns", web->rtc_returns},
+                       {"rtc_path_moves", web->rtc_path_moves},
+                       {"stalled", web->stalled},
+                       {"stripe_sockets", web->stripe_sockets},
+                       {"stripe_retired", web->stripe_retired},
+                       {"stripe_frozen", web->stripe_frozen}};
       json ends = json::object();
       for (const auto& [reason, count] : web->session_ends) ends[reason] = count;
       data["stats"]["session_ends"] = std::move(ends);
+      for (const auto& [name, list] : {std::pair{"rtc_bridges", &web->rtc_bridges},
+                                       std::pair{"rtc_bridges_live", &web->rtc_bridges_live},
+                                       std::pair{"rtc_channels_live", &web->rtc_channels_live},
+                                       std::pair{"rtc_bridge_ends", &web->rtc_bridge_ends},
+                                       std::pair{"rtc_setup_failures", &web->rtc_setup_failures},
+                                       std::pair{"rtc_ends", &web->rtc_ends},
+                                       std::pair{"rtc_paths", &web->rtc_paths}}) {
+        json counts = json::object();
+        for (const auto& [label, count] : *list) counts[label] = count;
+        data["stats"][name] = std::move(counts);
+      }
+      // {"mtdd_web_rtc_channel_seconds": {"stalled": {"le": [...], "counts": [...], "sum": s}}}
+      json shapes = json::object();
+      for (const auto& h : web->rtc_histograms) {
+        json le = json::array();
+        for (const auto limit : h.bounds) le.push_back(static_cast<double>(limit) / h.scale);
+        shapes[h.name][h.reason] = {{"le", std::move(le)}, {"counts", h.counts},
+                                    {"sum", static_cast<double>(h.sum) / h.scale}};
+      }
+      data["stats"]["rtc_channel_ends"] = std::move(shapes);
       json misses = json::object();
       for (const auto& [reason, count] : web->local_404_reasons) misses[reason] = count;
       data["stats"]["local_404_reasons"] = std::move(misses);

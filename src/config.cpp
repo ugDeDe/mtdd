@@ -405,6 +405,18 @@ bool web_base_path(const std::string& path) {
     return !start;
 }
 
+constexpr std::size_t kMaxRtcListen = 4;
+
+// As written: one address as a string, several as an array, none as "".
+nlohmann::json rtc_listen_view(const std::vector<WebRtcListen>& listen) {
+    if (listen.empty()) return "";
+    auto entry = [](const WebRtcListen& item) { return item.host + ":" + std::to_string(item.port); };
+    if (listen.size() == 1) return entry(listen.front());
+    auto result = nlohmann::json::array();
+    for (const auto& item : listen) result.push_back(entry(item));
+    return result;
+}
+
 std::vector<std::string> string_list(const nlohmann::json& value, const char* key, std::size_t limit) {
     std::vector<std::string> out;
     if (!value.contains(key)) return out;
@@ -432,7 +444,10 @@ void parse_web(const nlohmann::json& value, Config& config, const std::filesyste
         "token_key_path", "tls_cert_path", "tls_key_path", "long_poll_seconds", "reconnect_grace_seconds", "batch_bytes",
         "max_sessions", "max_sessions_per_user", "max_streams_per_session", "rotate_kib_min", "rotate_kib_max",
         "rotate_seconds_min", "rotate_seconds_max", "pad_bucket_max_bytes", "coalesce_ms", "stall_seconds",
-        "stall_rotate_seconds_min", "stall_rotate_seconds_max"};
+        "stall_rotate_seconds_min", "stall_rotate_seconds_max", "stripes", "stripe_kib_min", "stripe_kib_max",
+        "stripe_resend_ms", "rtc_listen", "rtc_public_ip", "rtc_delay_seconds", "rtc_probe_ms",
+        "rtc_standby_seconds", "rtc_retry_seconds", "rtc_return_seconds", "rtc_attempts", "rtc_buffer_kib", "max_rtc_associations",
+        "max_rtc_associations_per_user"};
     for (const auto& [key, field] : value.items()) {
         (void)field;
         if (!allowed.contains(key)) throw std::invalid_argument("unknown web option: " + key);
@@ -512,6 +527,55 @@ void parse_web(const nlohmann::json& value, Config& config, const std::filesyste
     if (web.pad_bucket_max != 0 && (web.pad_bucket_max < 128 || (web.pad_bucket_max & (web.pad_bucket_max - 1)) != 0))
         throw std::invalid_argument("web.pad_bucket_max_bytes must be 0 or a power of two from 128 to 16384");
     web.coalesce = std::chrono::milliseconds(number(value, "coalesce_ms", 0, 0, 50));
+    web.stripes = number(value, "stripes", 0, 0, 8);
+    if (web.stripes == 1) throw std::invalid_argument("web.stripes must be 0 (off) or 2..8");
+    web.stripe_kib_min = number(value, "stripe_kib_min", 8, 4, 4096);
+    web.stripe_kib_max = number(value, "stripe_kib_max", std::max<std::uint64_t>(web.stripe_kib_min, 12), 4, 4096);
+    if (web.stripe_kib_min > web.stripe_kib_max)
+        throw std::invalid_argument("web.stripe_kib_min must not exceed web.stripe_kib_max");
+    web.stripe_resend = std::chrono::milliseconds(number(value, "stripe_resend_ms", 2000, 300, 30000));
+    // "IPv4:port" or an array of up to four of them (one candidate each).
+    std::vector<std::string> rtc_listen;
+    if (value.contains("rtc_listen") && value.at("rtc_listen").is_array()) {
+        rtc_listen = string_list(value, "rtc_listen", kMaxRtcListen);
+        if (rtc_listen.empty()) throw std::invalid_argument("web.rtc_listen must not be an empty array");
+    } else if (auto single = text(value, "rtc_listen", ""); !single.empty()) {
+        rtc_listen.push_back(std::move(single));
+    }
+    web.rtc_public_ip = text(value, "rtc_public_ip", "");
+    web.rtc_delay = std::chrono::seconds(number(value, "rtc_delay_seconds", 5, 0, 60));
+    web.rtc_probe = std::chrono::milliseconds(number(value, "rtc_probe_ms", 3000, 500, 30000));
+    web.rtc_standby = std::chrono::seconds(number(value, "rtc_standby_seconds", 30, 0, 120));
+    web.rtc_retry = std::chrono::seconds(number(value, "rtc_retry_seconds", 300, 1, 3600));
+    web.rtc_return = std::chrono::seconds(number(value, "rtc_return_seconds", 15, 1, 3600));
+    web.rtc_attempts = number(value, "rtc_attempts", 3, 1, 10);
+    web.rtc_buffer_kib = number(value, "rtc_buffer_kib", 1024, 64, 16384);
+    web.max_rtc_associations = number(value, "max_rtc_associations", 256, 1, 65536);
+    web.max_rtc_associations_per_user = number(value, "max_rtc_associations_per_user", 8, 1, 65536);
+    if (!rtc_listen.empty()) {
+#ifndef MTDD_WEBRTC
+        throw std::invalid_argument("web.rtc_listen requires a build with MTDD_WEBRTC");
+#endif
+        in_addr address{};
+        for (const auto& entry : rtc_listen) {
+            WebRtcListen listen;
+            if (!split_address(entry, listen.host, listen.port) ||
+                inet_pton(AF_INET, listen.host.c_str(), &address) != 1)
+                throw std::invalid_argument("web.rtc_listen entries must be IPv4:port");
+            for (const auto& other : web.rtc_listen) {
+                if (other.port == listen.port && listen.port != 0)
+                    throw std::invalid_argument("web.rtc_listen ports must differ");
+            }
+            web.rtc_listen.push_back(std::move(listen));
+        }
+        if (inet_pton(AF_INET, web.rtc_public_ip.c_str(), &address) != 1 || address.s_addr == INADDR_ANY ||
+            address.s_addr == INADDR_BROADCAST || IN_MULTICAST(ntohl(address.s_addr)))
+            throw std::invalid_argument("web.rtc_public_ip must be a unicast IPv4 address");
+        if (!web.enabled || web.stripes || web.carrier != "websocket")
+            throw std::invalid_argument("WebRTC requires WEB with the non-striped websocket carrier");
+    } else if (!web.rtc_public_ip.empty()) {
+        throw std::invalid_argument("web.rtc_public_ip requires web.rtc_listen");
+    }
     if (!web.enabled) return;
     if (web.hosts.empty()) throw std::invalid_argument("web.hosts is required when tls_domain is not set");
     if (web.decoy_port == 0) throw std::invalid_argument("web.decoy is required: the site the WEB hosts serve");
@@ -1001,7 +1065,22 @@ nlohmann::json Config::public_view() const {
           {"coalesce_ms", web.coalesce.count()},
           {"stall_seconds", web.stall.count()},
           {"stall_rotate_seconds_min", web.stall_rotate_seconds_min.count()},
-          {"stall_rotate_seconds_max", web.stall_rotate_seconds_max.count()}}},
+          {"stall_rotate_seconds_max", web.stall_rotate_seconds_max.count()},
+          {"stripes", web.stripes},
+          {"stripe_kib_min", web.stripe_kib_min},
+          {"stripe_kib_max", web.stripe_kib_max},
+           {"stripe_resend_ms", web.stripe_resend.count()},
+           {"rtc_listen", rtc_listen_view(web.rtc_listen)},
+           {"rtc_return_seconds", web.rtc_return.count()},
+           {"rtc_public_ip", web.rtc_public_ip},
+           {"rtc_delay_seconds", web.rtc_delay.count()},
+           {"rtc_probe_ms", web.rtc_probe.count()},
+           {"rtc_standby_seconds", web.rtc_standby.count()},
+           {"rtc_retry_seconds", web.rtc_retry.count()},
+           {"rtc_attempts", web.rtc_attempts},
+           {"rtc_buffer_kib", web.rtc_buffer_kib},
+           {"max_rtc_associations", web.max_rtc_associations},
+           {"max_rtc_associations_per_user", web.max_rtc_associations_per_user}}},
         {"device_window_seconds", device_window.count()}};
 }
 

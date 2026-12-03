@@ -59,7 +59,23 @@ struct MediaShapingRule {
 // WEB proxy gateway (docs/web-proxy.md). A TLS front (Caddy) sends every
 // request of the WEB hosts as plain HTTP/1.1 to `listen`; authenticated bridge
 // and carrier requests are served here, everything else goes to `decoy`.
+struct WebRtcListen {
+    std::string host;
+    std::uint16_t port{0};
+    bool operator==(const WebRtcListen&) const = default;
+};
+
 struct WebConfig {
+    // WebRTC UDP sockets (one host candidate each, the first preferred).
+    std::vector<WebRtcListen> rtc_listen;
+    std::string rtc_public_ip;
+    // rtc_return: wait after a working channel ends before the next try.
+    std::chrono::seconds rtc_delay{5}, rtc_standby{30}, rtc_retry{300}, rtc_return{15};
+    std::chrono::milliseconds rtc_probe{3000};
+    std::size_t rtc_attempts{3}, max_rtc_associations{256}, max_rtc_associations_per_user{8};
+    // SCTP send and receive buffer of each association: what a channel can
+    // have in flight, so its speed limit is this over the RTT.
+    std::size_t rtc_buffer_kib{1024};
     bool enabled{false};
     std::string listen_host{"127.0.0.1"};
     std::uint16_t listen_port{18080};
@@ -125,6 +141,18 @@ struct WebConfig {
     // defaults to min.
     std::chrono::seconds stall_rotate_seconds_min{30};
     std::chrono::seconds stall_rotate_seconds_max{90};
+    // Striping (carrier v2): the bridge keeps this many WebSockets of one
+    // session open at once and both ends spread batches over them, so no
+    // single connection carries much: each socket is closed and replaced
+    // once its volume (both directions) reaches a limit drawn from
+    // [stripe_kib_min, stripe_kib_max] KiB. A socket whose batch waits
+    // longer than stripe_resend (plus in-flight bytes at 32 KB/s) is taken
+    // for frozen: its batches go again on the others. 0 (the default) = off;
+    // else 2..8. Replaces web.rotate_* for sessions that stripe.
+    std::size_t stripes{0};
+    std::uint64_t stripe_kib_min{8};
+    std::uint64_t stripe_kib_max{12};
+    std::chrono::milliseconds stripe_resend{2000};
 };
 
 struct ShapingConfig {

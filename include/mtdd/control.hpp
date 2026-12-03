@@ -895,7 +895,34 @@ class Statistics {
     uint64_t local_404{0};          // authentic credentials used the wrong way
     uint64_t ws_resumes{0};         // sessions continued on a new WebSocket
     uint64_t ws_rotations{0};       // WebSockets replaced as planned
+    uint64_t sessions_webrtc{0};    // live sessions carried by a WebRTC DataChannel
+    uint64_t rtc_offers{0};         // SDP offers accepted
+    uint64_t rtc_established{0};    // channels that became a session's carrier
+    uint64_t rtc_returns{0};        // ...in a session that had one before
+    uint64_t rtc_fallbacks{0};      // channels lost while the session went on over a WebSocket
+    uint64_t rtc_path_moves{0};     // channels whose UDP path moved
+    // (label, count): bridges by API ("available"/"absent"), why channels
+    // failed to start or ended, first selected path by UDP port.
+    std::vector<std::pair<std::string, uint64_t>> rtc_bridges, rtc_setup_failures, rtc_ends, rtc_paths;
+    // Bridge kind "api.embed" (as rtc_bridges): live sessions, and those on a channel now.
+    std::vector<std::pair<std::string, uint64_t>> rtc_bridges_live, rtc_channels_live;
+    // Channels the bridge left, "bridge.server" reasons (non-zero only).
+    std::vector<std::pair<std::string, uint64_t>> rtc_bridge_ends;
+    // Active channels by their own end reason: lifetime, downlink and the
+    // browser's silence at the end (mtdd_web_rtc_channel_*).
+    struct Histogram {
+        std::string name;    // metric name
+        std::string reason;  // label
+        double scale{1};     // divides bounds and sum (ms -> s)
+        std::vector<uint64_t> bounds;
+        std::vector<uint64_t> counts;  // bounds.size() + 1, not cumulative
+        uint64_t sum{0};
+    };
+    std::vector<Histogram> rtc_histograms;
     uint64_t stalled{0};            // carrier sockets dropped as frozen
+    uint64_t stripe_sockets{0};     // WebSockets that joined a striped session
+    uint64_t stripe_retired{0};     // striped sockets closed at their volume limit
+    uint64_t stripe_frozen{0};      // striped sockets left with an unacked batch
     // (reason, count): why sessions ended and why a 404 was local.
     std::vector<std::pair<std::string, uint64_t>> session_ends;
     std::vector<std::pair<std::string, uint64_t>> local_404_reasons;

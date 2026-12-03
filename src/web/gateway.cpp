@@ -16,6 +16,9 @@
 #include "mtdd/control.hpp"
 #include "mtdd/protocol.hpp"
 #include "mtdd/web_session.hpp"
+#ifdef MTDD_WEBRTC
+#include "rtc/transport.hpp"
+#endif
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -52,6 +55,18 @@ using Bytes = std::vector<std::uint8_t>;
 constexpr std::uint64_t kListenerTag = 1;
 constexpr std::uint64_t kWakeTag = 2;
 constexpr std::uint64_t kTimerTag = 3;  // coalescing deadlines
+#ifdef MTDD_WEBRTC
+constexpr std::uint64_t kRtcTimerTag = 5;
+constexpr std::uint64_t kRtcSocketTag = 16;  // + the index of the web.rtc_listen entry
+constexpr std::size_t kRtcBatch = 48U * 1024U;
+constexpr auto kRtcSetupTimeout = std::chrono::seconds(40);
+// A channel that carried the session this long was a good one: the next try
+// after it ends waits only web.rtc_return; shorter ones double the wait.
+constexpr auto kRtcHealthy = std::chrono::seconds(60);
+// The bridge keeps its own copy of the schedule; the server allows an offer
+// this much earlier so the two clocks never disagree into a 429.
+constexpr auto kRtcSlack = std::chrono::seconds(2);
+#endif
 constexpr std::uint64_t kKindShift = 60;
 constexpr std::uint64_t kConnKind = 1;
 constexpr std::uint64_t kDecoyKind = 2;
@@ -68,6 +83,15 @@ constexpr std::size_t kWsOutLimit = 2U << 20;
 constexpr std::size_t kAckBytes = 256U * 1024U;
 // v2 coalescing (web.coalesce): a downlink below this waits for more.
 constexpr std::size_t kCoalesceBytes = 16U * 1024U;
+// Striping (web.stripes): downlink DATA frames and messages stay small, so a
+// socket ends close to its volume limit and batches spread over sockets.
+constexpr std::size_t kStripeDataFrame = 4096;
+constexpr std::size_t kStripeMinMessage = 1024;
+constexpr std::size_t kStripeMaxMessage = 16U * 1024U;
+// Uplink batches a striped session keeps while an earlier one is on its way.
+constexpr std::size_t kStripeReorderBytes = 4U << 20;
+// Close code of a striped socket retired at its volume limit.
+constexpr std::uint16_t kStripeRetiredCode = 4001;
 // Live bridge bootstraps (two minutes each): room for a mass reconnect of
 // tens of thousands of devices after a restart.
 constexpr std::size_t kMaxBootstraps = 65536;
@@ -194,7 +218,36 @@ struct AtomicCounters {
     std::atomic<std::uint64_t> handoffs{0};
     std::atomic<std::uint64_t> ws_resumes{0};
     std::atomic<std::uint64_t> ws_rotations{0};
+    std::atomic<std::uint64_t> sessions_webrtc{0}, rtc_offers{0}, rtc_established{0}, rtc_fallbacks{0};
+    std::atomic<std::uint64_t> rtc_returns{0}, rtc_path_moves{0};
+    std::array<std::atomic<std::uint64_t>, 4> rtc_bridges{}, rtc_bridges_live{}, rtc_channels_live{};  // kRtcBridgeNames
+    std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(RtcEnd::count)> rtc_setup_failures{};
+    std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(RtcEnd::count)> rtc_ends{};
+    std::array<std::atomic<std::uint64_t>, kMaxRtcSockets> rtc_paths{};  // first selected path, by socket
+    struct Histogram {
+        std::array<std::atomic<std::uint64_t>, kRtcBuckets + 1> counts{};
+        std::atomic<std::uint64_t> sum{0};
+        void add(const std::array<std::uint64_t, kRtcBuckets>& bounds, std::uint64_t value) {
+            const auto bucket = static_cast<std::size_t>(std::ranges::lower_bound(bounds, value) - bounds.begin());
+            counts[bucket].fetch_add(1, std::memory_order_relaxed);
+            sum.fetch_add(value, std::memory_order_relaxed);
+        }
+        void load(RtcHistogram& out) const {
+            for (std::size_t i = 0; i < counts.size(); ++i) out.counts[i] = counts[i].load(std::memory_order_relaxed);
+            out.sum = sum.load(std::memory_order_relaxed);
+        }
+    };
+    struct ChannelEnd {
+        Histogram lifetime_ms, down_bytes, silence_ms;
+    };
+    std::array<ChannelEnd, static_cast<std::size_t>(RtcEnd::count)> rtc_channel_ends{};
+    std::array<std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(RtcEnd::count) + 1>,
+               kRtcBridgeEndNames.size()> rtc_bridge_ends{};
+    std::array<Histogram, kRtcBridgeEndNames.size()> rtc_bridge_silence_ms{};
     std::atomic<std::uint64_t> stalled{0};
+    std::atomic<std::uint64_t> stripe_sockets{0};
+    std::atomic<std::uint64_t> stripe_retired{0};
+    std::atomic<std::uint64_t> stripe_frozen{0};
     std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(SessionEnd::count)> session_ends{};
     std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(Miss::count)> misses{};
 };
@@ -215,6 +268,15 @@ struct Shared {
         }
         hosts.insert(web.hosts.begin(), web.hosts.end());
         allowed_users.insert(web.users.begin(), web.users.end());
+#ifdef MTDD_WEBRTC
+        if (!web.rtc_listen.empty()) {
+            rtc_context = std::make_unique<rtc::Context>(web.rtc_buffer_kib * 1024);
+            for (const auto& listen : web.rtc_listen) {
+                rtc_udp.push_back(std::make_unique<rtc::Udp>(listen.host, listen.port));
+                rtc_sockets.push_back(rtc_udp.back().get());
+            }
+        }
+#endif
     }
 
     void add_token(const std::string& token) {
@@ -260,6 +322,34 @@ struct Shared {
     std::mutex sessions_mutex;
     std::unordered_map<std::string, std::size_t> user_sessions;
     std::size_t total_sessions{0};
+#ifdef MTDD_WEBRTC
+    std::unique_ptr<rtc::Context> rtc_context;
+    std::vector<std::unique_ptr<rtc::Udp>> rtc_udp;  // one per web.rtc_listen entry
+    std::vector<rtc::Udp*> rtc_sockets;
+    std::mutex rtc_paths_mutex;
+    std::unordered_map<std::uint64_t, std::size_t> rtc_path_owners;
+    std::size_t total_rtc{0};
+    std::unordered_map<std::string, std::size_t> user_rtc;
+
+    bool reserve_rtc(const std::string& user) {
+        const std::lock_guard lock{sessions_mutex};
+        if (total_rtc >= web.max_rtc_associations) return false;
+        auto& count = user_rtc[user];
+        if (count >= web.max_rtc_associations_per_user) return false;
+        ++count;
+        ++total_rtc;
+        return true;
+    }
+
+    void release_rtc(const std::string& user) {
+        const std::lock_guard lock{sessions_mutex};
+        const auto found = user_rtc.find(user);
+        if (found != user_rtc.end()) {
+            if (--found->second == 0) user_rtc.erase(found);
+            --total_rtc;
+        }
+    }
+#endif
     std::vector<std::unique_ptr<Loop>> loops;
     std::atomic<bool> stopping{false};
     std::atomic<std::size_t> next_adopt{0};
@@ -312,7 +402,18 @@ struct Loop {
         std::uint64_t ws_ack{0};      // v2: the client's last downlink batch
         bool ws_rotation{false};      // v2: a planned replacement (".r")
         bool ws_knows_gone{false};    // the bridge offered "tproxy-gone" (close 4404)
+        int ws_rtc_api{-1};           // "tproxy-rtc.<0|1>[l]": kRtcBridgeNames index; -1 unsaid
+        int ws_rtc_end{-1};           // "tproxy-rtc-end.<why>.<s>": kRtcBridgeEndNames index
+        std::uint32_t ws_rtc_end_silence{0};  // seconds
         std::string ws_protocol;      // the subprotocol item to echo
+        // Striping (".s"): one of several sockets of the session.
+        bool stripe{false};
+        std::uint64_t stripe_rx{0};      // bytes read since the upgrade
+        std::uint64_t stripe_tx{0};      // bytes written, the 101 included
+        std::uint64_t stripe_limit{0};   // volume after which it retires
+        bool retired{false};             // no new batches; closes once drained
+        Clock::time_point retired_at{};
+        Clock::time_point last_assign{};  // last batch placed on it
         // Decoy splice.
         io::UniqueFd decoy;
         std::uint32_t decoy_armed{0};
@@ -357,6 +458,25 @@ struct Loop {
         std::unique_ptr<Port> port;
     };
 
+#ifdef MTDD_WEBRTC
+    struct RtcState {
+        std::unique_ptr<rtc::Peer> peer;
+        Clock::time_point deadline{};
+        Clock::time_point standby{};
+        Clock::time_point last_tx{};
+        Clock::time_point last_progress{};
+        Clock::time_point active_since{};
+        Clock::time_point last_heard{};  // the browser's last datagram (STUN or DTLS)
+        std::uint64_t down_bytes{0};     // carrier messages handed to SCTP while active
+        std::uint64_t last_sent{0};
+        std::uint64_t last_acked{0};
+        Bytes incoming;
+        Bytes ack;
+        bool probed{false};
+        bool active{false};
+    };
+#endif
+
     struct SessionEntry {
         std::string token;
         std::string bootstrap;
@@ -368,6 +488,25 @@ struct Loop {
         std::unique_ptr<Session> logic;
         std::unordered_map<std::uint32_t, StreamIo> streams;
         Conn* ws{nullptr};
+#ifdef MTDD_WEBRTC
+        std::unique_ptr<RtcState> rtc_state;
+        // The next offer is allowed from rtc_retry. rtc_attempts counts
+        // offers that never became a channel (web.rtc_attempts caps them);
+        // a channel that worked refunds its attempt, and the next try after
+        // it waits rtc_backoff.
+        Clock::time_point rtc_retry{};
+        std::size_t rtc_attempts{0};
+        Clock::duration rtc_backoff{};
+        bool rtc_had_channel{false};
+        // A channel ended for this reason; counted once it is known whether
+        // the session goes on over a WebSocket or ends.
+        std::optional<RtcEnd> rtc_end_pending;
+#endif
+        int rtc_bridge{-1};  // what the bridge reported (kRtcBridgeNames); -1 unsaid
+        // Striped (".s" sockets): every socket of the session; `ws` stays
+        // empty. Batches go to the least loaded one.
+        bool striped{false};
+        std::vector<Conn*> stripes;
         Conn* parked{nullptr};
         Clock::time_point last_seen{};
         // v2: the session outlives its WebSocket for web.reconnect_grace;
@@ -400,6 +539,7 @@ struct Loop {
         kUp,
         kDown,
         kWs,
+        kRtc,
         kWsGone,   // a v2 WebSocket for an ended session: 101, then close 4404
         kHandoff,  // a token of another loop: the connection moves there
     };
@@ -434,6 +574,17 @@ struct Loop {
             if (!timer) throw std::system_error(errno, std::generic_category(), "web gateway timer");
             add(timer.get(), kTimerTag, EPOLLIN);
         }
+#ifdef MTDD_WEBRTC
+        if (!shared.rtc_sockets.empty()) {
+            rtc_sockets = shared.rtc_sockets;
+            rtc_timer.reset(::timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC));
+            if (!rtc_timer) throw std::system_error(errno, std::generic_category(), "WebRTC timer");
+            if (index == 0) {
+                for (std::size_t i = 0; i < rtc_sockets.size(); ++i) add(rtc_sockets[i]->fd(), kRtcSocketTag + i, EPOLLIN);
+            }
+            add(rtc_timer.get(), kRtcTimerTag, EPOLLIN);
+        }
+#endif
     }
 
     // --- epoll ----------------------------------------------------------------
@@ -487,6 +638,9 @@ struct Loop {
             const std::lock_guard lock{adopt_mutex};
             shut = true;
             adopted.clear();
+#ifdef MTDD_WEBRTC
+            rtc_packets.clear();
+#endif
         }
         std::vector<std::string> tokens;
         for (const auto& [token, session] : sessions) tokens.push_back(token);
@@ -503,6 +657,18 @@ struct Loop {
     }
 
     void dispatch(std::uint64_t value, std::uint32_t events, Clock::time_point now) {
+#ifdef MTDD_WEBRTC
+        if (value >= kRtcSocketTag && value < kRtcSocketTag + rtc_sockets.size()) {
+            rtc_input(static_cast<std::uint8_t>(value - kRtcSocketTag), now);
+            return;
+        }
+        if (value == kRtcTimerTag) {
+            std::uint64_t elapsed = 0;
+            (void)::read(rtc_timer.get(), &elapsed, sizeof(elapsed));
+            rtc_tick(Clock::now());
+            return;
+        }
+#endif
         if (value == kListenerTag) {
             accept_conns(now);
             return;
@@ -517,6 +683,9 @@ struct Loop {
             std::uint64_t ignored = 0;
             (void)::read(wake.get(), &ignored, sizeof(ignored));
             take_adopted(now);
+#ifdef MTDD_WEBRTC
+            take_rtc_packets(now);
+#endif
             return;
         }
         const std::uint64_t kind = value >> kKindShift;
@@ -640,6 +809,7 @@ struct Loop {
                 conn.in.insert(conn.in.end(), chunk.begin(), chunk.begin() + got);
                 conn.last_io = now;
                 conn.last_rx = now;
+                if (conn.stripe) conn.stripe_rx += static_cast<std::uint64_t>(got);
                 continue;
             }
             if (got == 0) {
@@ -735,7 +905,7 @@ struct Loop {
                     return;
                 }
             } else if (rest == "api/v1/session" || rest == "api/v1/up" || rest == "api/v1/down" ||
-                       rest == "api/v1/ws") {
+                       rest == "api/v1/ws" || rest == "api/v1/rtc") {
                 kind = api_route(conn, rest, query);
             }
         }
@@ -757,7 +927,9 @@ struct Loop {
         }
         conn.route = kind;
         // Bodies: HELLO for a create, frames for /up; the others carry none.
-        const std::size_t limit = kind == kCreate ? kMaxCreateBody : kind == kUp ? kMaxUpBody : 0;
+        constexpr std::size_t kMaxRtcBody = 16U * 1024U;
+        const std::size_t limit = kind == kCreate ? kMaxCreateBody : kind == kUp ? kMaxUpBody :
+                                  kind == kRtc ? kMaxRtcBody : 0;
         if ((request.chunked || request.content_length.value_or(0) > 0) && limit == 0) {
             local_404(conn, true);
             return;
@@ -791,12 +963,14 @@ struct Loop {
                         conn.ws_protocol = std::string(item);
                         break;
                     }
-                    // tproxy-v2.<token>.<last downlink batch received>[.r]
-                    // (".r": a planned rotation, not a lost socket)
+                    // tproxy-v2.<token>.<last downlink batch received>[.r|.s]
+                    // (".r": a planned rotation, not a lost socket; ".s": one
+                    // more socket of a striped session)
                     if (item.substr(0, 10) == "tproxy-v2." && item.size() > 10 + 43 + 1 && item[10 + 43] == '.') {
                         std::string_view digits = item.substr(10 + 43 + 1);
                         const bool rotation = digits.size() > 2 && digits.substr(digits.size() - 2) == ".r";
-                        if (rotation) digits.remove_suffix(2);
+                        const bool stripe = digits.size() > 2 && digits.substr(digits.size() - 2) == ".s";
+                        if (rotation || stripe) digits.remove_suffix(2);
                         std::uint64_t ack = 0;
                         const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), ack);
                         if (error == std::errc{} && end == digits.data() + digits.size() && digits.size() <= 20) {
@@ -804,6 +978,7 @@ struct Loop {
                             conn.v2 = true;
                             conn.ws_ack = ack;
                             conn.ws_rotation = rotation;
+                            conn.stripe = stripe;
                             conn.ws_protocol = std::string(item);
                             break;
                         }
@@ -813,6 +988,37 @@ struct Loop {
                 }
                 // A bridge that handles close code 4404 offers this item too.
                 conn.ws_knows_gone = protocols->find("tproxy-gone") != std::string::npos;
+                // A bridge offered WebRTC says whether its document has the API.
+                if (const auto at = protocols->find("tproxy-rtc."); at != std::string::npos &&
+                    at + 11 < protocols->size() && ((*protocols)[at + 11] == '0' || (*protocols)[at + 11] == '1')) {
+                    const auto end = protocols->find_first_of(", ", at + 12);
+                    const auto tail = std::string_view(*protocols).substr(at + 12, end == std::string::npos
+                                                                                       ? std::string::npos
+                                                                                       : end - at - 12);
+                    if (tail.empty() || tail == "l")
+                        conn.ws_rtc_api = ((*protocols)[at + 11] - '0') + (tail == "l" ? 2 : 0);
+                }
+                // ...and, after leaving a channel, why.
+                if (const auto at = protocols->find("tproxy-rtc-end."); at != std::string::npos) {
+                    const auto end = protocols->find_first_of(", ", at);
+                    auto item = std::string_view(*protocols).substr(at + 15, end == std::string::npos
+                                                                                 ? std::string::npos
+                                                                                 : end - at - 15);
+                    const auto dot = item.rfind('.');
+                    std::uint32_t seconds = 0;
+                    if (dot != std::string_view::npos) {
+                        const auto digits = item.substr(dot + 1);
+                        const auto [stop, error] = std::from_chars(digits.data(), digits.data() + digits.size(), seconds);
+                        if (error == std::errc{} && stop == digits.data() + digits.size() && seconds <= 999) {
+                            item = item.substr(0, dot);
+                            const auto known = std::ranges::find(kRtcBridgeEndNames, item);
+                            conn.ws_rtc_end = static_cast<int>(known == kRtcBridgeEndNames.end()
+                                                                   ? kRtcBridgeEndNames.size() - 1
+                                                                   : static_cast<std::size_t>(known - kRtcBridgeEndNames.begin()));
+                            conn.ws_rtc_end_silence = seconds;
+                        }
+                    }
+                }
             }
         } else if (const std::string* auth = request.header("authorization");
                    auth && auth->size() > 7 && auth->compare(0, 7, "Bearer ") == 0) {
@@ -846,7 +1052,8 @@ struct Loop {
             return kLocal404;
         }
         if (info->kind != TokenKind::session) return kLocal404;
-        if (!sessions.count(token)) {
+        const auto session = sessions.find(token);
+        if (session == sessions.end()) {
             conn.miss = Miss::session_gone;
             // A browser hides a refused upgrade's status, so a v2 bridge
             // learns of the end from a close code instead of retrying.
@@ -855,8 +1062,13 @@ struct Loop {
             if (rest == "api/v1/ws" && conn.v2 && conn.ws_knows_gone && request.method == "GET") return kWsGone;
             return kLocal404;
         }
+#ifdef MTDD_WEBRTC
+        if ((rest == "api/v1/up" || rest == "api/v1/down") &&
+            session->second->rtc_state && session->second->rtc_state->active) return kLocal404;
+#endif
         if (rest == "api/v1/up") return request.method == "POST" || request.method == "PUT" ? kUp : kLocal404;
         if (rest == "api/v1/down") return request.method == "POST" || request.method == "PUT" ? kDown : kLocal404;
+        if (rest == "api/v1/rtc") return request.method == "POST" ? kRtc : kLocal404;
         return request.method == "GET" ? kWs : kLocal404;
     }
 
@@ -999,6 +1211,20 @@ struct Loop {
         options.stall_seconds = static_cast<std::uint64_t>(web.stall.count());
         options.stall_rotate_seconds_min = static_cast<std::uint64_t>(web.stall_rotate_seconds_min.count());
         options.stall_rotate_seconds_max = static_cast<std::uint64_t>(web.stall_rotate_seconds_max.count());
+        if (web.stripes >= 2) {
+            options.stripes = web.stripes;
+            options.stripe_kib_min = web.stripe_kib_min;
+            options.stripe_kib_max = web.stripe_kib_max;
+            options.stripe_resend_ms = static_cast<std::uint64_t>(web.stripe_resend.count());
+        }
+#ifdef MTDD_WEBRTC
+        options.rtc = !rtc_sockets.empty();
+        options.rtc_delay_ms = std::chrono::milliseconds(web.rtc_delay).count();
+        options.rtc_probe_ms = web.rtc_probe.count();
+        options.rtc_retry_ms = std::chrono::milliseconds(web.rtc_retry).count();
+        options.rtc_attempts = web.rtc_attempts;
+        options.rtc_return_ms = std::chrono::milliseconds(web.rtc_return).count();
+#endif
         const auto page = bridge_page(token, base, host, base64url(nonce_bytes), options);
         HttpResponse response;
         response.status = 200;
@@ -1045,6 +1271,13 @@ struct Loop {
             case kUp: uplink(conn, now); return;
             case kDown: downlink(conn, now); return;
             case kWs: upgrade(conn, now); return;
+            case kRtc:
+#ifdef MTDD_WEBRTC
+                rtc_offer(conn, now);
+#else
+                local_404(conn, false);
+#endif
+                return;
             case kWsGone: ws_gone(conn); return;
             default: local_404(conn, false); return;
         }
@@ -1102,6 +1335,16 @@ struct Loop {
             limits.max_streams = web.max_streams_per_session;
             limits.batch_bytes = web.batch_bytes;
             limits.pad_bucket_max = web.pad_bucket_max;
+#ifdef MTDD_WEBRTC
+            if (!rtc_sockets.empty()) {
+                limits.batch_bytes = std::min(limits.batch_bytes, kRtcBatch);
+                limits.data_frame = kStripeDataFrame;
+            }
+#endif
+            if (web.stripes >= 2) {
+                limits.data_frame = kStripeDataFrame;
+                limits.reorder_bytes = kStripeReorderBytes;
+            }
             SessionEntry* raw = session.get();
             session->logic = std::make_unique<Session>(
                 limits, Session::Hooks{[this, raw](std::uint32_t id) { return open_stream(*raw, id); },
@@ -1234,9 +1477,32 @@ struct Loop {
             local_404(conn, false);
             return;
         }
+        // Striped: one more socket next to the others (up to web.stripes plus
+        // room for replacements). Never mixed with a single-socket carrier.
+        if (conn.stripe) {
+            if (web.stripes < 2 || session->ws != nullptr || session->stripes.size() >= web.stripes + 2) {
+                local_404(conn, false, Miss::ws_taken);
+                return;
+            }
+            if (!session->logic->resume(conn.ws_ack)) {
+                local_404(conn, false);
+                close_session(session->token, SessionEnd::protocol_error);
+                return;
+            }
+            // Every socket was lost and the bridge came back.
+            if (session->striped && session->stripes.empty()) {
+                counters.ws_resumes.fetch_add(1, std::memory_order_relaxed);
+            }
+            counters.stripe_sockets.fetch_add(1, std::memory_order_relaxed);
+            session->striped = true;
+            session->resumable = true;
+        } else if (session->striped) {
+            local_404(conn, false, Miss::ws_taken);
+            return;
+        }
         // v1: one WebSocket per session, ever. v2: a new one replaces the
         // current one (the client saw it die first); the versions never mix.
-        if (session->ws != nullptr && (!conn.v2 || !session->resumable)) {
+        if (!conn.stripe && session->ws != nullptr && (!conn.v2 || !session->resumable)) {
             local_404(conn, false, Miss::ws_taken);
             return;
         }
@@ -1244,7 +1510,7 @@ struct Loop {
             local_404(conn, false);
             return;
         }
-        if (conn.v2) {
+        if (conn.v2 && !conn.stripe) {
             if (!session->logic->resume(conn.ws_ack)) {
                 // The client claims batches it was never sent: nothing
                 // consistent to resume.
@@ -1252,6 +1518,27 @@ struct Loop {
                 close_session(session->token, SessionEnd::protocol_error);
                 return;
             }
+#ifdef MTDD_WEBRTC
+            // The bridge says why it left its channel; the server's view is
+            // the pending end, a channel still open (resumed) or none.
+            if (conn.ws_rtc_end >= 0) {
+                const auto server = session->rtc_end_pending ? static_cast<std::size_t>(*session->rtc_end_pending)
+                                    : session->rtc_state && session->rtc_state->active
+                                        ? static_cast<std::size_t>(RtcEnd::resumed)
+                                        : static_cast<std::size_t>(RtcEnd::count);
+                const auto bridge = static_cast<std::size_t>(conn.ws_rtc_end);
+                counters.rtc_bridge_ends[bridge][server].fetch_add(1, std::memory_order_relaxed);
+                counters.rtc_bridge_silence_ms[bridge].add(kRtcSilenceMs, std::uint64_t{conn.ws_rtc_end_silence} * 1000);
+            }
+            // A channel that ended before, or one still open: either way the
+            // session now goes on over this WebSocket.
+            if (session->rtc_end_pending) {
+                count_rtc_end(*session->rtc_end_pending);
+                counters.rtc_fallbacks.fetch_add(1, std::memory_order_relaxed);
+                session->rtc_end_pending.reset();
+            }
+            rtc_reset(*session, RtcEnd::resumed, now);
+#endif
             if (session->ws != nullptr) {
                 Conn& old = *session->ws;
                 old.session = nullptr;
@@ -1263,6 +1550,12 @@ struct Loop {
                     .fetch_add(1, std::memory_order_relaxed);
             }
             session->resumable = true;
+        }
+        if (conn.ws_rtc_api >= 0 && session->rtc_bridge < 0) {
+            session->rtc_bridge = conn.ws_rtc_api;
+            const auto kind = static_cast<std::size_t>(session->rtc_bridge);
+            counters.rtc_bridges[kind].fetch_add(1, std::memory_order_relaxed);
+            counters.rtc_bridges_live[kind].fetch_add(1, std::memory_order_relaxed);
         }
         HttpResponse response;
         response.status = 101;
@@ -1277,8 +1570,23 @@ struct Loop {
         conn.session = session;
         conn.last_rx = now;
         conn.last_tx = now;
-        session->ws = &conn;
         session->last_seen = now;
+        if (conn.stripe) {
+            // Only where the uplink stands: unacknowledged batches of lost
+            // sockets are orphans and go out with the next pump, on whichever
+            // socket has room.
+            conn.stripe_limit = draw_stripe_limit();
+            conn.last_assign = now;
+            session->stripes.push_back(&conn);
+            const auto start = begin_ws_binary(conn.out);
+            session->logic->append_ack(conn.out);
+            finish_ws_binary(conn.out, start);
+            queue_pump(*session);  // before any input: that may end the session
+            flush(conn);
+            if (conn.state == Conn::State::websocket && !conn.in.empty()) ws_input(conn, now);
+            return;
+        }
+        session->ws = &conn;
         if (conn.v2) {
             // Everything the client has not acknowledged, in order, then
             // where the uplink stands, so it can drop what was applied.
@@ -1325,6 +1633,372 @@ struct Loop {
         conn.state = Conn::State::closing;
         flush(conn);
     }
+
+#ifdef MTDD_WEBRTC
+    // --- WebRTC carrier ------------------------------------------------------
+
+    void rtc_timer_armed(bool armed) {
+        itimerspec spec{};
+        if (armed) spec.it_value.tv_nsec = spec.it_interval.tv_nsec = 20'000'000;
+        (void)::timerfd_settime(rtc_timer.get(), 0, &spec, nullptr);
+    }
+
+    void rtc_offer(Conn& conn, Clock::time_point now) {
+        auto* session = session_of(conn);
+        const auto* type = conn.request.header("content-type");
+        if (rtc_sockets.empty() || !session || !session->ws || !session->ws->v2 || session->striped ||
+            !type || *type != "application/sdp" || conn.body_bytes.empty()) {
+            local_404(conn, false);
+            return;
+        }
+        if (session->rtc_state || session->rtc_attempts >= web.rtc_attempts || now < session->rtc_retry) {
+            HttpResponse response;
+            response.status = 429;
+            response.headers.emplace_back("Cache-Control", "no-store");
+            // When the bridge may try again; none: not in this session.
+            if (!session->rtc_state && session->rtc_attempts < web.rtc_attempts) {
+                const auto wait = std::chrono::ceil<std::chrono::seconds>(session->rtc_retry - now);
+                response.headers.emplace_back("Retry-After", std::to_string(std::max<std::int64_t>(wait.count(), 1)));
+            }
+            respond(conn, std::move(response), true);
+            return;
+        }
+        ++session->rtc_attempts;
+        session->rtc_retry = now + web.rtc_retry;
+        const auto body = std::string_view(reinterpret_cast<const char*>(conn.body_bytes.data()),
+                                           conn.body_bytes.size());
+        const auto offer = rtc::parse_offer(body);
+        if (!offer || !shared.reserve_rtc(session->user)) {
+            local_404(conn, false);
+            return;
+        }
+        std::string answer;
+        try {
+            auto state = std::make_unique<RtcState>();
+            state->peer = std::make_unique<rtc::Peer>(*shared.rtc_context, rtc_sockets, *offer, index, now);
+            state->deadline = now + kRtcSetupTimeout + web.rtc_probe;
+            std::vector<std::uint16_t> ports;
+            for (const auto* socket : rtc_sockets) ports.push_back(socket->port());
+            answer = rtc::make_answer(*offer, web.rtc_public_ip, ports, state->peer->ufrag(),
+                                      state->peer->password(), shared.rtc_context->fingerprint());
+            if (!rtc_sessions.try_emplace(state->peer->ufrag(), session).second)
+                throw std::runtime_error("WebRTC ICE credential collision");
+            session->rtc_state = std::move(state);
+        } catch (const std::exception&) {
+            shared.release_rtc(session->user);
+            local_404(conn, false);
+            return;
+        }
+        if (rtc_sessions.size() == 1) rtc_timer_armed(true);
+        counters.rtc_offers.fetch_add(1, std::memory_order_relaxed);
+        HttpResponse response;
+        response.status = 200;
+        response.headers = {{"Content-Type", "application/sdp"}, {"Cache-Control", "no-store"}};
+        response.body.assign(answer.begin(), answer.end());
+        respond(conn, std::move(response), true);
+    }
+
+    void count_rtc_end(RtcEnd why) {
+        counters.rtc_ends[static_cast<std::size_t>(why)].fetch_add(1, std::memory_order_relaxed);
+    }
+
+    static RtcEnd rtc_reason(rtc::Peer::Failure failure, RtcEnd otherwise) {
+        switch (failure) {
+            case rtc::Peer::Failure::no_udp: return RtcEnd::no_udp;
+            case rtc::Peer::Failure::ice: return RtcEnd::ice;
+            case rtc::Peer::Failure::dtls: return RtcEnd::dtls;
+            case rtc::Peer::Failure::sctp: return RtcEnd::sctp;
+            case rtc::Peer::Failure::consent: return RtcEnd::consent;
+            case rtc::Peer::Failure::closed: return RtcEnd::closed;
+            case rtc::Peer::Failure::none: break;
+        }
+        return otherwise;
+    }
+
+    // The association goes. Before activation `why` is a setup failure. An
+    // active channel's end counts once its outcome is known: at once when
+    // the session resumed or ended, otherwise (rtc_end_pending) when it does.
+    void rtc_reset(SessionEntry& session, RtcEnd why, Clock::time_point now) {
+        if (!session.rtc_state) return;
+        auto state = std::move(session.rtc_state);
+        if (state->active) {
+            counters.sessions_webrtc.fetch_sub(1, std::memory_order_relaxed);
+            if (session.rtc_bridge >= 0)
+                counters.rtc_channels_live[static_cast<std::size_t>(session.rtc_bridge)].fetch_sub(1, std::memory_order_relaxed);
+            const auto ms = [](Clock::duration d) {
+                return static_cast<std::uint64_t>(
+                    std::max<std::int64_t>(0, std::chrono::duration_cast<std::chrono::milliseconds>(d).count()));
+            };
+            auto& shape = counters.rtc_channel_ends[static_cast<std::size_t>(why)];
+            shape.lifetime_ms.add(kRtcLifetimeMs, ms(now - state->active_since));
+            shape.down_bytes.add(kRtcDownBytes, state->down_bytes);
+            shape.silence_ms.add(kRtcSilenceMs, ms(now - state->last_heard));
+            // The next try: soon after a channel that worked, later after
+            // one that kept failing early.
+            const Clock::duration lived = now - state->active_since;
+            const Clock::duration ret = web.rtc_return, cap = web.rtc_retry;
+            session.rtc_backoff = lived >= kRtcHealthy ? ret : std::min(std::max(session.rtc_backoff * 2, ret), cap);
+            session.rtc_retry = now + session.rtc_backoff - std::min<Clock::duration>(session.rtc_backoff, kRtcSlack);
+            if (why == RtcEnd::resumed) {
+                count_rtc_end(why);
+                counters.rtc_fallbacks.fetch_add(1, std::memory_order_relaxed);
+            } else if (why == RtcEnd::session_end) {
+                count_rtc_end(why);
+            } else {
+                session.rtc_end_pending = why;
+            }
+        } else {
+            counters.rtc_setup_failures[static_cast<std::size_t>(why)].fetch_add(1, std::memory_order_relaxed);
+        }
+        rtc_sessions.erase(state->peer->ufrag());
+        const auto paths = state->peer->paths().all();
+        if (!paths.empty()) {
+            const std::lock_guard lock{shared.rtc_paths_mutex};
+            for (const auto& path : paths) rtc_forget_path(path);
+        }
+        shared.release_rtc(session.user);
+        if (rtc_sessions.empty()) rtc_timer_armed(false);
+    }
+
+    // Caller holds shared.rtc_paths_mutex.
+    void rtc_forget_path(const rtc::Path& path) {
+        const auto key = path.key();
+        const auto owner = shared.rtc_path_owners.find(key);
+        if (owner != shared.rtc_path_owners.end() && owner->second == index) shared.rtc_path_owners.erase(owner);
+        rtc_paths.erase(key);
+    }
+
+    void rtc_fail(SessionEntry& session, Clock::time_point now, RtcEnd why) {
+        const bool active = session.rtc_state->active;
+        rtc_reset(session, why, now);
+        if (!active) return;
+        session.last_seen = now;
+        // A standby socket has not received the RTC journal. A new upgrade
+        // names the bridge's last downlink sequence before replay starts.
+        if (session.ws) drop(*session.ws);
+    }
+
+    void post_rtc(rtc::Path from, std::span<const std::uint8_t> packet) {
+        {
+            const std::lock_guard lock{adopt_mutex};
+            if (shut || stopping.load(std::memory_order_relaxed) || rtc_packets.size() >= 1024) return;
+            rtc_packets.emplace_back(from, Bytes(packet.begin(), packet.end()));
+        }
+        const std::uint64_t one = 1;
+        (void)::write(wake.get(), &one, sizeof(one));
+    }
+
+    void take_rtc_packets(Clock::time_point now) {
+        std::vector<std::pair<rtc::Path, Bytes>> packets;
+        {
+            const std::lock_guard lock{adopt_mutex};
+            packets.swap(rtc_packets);
+        }
+        for (const auto& [from, packet] : packets) handle_rtc_packet(from, packet, now);
+    }
+
+    void rtc_input(std::uint8_t socket, Clock::time_point now) {
+        std::array<std::uint8_t, 2048> buffer;
+        for (int i = 0; i < 64; ++i) {
+            rtc::Path from{{}, socket};
+            const auto size = rtc_sockets[socket]->receive(buffer, from.address);
+            if (size == 0) break;
+            if (size > buffer.size()) continue;
+            const auto packet = std::span{buffer}.first(size);
+            std::size_t owner = shared.loops.size();
+            if (packet[0] <= 3) {
+                const auto request = rtc::parse_binding(packet);
+                if (!request) continue;
+                owner = rtc::kOwnerCharacters.find(request->username.front());
+            } else if (packet[0] >= 20 && packet[0] <= 63) {
+                const std::lock_guard lock{shared.rtc_paths_mutex};
+                const auto found = shared.rtc_path_owners.find(from.key());
+                if (found != shared.rtc_path_owners.end()) owner = found->second;
+            }
+            if (owner == index) handle_rtc_packet(from, packet, now);
+            else if (owner < shared.loops.size()) shared.loops[owner]->post_rtc(from, packet);
+        }
+    }
+
+    void rtc_path_change(const rtc::Paths::Change& change, rtc::Path from) {
+        if (change.selected && from.socket < kMaxRtcSockets)
+            counters.rtc_paths[from.socket].fetch_add(1, std::memory_order_relaxed);
+        if (change.moved) counters.rtc_path_moves.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void handle_rtc_packet(rtc::Path from, std::span<const std::uint8_t> packet, Clock::time_point now) {
+        if (packet[0] <= 3) {
+            const auto request = rtc::parse_binding(packet);
+            if (!request) return;
+            const auto name = request->username.substr(0, request->username.find(':'));
+            if (name.size() != 16) return;
+            const auto found = rtc_sessions.find(std::string(name));
+            if (found == rtc_sessions.end()) return;
+            auto& peer = *found->second->rtc_state->peer;
+            // A path is one association's: another session's address and
+            // port is answered but not taken.
+            const std::lock_guard lock{shared.rtc_paths_mutex};
+            const bool may_add = peer.paths().known(from) || !shared.rtc_path_owners.contains(from.key());
+            const auto checked = peer.binding(packet, *request, from, may_add, now);
+            if (!checked.answered) return;
+            found->second->rtc_state->last_heard = now;
+            if (checked.change.added) {
+                rtc_paths.emplace(from.key(), found->second);
+                shared.rtc_path_owners.emplace(from.key(), index);
+            }
+            if (checked.change.evicted) rtc_forget_path(*checked.change.evicted);
+            rtc_path_change(checked.change, from);
+            return;
+        }
+        const auto found = rtc_paths.find(from.key());
+        if (found == rtc_paths.end()) return;
+        auto& session = *found->second;
+        const auto change = session.rtc_state->peer->datagram(packet, from, now);
+        if (change) rtc_path_change(*change, from);
+        session.rtc_state->last_heard = now;
+        rtc_uplink(session, now);
+    }
+
+    static std::uint64_t rtc_read_seq(std::span<const std::uint8_t> message, std::size_t offset) {
+        std::uint64_t result = 0;
+        for (auto byte : message.subspan(offset, 8)) result = (result << 8) | byte;
+        return result;
+    }
+
+    bool rtc_activate(SessionEntry& session, RtcState& state, Clock::time_point now) {
+        const auto& message = state.incoming;
+        if (message.size() != kMessageAckHeader || message.front() != kMessageAck ||
+            message[9] != 0 || message[10] != 0) return false;
+        if (!state.probed) {
+            const std::array<std::uint8_t, kMessageAckHeader> probe{kMessageAck};
+            if (state.peer->send(probe) != rtc::Peer::Send::sent) return false;
+            state.probed = true;
+            return true;
+        }
+        const auto ack = rtc_read_seq(message, 1);
+        if (!session.logic->resume(ack)) return false;
+        state.last_sent = state.last_acked = ack;
+        state.active = true;
+        state.active_since = now;
+        counters.rtc_established.fetch_add(1, std::memory_order_relaxed);
+        counters.sessions_webrtc.fetch_add(1, std::memory_order_relaxed);
+        if (session.rtc_bridge >= 0)
+            counters.rtc_channels_live[static_cast<std::size_t>(session.rtc_bridge)].fetch_add(1, std::memory_order_relaxed);
+        if (session.rtc_had_channel) counters.rtc_returns.fetch_add(1, std::memory_order_relaxed);
+        session.rtc_had_channel = true;
+        // A channel that works costs no attempt, and the next try after it
+        // follows the return schedule (rtc_reset), not web.rtc_retry.
+        if (session.rtc_attempts != 0) --session.rtc_attempts;
+        session.rtc_retry = now;
+        state.standby = now + web.rtc_standby;
+        state.last_progress = now;
+        if (session.ws) {
+            session.ws->ws_has_pending = false;
+            session.ws->ws_pending.clear();
+            if (web.rtc_standby.count() == 0) drop(*session.ws);
+        }
+        return true;
+    }
+
+    void rtc_uplink(SessionEntry& session, Clock::time_point now) {
+        auto& state = *session.rtc_state;
+        bool applied = false;
+        for (int i = 0; i < 64; ++i) {
+            if (state.incoming.empty() && !state.peer->receive(state.incoming)) break;
+            if (!state.active) {
+                if (!rtc_activate(session, state, now)) {
+                    rtc_fail(session, now, rtc_reason(state.peer->failure(), RtcEnd::protocol));
+                    return;
+                }
+            } else {
+                const auto result = session.logic->apply_message(state.incoming);
+                if (result == Session::Uplink::retry) break;
+                if (result == Session::Uplink::fail) {
+                    rtc_fail(session, now, RtcEnd::protocol);
+                    return;
+                }
+                const std::size_t offset = state.incoming.front() == kMessageAck ? 1 : 9;
+                const auto ack = rtc_read_seq(state.incoming, offset);
+                if (ack > state.last_acked) {
+                    state.last_acked = ack;
+                    state.last_progress = now;
+                }
+            }
+            state.incoming.clear();
+            applied = true;
+        }
+        if (state.peer->failed()) {
+            rtc_fail(session, now, rtc_reason(state.peer->failure(), RtcEnd::sctp));
+        } else if (state.active &&
+                   (applied || !state.incoming.empty() || !state.ack.empty() ||
+                    session.logic->has_downlink() || session.logic->last_down_seq() > state.last_sent ||
+                    session.logic->ack_due(0) || now - state.last_tx >= web.long_poll)) {
+            queue_pump(session);
+        }
+    }
+
+    void rtc_down(SessionEntry& session, Clock::time_point now) {
+        auto& state = *session.rtc_state;
+        auto& logic = *session.logic;
+        std::size_t i = 0;
+        if (logic.journal_size() != 0 && state.last_sent >= logic.journal_sequence(0)) {
+            // Sequence numbers in the journal are contiguous; only its prefix
+            // is removed on ACK. Skip the portion already accepted by SCTP.
+            i = static_cast<std::size_t>(std::min<std::uint64_t>(
+                logic.journal_size(), state.last_sent - logic.journal_sequence(0) + 1));
+        }
+        for (std::size_t sent = 0; sent < 64; ++sent, ++i) {
+            if (i == logic.journal_size()) {
+                if (!logic.has_downlink()) break;
+                Bytes wire;
+                logic.append_message(wire);
+            }
+            const auto seq = logic.journal_sequence(i);
+            const auto result = state.peer->send(logic.journal(i));
+            if (result == rtc::Peer::Send::blocked) return;
+            if (result == rtc::Peer::Send::failed) {
+                rtc_fail(session, now, rtc_reason(state.peer->failure(), RtcEnd::sctp));
+                return;
+            }
+            if (state.last_sent <= state.last_acked) state.last_progress = now;
+            state.down_bytes += logic.journal(i).size();
+            state.last_sent = seq;
+            state.last_tx = now;
+        }
+        if (state.ack.empty() && (logic.ack_due(0) || now - state.last_tx >= web.long_poll))
+            logic.append_ack(state.ack);
+        if (state.ack.empty()) return;
+        const auto result = state.peer->send(state.ack);
+        if (result == rtc::Peer::Send::failed) {
+            rtc_fail(session, now, rtc_reason(state.peer->failure(), RtcEnd::sctp));
+        } else if (result == rtc::Peer::Send::sent) {
+            state.last_tx = now;
+            state.ack.clear();
+        }
+    }
+
+    void rtc_tick(Clock::time_point now) {
+        shared.rtc_context->tick(now);
+        for (auto it = rtc_sessions.begin(); it != rtc_sessions.end();) {
+            auto& session = *it++->second;
+            auto& state = *session.rtc_state;
+            state.peer->tick(now);
+            const bool stalled = state.active && web.stall.count() != 0 && state.last_sent > state.last_acked &&
+                now - state.last_progress > web.stall + std::chrono::milliseconds(
+                    static_cast<std::int64_t>(session.logic->journal_bytes() / 32));
+            if (state.peer->failed()) {
+                rtc_fail(session, now, rtc_reason(state.peer->failure(), RtcEnd::sctp));
+                continue;
+            }
+            if (stalled || (!state.active && now >= state.deadline)) {
+                rtc_fail(session, now, stalled ? RtcEnd::stalled : RtcEnd::timeout);
+                continue;
+            }
+            if (state.active && session.ws && now >= state.standby) drop(*session.ws);
+            rtc_uplink(session, now);
+        }
+    }
+#endif
 
     // --- WebSocket carrier -------------------------------------------------------
 
@@ -1374,6 +2048,9 @@ struct Loop {
                          message.opcode == WsOpcode::close ? SessionEnd::ws_closed : SessionEnd::ws_protocol);
                 return;
             }
+#ifdef MTDD_WEBRTC
+            if (session->rtc_state && session->rtc_state->active) continue;
+#endif
             const auto result =
                 conn.v2 ? session->logic->apply_message(message.payload) : session->logic->apply(message.payload);
             if (result == Session::Uplink::fail) {
@@ -1398,10 +2075,14 @@ struct Loop {
         append_ws_frame(conn.out, WsOpcode::close, payload);
         conn.close_after_write = true;
         if (SessionEntry* session = conn.session) {
-            conn.session = nullptr;
-            session->ws = nullptr;
-            session->carrier_end = why;
-            session->last_seen = Clock::now();
+            if (conn.stripe) {
+                stripe_detach(*session, conn, why);
+            } else {
+                conn.session = nullptr;
+                session->ws = nullptr;
+                session->carrier_end = why;
+                session->last_seen = Clock::now();
+            }
         }
         conn.state = Conn::State::closing;
         flush(conn);
@@ -1415,11 +2096,186 @@ struct Loop {
         SessionEntry* session = conn.session;
         conn.session = nullptr;
         if (session) {
-            session->ws = nullptr;
+            if (conn.stripe) {
+                std::erase(session->stripes, &conn);
+            } else {
+                session->ws = nullptr;
+            }
             close_session(session->token, why);
         }
         conn.state = Conn::State::closing;
         flush(conn);
+    }
+
+    // --- striping (web.stripes) ---------------------------------------------------
+
+    std::uint64_t draw_stripe_limit() {
+        const std::uint64_t low = web.stripe_kib_min * 1024U;
+        const std::uint64_t high = std::max(web.stripe_kib_max * 1024U, low);
+        std::array<std::uint8_t, 8> bytes{};
+        random(bytes);
+        std::uint64_t value = 0;
+        for (const auto byte : bytes) value = (value << 8) | byte;
+        return low + value % (high - low + 1);
+    }
+
+    // Bytes the socket has carried or holds for sending (both directions).
+    static std::uint64_t volume(const Conn& conn) {
+        return conn.stripe_rx + conn.stripe_tx + (conn.out.size() - conn.out_offset);
+    }
+
+    static bool stripe_live(const SessionEntry& session, const Conn& conn) {
+        return conn.state == Conn::State::websocket && conn.session == &session;
+    }
+
+    bool session_alive(const std::string& token, const SessionEntry& session) const {
+        const auto found = sessions.find(token);
+        return found != sessions.end() && found->second.get() == &session && !session.closing;
+    }
+
+    // Where the next batch goes: a live socket below its volume limit with
+    // room in its queue, the least in flight first, then the one used least
+    // lately (so a busy session keeps every socket in use). A message of a
+    // known size (`need`, an orphan) goes where it fits if it can.
+    Conn* pick_stripe(SessionEntry& session, std::uint64_t need = 0) {
+        Conn* best = nullptr;
+        Conn* fits = nullptr;
+        const auto better = [&](Conn* than, Conn* conn) {
+            if (than == nullptr) return true;
+            const std::size_t a = session.logic->inflight(conn->id);
+            const std::size_t b = session.logic->inflight(than->id);
+            return a < b || (a == b && conn->last_assign < than->last_assign);
+        };
+        for (Conn* conn : session.stripes) {
+            if (!stripe_live(session, *conn) || conn->retired) continue;
+            if (conn->out.size() - conn->out_offset >= kWsOutLimit || volume(*conn) >= conn->stripe_limit) continue;
+            if (better(best, conn)) best = conn;
+            if (volume(*conn) + need <= conn->stripe_limit && better(fits, conn)) fits = conn;
+        }
+        return fits != nullptr ? fits : best;
+    }
+
+    // Where an ACK goes: the socket heard from last (its path works), a
+    // live one before a retired one.
+    Conn* ack_stripe(SessionEntry& session) {
+        Conn* best = nullptr;
+        for (Conn* conn : session.stripes) {
+            if (!stripe_live(session, *conn)) continue;
+            if (best == nullptr || (best->retired && !conn->retired) ||
+                (best->retired == conn->retired && conn->last_rx > best->last_rx)) {
+                best = conn;
+            }
+        }
+        return best;
+    }
+
+    void stripe_ack(SessionEntry& session, std::vector<Conn*>& touched, Clock::time_point now) {
+        Conn* conn = ack_stripe(session);
+        if (conn == nullptr) return;
+        const auto start = begin_ws_binary(conn->out);
+        session.logic->append_ack(conn->out);
+        finish_ws_binary(conn->out, start);
+        conn->last_tx = now;
+        if (std::find(touched.begin(), touched.end(), conn) == touched.end()) touched.push_back(conn);
+    }
+
+    // The socket leaves the session: its unacknowledged batches are orphans
+    // for the others. With none left the session waits web.reconnect_grace.
+    void stripe_detach(SessionEntry& session, Conn& conn, SessionEnd why) {
+        conn.session = nullptr;
+        std::erase(session.stripes, &conn);
+        session.logic->orphan(conn.id);
+        if (session.stripes.empty()) {
+            session.carrier_end = why;
+            session.last_seen = Clock::now();
+        }
+        queue_pump(session);
+    }
+
+    void retire(Conn& conn, Clock::time_point now) {
+        if (conn.retired) return;
+        conn.retired = true;
+        conn.retired_at = now;
+        counters.stripe_retired.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    // A retired socket closes (code 4001) once the client has acknowledged
+    // what went on it, or after web.stripe_resend (the rest goes again
+    // elsewhere). The bridge opens a replacement on the close.
+    void close_retired(SessionEntry& session, Clock::time_point now) {
+        for (Conn* conn : std::vector<Conn*>(session.stripes)) {
+            if (!stripe_live(session, *conn) || !conn->retired) continue;
+            if (session.logic->inflight(conn->id) != 0 && now - conn->retired_at < web.stripe_resend) continue;
+            const std::array<std::uint8_t, 2> payload{static_cast<std::uint8_t>(kStripeRetiredCode >> 8),
+                                                      static_cast<std::uint8_t>(kStripeRetiredCode & 0xff)};
+            append_ws_frame(conn->out, WsOpcode::close, payload);
+            conn->close_after_write = true;
+            stripe_detach(session, *conn, SessionEnd::ws_closed);
+            conn->state = Conn::State::closing;
+            flush(*conn);
+        }
+    }
+
+    // A small downlink waits web.coalesce to grow (true while it waits).
+    bool coalesce_hold(SessionEntry& session) {
+        bool holding = false;
+        if (web.coalesce.count() > 0 && session.logic->has_downlink() &&
+            session.logic->downlink_pending() < kCoalesceBytes) {
+            const auto now = Clock::now();
+            if (session.hold_until == Clock::time_point{}) {
+                session.hold_until = now + web.coalesce;
+                hold(session);
+            }
+            holding = now < session.hold_until;
+        }
+        if (!holding) session.hold_until = {};
+        return holding;
+    }
+
+    void pump_stripes(SessionEntry& session) {
+        const auto now = Clock::now();
+        const std::string token = session.token;
+        // Uplink held for room on any socket, then batches kept ahead of a gap.
+        for (Conn* conn : std::vector<Conn*>(session.stripes)) {
+            if (conn->ws_has_pending && conn->session == &session) ws_input(*conn, now);
+            if (!session_alive(token, session)) return;
+        }
+        if (session.logic->drain_early() == Session::Uplink::fail) {
+            close_session(token, SessionEnd::protocol_error);
+            return;
+        }
+        // A socket over its limit (uplink counts too) takes no more and
+        // closes once drained, so the bridge brings a fresh one.
+        for (Conn* conn : session.stripes) {
+            if (stripe_live(session, *conn) && volume(*conn) >= conn->stripe_limit) retire(*conn, now);
+        }
+        // Orphans go at once; new batches may wait for coalescing.
+        const bool holding = coalesce_hold(session);
+        std::vector<Conn*> touched;
+        while (session.logic->has_orphans() || (!holding && session.logic->has_downlink())) {
+            Conn* conn = pick_stripe(session, session.logic->next_orphan_bytes());
+            if (conn == nullptr) break;  // every socket full or retiring: the bridge brings new ones
+            const auto start = begin_ws_binary(conn->out);
+            if (session.logic->has_orphans()) {
+                session.logic->resend_orphan(conn->out, conn->id, now);
+            } else {
+                const std::uint64_t used = volume(*conn);
+                const std::uint64_t left = conn->stripe_limit > used ? conn->stripe_limit - used : 0;
+                session.logic->append_message(
+                    conn->out, conn->id, now,
+                    static_cast<std::size_t>(std::clamp<std::uint64_t>(left, kStripeMinMessage, kStripeMaxMessage)));
+            }
+            finish_ws_binary(conn->out, start);
+            conn->last_assign = now;
+            conn->last_tx = now;
+            if (std::find(touched.begin(), touched.end(), conn) == touched.end()) touched.push_back(conn);
+            if (volume(*conn) >= conn->stripe_limit) retire(*conn, now);
+        }
+        if (session.logic->ack_due(kAckBytes)) stripe_ack(session, touched, now);
+        for (Conn* conn : touched) {
+            if (conn->state == Conn::State::websocket) flush(*conn);
+        }
+        if (session_alive(token, session)) close_retired(session, now);
     }
 
     // --- streams -----------------------------------------------------------------
@@ -1502,7 +2358,14 @@ struct Loop {
             if (stream.port->stream != nullptr && !session.logic->uplink(id).empty()) write_stream(session, id);
         }
         const std::string token = session.token;
-        if (session.ws != nullptr) {
+#ifdef MTDD_WEBRTC
+        if (session.rtc_state && session.rtc_state->active) {
+            rtc_down(session, Clock::now());
+        } else
+#endif
+        if (session.striped) {
+            pump_stripes(session);
+        } else if (session.ws != nullptr) {
             Conn& conn = *session.ws;
             if (conn.ws_has_pending) ws_input(conn, Clock::now());
             if (conn.state == Conn::State::websocket && conn.session == &session) {
@@ -1594,6 +2457,15 @@ struct Loop {
         SessionEntry& session = *found->second;
         if (session.closing) return;
         session.closing = true;
+#ifdef MTDD_WEBRTC
+        if (session.rtc_end_pending) {
+            count_rtc_end(RtcEnd::session_end);
+            session.rtc_end_pending.reset();
+        }
+        rtc_reset(session, RtcEnd::session_end, Clock::now());
+#endif
+        if (session.rtc_bridge >= 0)
+            counters.rtc_bridges_live[static_cast<std::size_t>(session.rtc_bridge)].fetch_sub(1, std::memory_order_relaxed);
         counters.session_ends[static_cast<std::size_t>(why)].fetch_add(1, std::memory_order_relaxed);
         session.logic->close_all();  // drops every stream through the hook
         if (session.parked != nullptr) {
@@ -1602,10 +2474,10 @@ struct Loop {
             session.parked = nullptr;
             local_404(*conn, false);
         }
-        if (session.ws != nullptr) {
-            Conn* conn = session.ws;
+        std::vector<Conn*> sockets = std::exchange(session.stripes, {});
+        if (session.ws != nullptr) sockets.push_back(std::exchange(session.ws, nullptr));
+        for (Conn* conn : sockets) {
             conn->session = nullptr;
-            session.ws = nullptr;
             const std::array<std::uint8_t, 2> going{0x03, 0xe9};  // 1001
             append_ws_frame(conn->out, WsOpcode::close, going);
             conn->close_after_write = true;
@@ -1802,6 +2674,7 @@ struct Loop {
                                         conn.out.size() - conn.out_offset, MSG_NOSIGNAL);
             if (sent > 0) {
                 conn.out_offset += static_cast<std::size_t>(sent);
+                if (conn.stripe) conn.stripe_tx += static_cast<std::uint64_t>(sent);
                 continue;
             }
             if (sent < 0 && errno == EINTR) continue;
@@ -1817,7 +2690,8 @@ struct Loop {
                 return;
             }
             // Room again on the WebSocket: more downlink may follow.
-            if (conn.state == Conn::State::websocket && conn.session && conn.session->logic->has_downlink()) {
+            if (conn.state == Conn::State::websocket && conn.session &&
+                (conn.session->logic->has_downlink() || conn.session->logic->has_orphans())) {
                 queue_pump(*conn.session);
             }
         }
@@ -1841,7 +2715,10 @@ struct Loop {
             SessionEntry* session = conn.session;
             conn.session = nullptr;
             if (session->parked == &conn) session->parked = nullptr;
-            if (session->ws == &conn) {
+            if (conn.stripe) {
+                conn.session = session;  // stripe_detach clears it again
+                stripe_detach(*session, conn, conn.end);
+            } else if (session->ws == &conn) {
                 session->ws = nullptr;
                 if (session->resumable) {
                     // v2: the bridge reconnects within web.reconnect_grace.
@@ -1934,9 +2811,18 @@ struct Loop {
         drop_stalled(now);
         purge_bootstraps(now);
         std::vector<std::string> expired;
+        std::vector<std::string> striped;
         for (auto& [token, session] : sessions) {
-            if (session->ws == nullptr && now - session->last_seen > web.reconnect_grace) expired.push_back(token);
+#ifdef MTDD_WEBRTC
+            if (session->rtc_state && session->rtc_state->active) continue;
+#endif
+            if (session->ws == nullptr && session->stripes.empty() && now - session->last_seen > web.reconnect_grace) {
+                expired.push_back(token);
+            } else if (session->striped && !session->closing) {
+                striped.push_back(token);
+            }
         }
+        for (const auto& token : striped) stripe_housekeeping(token, now);
         for (const auto& token : expired) {
             const auto found = sessions.find(token);
             if (found == sessions.end()) continue;
@@ -1961,11 +2847,19 @@ struct Loop {
                 drop(conn);
                 continue;
             }
-            if (conn.state == Conn::State::websocket && conn.v2 && conn.session != nullptr) {
+            if (conn.state == Conn::State::websocket && conn.v2 && conn.session != nullptr && !conn.retired) {
                 // Owed acknowledgments, and a heartbeat the bridge's watchdog
                 // waits for: a silent WebSocket is a dead one to the bridge.
+                // (A striped session's owed ACK goes on one socket, above.)
                 SessionEntry& session = *conn.session;
-                if (session.logic->ack_due(0) || now - conn.last_tx >= web.long_poll) {
+                const bool data_carrier =
+#ifdef MTDD_WEBRTC
+                    !(session.rtc_state && session.rtc_state->active);
+#else
+                    true;
+#endif
+                if (data_carrier && ((!conn.stripe && session.logic->ack_due(0)) ||
+                                     now - conn.last_tx >= web.long_poll)) {
                     const auto start = begin_ws_binary(conn.out);
                     session.logic->append_ack(conn.out);
                     finish_ws_binary(conn.out, start);
@@ -1988,8 +2882,45 @@ struct Loop {
         }
         live_sessions.store(sessions.size(), std::memory_order_relaxed);
         std::uint64_t websocket = 0;
-        for (const auto& [token, session] : sessions) websocket += session->ws != nullptr;
+        for (const auto& [token, session] : sessions) {
+#ifdef MTDD_WEBRTC
+            if (session->rtc_state && session->rtc_state->active) continue;
+#endif
+            websocket += session->ws != nullptr || !session->stripes.empty();
+        }
         live_websocket.store(websocket, std::memory_order_relaxed);
+    }
+
+    // Per tick for a striped session: a socket that holds the batch the
+    // client waits for first, unacknowledged past web.stripe_resend (plus
+    // its bytes in flight at 32 KB/s), is taken for frozen and left; its
+    // batches go again on the others. Then the owed ACK and retired sockets.
+    void stripe_housekeeping(const std::string& token, Clock::time_point now) {
+        const auto found = sessions.find(token);
+        if (found == sessions.end()) return;
+        SessionEntry& session = *found->second;
+        if (const auto head = session.logic->oldest_unacked(); head && head->carrier != 0) {
+            const auto inflight = static_cast<std::int64_t>(session.logic->inflight(head->carrier));
+            const auto grace = web.stripe_resend + std::chrono::milliseconds(inflight * 1000 / 32768);
+            if (now - head->at > grace) {
+                for (Conn* conn : session.stripes) {
+                    if (conn->id != head->carrier) continue;
+                    counters.stripe_frozen.fetch_add(1, std::memory_order_relaxed);
+                    conn->end = SessionEnd::ws_stalled;
+                    drop(*conn);  // orphans its batches and queues a pump
+                    break;
+                }
+            }
+        }
+        if (!session_alive(token, session)) return;
+        if (session.logic->ack_due(0)) {
+            std::vector<Conn*> touched;
+            stripe_ack(session, touched, now);
+            for (Conn* conn : touched) {
+                if (conn->state == Conn::State::websocket) flush(*conn);
+            }
+        }
+        if (session_alive(token, session)) close_retired(session, now);
     }
 
     Shared& shared;
@@ -2008,6 +2939,13 @@ struct Loop {
     io::UniqueFd epoll;
     io::UniqueFd wake;
     io::UniqueFd timer;  // coalescing deadlines (web.coalesce only)
+#ifdef MTDD_WEBRTC
+    std::vector<rtc::Udp*> rtc_sockets;  // web.rtc_listen order; reactor 0 reads them
+    io::UniqueFd rtc_timer;
+    std::unordered_map<std::string, SessionEntry*> rtc_sessions;
+    std::unordered_map<std::uint64_t, SessionEntry*> rtc_paths;
+    std::vector<std::pair<rtc::Path, Bytes>> rtc_packets;  // guarded by adopt_mutex
+#endif
     std::deque<std::pair<Clock::time_point, std::string>> holds;
     std::uint16_t bound_port{0};
     Clock::time_point next_tick{};
@@ -2108,7 +3046,42 @@ GatewayCounters Gateway::counters() const {
     out.handoffs = c.handoffs.load(std::memory_order_relaxed);
     out.ws_resumes = c.ws_resumes.load(std::memory_order_relaxed);
     out.ws_rotations = c.ws_rotations.load(std::memory_order_relaxed);
+    out.sessions_webrtc = c.sessions_webrtc.load(std::memory_order_relaxed);
+    out.rtc_offers = c.rtc_offers.load(std::memory_order_relaxed);
+    out.rtc_established = c.rtc_established.load(std::memory_order_relaxed);
+    out.rtc_fallbacks = c.rtc_fallbacks.load(std::memory_order_relaxed);
+    out.rtc_returns = c.rtc_returns.load(std::memory_order_relaxed);
+    out.rtc_path_moves = c.rtc_path_moves.load(std::memory_order_relaxed);
+    for (std::size_t i = 0; i < out.rtc_bridges.size(); ++i) {
+        out.rtc_bridges[i] = c.rtc_bridges[i].load(std::memory_order_relaxed);
+        out.rtc_bridges_live[i] = c.rtc_bridges_live[i].load(std::memory_order_relaxed);
+        out.rtc_channels_live[i] = c.rtc_channels_live[i].load(std::memory_order_relaxed);
+    }
+    for (std::size_t i = 0; i < out.rtc_ends.size(); ++i) {
+        out.rtc_setup_failures[i] = c.rtc_setup_failures[i].load(std::memory_order_relaxed);
+        out.rtc_ends[i] = c.rtc_ends[i].load(std::memory_order_relaxed);
+    }
+#ifdef MTDD_WEBRTC
+    const auto& sockets = impl_->shared.rtc_sockets;
+    for (std::size_t i = 0; i < sockets.size() && i < kMaxRtcSockets; ++i) {
+        out.rtc_ports[i] = sockets[i]->port();
+        out.rtc_paths[i] = c.rtc_paths[i].load(std::memory_order_relaxed);
+    }
+#endif
+    for (std::size_t i = 0; i < out.rtc_bridge_ends.size(); ++i) {
+        for (std::size_t j = 0; j < out.rtc_bridge_ends[i].size(); ++j)
+            out.rtc_bridge_ends[i][j] = c.rtc_bridge_ends[i][j].load(std::memory_order_relaxed);
+        c.rtc_bridge_silence_ms[i].load(out.rtc_bridge_silence_ms[i]);
+    }
+    for (std::size_t i = 0; i < out.rtc_channel_ends.size(); ++i) {
+        c.rtc_channel_ends[i].lifetime_ms.load(out.rtc_channel_ends[i].lifetime_ms);
+        c.rtc_channel_ends[i].down_bytes.load(out.rtc_channel_ends[i].down_bytes);
+        c.rtc_channel_ends[i].silence_ms.load(out.rtc_channel_ends[i].silence_ms);
+    }
     out.stalled = c.stalled.load(std::memory_order_relaxed);
+    out.stripe_sockets = c.stripe_sockets.load(std::memory_order_relaxed);
+    out.stripe_retired = c.stripe_retired.load(std::memory_order_relaxed);
+    out.stripe_frozen = c.stripe_frozen.load(std::memory_order_relaxed);
     for (std::size_t i = 0; i < out.session_ends.size(); ++i) {
         out.session_ends[i] = c.session_ends[i].load(std::memory_order_relaxed);
     }

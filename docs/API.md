@@ -108,7 +108,7 @@
 | `POST /v1/pool` | admin | Задать набор профилей пулов |
 | `DELETE /v1/pool` | admin | Снять все профили |
 | `GET /v1/pool/hll` | read | Регистры HLL профилей для объединения между процессами |
-| `GET /v1/web` | read | WEB-прокси: включён ли шлюз, хосты, `base_path`, транспорт и счётчики (страницы-мосты, сессии по транспортам, потоки, отказы, запросы к сайту, локальные 404; `ws_resumes`, `ws_rotations`, `stalled`, `session_ends` и `local_404_reasons` по причинам) |
+| `GET /v1/web` | read | WEB-прокси: включён ли шлюз, хосты, `base_path`, транспорт и счётчики (`ws_resumes`, `ws_rotations`, `sessions_webrtc`, `rtc_offers`, `rtc_established`, `rtc_returns`, `rtc_fallbacks`, `rtc_path_moves`, `rtc_bridges`, `rtc_setup_failures`, `rtc_ends`, `rtc_paths`, `stalled`, `stripe_sockets`, `stripe_retired`, `stripe_frozen`, `session_ends` и `local_404_reasons` по причинам) |
 | `GET /v1/shaping` | read | Правила шейпинга медиа, их источник и живые счётчики (см. [Шейпинг медиа](#шейпинг-медиа)) |
 | `PATCH /v1/shaping` | admin | Временно изменить правила шейпинга |
 | `DELETE /v1/shaping` | admin | Вернуть правила шейпинга из конфигурации |

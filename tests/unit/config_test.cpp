@@ -691,6 +691,87 @@ TEST(Config, WebStallDetectionIsOnByDefaultAndValidates) {
     EXPECT_THROW(mtdd::Config::parse(reversed, "/work"), std::invalid_argument);
 }
 
+TEST(Config, WebStripingIsOffByDefaultAndValidates) {
+    auto value = minimal_config();
+    value["web"] = {{"enabled", true}, {"decoy", "127.0.0.1:18081"}};
+    const auto defaults = mtdd::Config::parse(value, "/work");
+    EXPECT_EQ(defaults.web.stripes, 0U);
+    EXPECT_EQ(defaults.web.stripe_kib_min, 8U);
+    EXPECT_EQ(defaults.web.stripe_kib_max, 12U);
+    EXPECT_EQ(defaults.web.stripe_resend.count(), 2000);
+    value["web"]["stripes"] = 4;
+    value["web"]["stripe_kib_min"] = 16;
+    value["web"]["stripe_resend_ms"] = 1500;
+    const auto on = mtdd::Config::parse(value, "/work");
+    EXPECT_EQ(on.web.stripes, 4U);
+    EXPECT_EQ(on.web.stripe_kib_max, 16U) << "max follows a min above its default";
+    EXPECT_EQ(on.web.stripe_resend.count(), 1500);
+    EXPECT_EQ(on.public_view().at("web").at("stripes"), 4);
+    for (const auto& [key, number] : std::vector<std::pair<const char*, int>>{{"stripes", 1},
+                                                                               {"stripes", 9},
+                                                                               {"stripe_kib_min", 3},
+                                                                               {"stripe_kib_max", 4097},
+                                                                               {"stripe_resend_ms", 299},
+                                                                               {"stripe_resend_ms", 30001}}) {
+        auto broken = minimal_config();
+        broken["web"] = {{"enabled", true}, {"decoy", "127.0.0.1:18081"}, {key, number}};
+        EXPECT_THROW(mtdd::Config::parse(broken, "/work"), std::invalid_argument) << key << "=" << number;
+    }
+    auto reversed = minimal_config();
+    reversed["web"] = {{"enabled", true}, {"decoy", "127.0.0.1:18081"}, {"stripe_kib_min", 20}, {"stripe_kib_max", 10}};
+    EXPECT_THROW(mtdd::Config::parse(reversed, "/work"), std::invalid_argument);
+}
+
+TEST(Config, WebRtcRequiresTheBuildOptionAndCompatibleConfiguration) {
+    auto value = minimal_config();
+    value["web"] = {{"enabled", true}, {"decoy", "127.0.0.1:18081"}};
+    EXPECT_TRUE(mtdd::Config::parse(value, "/work").web.rtc_listen.empty());
+    value["web"]["rtc_listen"] = "0.0.0.0:443";
+    EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+    value["web"]["rtc_public_ip"] = "203.0.113.10";
+    value["web"]["max_rtc_associations_per_user"] = 256;
+#ifdef MTDD_WEBRTC
+    const auto on = mtdd::Config::parse(value, "/work");
+    ASSERT_EQ(on.web.rtc_listen.size(), 1U);
+    EXPECT_EQ(on.web.rtc_listen[0].port, 443);
+    EXPECT_EQ(on.web.rtc_return, std::chrono::seconds(15));
+    EXPECT_EQ(on.web.max_rtc_associations_per_user, 256U);
+    EXPECT_EQ(on.public_view()["web"]["rtc_public_ip"], "203.0.113.10");
+    EXPECT_EQ(on.public_view()["web"]["rtc_listen"], "0.0.0.0:443");
+    // A second port: one more host candidate.
+    auto two = value;
+    two["web"]["rtc_listen"] = {"0.0.0.0:443", "0.0.0.0:3478"};
+    two["web"]["rtc_return_seconds"] = 30;
+    const auto both = mtdd::Config::parse(two, "/work");
+    ASSERT_EQ(both.web.rtc_listen.size(), 2U);
+    EXPECT_EQ(both.web.rtc_listen[1].port, 3478);
+    EXPECT_EQ(both.web.rtc_return, std::chrono::seconds(30));
+    EXPECT_EQ(on.web.rtc_buffer_kib, 1024U);
+    for (const auto& [kib, ok] : {std::pair{4096, true}, std::pair{32, false}, std::pair{32768, false}}) {
+        auto sized = value;
+        sized["web"]["rtc_buffer_kib"] = kib;
+        if (ok) {
+            EXPECT_EQ(mtdd::Config::parse(sized, "/work").web.rtc_buffer_kib, 4096U);
+        } else {
+            EXPECT_THROW(mtdd::Config::parse(sized, "/work"), std::invalid_argument) << kib;
+        }
+    }
+    EXPECT_EQ(both.public_view()["web"]["rtc_listen"], nlohmann::json({"0.0.0.0:443", "0.0.0.0:3478"}));
+    for (const auto& bad : {nlohmann::json::array(), nlohmann::json({"0.0.0.0:443", "0.0.0.0:443"}),
+                            nlohmann::json({"0.0.0.0:1", "0.0.0.0:2", "0.0.0.0:3", "0.0.0.0:4", "0.0.0.0:5"}),
+                            nlohmann::json({"[::]:443"})}) {
+        auto broken = value;
+        broken["web"]["rtc_listen"] = bad;
+        EXPECT_THROW(mtdd::Config::parse(broken, "/work"), std::invalid_argument) << bad.dump();
+    }
+    auto striped = value;
+    striped["web"]["stripes"] = 2;
+    EXPECT_THROW(mtdd::Config::parse(striped, "/work"), std::invalid_argument);
+    value["web"]["rtc_public_ip"] = "::1";
+#endif
+    EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+}
+
 TEST(Config, ServerHelloChopIsOffByDefaultAndBounded) {
     const auto defaults = mtdd::Config::parse(minimal_config(), "/work");
     EXPECT_EQ(defaults.server_hello_chop_bytes, 0U);

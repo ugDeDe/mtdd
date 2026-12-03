@@ -25,8 +25,30 @@ namespace {
 
 constexpr std::string_view kScript = R"JS((()=>{'use strict';
 const S={token:null,closed:false,started:false,queue:[],queued:0,ws:null,upSeq:0,cursor:0,
- downSeq:0,ackedDown:0,recvSinceAck:0,sent:[],sentBytes:0,wsOpened:false,retryUntil:0,retryDelay:250,next:null,rotateAfter:0,holdUntil:0,stalled:false};
+ downSeq:0,ackedDown:0,recvSinceAck:0,sent:[],sentBytes:0,wsOpened:false,retryUntil:0,retryDelay:250,next:null,rotateAfter:0,holdUntil:0,stalled:false,
+ rtcAttempts:0,rtcAfter:0,rtcStop:null,rtcBackoff:0,loopback:false,rtcEnd:null};
 const MAX_PAYLOAD=1048576,MAX_BATCH=1048576,MAX_QUEUED=32*1048576,MAX_SENT=16*1048576,ACK_BYTES=524288;
+ const RTC_BATCH=49152,RTC_BUFFER=262144;
+ let rtcApi=false;
+ try{rtcApi=typeof window.RTCPeerConnection==='function';}catch(e){}
+ const rtcAvailable=!!CFG.rtc&&rtcApi;
+ // Offered WebRTC, the bridge tells the server whether this document has the
+ // API and, with a trailing 'l', that it runs framed by Desktop's loopback page.
+ // After the bridge left a channel, the next socket also says why and how
+ // many seconds the server had been silent on it: 'tproxy-rtc-end.<why>.<s>'.
+ const rtcSay=()=>{
+  if(!CFG.rtc)return[];
+  const say=['tproxy-rtc.'+(rtcApi?1:0)+(S.loopback?'l':'')];
+  if(S.rtcEnd){say.push('tproxy-rtc-end.'+S.rtcEnd[0]+'.'+Math.min(999,S.rtcEnd[1]));S.rtcEnd=null;}
+  return say;
+ };
+ // Next try after a working channel ends: CFG.rtc[4] (no entry: an older
+ // server, CFG.rtc[2]), doubled while channels keep dying within a minute.
+ const rtcEnded=lived=>{
+  const ret=CFG.rtc[4]||CFG.rtc[2];
+  S.rtcBackoff=lived>=60000?ret:Math.min(Math.max(S.rtcBackoff*2,ret),CFG.rtc[2]);
+  S.rtcAfter=Date.now()+S.rtcBackoff;
+ };
 const put64=(v,o,x)=>{v.setUint32(o,Math.floor(x/4294967296));v.setUint32(o+4,x>>>0);};
 const get64=(v,o)=>v.getUint32(o)*4294967296+v.getUint32(o+4);
 const OPTS={mode:'same-origin',credentials:'omit',cache:'no-store',redirect:'error',referrerPolicy:'no-referrer'};
@@ -40,8 +62,11 @@ const control=o=>sink.control(o);
 let nonce=null;
 {const m=/^#android=([A-Za-z0-9_-]{43})$/.exec(location.hash||'');if(m)nonce=m[1];}
 try{history.replaceState(null,'',location.pathname)}catch(e){}
-const teardown=()=>{
+const STRIPE=!!(CFG.sp&&CFG.sp[0]>=2),CHUNK=4096;
+ const teardown=()=>{
+  if(S.rtcStop)S.rtcStop();
  if(S.ws){const w=S.ws;S.ws=null;try{w.close()}catch(e){}}
+ if(S.stopStripes){const f=S.stopStripes;S.stopStripes=null;f();}
  if(S.token){const t=S.token;S.token=null;
   try{fetch(api('session'),Object.assign({},OPTS,{method:'DELETE',headers:{Authorization:'Bearer '+t},keepalive:true})).catch(()=>{})}catch(e){}}
 };
@@ -59,17 +84,28 @@ const split=(buf,each)=>{
  return true;
 };
 const toApp=buf=>{if(!split(buf,()=>{})){fail();return;}sink.deliver(buf);};
-const takeBatch=()=>{
- let n=0,k=0;
- while(k<S.queue.length&&(k===0||n+S.queue[k].length<=MAX_BATCH)){n+=S.queue[k].length;k++;}
+const takeBatch=max=>{
+ const lim=max||MAX_BATCH;let n=0,k=0;
+ while(k<S.queue.length&&(k===0||n+S.queue[k].length<=lim)){n+=S.queue[k].length;k++;}
  const out=new Uint8Array(n);let o=0;
  for(let i=0;i<k;i++){out.set(S.queue[i],o);o+=S.queue[i].length;}
  S.queue.splice(0,k);S.queued-=n;
  return out;
 };
 let pump=()=>{};
+// Striping queues single frames, DATA cut to CHUNK bytes (DATA is a byte
+// stream: the pieces carry the same bytes and credit), so batches stay small.
+const queueFrame=f=>{S.queue.push(f);S.queued+=f.length;};
 const enqueue=buf=>{
- S.queue.push(new Uint8Array(buf));S.queued+=buf.byteLength;
+  if(!STRIPE&&!rtcAvailable){queueFrame(new Uint8Array(buf));}
+ else if(!split(buf,(f,t)=>{
+  const v=new DataView(f),len=v.getUint32(4);
+  if(t!==2||len<=CHUNK){queueFrame(new Uint8Array(f));return;}
+  for(let o=0;o<len;o+=CHUNK){
+   const n=Math.min(CHUNK,len-o),g=new Uint8Array(8+n),w=new DataView(g.buffer);
+   w.setUint32(0,v.getUint32(0));w.setUint32(4,n);g.set(new Uint8Array(f,8+o,n),8);queueFrame(g);
+  }
+ })){fail();return;}
  if(S.queued>MAX_QUEUED){fail();return;}
  pump();
 };
@@ -147,7 +183,9 @@ const draw=(lo,hi)=>lo+Math.random()*(hi-lo);
 const padFor=len=>{if(!CFG.pad||len>=CFG.pad)return 0;let b=128;while(b<len)b*=2;return Math.min(b,CFG.pad)-len;};
 const release=ack=>{
  if(ack>S.upSeq){fail();return;}
- while(S.sent.length&&S.sent[0].seq<=ack){S.sentBytes-=S.sent[0].buf.byteLength;S.sent.shift();}
+ while(S.sent.length&&S.sent[0].seq<=ack){
+  const m=S.sent.shift();S.sentBytes-=m.buf.byteLength;if(m.sock)m.sock.inflight-=m.buf.byteLength;
+ }
  pump();
 };
 const reconnect=()=>{
@@ -156,38 +194,107 @@ const reconnect=()=>{
  const d=S.retryDelay;S.retryDelay=Math.min(S.retryDelay*2,4000);
  setTimeout(()=>{if(!S.closed&&!S.ws)startWs();},d);
 };
-const startWs=rotating=>{
- let opened=false,ws,ackTimer=null,watch=null,lastRx=0,lastIo=0,born=0,bytes=0,dueAt=0,busyAt=0;
+ const startWs=rotating=>{
+  let opened=false,ws,ackTimer=null,watch=null,lastRx=0,lastIo=0,born=0,bytes=0,dueAt=0,busyAt=0;
+  let carrier,rtcPending=false,rtcDue=0,rtcProgress=0;
+  let stopRtc=null;
  const limitBytes=CFG.rot[1]?draw(CFG.rot[0],CFG.rot[1])*1024:Infinity;
  const limitMs=Math.min(CFG.rot[3]?draw(CFG.rot[2],CFG.rot[3])*1000:Infinity,
   S.stalled&&CFG.sr&&CFG.sr[1]?draw(CFG.sr[0],CFG.sr[1])*1000:Infinity);
- try{ws=new WebSocket('wss://'+location.host+api('ws'),['tproxy-v2.'+S.token+'.'+S.downSeq+(rotating?'.r':''),'tproxy-gone']);}
- catch(e){if(rotating)return;if(S.wsOpened)reconnect();else startHttps();return;}
+ try{ws=new WebSocket('wss://'+location.host+api('ws'),['tproxy-v2.'+S.token+'.'+S.downSeq+(rotating?'.r':''),'tproxy-gone'].concat(rtcSay()));}
+  catch(e){if(rotating)return;if(S.wsOpened)reconnect();else startHttps();return;}
+  carrier=ws;
  ws.binaryType='arraybuffer';
  if(rotating)S.next=ws;else S.ws=ws;
  const io=n=>{bytes+=n;lastIo=Date.now();};
  const timer=setTimeout(()=>{if(!opened){try{ws.close()}catch(e){}}},10000);
  const sendAck=()=>{
   if(ackTimer){clearTimeout(ackTimer);ackTimer=null;}
-  if(S.ws!==ws||!opened||S.ackedDown===S.downSeq)return;
+   if(S.ws!==carrier||!opened||S.ackedDown===S.downSeq)return;
   const pad=padFor(11),b=new ArrayBuffer(11+pad),v=new DataView(b);
   v.setUint8(0,2);put64(v,1,S.downSeq);v.setUint16(9,pad);
-  S.ackedDown=S.downSeq;S.recvSinceAck=0;ws.send(b);io(b.byteLength);
+   S.ackedDown=S.downSeq;S.recvSinceAck=0;
+   try{carrier.send(b);io(b.byteLength);}catch(e){abandon('send');}
  };
  // A dead path: leave the socket to the browser and resume on a new one.
- const abandon=()=>{
+ const abandon=why=>{
   if(watch){clearInterval(watch);watch=null;}
   if(ackTimer){clearTimeout(ackTimer);ackTimer=null;}
-  if(S.ws!==ws){try{ws.close()}catch(e){}return;}
-  S.ws=null;try{ws.close()}catch(e){}
+   if(S.ws!==carrier){try{ws.close()}catch(e){}return;}
+   if(carrier!==ws)S.rtcEnd=[why||'other',Math.max(0,Math.round((Date.now()-lastRx)/1000))];
+   S.ws=null;
+   if(stopRtc)stopRtc();
+   try{ws.close()}catch(e){}
   if(!S.closed&&!S.next)reconnect();
  };
- const rotateDue=now=>{
+  const rotateDue=now=>{
   if(S.next||S.closed||now<S.rotateAfter||(bytes<limitBytes&&now-born<limitMs))return false;
   if(!dueAt)dueAt=now;
   // Prefer a pause; a busy socket still goes within 10 s.
-  return now-lastIo>=300||now-dueAt>=10000;
- };
+   return now-lastIo>=300||now-dueAt>=10000;
+  };
+  const transferRtc=async()=>{
+   rtcPending=true;S.rtcAttempts++;S.rtcAfter=Date.now()+CFG.rtc[2];
+   let pc,dc,timer,active=false,stopped=false,activeAt=0;
+   const abort=new AbortController();
+   const stop=()=>{
+    if(stopped)return;
+    stopped=true;rtcPending=false;stopRtc=S.rtcStop=null;clearTimeout(timer);abort.abort();
+    if(dc){dc.onclose=dc.onerror=dc.onmessage=null;try{dc.close()}catch(e){}}
+    if(pc){pc.onconnectionstatechange=null;try{pc.close()}catch(e){}}
+    if(active){rtcEnded(Date.now()-activeAt);try{ws.close()}catch(e){}}
+   };
+   const lost=why=>{if(active&&S.ws===dc)abandon(why);else stop();};
+   stopRtc=S.rtcStop=stop;
+   try{
+    timer=setTimeout(lost,15000+CFG.rtc[1]);
+    pc=new window.RTCPeerConnection({iceServers:[]});
+    dc=pc.createDataChannel('t',{negotiated:true,id:0,ordered:true});
+    dc.binaryType='arraybuffer';
+    dc.bufferedAmountLowThreshold=RTC_BUFFER/2;
+    dc.onbufferedamountlow=()=>{if(active&&S.ws===dc)pump();};
+    dc.onerror=()=>lost('dc_error');
+    dc.onclose=()=>lost('dc_close');
+    pc.onconnectionstatechange=()=>{
+     if(pc.connectionState==='failed')lost('ice_failed');else if(pc.connectionState==='closed')lost('pc_closed');
+    };
+    const position=()=>{
+     const ack=new ArrayBuffer(11),v=new DataView(ack);
+     v.setUint8(0,2);put64(v,1,S.downSeq);return ack;
+    };
+    dc.onopen=()=>{
+     clearTimeout(timer);
+     timer=setTimeout(lost,CFG.rtc[1]);
+     try{dc.send(position());}catch(e){lost();}
+    };
+    dc.onmessage=ev=>{
+     if(active){consume(ev);return;}
+     if(stopped||S.ws!==ws||S.closed||!(ev.data instanceof ArrayBuffer)||ev.data.byteLength!==11||
+        new DataView(ev.data).getUint8(0)!==2){stop();return;}
+     try{dc.send(position());}catch(e){stop();return;}
+     clearTimeout(timer);active=true;rtcPending=false;carrier=dc;S.ws=dc;
+     // A channel that works costs no attempt.
+     activeAt=Date.now();S.rtcAttempts=Math.max(0,S.rtcAttempts-1);
+     rtcProgress=lastRx=Date.now();
+     S.ackedDown=S.downSeq;S.recvSinceAck=0;
+     if(ackTimer){clearTimeout(ackTimer);ackTimer=null;}
+     for(const m of S.sent)m.rtcSent=false;
+     pump();
+    };
+    await pc.setLocalDescription(await pc.createOffer());
+    const body=pc.localDescription.sdp.replace(/^a=(?:candidate:.*|end-of-candidates)\r?\n/gm,'');
+    const response=await fetch(api('rtc'),Object.assign({},OPTS,{method:'POST',body,signal:abort.signal,
+     headers:{Authorization:'Bearer '+S.token,'Content-Type':'application/sdp'}}));
+    if(response.status===429&&!stopped){
+     // Not yet (Retry-After) or not in this session (none): no attempt spent.
+     const wait=parseInt(response.headers.get('Retry-After')||'',10);
+     S.rtcAttempts=Math.max(0,S.rtcAttempts-1);
+     if(wait>0)S.rtcAfter=Date.now()+wait*1000;else S.rtcAttempts=CFG.rtc[3];
+    }
+    if(!response.ok||stopped||S.ws!==ws){stop();return;}
+    await pc.setRemoteDescription({type:'answer',sdp:await response.text()});
+   }catch(e){lost();}
+  };
  ws.onopen=()=>{
   if(rotating){
    if(S.next!==ws||S.closed){try{ws.close()}catch(e){}return;}
@@ -199,34 +306,48 @@ const startWs=rotating=>{
   born=lastIo=lastRx=Date.now();
   for(const m of S.sent){m.at=born;ws.send(m.buf);io(m.buf.byteLength);}
   // The server speaks at least every poll period: silence means a dead path.
-  watch=setInterval(()=>{
-   const now=Date.now();
-   if(ws.bufferedAmount>0)busyAt=now;
-   if(now-lastRx>(2*CFG.poll+10)*1000){abandon();return;}
+   watch=setInterval(()=>{
+    const now=Date.now();
+    if(S.ws!==carrier)return;
+    if(carrier.bufferedAmount>0)busyAt=now;
+    if(now-lastRx>(2*CFG.poll+10)*1000){abandon('silent');return;}
+    if(carrier!==ws){
+     if(CFG.st&&S.sent.length&&now-rtcProgress>CFG.st*1000+S.sentBytes/32){abandon('stall');return;}
+     return;
+    }
    if(CFG.st&&S.ws===ws&&S.sent.length&&
       now-Math.max(S.sent[0].at,busyAt,lastRx)>CFG.st*1000+S.sentBytes/32){S.stalled=true;abandon();return;}
-   if(S.ws===ws&&rotateDue(now))startWs(true);
+    if(rtcAvailable&&rtcDue&&!rtcPending&&!S.next&&now>=Math.max(rtcDue,S.rtcAfter)&&
+       S.rtcAttempts<CFG.rtc[3]){transferRtc();return;}
+    if(!rtcPending&&rotateDue(now))startWs(true);
   },250);
   pump();
  };
- ws.onmessage=ev=>{
-  if(S.ws!==ws)return;
+  const consume=ev=>{
+   if(S.ws!==carrier)return;
   if(!(ev.data instanceof ArrayBuffer)||ev.data.byteLength<11){fail();return;}
   // The server's first message (not the open: a socket can open and close
   // at once) proves the path: the retry budget starts over.
   lastRx=Date.now();io(ev.data.byteLength);S.retryUntil=0;
   const b=ev.data,v=new DataView(b),kind=v.getUint8(0);
-  if(kind===2){if(b.byteLength!==11+v.getUint16(9)){fail();return;}release(get64(v,1));return;}
+   const confirm=ack=>{
+    if(S.sent.length&&ack>=S.sent[0].seq)rtcProgress=Date.now();
+    release(ack);
+   };
+   if(kind===2){if(b.byteLength!==11+v.getUint16(9)){fail();return;}confirm(get64(v,1));return;}
   if(kind!==1||b.byteLength<19||b.byteLength<19+v.getUint16(17)){fail();return;}
-  const seq=get64(v,1),pad=v.getUint16(17);release(get64(v,9));
+   const seq=get64(v,1),pad=v.getUint16(17);confirm(get64(v,9));
   if(S.closed||seq<=S.downSeq)return;
   if(seq!==S.downSeq+1){fail();return;}
-  S.downSeq=seq;toApp(b.slice(19,b.byteLength-pad));
+   S.downSeq=seq;toApp(b.slice(19,b.byteLength-pad));
+   if(!rtcDue&&rtcAvailable)rtcDue=Date.now()+CFG.rtc[0];
   S.recvSinceAck+=b.byteLength;
   if(S.recvSinceAck>=ACK_BYTES)sendAck();else if(!ackTimer)ackTimer=setTimeout(sendAck,100);
- };
- ws.onerror=()=>{};
- ws.onclose=ev=>{
+  };
+  ws.onmessage=ev=>{if(carrier===ws)consume(ev);};
+  ws.onerror=()=>{};
+  ws.onclose=ev=>{
+   if(carrier!==ws)return; // SCTP has taken over; this was the standby.
   clearTimeout(timer);if(watch)clearInterval(watch);if(ackTimer)clearTimeout(ackTimer);
   // 4404: the session has ended on the server; the app starts a new one.
   if(ev&&ev.code===4404&&(S.ws===ws||S.next===ws)){if(S.next===ws)S.next=null;fail();return;}
@@ -238,7 +359,8 @@ const startWs=rotating=>{
    return;
   }
   if(S.ws!==ws)return;
-  S.ws=null;
+   S.ws=null;
+   if(stopRtc)stopRtc();
   // A replacement is on its way: it takes over when it opens.
   if(S.closed||S.next)return;
   // A first socket that never opened (a front or network without
@@ -246,22 +368,198 @@ const startWs=rotating=>{
   if(!S.wsOpened){startHttps();return;}
   reconnect();
  };
- pump=()=>{
-  if(S.ws!==ws||!opened)return;
+  pump=()=>{
+   if(S.ws!==carrier||!opened)return;
+   const rtc=carrier!==ws,limit=rtc?RTC_BUFFER:8*1048576;
+   if(rtc){
+    for(const m of S.sent){
+     if(m.rtcSent)continue;
+     if(carrier.bufferedAmount>=limit)return;
+     try{carrier.send(m.buf);m.rtcSent=true;}catch(e){abandon('send');return;}
+    }
+   }
   // S.holdUntil: 0 idle, 1 holding, -1 the hold is over (set by its timer).
   if(CFG.co&&S.queue.length&&S.queued<16384&&S.holdUntil!==-1){
    if(!S.holdUntil){S.holdUntil=1;setTimeout(()=>{S.holdUntil=-1;pump();},CFG.co);}
    return;
   }
   if(S.holdUntil===-1)S.holdUntil=0;  // a pending hold (1) stays: its timer ends it
-  while(S.queue.length&&ws.bufferedAmount<8*1048576&&S.sentBytes<MAX_SENT){
-   const body=takeBatch(),pad=padFor(19+body.length),buf=new ArrayBuffer(19+body.length+pad),v=new DataView(buf);
+   while(S.queue.length&&carrier.bufferedAmount<limit&&S.sentBytes<MAX_SENT){
+    const body=takeBatch(rtcAvailable?RTC_BATCH:0),pad=padFor(19+body.length),buf=new ArrayBuffer(19+body.length+pad),v=new DataView(buf);
    v.setUint8(0,1);put64(v,1,++S.upSeq);put64(v,9,S.downSeq);v.setUint16(17,pad);new Uint8Array(buf,19).set(body);
    S.ackedDown=S.downSeq;S.recvSinceAck=0;
-   S.sent.push({seq:S.upSeq,buf,at:Date.now()});S.sentBytes+=buf.byteLength;ws.send(buf);io(buf.byteLength);
+    if(!rtcDue&&rtcAvailable)rtcDue=Date.now()+CFG.rtc[0];
+    if(rtc&&!S.sent.length)rtcProgress=Date.now();
+    S.sent.push({seq:S.upSeq,buf,at:Date.now(),rtcSent:rtc});S.sentBytes+=buf.byteLength;
+    try{carrier.send(buf);io(buf.byteLength);}catch(e){abandon();return;}
   }
   if(S.queue.length&&S.sentBytes<MAX_SENT)setTimeout(pump,50);
  };
+};
+// Striping (CFG.sp = [sockets, KiB min, KiB max, resend ms]; sockets 0 = off):
+// the session keeps CFG.sp[0] WebSockets ("….s") open at once and spreads
+// batches over them, so no connection carries much. A socket goes once its
+// volume (both directions) passes a limit drawn from the KiB range: the
+// server closes it with 4001 once drained, the bridge does the same on its
+// own count, and a new socket takes its place. Batches overtake each other
+// across sockets and are put back in order by seq. The batch the peer waits
+// for first, unacknowledged past CFG.sp[3] ms (plus its socket's bytes in
+// flight at 32 KB/s), marks its socket as frozen: the socket is left and
+// whatever it held goes again on the others.
+const startStripes=()=>{
+ const K=CFG.sp[0],RTO=CFG.sp[3]||2000,MAX_EARLY=16*1048576;
+ const socks=[],early=new Map();
+ let earlyBytes=0,failures=0,maintainTimer=0,pumpTimer=0,ackTimer=null,watch=0;
+ const detach=k=>{
+  const i=socks.indexOf(k);if(i<0)return false;socks.splice(i,1);
+  for(const m of S.sent)if(m.sock===k)m.sock=null;
+  k.inflight=0;return true;
+ };
+ // One of ours ended (closed by either side, or left by us).
+ const gone=k=>{
+  if(!k.opened)failures++;
+  // Not one socket ever opened (a front or network without WebSocket):
+  // the same session continues over HTTPS.
+  if(!S.wsOpened&&failures>=K){stop();startHttps();return;}
+  schedule();pump();
+ };
+ const leave=k=>{if(detach(k)){try{k.ws.close()}catch(e){}gone(k);}};
+ const count=(k,n)=>{k.bytes+=n;if(!k.retired&&k.bytes>=k.limit){k.retired=true;k.retiredAt=Date.now();schedule();}};
+ const sendOn=(k,buf)=>{k.ws.send(buf);k.lastUse=Date.now();count(k,buf.byteLength);};
+ // The least loaded open socket; one where `need` bytes fit if there is one.
+ const pick=need=>{
+  let best=null,fits=null;
+  const better=(a,k)=>!a||k.inflight<a.inflight||(k.inflight===a.inflight&&k.lastUse<a.lastUse);
+  for(const k of socks){
+   if(!k.opened||k.retired||k.ws.bufferedAmount>1048576)continue;
+   if(better(best,k))best=k;
+   if(need&&k.bytes+need<=k.limit&&better(fits,k))fits=k;
+  }
+  return fits||best;
+ };
+ // ACKs go where the server was heard from last: that path works.
+ const ackSock=()=>{
+  let best=null;
+  for(const k of socks){
+   if(!k.opened)continue;
+   if(!best||(best.retired&&!k.retired)||(best.retired===k.retired&&k.lastRx>best.lastRx))best=k;
+  }
+  return best;
+ };
+ const sendAck=()=>{
+  if(ackTimer){clearTimeout(ackTimer);ackTimer=null;}
+  if(S.closed||S.ackedDown===S.downSeq)return;
+  const k=ackSock();if(!k)return;
+  const pad=padFor(11),b=new ArrayBuffer(11+pad),v=new DataView(b);
+  v.setUint8(0,2);put64(v,1,S.downSeq);v.setUint16(9,pad);
+  S.ackedDown=S.downSeq;S.recvSinceAck=0;sendOn(k,b);
+ };
+ const ackSoon=()=>{if(!ackTimer)ackTimer=setTimeout(sendAck,100);};
+ const deliver=(k,b)=>{
+  if(!(b instanceof ArrayBuffer)||b.byteLength<11){fail();return;}
+  k.lastRx=Date.now();count(k,b.byteLength);failures=0;S.retryUntil=0;
+  const v=new DataView(b),kind=v.getUint8(0);
+  if(kind===2){if(b.byteLength!==11+v.getUint16(9)){fail();return;}release(get64(v,1));return;}
+  if(kind!==1||b.byteLength<19||b.byteLength<19+v.getUint16(17)){fail();return;}
+  const seq=get64(v,1),pad=v.getUint16(17);release(get64(v,9));
+  if(S.closed)return;
+  // A copy of what we have: our ACK went missing, say it again.
+  if(seq<=S.downSeq||early.has(seq)){S.ackedDown=-1;ackSoon();return;}
+  const frames=b.slice(19,b.byteLength-pad);
+  if(seq!==S.downSeq+1){
+   // Ahead of a batch still on its way: kept if there is room, otherwise
+   // left unacknowledged for the server to send again.
+   if(earlyBytes+frames.byteLength<=MAX_EARLY){early.set(seq,frames);earlyBytes+=frames.byteLength;}
+   return;
+  }
+  S.downSeq=seq;toApp(frames);
+  while(!S.closed&&early.has(S.downSeq+1)){
+   const f=early.get(S.downSeq+1);early.delete(S.downSeq+1);earlyBytes-=f.byteLength;S.downSeq++;toApp(f);
+  }
+  S.recvSinceAck+=b.byteLength;
+  if(S.recvSinceAck>=ACK_BYTES)sendAck();else ackSoon();
+ };
+ const open=()=>{
+  const k={ws:null,opened:false,retired:false,retiredAt:0,bytes:0,limit:draw(CFG.sp[1],CFG.sp[2])*1024,
+   inflight:0,lastRx:0,lastUse:0};
+  try{k.ws=new WebSocket('wss://'+location.host+api('ws'),['tproxy-v2.'+S.token+'.'+S.downSeq+'.s','tproxy-gone']);}
+  catch(e){failures++;schedule();return;}
+  const ws=k.ws;ws.binaryType='arraybuffer';socks.push(k);
+  const timer=setTimeout(()=>{if(!k.opened)leave(k);},10000);
+  ws.onopen=()=>{
+   clearTimeout(timer);
+   if(S.closed||!socks.includes(k)){try{ws.close()}catch(e){}return;}
+   k.opened=true;S.wsOpened=true;k.lastRx=k.lastUse=Date.now();pump();
+  };
+  ws.onmessage=ev=>{if(socks.includes(k))deliver(k,ev.data);};
+  ws.onerror=()=>{};
+  ws.onclose=ev=>{
+   clearTimeout(timer);
+   // 4404: the session has ended on the server; the app starts a new one.
+   if(ev&&ev.code===4404&&socks.includes(k)){fail();return;}
+   if(!detach(k)||S.closed)return;
+   gone(k);
+  };
+ };
+ // K sockets that are not retiring; after failures with backoff, and within
+ // 60 s of the last word from the server.
+ const maintain=()=>{
+  if(S.closed||S.stopStripes!==stop)return;
+  if(!socks.some(k=>k.opened&&!k.retired)&&!S.retryUntil)S.retryUntil=Date.now()+60000;
+  if(S.retryUntil&&Date.now()>S.retryUntil){fail();return;}
+  for(let n=K-socks.filter(k=>!k.retired).length;n>0;n--)open();
+ };
+ const schedule=()=>{
+  if(maintainTimer||S.closed)return;
+  const d=failures?Math.min(250*2**Math.min(failures-1,4),4000):0;
+  maintainTimer=setTimeout(()=>{maintainTimer=0;maintain();},d);
+ };
+ const stop=()=>{
+  if(S.stopStripes===stop)S.stopStripes=null;
+  clearInterval(watch);clearTimeout(maintainTimer);clearTimeout(pumpTimer);if(ackTimer)clearTimeout(ackTimer);
+  maintainTimer=pumpTimer=0;ackTimer=null;
+  for(const k of socks.splice(0)){try{k.ws.close()}catch(e){}}
+ };
+ S.stopStripes=stop;
+ pump=()=>{
+  if(S.closed||S.stopStripes!==stop)return;
+  // Batches of lost sockets first, in order, on whichever socket has room.
+  for(const m of S.sent){
+   if(m.sock)continue;
+   const k=pick(m.buf.byteLength);if(!k)break;
+   m.sock=k;m.at=Date.now();k.inflight+=m.buf.byteLength;sendOn(k,m.buf);
+  }
+  // S.holdUntil: 0 idle, 1 holding, -1 the hold is over (set by its timer).
+  if(CFG.co&&S.queue.length&&S.queued<16384&&S.holdUntil!==-1){
+   if(!S.holdUntil){S.holdUntil=1;setTimeout(()=>{S.holdUntil=-1;pump();},CFG.co);}
+   return;
+  }
+  if(S.holdUntil===-1)S.holdUntil=0;
+  while(S.queue.length&&S.sentBytes<MAX_SENT){
+   const k=pick();if(!k)break;
+   const body=takeBatch(Math.max(1024,Math.min(16384,k.limit-k.bytes)));
+   const pad=padFor(19+body.length),buf=new ArrayBuffer(19+body.length+pad),v=new DataView(buf);
+   v.setUint8(0,1);put64(v,1,++S.upSeq);put64(v,9,S.downSeq);v.setUint16(17,pad);new Uint8Array(buf,19).set(body);
+   S.ackedDown=S.downSeq;S.recvSinceAck=0;
+   S.sent.push({seq:S.upSeq,buf,at:Date.now(),sock:k});S.sentBytes+=buf.byteLength;k.inflight+=buf.byteLength;
+   sendOn(k,buf);
+  }
+  if(S.queue.length&&S.sentBytes<MAX_SENT&&!pumpTimer)pumpTimer=setTimeout(()=>{pumpTimer=0;pump();},50);
+ };
+ watch=setInterval(()=>{
+  if(S.closed){stop();return;}
+  const now=Date.now();
+  for(const k of socks.slice()){
+   if(!k.opened)continue;
+   // The server speaks at least every poll period: silence means a dead path.
+   if(now-k.lastRx>(2*CFG.poll+10)*1000){leave(k);continue;}
+   // Retired: closed once what it carried is acknowledged (or after RTO).
+   if(k.retired&&(k.inflight<=0||now-k.retiredAt>RTO))leave(k);
+  }
+  const h=S.sent[0];
+  if(h&&h.sock&&now-h.at>RTO+h.sock.inflight/32){S.stalled=true;leave(h.sock);}
+ },250);
+ maintain();
 };
 const create=async hello=>{
  control({t:'status',state:'connecting'});
@@ -275,7 +573,7 @@ const create=async hello=>{
   S.token=token;S.cursor=cursor;
   toApp(body);
   control({t:'status',state:'connected'});
-  if(mode==='websocket')startWs();else startHttps();
+  if(mode==='websocket'){if(STRIPE)startStripes();else startWs();}else startHttps();
  }catch(e){fail();}
 };
 const onApp=ev=>{
@@ -310,7 +608,7 @@ addEventListener('message',ev=>{
  const d=ev.data;
  if(!d||typeof d!=='object'||d.t!=='tproxy-init'||d.v!==1||Object.keys(d).length!==2)return;
  if(!ev.ports||ev.ports.length!==1)return;
- adopted=true;
+ adopted=true;S.loopback=true;
  const port=ev.ports[0];
  sink={deliver:buf=>{try{port.postMessage(buf,[buf]);}catch(e){}},control:o=>{try{port.postMessage(o);}catch(e){}}};
  port.onmessage=e=>onApp({data:e.data});
@@ -336,7 +634,15 @@ BridgePage bridge_page(std::string_view bootstrap, std::string_view base, std::s
               "],pad:" + std::to_string(options.pad_bucket_max) + ",co:" + std::to_string(options.coalesce_ms) +
               ",st:" + std::to_string(options.stall_seconds) + ",sr:[" +
               std::to_string(options.stall_rotate_seconds_min) + "," +
-              std::to_string(options.stall_rotate_seconds_max) + "]};";
+              std::to_string(options.stall_rotate_seconds_max) + "],sp:[" + std::to_string(options.stripes) + "," +
+              std::to_string(options.stripe_kib_min) + "," + std::to_string(options.stripe_kib_max) + "," +
+              std::to_string(options.stripe_resend_ms) + "]";
+    if (options.rtc) {
+        config += ",rtc:[" + std::to_string(options.rtc_delay_ms) + "," + std::to_string(options.rtc_probe_ms) +
+                  "," + std::to_string(options.rtc_retry_ms) + "," + std::to_string(options.rtc_attempts) +
+                  "," + std::to_string(options.rtc_return_ms) + "]";
+    }
+    config += "};";
     page.html = "<!doctype html><html><head><meta charset=\"utf-8\"><title></title></head><body><script nonce=\"";
     page.html.append(nonce);
     page.html += "\">";
