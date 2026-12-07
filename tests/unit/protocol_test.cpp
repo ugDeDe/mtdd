@@ -1071,7 +1071,12 @@ TEST(Transport, TransportCodesKeepAtMostThreePaddingBytes) {
   static_assert(secure_padding_limit(24, 15) == 15);
   static_assert(secure_padding_limit(24, 3) == 3);
   static_assert(secure_padding_limit(4, 0) == 0);
-  static_assert(secure_padding_limit(64, 99) == 15);
+  static_assert(secure_padding_limit(64, 99) == 7);
+  // A Middle-End answer that already carries padding is only topped up below 16.
+  static_assert(secure_padding_limit(24 + 32, 15) == 15);
+  static_assert(secure_padding_limit(24 + 32 + 9, 15) == 6);
+  static_assert(secure_padding_limit(24 + 32 + 15, 15) == 0);
+  static_assert(secure_padding_limit(24 + 32 + 9, 3) == 3);
   for (const std::size_t size : {4u, 8u, 12u, 16u, 20u}) {
     std::size_t largest = 0;
     for (unsigned value = 0; value < 256; ++value) {

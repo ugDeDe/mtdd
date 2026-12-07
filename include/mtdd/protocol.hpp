@@ -61,12 +61,20 @@ inline constexpr std::size_t kSecureMaxPadding = 15;
 // "encrypted message".
 inline constexpr std::size_t kMinMtprotoMessage = 24;
 inline constexpr std::size_t kTransportCodeMaxPadding = 3;
+// An encrypted message is auth_key_id + msg_key + 16·k bytes, and clients
+// (tgnet, tdlib, tdesktop, mtproto-engine) drop (len - 24) % 16 trailing bytes
+// before decrypting. A Middle-End answer may already carry the DC's own 0..15
+// bytes of transport padding: ours only tops that up, so the total stays below
+// 16. More would leave a whole stray block inside the ciphertext and fail
+// msg_key on the client.
 inline constexpr std::size_t secure_padding_limit(std::size_t payload_size,
                                                   std::size_t configured) noexcept {
-  const std::size_t limit = configured < kSecureMaxPadding ? configured : kSecureMaxPadding;
-  return payload_size < kMinMtprotoMessage && limit > kTransportCodeMaxPadding
-             ? kTransportCodeMaxPadding
-             : limit;
+  std::size_t limit = configured < kSecureMaxPadding ? configured : kSecureMaxPadding;
+  if (payload_size < kMinMtprotoMessage) {
+    return limit > kTransportCodeMaxPadding ? kTransportCodeMaxPadding : limit;
+  }
+  const std::size_t room = kSecureMaxPadding - (payload_size - kMinMtprotoMessage) % 16;
+  return limit < room ? limit : room;
 }
 inline constexpr std::size_t kAdTagSize = 16;
 inline constexpr std::size_t kMiddleEndDefaultMaxFrame = 1u << 24;
