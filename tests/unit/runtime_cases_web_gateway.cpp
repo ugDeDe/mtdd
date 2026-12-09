@@ -626,9 +626,21 @@ TEST(WebGateway, Http2CarriesTheSiteAndAWebSocketSessionOverOneConnection) {
     EXPECT_EQ(relayed, payload);
     const auto counters = h.gateway->counters();
     EXPECT_EQ(counters.h2_connections, 1U);
+    EXPECT_EQ(counters.h2_live, 1U);
+    EXPECT_EQ(counters.websockets_h2, 1U);
+    EXPECT_EQ(counters.websockets_h2_live, 1U);
+    EXPECT_EQ(counters.websockets_h1, 0U);
     EXPECT_EQ(counters.bridge_pages, 1U);
     EXPECT_TRUE(wait_for([&] { return h.gateway->counters().sessions_live == 1; }, 3000ms));
     EXPECT_EQ(h.site.accepted(), 0U);
+    // Both gauges fall with the one TCP connection.
+    client.close();
+    EXPECT_TRUE(wait_for(
+        [&] {
+            const auto now = h.gateway->counters();
+            return now.h2_live == 0 && now.websockets_h2_live == 0;
+        },
+        3000ms));
 }
 
 TEST(WebGateway, DisablingTheUserEndsItsSession) {

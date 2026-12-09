@@ -133,6 +133,10 @@ struct GatewayCounters {
     std::uint64_t stream_refused{0};
     std::uint64_t native_tls{0};  // connections adopted from the native TLS front
     std::uint64_t h2_connections{0};  // native TLS connections that chose h2 (ALPN)
+    std::uint64_t h2_live{0};         // of them, open now
+    std::uint64_t websockets_h1{0};   // WebSocket carriers opened over HTTP/1.1
+    std::uint64_t websockets_h2{0};   // over h2 (RFC 8441 extended CONNECT)
+    std::uint64_t websockets_h2_live{0};  // of them, open now
     std::uint64_t handoffs{0};    // requests moved to the event loop owning their token
     std::uint64_t ws_resumes{0};  // v2 sessions continued on a new WebSocket after a loss
     std::uint64_t ws_rotations{0};  // v2 WebSockets replaced as planned (web.rotate_*)

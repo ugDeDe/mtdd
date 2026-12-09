@@ -441,6 +441,14 @@ TEST(HelloPace, AHandshakeWithoutATurnIsClosedUnanswered) {
     });
     ASSERT_TRUE(daemon.services.add_user("alice", std::string(kSecretHex)));
     ASSERT_TRUE(hello_delay(daemon.port(), 0).has_value());
+    // The probe above ends mid-handshake (a failure of its own): count from here.
+    const auto failures = [&] {
+        const auto snapshot = daemon.services.stats.snapshot();
+        const auto found = snapshot.handshakes_by_result.find("failure");
+        return found == snapshot.handshakes_by_result.end() ? std::uint64_t{0} : found->second;
+    };
+    ASSERT_TRUE(wait_for([&] { return daemon.services.stats.snapshot().connections_active == 0; }, 2s));
+    const auto failures_before = failures();
     const int fd = connect_loopback(daemon.port());
     ASSERT_GE(fd, 0);
     const auto sent = Clock::now();
@@ -455,5 +463,9 @@ TEST(HelloPace, AHandshakeWithoutATurnIsClosedUnanswered) {
     EXPECT_LT(waited, 2s);
     ::close(fd);
     EXPECT_TRUE(wait_for([&] { return daemon.services.stats.snapshot().hello_paced_dropped_total == 1; }, 2s));
-    EXPECT_EQ(daemon.services.stats.snapshot().hello_paced_total, 0U);
+    const auto snapshot = daemon.services.stats.snapshot();
+    EXPECT_EQ(snapshot.hello_paced_total, 0U);
+    // Pacing is the proxy's choice, not a client error.
+    EXPECT_EQ(snapshot.connections_rejected_total, 0U);
+    EXPECT_EQ(failures(), failures_before);
 }

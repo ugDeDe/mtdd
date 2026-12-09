@@ -539,6 +539,12 @@ struct ControlServer::Impl {
                        {"local_404", web->local_404},
                        {"ws_resumes", web->ws_resumes},
                        {"ws_rotations", web->ws_rotations},
+                       {"native_tls", web->native_tls},
+                       {"h2_connections", web->h2_connections},
+                       {"h2_live", web->h2_live},
+                       {"websockets_h1", web->websockets_h1},
+                       {"websockets_h2", web->websockets_h2},
+                       {"websockets_h2_live", web->websockets_h2_live},
                        {"sessions_webrtc", web->sessions_webrtc},
                        {"rtc_offers", web->rtc_offers},
                        {"rtc_established", web->rtc_established},
@@ -1269,6 +1275,8 @@ struct ControlServer::Impl {
     data["connections_accepted_total"] = snapshot.connections_accepted_total;
     data["connections_rejected_total"] = snapshot.connections_rejected_total;
     data["connections_rejected_by_reason"] = snapshot.rejected_by_reason;
+    data["hello_paced_total"] = snapshot.hello_paced_total;
+    data["hello_paced_dropped_total"] = snapshot.hello_paced_dropped_total;
     data["handshakes_total"] = handshakes_total;
     data["handshakes_by_result"] = snapshot.handshakes_by_result;
     data["handshake_clock_skew_total"] = snapshot.hello_clock_skew_total;

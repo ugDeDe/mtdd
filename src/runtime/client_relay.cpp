@@ -450,12 +450,10 @@ void Runtime::Impl::on_client_deadline(Client& client, Time now) {
     if (client.deadline_kind == Client::DeadlineKind::server_hello_delay) {
         if (client.paced_drop) {
             // hello_pace_*: no turn within wait_max; never answered.
+            // Counted in mtdd_hello_paced_total only: not a reject and not a
+            // failed handshake (the client did nothing wrong).
             client.held_server_hello.clear();
-            if (client.phase == Client::Phase::tls_front) {
-                close_client(token);  // its handshake slot is long released
-            } else {
-                reject_close(client, control::RejectReason::rate_limited, control::HandshakeResult::failure);
-            }
+            close_client(token, false);
             return;
         }
         release_server_hello(client, now);

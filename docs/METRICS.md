@@ -90,7 +90,7 @@ rate(mtdd_connections_accepted_total[5m])`.
 | `mtdd_replay_cache_evicted_total` | counter | Живые записи, вытесненные из кеша повторов из-за нехватки места |
 | `mtdd_server_hello_auto_delay_total{delay}` | counter | ServerHello, задержанные автоматически (`server_hello_delay_auto`), по корзинам `le_1ms`, `le_5ms`, `le_10ms`, `le_25ms`, `le_50ms`, `le_100ms` |
 | `mtdd_server_hello_auto_delay_us_total` | counter | Сумма автоматических задержек, мкс |
-| `mtdd_hello_paced_total{result}` | counter | Рукопожатия FakeTLS сверх темпа `hello_pace_*`: `delayed` — ServerHello ждал очереди, `dropped` — очереди не было в пределах `hello_pace_wait_max_ms`, соединение закрыто без ответа |
+| `mtdd_hello_paced_total{result}` | counter | Рукопожатия FakeTLS и TLS-входа WEB сверх темпа `hello_pace_*`: `delayed` — ServerHello ждал очереди, `dropped` — очереди не было в пределах `hello_pace_wait_max_ms`, соединение закрыто без ответа. `dropped` не считается ни отказом (`mtdd_connections_rejected_total`), ни неудачным рукопожатием |
 | `mtdd_masking_server_processing_us{domain,quantile}` | gauge | Время обработки ClientHello настоящим сервером домена маскировки: `quantile` `0.25`, `0.5`, `0.75`, мкс; выводится, когда есть замеры |
 | `mtdd_masking_server_processing_samples{domain}` | gauge | Число замеров для квантилей выше (до 8) |
 | `mtdd_masking_server_flight_records{domain}` | gauge | Из скольких записей состоит зашифрованный полёт настоящего сервера домена. FakeTLS отвечает одной; больше 1 — расхождение заметно активной проверке, в журнал пишется предупреждение ([TECHNICAL.md](TECHNICAL.md#наблюдаемость)) |
@@ -206,6 +206,10 @@ IPv6 считаются по `/64`. «Видели» (`seen`) — адрес п�
 | `mtdd_web_rtc_channel_down_bytes{reason}` | histogram | Сколько байт ушло клиенту по каналу (отдано в SCTP). Границы 8, 16, 32, 64, 256 КиБ, 1, 4, 16 МиБ: заморозка на ~15 КБ видна в бакетах 16–32 КиБ |
 | `mtdd_web_rtc_channel_silence_seconds{reason}` | histogram | Сколько браузер молчал к концу канала: время с его последнего датаграммы (STUN или DTLS) по любому пути. Короткая тишина при `stalled` — браузер жив, а данные к нему не доходят (замерзание пути вниз); долгая — клиент пропал (фон, смена сети). Границы 1, 2, 5, 10, 15, 25, 35, 60 с |
 | `mtdd_web_ws_rotations_total` | counter | Плановые замены WebSocket (`web.rotate_*` и ротация после замерзания); после замерзания мост переподключается как после обрыва, это считает `mtdd_web_ws_resumes_total` |
+| `mtdd_web_native_tls_total` | counter | Соединения собственного TLS-входа WEB |
+| `mtdd_web_h2_connections_total` / `mtdd_web_h2_connections` | counter / gauge | Из них выбравшие HTTP/2 (ALPN, `web.http2`): всего / открыто сейчас |
+| `mtdd_web_websockets_total{via}` | counter | Открытые WebSocket-носители: `http1` — отдельным соединением, `h2` — потоком внутри HTTP/2 (RFC 8441) |
+| `mtdd_web_websockets_h2` | gauge | WebSocket поверх h2, открытые сейчас; рядом с `mtdd_web_h2_connections` показывает, сколько сессий делят одно TCP |
 | `mtdd_web_stalled_total` | counter | Сокеты транспорта WEB (WebSocket, `/down`, HTTPS), закрытые сервером как замерзшие (`web.stall_seconds`: нет ACK при идущих ретрансмитах или пробах нулевого окна) |
 | `mtdd_web_stripe_sockets_total` | counter | WebSocket, присоединившиеся к сессии с расщеплением (`web.stripes`) |
 | `mtdd_web_stripe_retired_total` | counter | Сокеты расщеплённых сессий, выработавшие свой объём (`web.stripe_kib_*`); закрываются кодом 4001 |

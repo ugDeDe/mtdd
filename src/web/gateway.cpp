@@ -219,6 +219,10 @@ struct AtomicCounters {
     std::atomic<std::uint64_t> stream_refused{0};
     std::atomic<std::uint64_t> native_tls{0};
     std::atomic<std::uint64_t> h2_connections{0};
+    std::atomic<std::uint64_t> h2_live{0};      // h2 TLS connections open now
+    std::atomic<std::uint64_t> websockets_h1{0};  // WebSocket upgrades over HTTP/1.1
+    std::atomic<std::uint64_t> websockets_h2{0};  // over h2 (RFC 8441)
+    std::atomic<std::uint64_t> websockets_h2_live{0};
     std::atomic<std::uint64_t> handoffs{0};
     std::atomic<std::uint64_t> ws_resumes{0};
     std::atomic<std::uint64_t> ws_rotations{0};
@@ -379,6 +383,8 @@ struct Loop {
         bool close_after_write{false};
         bool read_eof{false};
         bool h2_more{false};  // H2 has output beyond what `out` took
+        bool via_h2{false};   // a stream of an h2 connection (socketpair)
+        bool ws_h2_live{false};  // counted in websockets_h2_live
         std::unique_ptr<H2> h2;
         std::uint32_t armed{0};
         Clock::time_point started{};
@@ -716,6 +722,7 @@ struct Loop {
         Bytes prefix;  // request bytes another loop already read
         bool native{false};
         bool h2{false};  // ALPN chose h2
+        bool via_h2{false};  // one stream of an h2 connection
     };
 
     // Thread-safe: a connection for this loop (from the native TLS front, or
@@ -746,6 +753,7 @@ struct Loop {
             conn->started = now;
             conn->last_io = now;
             conn->in = std::move(item.prefix);
+            conn->via_h2 = item.via_h2;
             arm_user_timeout(conn->fd.get());
             add(conn->fd.get(), tag(kConnKind, conn->id), EPOLLIN | EPOLLRDHUP);
             conn->armed = EPOLLIN | EPOLLRDHUP;
@@ -771,6 +779,7 @@ struct Loop {
         item.fd = std::move(conn.fd);
         item.peer = io::Endpoint{conn.peer_ip, conn.peer_port};
         item.prefix = std::move(conn.in);
+        item.via_h2 = conn.via_h2;
         conn.in.clear();
         drop(conn);
         counters.handoffs.fetch_add(1, std::memory_order_relaxed);
@@ -815,6 +824,7 @@ struct Loop {
                 item.fd = std::move(fd);
                 item.peer = {conn.peer_ip, conn.peer_port};
                 item.prefix = std::move(initial);
+                item.via_h2 = true;
                 return post(std::move(item));
             }, random, now);
         if (!conn.h2->valid()) {
@@ -822,6 +832,7 @@ struct Loop {
             return;
         }
         counters.h2_connections.fetch_add(1, std::memory_order_relaxed);
+        counters.h2_live.fetch_add(1, std::memory_order_relaxed);
         add(conn.h2->watch_fd(), tag(kH2Kind, conn.id), EPOLLIN);
         drive_h2(conn);
     }
@@ -1644,6 +1655,13 @@ struct Loop {
         const auto wire = response.serialize(true);
         conn.out.insert(conn.out.end(), wire.begin(), wire.end());
         conn.state = Conn::State::websocket;
+        if (conn.via_h2) {
+            counters.websockets_h2.fetch_add(1, std::memory_order_relaxed);
+            counters.websockets_h2_live.fetch_add(1, std::memory_order_relaxed);
+            conn.ws_h2_live = true;
+        } else {
+            counters.websockets_h1.fetch_add(1, std::memory_order_relaxed);
+        }
         conn.ws.emplace(kWsMaxMessage);
         conn.session = session;
         conn.last_rx = now;
@@ -2792,6 +2810,11 @@ struct Loop {
         if (conn.h2) {
             (void)::epoll_ctl(epoll.get(), EPOLL_CTL_DEL, conn.h2->watch_fd(), nullptr);
             conn.h2.reset();
+            counters.h2_live.fetch_sub(1, std::memory_order_relaxed);
+        }
+        if (conn.ws_h2_live) {
+            conn.ws_h2_live = false;
+            counters.websockets_h2_live.fetch_sub(1, std::memory_order_relaxed);
         }
         if (conn.session != nullptr) {
             SessionEntry* session = conn.session;
@@ -3132,6 +3155,10 @@ GatewayCounters Gateway::counters() const {
     out.stream_refused = c.stream_refused.load(std::memory_order_relaxed);
     out.native_tls = c.native_tls.load(std::memory_order_relaxed);
     out.h2_connections = c.h2_connections.load(std::memory_order_relaxed);
+    out.h2_live = c.h2_live.load(std::memory_order_relaxed);
+    out.websockets_h1 = c.websockets_h1.load(std::memory_order_relaxed);
+    out.websockets_h2 = c.websockets_h2.load(std::memory_order_relaxed);
+    out.websockets_h2_live = c.websockets_h2_live.load(std::memory_order_relaxed);
     out.handoffs = c.handoffs.load(std::memory_order_relaxed);
     out.ws_resumes = c.ws_resumes.load(std::memory_order_relaxed);
     out.ws_rotations = c.ws_rotations.load(std::memory_order_relaxed);

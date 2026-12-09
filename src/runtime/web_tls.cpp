@@ -91,7 +91,7 @@ bool Runtime::Impl::start_tls_front(Client& client, std::span<const std::uint8_t
     std::chrono::microseconds delay{0};
     if (!wire_buffer_.empty() && status == detail::TlsFront::Status::more &&
         !pace_server_hello(client, now, delay)) {
-        close_client(token);
+        close_client(token, false);
         return true;
     }
     if (delay.count() > 0) {

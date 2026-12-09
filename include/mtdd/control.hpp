@@ -897,6 +897,12 @@ class Statistics {
     uint64_t local_404{0};          // authentic credentials used the wrong way
     uint64_t ws_resumes{0};         // sessions continued on a new WebSocket
     uint64_t ws_rotations{0};       // WebSockets replaced as planned
+    uint64_t native_tls{0};         // connections of the native TLS front
+    uint64_t h2_connections{0};     // of them, HTTP/2 (ALPN)
+    uint64_t h2_live{0};            // HTTP/2 connections open now
+    uint64_t websockets_h1{0};      // WebSocket carriers over HTTP/1.1
+    uint64_t websockets_h2{0};      // over h2 (RFC 8441)
+    uint64_t websockets_h2_live{0}; // over h2, open now
     uint64_t sessions_webrtc{0};    // live sessions carried by a WebRTC DataChannel
     uint64_t rtc_offers{0};         // SDP offers accepted
     uint64_t rtc_established{0};    // channels that became a session's carrier

@@ -1335,7 +1335,8 @@ void Runtime::Impl::begin_client_tls(Client& client, const control::UserRecord& 
     const auto choice = server_hello_delay(server_timing);
     auto delay = choice.delay;
     if (!pace_server_hello(client, now, delay)) {
-        reject_close(client, control::RejectReason::rate_limited, control::HandshakeResult::failure);
+        // Counted in mtdd_hello_paced_total only: no reject, no failed handshake.
+        close_client(client.token, false);
         return;
     }
     if (delay.count() > 0) {

@@ -18,6 +18,9 @@ public:
         int status{0};
     };
 
+    // Drops the TCP side: the server sees EOF.
+    void close() { fd_.reset(); }
+
     explicit H2Client(io::UniqueFd fd) : fd_(std::move(fd)) {
         nghttp2_session_callbacks* raw = nullptr;
         if (nghttp2_session_callbacks_new(&raw) != 0) throw std::runtime_error("h2 callbacks");

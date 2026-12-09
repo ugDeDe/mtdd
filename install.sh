@@ -536,6 +536,9 @@ print("  Аптайм: {} · пользователей: {} (включено {}
 print("  Соединений: {} · принято: {} · отклонено: {} · уникальных IP: {}".format(
     data.get("connections_active", "?"), data.get("connections_accepted_total", "?"),
     data.get("connections_rejected_total", "?"), data.get("unique_ips_active", "?")))
+if data.get("hello_paced_total") or data.get("hello_paced_dropped_total"):
+    print("  Придержка ServerHello (hello_pace, не ошибка): отложено {} · закрыто без ответа {}".format(
+        data.get("hello_paced_total", 0), data.get("hello_paced_dropped_total", 0)))
 me = data.get("me") or {}
 dcs = me.get("dcs") or []
 if dcs:
@@ -558,6 +561,10 @@ if web.get("enabled"):
     stats = web.get("stats", {})
     print("  WEB: {} · сессий {} · потоков {}".format(", ".join(web.get("hosts", [])),
           stats.get("sessions_live", 0), stats.get("streams_live", 0)))
+    if stats.get("h2_connections"):
+        print("  WEB HTTP/2: соединений {} (всего {}) · WebSocket поверх h2 {} (всего {}, по HTTP/1.1 {})".format(
+              stats.get("h2_live", 0), stats.get("h2_connections", 0), stats.get("websockets_h2_live", 0),
+              stats.get("websockets_h2", 0), stats.get("websockets_h1", 0)))
 ' 2>/dev/null) || web_line=
         [[ -n $web_line ]] && printf '%s\n' "$web_line"
         metrics_record "$status_json"

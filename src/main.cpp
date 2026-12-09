@@ -277,6 +277,12 @@ int serve(const mtdd::Config& config, const std::filesystem::path& config_path) 
             out.local_404 = c.local_404;
             out.ws_resumes = c.ws_resumes;
             out.ws_rotations = c.ws_rotations;
+            out.native_tls = c.native_tls;
+            out.h2_connections = c.h2_connections;
+            out.h2_live = c.h2_live;
+            out.websockets_h1 = c.websockets_h1;
+            out.websockets_h2 = c.websockets_h2;
+            out.websockets_h2_live = c.websockets_h2_live;
             out.sessions_webrtc = c.sessions_webrtc;
             out.rtc_offers = c.rtc_offers;
             out.rtc_established = c.rtc_established;
