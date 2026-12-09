@@ -206,6 +206,8 @@ IPv6 считаются по `/64`. «Видели» (`seen`) — адрес п�
 | `mtdd_web_rtc_channel_seconds{reason}` | histogram | Время жизни активного канала до конца, по собственной причине канала (до того, как отложенная причина станет `session_end`). Границы 3, 10, 30, 60, 300, 600, 1800, 3600 с |
 | `mtdd_web_rtc_channel_down_bytes{reason}` | histogram | Сколько байт ушло клиенту по каналу (отдано в SCTP). Границы 8, 16, 32, 64, 256 КиБ, 1, 4, 16 МиБ: заморозка на ~15 КБ видна в бакетах 16–32 КиБ |
 | `mtdd_web_rtc_channel_silence_seconds{reason}` | histogram | Сколько браузер молчал к концу канала: время с его последнего датаграммы (STUN или DTLS) по любому пути. Короткая тишина при `stalled` — браузер жив, а данные к нему не доходят (замерзание пути вниз); долгая — клиент пропал (фон, смена сети). Границы 1, 2, 5, 10, 15, 25, 35, 60 с |
+| `mtdd_web_https_resumes_total` | counter | Сессии v2, продолженные по HTTPS после того, как новые WebSocket перестали открываться (`https` в `web.carriers`) |
+| `mtdd_web_https_returns_total` | counter | Сессии v2, вернувшиеся с HTTPS на новый WebSocket (фоновая проба моста) |
 | `mtdd_web_ws_rotations_total` | counter | Плановые замены WebSocket (`web.rotate_*` и ротация после замерзания); после замерзания мост переподключается как после обрыва, это считает `mtdd_web_ws_resumes_total` |
 | `mtdd_web_native_tls_total` | counter | Соединения собственного TLS-входа WEB |
 | `mtdd_web_h2_connections_total` / `mtdd_web_h2_connections` | counter / gauge | Из них выбравшие HTTP/2 (ALPN, `web.http2`): всего / открыто сейчас |

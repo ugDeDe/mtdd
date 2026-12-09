@@ -1,4 +1,4 @@
-"""Optional independent peer for the WebGateway.WebRtc* carrier tests (modes: return, rebind)."""
+"""Optional independent peer for the WebGateway.WebRtc* carrier tests (modes: return, rebind, https)."""
 
 import asyncio
 import hashlib
@@ -24,6 +24,20 @@ def batch(seq, ack, frames):
 
 def position(seq):
     return struct.pack("!BQH", 2, seq, 0)
+
+
+def framed(*messages):
+    """v2 over HTTPS: messages behind their length (u32, big-endian)."""
+    return b"".join(struct.pack("!I", len(message)) + message for message in messages)
+
+
+def unframed(body):
+    out, offset = [], 0
+    while offset < len(body):
+        (length,) = struct.unpack_from("!I", body, offset)
+        out.append(body[offset + 4:offset + 4 + length])
+        offset += 4 + length
+    return out
 
 
 class Stream:
@@ -209,6 +223,56 @@ async def test(port, token, mode):
                 down = loop.time() - stream.first
                 print(f"OK speed {len(payload) / elapsed / 1e6:.2f} MB/s round trip,"
                       f" down {len(payload) / down / 1e6:.2f} MB/s, up {(stream.first - start):.1f}s")
+                return
+
+            if mode == "https":
+                # The WebSocket goes and the session goes on over HTTPS (run
+                # 1); a channel offered from there takes over and ends the
+                # run; once the channel goes, run 2 carries on and says why.
+                await socket.close()
+                stream.seq = seq
+
+                def https(run, extra=None):
+                    headers = {"Authorization": f"Bearer {token}", "X-Carrier": f"v2.{run}", **(extra or {})}
+                    queue = []
+
+                    async def receive():
+                        while not queue:
+                            poll = {**headers, "X-Down-Ack": str(stream.seq)}
+                            async with http.post(base + "down", headers=poll) as response:
+                                assert response.status == 200, response.status
+                                queue.extend(unframed(await response.read()))
+                        return queue.pop(0)
+
+                    async def send(message):
+                        async with http.post(base + "up", data=framed(message), headers=headers) as response:
+                            assert response.status == 200, response.status
+                    return receive, send
+
+                receive, send = https(1)
+                payload = b"h" * 3000
+                await send(batch(up, seq, frame(2, stream.data(payload))))
+                up += 1
+                seq = await stream.echo(receive, payload, seq)
+
+                peer, channel, incoming, _ = await open_channel(http, base, token, seq)
+                peers.append(peer)
+                payload = b"c" * 20000
+                channel.send(batch(up, seq, frame(2, stream.data(payload))))
+                up += 1
+                seq = await stream.echo(incoming.get, payload, seq)
+                # Run 1 has ended: a late request of it is refused.
+                late = {"Authorization": f"Bearer {token}", "X-Carrier": "v2.1", "X-Down-Ack": str(seq)}
+                async with http.post(base + "down", headers=late) as response:
+                    assert response.status == 404, response.status
+                await peer.close()
+
+                receive, send = https(2, {"X-Rtc-End": "dc_close.0"})
+                payload = b"t" * 2000
+                await send(batch(up, seq, frame(2, stream.data(payload))))
+                up += 1
+                seq = await stream.echo(receive, payload, seq)
+                print("OK https")
                 return
 
             if mode == "rebind":

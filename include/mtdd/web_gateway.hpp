@@ -140,6 +140,8 @@ struct GatewayCounters {
     std::uint64_t handoffs{0};    // requests moved to the event loop owning their token
     std::uint64_t ws_resumes{0};  // v2 sessions continued on a new WebSocket after a loss
     std::uint64_t ws_rotations{0};  // v2 WebSockets replaced as planned (web.rotate_*)
+    std::uint64_t https_resumes{0};  // v2 sessions continued over HTTPS after their WebSockets failed
+    std::uint64_t https_returns{0};  // ...and back on a WebSocket from HTTPS
     std::uint64_t sessions_webrtc{0};
     std::uint64_t rtc_offers{0};       // SDP offers accepted
     std::uint64_t rtc_established{0};  // channels that became the session's carrier

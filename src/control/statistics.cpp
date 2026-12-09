@@ -1744,6 +1744,8 @@ std::string Statistics::prometheus_text() const {
     append_metric(out, "mtdd_web_local_404_total", "", web->local_404);
     append_metric(out, "mtdd_web_ws_resumes_total", "", web->ws_resumes);
     append_metric(out, "mtdd_web_ws_rotations_total", "", web->ws_rotations);
+    append_metric(out, "mtdd_web_https_resumes_total", "", web->https_resumes);
+    append_metric(out, "mtdd_web_https_returns_total", "", web->https_returns);
     append_metric(out, "mtdd_web_native_tls_total", "", web->native_tls);
     append_metric(out, "mtdd_web_h2_connections_total", "", web->h2_connections);
     append_metric(out, "mtdd_web_h2_connections", "", web->h2_live);

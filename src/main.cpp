@@ -277,6 +277,8 @@ int serve(const mtdd::Config& config, const std::filesystem::path& config_path) 
             out.local_404 = c.local_404;
             out.ws_resumes = c.ws_resumes;
             out.ws_rotations = c.ws_rotations;
+            out.https_resumes = c.https_resumes;
+            out.https_returns = c.https_returns;
             out.native_tls = c.native_tls;
             out.h2_connections = c.h2_connections;
             out.h2_live = c.h2_live;

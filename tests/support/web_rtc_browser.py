@@ -1,4 +1,9 @@
-"""Chromium smoke test using an HTTPS bridge in a loopback parent's iframe."""
+"""Chromium smoke test using an HTTPS bridge in a loopback parent's iframe.
+
+Modes: "iframe" (a channel next to the WebSocket, then back to a new
+WebSocket) and "https" (new WebSockets fail after the first one: the bridge
+goes on over HTTPS, offers a channel from there, and goes back to a new
+HTTPS run when the channel ends)."""
 
 import asyncio
 import os
@@ -32,7 +37,7 @@ async def forward(reader, writer, gateway):
         writer.close()
 
 
-async def exercise(http, webdriver, parent, bridge):
+async def exercise(http, webdriver, parent, bridge, mode):
     async def command(path, body=None):
         method = "POST" if body is not None else "GET"
         async with http.request(method, webdriver + path, json=body) as response:
@@ -69,8 +74,12 @@ async def exercise(http, webdriver, parent, bridge):
     await command(path + "/frame", {"id": 0})
     await js("""
         window.sockets = [];
+        window.blockSockets = false;  // new sockets go to a path the gateway hands to the site
         WebSocket = class extends WebSocket {
-            constructor(...args) { super(...args); window.sockets.push(this); }
+            constructor(url, ...args) {
+                super(window.blockSockets ? url.replace('api/v1/ws', 'api/v1/blocked') : url, ...args);
+                window.sockets.push(this);
+            }
         };
         RTCPeerConnection = class extends RTCPeerConnection {
             constructor(...args) { super(...args); window.testPeer = this; }
@@ -135,6 +144,26 @@ async def exercise(http, webdriver, parent, bridge):
             "}, 50);", wait=True,
         )
 
+    if mode == "https":
+        await js("window.blockSockets = true; sockets[0].close();")
+        assert await wait_for("window.testPeer?.connectionState === 'connected'")
+        assert await js("return sockets.length") == 4, "one socket that worked, three tries"
+        await command(path + "/frame", {"id": None})
+        payload = b"r" * 80000
+        await echo(frame(2, stream.data(payload)), payload)
+        await command(path + "/frame", {"id": 0})
+        await js("window.testPeer.close();")
+        await command(path + "/frame", {"id": None})
+        payload = b"h" * 3000
+        await echo(frame(2, stream.data(payload)), payload)
+        await command(path + "/frame", {"id": 0})
+        assert await js("return sockets.length") == 4, "back to HTTPS, not to a WebSocket"
+        await command(path + "/frame", {"id": None})
+        await js("appPort.postMessage({t:'close'});")
+        async with http.delete(webdriver + path) as response:
+            assert response.ok
+        return
+
     assert await wait_for("window.testPeer?.connectionState === 'connected' && sockets[0]?.readyState === 3")
     await command(path + "/frame", {"id": None})
     payload = b"r" * 80000
@@ -150,7 +179,7 @@ async def exercise(http, webdriver, parent, bridge):
         assert response.ok
 
 
-async def main(gateway, tls_port, capability):
+async def main(gateway, tls_port, capability, mode):
     with tempfile.TemporaryDirectory() as temporary, socket.socket() as reservation:
         reservation.bind(("127.0.0.1", 0))
         driver_port = reservation.getsockname()[1]
@@ -187,7 +216,7 @@ async def main(gateway, tls_port, capability):
                 address, port = runner.addresses[0]
                 async with proxy, ClientSession() as http, asyncio.timeout(25):
                     await exercise(http, f"http://127.0.0.1:{driver_port}", f"http://{address}:{port}",
-                                   f"https://127.0.0.1:{tls_port}/?bridge={capability}")
+                                   f"https://127.0.0.1:{tls_port}/?bridge={capability}", mode)
             finally:
                 await runner.cleanup()
         finally:
@@ -196,4 +225,4 @@ async def main(gateway, tls_port, capability):
 
 
 if __name__ == "__main__":
-    asyncio.run(main(int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]))
+    asyncio.run(main(int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4] if len(sys.argv) > 4 else "iframe"))

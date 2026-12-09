@@ -539,6 +539,8 @@ struct ControlServer::Impl {
                        {"local_404", web->local_404},
                        {"ws_resumes", web->ws_resumes},
                        {"ws_rotations", web->ws_rotations},
+                       {"https_resumes", web->https_resumes},
+                       {"https_returns", web->https_returns},
                        {"native_tls", web->native_tls},
                        {"h2_connections", web->h2_connections},
                        {"h2_live", web->h2_live},

@@ -36,6 +36,9 @@ struct BridgeOptions {
     std::uint64_t rtc_attempts{0};
     bool rtc_fallback{false};    // WebRTC only after the WebSocket path froze or dropped
     bool https_fallback{true};   // HTTPS when no WebSocket opens
+    // With https_fallback: new WebSockets that failed in a row (no progress)
+    // before a v2 session goes on over HTTPS; 0: never.
+    std::uint32_t https_resume_tries{3};
     // The first TCP carrier (web.carrier): "websocket" or "https". Also
     // declared the way the reference tproxy-server page does, for
     // third-party clients that read the page instead of running it.

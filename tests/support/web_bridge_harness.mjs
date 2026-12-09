@@ -19,6 +19,9 @@
 // were replaced along the way. `stripes-freeze` (resend after 500 ms)
 // freezes every open socket mid-session: the next message must come back
 // over new sockets.
+// `https-after-ws` loses the WebSocket after the first echo on a path that
+// takes no new one: after its tries the bridge must go on over HTTPS in the
+// same session, and the next message must come back that way.
 import crypto from 'node:crypto';
 
 const [port, capability, secretHex, payloadSize, boundary = 'webview', scenario = ''] = process.argv.slice(2);
@@ -53,14 +56,19 @@ globalThis.location = { hash: boundary === 'webview' ? '#android=' + nonce : '',
 globalThis.history = { replaceState() {} };
 globalThis.addEventListener = (type, fn) => { listeners[type] = fn; };
 const realFetch = globalThis.fetch;
-globalThis.fetch = (url, init) => realFetch(origin + url, init);
+let v2Requests = 0;
+globalThis.fetch = (url, init) => {
+  if (/^v2\.\d+$/.test(init?.headers?.['X-Carrier'] ?? '')) v2Requests++;
+  return realFetch(origin + url, init);
+};
 const RealWebSocket = globalThis.WebSocket;
 let carrier = 'https';
+let blockWs = false;  // new sockets go to a closed port
 const sockets = [];
 const sentSizes = [];
 globalThis.WebSocket = class extends RealWebSocket {
   constructor(url, protocols) {
-    super(url.replace('wss://', 'ws://'), protocols);
+    super(blockWs ? 'ws://127.0.0.1:9/' : url.replace('wss://', 'ws://'), protocols);
     this.asked = Array.isArray(protocols) ? protocols[0] : protocols;
     sockets.push(this);
     this.frozen = false;
@@ -200,6 +208,19 @@ if (scenario === 'resume') {
   send(buffer(frame(0x02, 1, c2s.update(next))));
   await echo(again);
   if (sockets.length < 2) fail('the bridge did not reconnect');
+}
+if (scenario === 'https-after-ws') {
+  if (carrier !== 'websocket' || sockets.length !== 1) fail('no WebSocket to lose');
+  blockWs = true;
+  sockets[0].close();
+  const again = crypto.randomBytes(4096);
+  const next = Buffer.alloc(4 + again.length);
+  next.writeUInt32LE(again.length, 0);
+  again.copy(next, 4);
+  send(buffer(frame(0x02, 1, c2s.update(next))));
+  await echo(again);
+  if (!v2Requests) fail('the echo came back without HTTPS v2 requests');
+  if (sockets.length !== 4) fail(sockets.length + ' sockets: three tries are expected');
 }
 if (scenario === 'freeze') {
   if (carrier !== 'websocket' || sockets.length !== 1) fail('no WebSocket to freeze');
