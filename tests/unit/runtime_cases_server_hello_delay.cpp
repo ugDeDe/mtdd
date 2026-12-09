@@ -404,6 +404,38 @@ TEST(HelloPacer, BurstThenOnePerRefillAndNoTurnPastWaitMax) {
     EXPECT_EQ(pacer.size(), 1U);
 }
 
+// A table full of live addresses: strangers are answered at once, and the
+// sweep that could free room runs at most once a second, not per handshake.
+TEST(HelloPacer, AFullTableIsSweptAtMostOnceASecond) {
+    using mtdd::detail::HelloPacer;
+    HelloPacer pacer;
+    const auto t0 = Clock::now();
+    const auto refill = std::chrono::seconds(30);
+    const auto wait_max = std::chrono::seconds(10);
+    const auto key = [](std::uint32_t n) {
+        mtdd::detail::IpKey k{};
+        for (std::size_t i = 0; i < 4; ++i) k[k.size() - 1 - i] = static_cast<std::uint8_t>(n >> (8 * i));
+        return k;
+    };
+    for (std::uint32_t n = 0; n < HelloPacer::kMaxEntries; ++n) (void)pacer.admit(key(n), t0, 1, refill, wait_max);
+    ASSERT_EQ(pacer.size(), HelloPacer::kMaxEntries);
+    const auto before = pacer.sweeps();
+    for (std::uint32_t n = 0; n < 1000; ++n) {
+        const auto stranger = pacer.admit(key(HelloPacer::kMaxEntries + n), t0 + std::chrono::milliseconds(n), 1,
+                                          refill, wait_max);
+        EXPECT_EQ(stranger.verdict, HelloPacer::Verdict::now);
+    }
+    EXPECT_LE(pacer.sweeps() - before, 1U);
+    EXPECT_EQ(pacer.size(), HelloPacer::kMaxEntries);
+    // Known addresses keep their turns meanwhile.
+    EXPECT_EQ(pacer.admit(key(7), t0 + std::chrono::milliseconds(500), 1, refill, wait_max).verdict,
+              HelloPacer::Verdict::drop);
+    // Once the turns have run out the next sweep frees the room.
+    const auto later = t0 + refill + std::chrono::seconds(2);
+    EXPECT_EQ(pacer.admit(key(1U << 30), later, 1, refill, wait_max).verdict, HelloPacer::Verdict::now);
+    EXPECT_EQ(pacer.size(), 1U);
+}
+
 TEST(HelloPace, AHandshakeOverTheBurstWaitsForItsTurn) {
     Daemon daemon(1, false, [](mtdd::Config& config) {
         config.server_hello_delay_auto = false;

@@ -1177,9 +1177,14 @@ public:
     Result admit(const IpKey& key, Clock::time_point now, std::uint32_t burst, Clock::duration refill,
                  Clock::duration wait_max) {
         const std::lock_guard lock{mutex_};
-        if (now >= next_sweep_ || tat_.size() >= kMaxEntries) {
+        // Full of live addresses (a spread-out burst): sweep again no sooner
+        // than a second later. Until then strangers are answered unpaced, so
+        // no handshake pays for a walk over 64K entries under the shared lock.
+        if (now >= next_sweep_ || (tat_.size() >= kMaxEntries && now >= next_full_sweep_)) {
             std::erase_if(tat_, [now](const auto& entry) { return entry.second <= now; });
             next_sweep_ = now + std::chrono::seconds(60);
+            next_full_sweep_ = now + std::chrono::seconds(1);
+            ++sweeps_;
         }
         auto found = tat_.find(key);
         if (found == tat_.end()) {
@@ -1202,11 +1207,17 @@ public:
         const std::lock_guard lock{mutex_};
         return tat_.size();
     }
+    std::size_t sweeps() {
+        const std::lock_guard lock{mutex_};
+        return sweeps_;
+    }
 
 private:
     std::mutex mutex_;
     std::unordered_map<IpKey, Clock::time_point, IpKeyHash> tat_;
     Clock::time_point next_sweep_{};
+    Clock::time_point next_full_sweep_{};
+    std::size_t sweeps_{0};
 };
 
 struct SharedState {
