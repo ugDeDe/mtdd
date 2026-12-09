@@ -143,6 +143,19 @@ void ByteQueue::trim_to(std::size_t target) noexcept {
     bytes_ = target;
 }
 
+std::size_t ByteQueue::peek(std::span<std::uint8_t> out) const noexcept {
+    std::size_t copied = 0;
+    for (const Chunk& chunk : chunks_) {
+        if (copied == out.size()) break;
+        const std::size_t available = chunk.data.size() - chunk.offset;
+        const std::size_t take = std::min(available, out.size() - copied);
+        std::copy_n(chunk.data.begin() + static_cast<std::ptrdiff_t>(chunk.offset), take,
+                    out.begin() + static_cast<std::ptrdiff_t>(copied));
+        copied += take;
+    }
+    return copied;
+}
+
 std::size_t ByteQueue::drain_to(const std::function<std::size_t(std::span<const std::uint8_t>)>& sink,
                                std::size_t byte_budget) {
     std::size_t taken = 0;

@@ -1159,6 +1159,31 @@ struct WebTlsFront {
     Runtime::WebTlsSink sink;
 };
 
+// server_hello_split: client.chop_left until the first flush decides.
+inline constexpr std::uint32_t kChopUndecided = 0xffffffffU;
+
+// How many bytes of a connection's first answer leave as a segment of their
+// own under server_hello_split (0: none, send as usual). `head` holds the
+// first queued bytes (up to 5), `queued` how many are queued, `draw` a random
+// value. "record": a cut inside the first TLS handshake record, at 1..min(256,
+// record/2) bytes; "after_record": the whole record (the field test's
+// negative control). An answer that is not a TLS handshake record goes as
+// usual, and so does an "after_record" one whose record is not all queued.
+inline std::size_t server_hello_first_piece(Config::ServerHelloSplit mode, std::span<const std::uint8_t> head,
+                                            std::size_t queued, std::uint32_t draw) {
+    if (mode == Config::ServerHelloSplit::off || queued == 0 || head.empty() || head[0] != 0x16) return 0;
+    if (head.size() > 1 && head[1] != 0x03) return 0;
+    if (head.size() < 5) {
+        // A record header still on its way (a masked site's answer cut short):
+        // whatever is here ends inside the record.
+        return mode == Config::ServerHelloSplit::record ? std::min(queued, head.size()) : 0;
+    }
+    const std::size_t record = 5 + ((static_cast<std::size_t>(head[3]) << 8) | head[4]);
+    if (mode == Config::ServerHelloSplit::after_record) return queued >= record ? record : 0;
+    const std::size_t cap = std::max<std::size_t>(1, std::min<std::size_t>(256, record / 2));
+    return std::min<std::size_t>(queued, 1 + draw % cap);
+}
+
 // ServerHello pacing per address (Config::hello_pace_*): GCRA, `burst`
 // answers at once, then one per `refill`. Shared by the reactors, so one
 // address is paced as a whole whichever reactor accepts it.

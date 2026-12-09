@@ -883,6 +883,26 @@ TEST(Config, ServerHelloChopIsOffByDefaultAndBounded) {
     }
 }
 
+TEST(Config, ServerHelloSplitIsOffByDefaultAndExclusiveWithChop) {
+    using Split = mtdd::Config::ServerHelloSplit;
+    const auto defaults = mtdd::Config::parse(minimal_config(), "/work");
+    EXPECT_EQ(defaults.server_hello_split, Split::off);
+    EXPECT_EQ(defaults.public_view().at("server_hello_split"), "off");
+    for (const auto& [name, mode] :
+         std::vector<std::pair<const char*, Split>>{{"record", Split::record}, {"after_record", Split::after_record}}) {
+        auto value = minimal_config();
+        value["server_hello_split"] = name;
+        const auto parsed = mtdd::Config::parse(value, "/work");
+        EXPECT_EQ(parsed.server_hello_split, mode);
+        EXPECT_EQ(parsed.public_view().at("server_hello_split"), name);
+        value["server_hello_chop_bytes"] = 92;
+        EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument) << "one way to cut, not two";
+    }
+    auto bad = minimal_config();
+    bad["server_hello_split"] = "inside";
+    EXPECT_THROW(mtdd::Config::parse(bad, "/work"), std::invalid_argument);
+}
+
 TEST(Config, FallbackProxyProtocolNeedsAFixedTarget) {
     EXPECT_FALSE(mtdd::Config::parse(minimal_config(), "/work").fallback_proxy_protocol);
     auto value = minimal_config();

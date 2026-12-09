@@ -321,6 +321,19 @@ struct Config {
     // 0 (the default) = off; else 16..1400. The limit is 1..65536 bytes.
     std::uint32_t server_hello_chop_bytes{0};
     std::uint32_t server_hello_chop_limit_bytes{8192};
+    // Split first answer: one cut, inside the first TLS record of the first
+    // answer on each accepted connection (FakeTLS flight, native WEB TLS
+    // flight, a masked site's TLS answer), at a point drawn from 1..min(256,
+    // record/2) bytes; the rest leaves with the usual flush. Two sends in all,
+    // so no first packet carries a whole ServerHello record, a DPI that does
+    // not reassemble the server's stream cannot match it, and nothing after
+    // the first record is touched. An answer that is not a TLS handshake
+    // record (an HTTP page) goes as usual. "after_record" cuts right after
+    // the whole record instead: the negative control of a field test (that
+    // first packet still carries the whole ServerHello). Exclusive with
+    // server_hello_chop_bytes.
+    enum class ServerHelloSplit { off, record, after_record };
+    ServerHelloSplit server_hello_split{ServerHelloSplit::off};
     // With masking on, a ClientHello still incomplete this long after accept
     // (nothing sent, or a partial record) is handed to the real site with the
     // bytes received so far, so the site's own timeouts and close decide what

@@ -1,4 +1,5 @@
 #include "internal.hpp"
+#include "random.hpp"
 
 #include <sys/socket.h>
 #include <unistd.h>
@@ -98,14 +99,34 @@ bool Runtime::Impl::push_client_wire(Client& client, std::span<const std::uint8_
 
 io::FlushResult Runtime::Impl::flush_client_out(Client& client) {
     const int fd = client.fd.get();
-    if (client.chop_left == 0 || config_.server_hello_chop_bytes == 0) {
+    const bool split = config_.server_hello_split != Config::ServerHelloSplit::off;
+    if (client.chop_left == 0 || (!split && config_.server_hello_chop_bytes == 0)) {
         return client.out->flush_to(fd, detail::kWriteBatch);
+    }
+    if (split && client.chop_left == detail::kChopUndecided) {
+        // server_hello_split: the first bytes of the first answer decide
+        // where its one cut goes.
+        std::array<std::uint8_t, 5> head{};
+        const std::size_t seen = client.out->peek(head);
+        const std::size_t piece = detail::server_hello_first_piece(
+            config_.server_hello_split, std::span<const std::uint8_t>(head).first(seen), client.out->bytes(),
+            detail::random_u32(random_));
+        client.chop_left = static_cast<std::uint32_t>(piece);
+        if (client.watched) {
+            const std::size_t record =
+                seen == head.size() && head[0] == 0x16 ? 5 + ((std::size_t{head[3]} << 8) | head[4]) : 0;
+            watch_log(client, "split", "first=" + std::to_string(piece) + " record=" + std::to_string(record) +
+                                           " queued=" + std::to_string(client.out->bytes()));
+        }
+        if (piece == 0) return client.out->flush_to(fd, detail::kWriteBatch);
     }
     // One send() per piece with MSG_EOR: the kernel neither appends the next
     // piece to this skb nor autocorks it, so each leaves as its own segment.
+    // server_hello_split sends its one piece the same way (a partial write
+    // keeps the rest of it in chop_left for the next flush).
     io::FlushResult result;
     bool stopped = false;
-    const std::size_t piece_max = config_.server_hello_chop_bytes;
+    const std::size_t piece_max = split ? std::size_t{client.chop_left} : config_.server_hello_chop_bytes;
     result.bytes_written = client.out->drain_to(
         [&](std::span<const std::uint8_t> data) {
             std::size_t done = 0;

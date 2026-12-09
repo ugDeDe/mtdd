@@ -304,7 +304,10 @@ Runtime::Impl::Client* Runtime::Impl::make_client(io::UniqueFd fd, Time now,
     owned->last_activity = now;
     owned->handshake_pending = true;
     // A socketless WEB stream has no TCP segments of its own to chop.
-    owned->chop_left = config_.server_hello_chop_bytes != 0 && !web_stream ? config_.server_hello_chop_limit_bytes : 0;
+    owned->chop_left = web_stream                                    ? 0
+                       : config_.server_hello_split != Config::ServerHelloSplit::off ? detail::kChopUndecided
+                       : config_.server_hello_chop_bytes != 0        ? config_.server_hello_chop_limit_bytes
+                                                                     : 0;
     if (!web_stream) owned->hello.reserve(512);
 
     std::uint64_t token = 0;

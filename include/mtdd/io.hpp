@@ -139,6 +139,10 @@ public:
     std::size_t drain_to(const std::function<std::size_t(std::span<const std::uint8_t>)>& sink,
                          std::size_t byte_budget);
 
+    /// Copies up to out.size() pending bytes from the front into @p out
+    /// without consuming them. Returns how many were copied.
+    std::size_t peek(std::span<std::uint8_t> out) const noexcept;
+
     [[nodiscard]] std::size_t bytes() const noexcept { return bytes_; }
     [[nodiscard]] std::size_t max_bytes() const noexcept { return max_bytes_; }
     [[nodiscard]] bool empty() const noexcept { return bytes_ == 0; }

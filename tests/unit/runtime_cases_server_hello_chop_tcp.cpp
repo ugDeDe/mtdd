@@ -19,6 +19,13 @@ std::uint32_t tcp_segments_in(int fd) {
     return info.tcpi_segs_in;
 }
 
+std::uint32_t tcp_data_segments_out(int fd) {
+    tcp_info info{};
+    socklen_t length = sizeof(info);
+    if (::getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &length) != 0) return 0;
+    return info.tcpi_data_segs_out;
+}
+
 namespace {
 
 std::uint16_t port_of(const sockaddr_storage& address) {
