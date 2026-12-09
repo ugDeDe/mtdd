@@ -40,6 +40,29 @@ void pad_message(std::vector<std::uint8_t>& out, std::size_t start, std::size_t 
 // A client may grant at most this much unspent credit; more is a broken peer.
 constexpr std::uint64_t kMaxSendCredit = 1ULL << 40;
 
+// Room for `more` uplink bytes behind the unwritten ones, up[offset..). A
+// backend that always leaves a tail never empties the queue, so the bytes it
+// took are dropped here, and only when the append would reallocate anyway:
+// storage follows the backlog, not what the stream ever carried. The tail
+// slides to the front when it is no longer than the dropped prefix (a byte
+// moves at most once per byte written), otherwise a new buffer takes just
+// the tail with room to grow.
+void make_room(std::vector<std::uint8_t>& up, std::size_t& offset, std::size_t more) {
+    if (offset == 0 || up.size() + more <= up.capacity()) return;
+    const std::size_t unread = up.size() - offset;
+    const auto tail = up.begin() + static_cast<std::ptrdiff_t>(offset);
+    if (unread <= offset && unread + more <= up.capacity()) {
+        std::copy(tail, up.end(), up.begin());
+        up.resize(unread);
+    } else {
+        std::vector<std::uint8_t> grown;
+        grown.reserve(unread + std::max(unread, more));
+        grown.assign(tail, up.end());
+        up.swap(grown);
+    }
+    offset = 0;
+}
+
 }  // namespace
 
 std::size_t padding_for(std::size_t length, std::size_t bucket_max) noexcept {
@@ -141,6 +164,7 @@ Session::Uplink Session::apply(std::span<const std::uint8_t> batch) {
                         rest = rest.subspan(sent);
                     }
                 }
+                make_room(stream.up, stream.up_offset, rest.size());
                 stream.up.insert(stream.up.end(), rest.begin(), rest.end());
                 uplink_pending_ += rest.size();
                 break;

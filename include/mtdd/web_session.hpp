@@ -95,7 +95,9 @@ public:
     std::uint64_t last_up_seq() const { return last_up_seq_; }
 
     // --- backend side -----------------------------------------------------
-    // Client bytes waiting for the stream's backend.
+    // Client bytes waiting for the stream's backend. Valid until the next
+    // apply*(), drain_early() or end of the stream; uplink_written() keeps
+    // the unwritten rest in place.
     std::span<const std::uint8_t> uplink(std::uint32_t stream) const;
     // `n` of them reached the backend: the credit goes back to the client.
     void uplink_written(std::uint32_t stream, std::size_t n);
@@ -195,6 +197,8 @@ public:
     std::size_t downlink_pending() const { return downlink_pending_; }
 
 private:
+    friend struct SessionProbe;  // tests: uplink storage (web_cases_uplink.cpp)
+
     struct Stream {
         std::vector<std::uint8_t> up;     // client DATA not yet written
         std::size_t up_offset{0};
