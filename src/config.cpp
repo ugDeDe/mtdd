@@ -557,6 +557,10 @@ void parse_web(const nlohmann::json& value, Config& config, const std::filesyste
     if (web.stripes == 1) throw std::invalid_argument("web.stripes must be 0 (off) or 2..8");
     if (web.stripes && web.http2)
         throw std::invalid_argument("web.stripes needs separate connections: turn web.http2 off");
+    // h2 is offered only by the native TLS front (ALPN); without its PEM the
+    // flag would be accepted and silently do nothing.
+    if (web.http2 && web.tls_cert_path.empty())
+        throw std::invalid_argument("web.http2 needs the native TLS front: set web.tls_cert_path and web.tls_key_path");
     web.stripe_kib_min = number(value, "stripe_kib_min", 8, 4, 4096);
     web.stripe_kib_max = number(value, "stripe_kib_max", std::max<std::uint64_t>(web.stripe_kib_min, 12), 4, 4096);
     if (web.stripe_kib_min > web.stripe_kib_max)

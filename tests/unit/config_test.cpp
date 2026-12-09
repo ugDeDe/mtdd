@@ -790,6 +790,10 @@ TEST(Config, WebCarriersSetTheOrderAndHttp2IsOptIn) {
     auto ordered = value;
     ordered["web"]["carriers"] = {"websocket"};
     ordered["web"]["http2"] = true;
+    // h2 lives on the native TLS front only: without its PEM the flag is an error.
+    EXPECT_THROW(mtdd::Config::parse(ordered, "/work"), std::invalid_argument);
+    ordered["web"]["tls_cert_path"] = "web.crt";
+    ordered["web"]["tls_key_path"] = "web.key";
     const auto only_ws = mtdd::Config::parse(ordered, "/work");
     EXPECT_EQ(only_ws.web.carrier, "websocket");
     EXPECT_FALSE(only_ws.web.https_fallback);
