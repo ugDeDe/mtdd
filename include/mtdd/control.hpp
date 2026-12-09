@@ -11,6 +11,7 @@
 #include "mtdd/ip_history.hpp"
 #include "mtdd/modes.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -224,10 +225,10 @@ struct UserSnapshot {
   std::vector<UserRecord> users;  // sorted by name
 
   const UserRecord* find(std::string_view name) const noexcept {
-    for (const auto& user : users) {
-      if (user.name == name) return &user;
-    }
-    return nullptr;
+    const auto found = std::lower_bound(
+        users.begin(), users.end(), name,
+        [](const UserRecord& user, std::string_view key) { return user.name < key; });
+    return found != users.end() && found->name == name ? &*found : nullptr;
   }
 };
 
