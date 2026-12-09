@@ -220,9 +220,17 @@ std::size_t Session::downlink_room(std::uint32_t stream) const {
     const auto found = streams_.find(stream);
     if (found == streams_.end()) return 0;
     const std::size_t queued = downlink_pending_ + (unacked_ ? unacked_->size() : 0) + journal_bytes_;
-    if (queued >= limits_.downlink_bytes) return 0;
-    return static_cast<std::size_t>(std::min<std::uint64_t>(
-        {found->second.send_credit, limits_.downlink_bytes - queued, kMaxRelayData}));
+    // Bulk streams leave the end of the budget to interactive ones.
+    const std::size_t reserve = std::min(kInteractiveReserve, limits_.downlink_bytes / 4);
+    const std::size_t bulk_budget = limits_.downlink_bytes - reserve;
+    const bool interactive = found->second.down_queued < kInteractiveBytes;
+    const std::size_t budget = interactive ? limits_.downlink_bytes : bulk_budget;
+    if (queued >= budget) return 0;
+    std::uint64_t room = std::min<std::uint64_t>({found->second.send_credit, budget - queued, kMaxRelayData});
+    if (interactive && queued >= bulk_budget) {
+        room = std::min<std::uint64_t>(room, kInteractiveBytes - found->second.down_queued);
+    }
+    return static_cast<std::size_t>(room);
 }
 
 void Session::push_downlink(std::uint32_t stream, std::span<const std::uint8_t> data) {
@@ -240,6 +248,7 @@ void Session::push_downlink(std::uint32_t stream, std::span<const std::uint8_t> 
             last.insert(last.end(), data.begin(), data.begin() + static_cast<std::ptrdiff_t>(add));
             put_frame_header(last, 0, FrameType::data, stream, static_cast<std::uint32_t>(have + add));
             downlink_pending_ += add;
+            found->second.down_queued += add;
             data = data.subspan(add);
         }
     }
@@ -497,6 +506,10 @@ void Session::queue_frame(FrameType type, std::uint32_t stream, std::span<const 
     item.bytes.reserve(kFrameHeaderBytes + payload.size());
     append_frame(item.bytes, type, stream, payload);
     downlink_pending_ += item.bytes.size();
+    if (type == FrameType::data) {
+        const auto found = streams_.find(stream);
+        if (found != streams_.end()) found->second.down_queued += item.bytes.size();
+    }
     down_.push_back(std::move(item));
 }
 
@@ -523,15 +536,50 @@ void Session::build_batch_into(std::vector<std::uint8_t>& out, std::size_t max_b
     const std::size_t limit = max_bytes == 0 ? limits_.batch_bytes : std::min(max_bytes, limits_.batch_bytes);
     const std::size_t start = out.size();
     std::size_t frames = 0;
-    while (!down_.empty() && frames < kMaxFramesPerBatch) {
-        const auto& next = down_.front().bytes;
+    bool full = false;
+    const auto take = [&](const Queued& item) {
         const std::size_t size = out.size() - start;
-        if (size != 0 && size + next.size() > limit) break;
-        out.insert(out.end(), next.begin(), next.end());
-        downlink_pending_ -= next.size();
-        down_.pop_front();
+        if (frames >= kMaxFramesPerBatch || (size != 0 && size + item.bytes.size() > limit)) {
+            full = true;
+            return false;
+        }
+        out.insert(out.end(), item.bytes.begin(), item.bytes.end());
+        downlink_pending_ -= item.bytes.size();
+        if (item.type == FrameType::data) {
+            const auto found = streams_.find(item.stream);
+            if (found != streams_.end()) {
+                found->second.down_queued -= std::min(found->second.down_queued, item.bytes.size());
+            }
+        }
         ++frames;
+        return true;
+    };
+    // First what must not wait behind bulk data: frames of stream 0, WINDOWs,
+    // and every frame of interactive streams (all of a stream's frames or
+    // none, so each stream keeps its order). Then the rest in order.
+    const auto urgent = [&](const Queued& item) {
+        if (item.stream == 0 || item.type == FrameType::window) return true;
+        const auto found = streams_.find(item.stream);
+        return found != streams_.end() && found->second.down_queued < kInteractiveBytes;
+    };
+    bool any_bulk = false;
+    for (const auto& item : down_) {
+        if (!urgent(item)) {
+            any_bulk = true;
+            break;
+        }
     }
+    if (any_bulk) {
+        std::vector<char> urgent_items(down_.size());
+        for (std::size_t i = 0; i < down_.size(); ++i) urgent_items[i] = urgent(down_[i]) ? 1 : 0;
+        std::deque<Queued> rest;
+        for (std::size_t i = 0; i < down_.size(); ++i) {
+            if (!full && urgent_items[i] && take(down_[i])) continue;
+            rest.push_back(std::move(down_[i]));
+        }
+        down_.swap(rest);
+    }
+    while (!full && !down_.empty() && take(down_.front())) down_.pop_front();
 }
 
 }  // namespace mtdd::web

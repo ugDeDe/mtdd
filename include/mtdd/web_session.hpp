@@ -22,6 +22,13 @@
 
 namespace mtdd::web {
 
+// Streams with less than this queued for the client are interactive: a
+// handshake, a request's answer. Their frames go ahead of bulk transfers in a
+// batch, and the last kInteractiveReserve bytes of the downlink budget are
+// kept for them, so a new stream does not wait behind a large download.
+inline constexpr std::size_t kInteractiveBytes = 16U * 1024U;
+inline constexpr std::size_t kInteractiveReserve = 256U * 1024U;
+
 struct SessionLimits {
     std::size_t max_streams{64};
     // Client DATA accepted but not yet written to backends, all streams.
@@ -194,6 +201,7 @@ private:
         std::uint64_t recv_credit{kInitialCredit};  // client may still send
         std::uint64_t send_credit{kInitialCredit};  // relay may still send
         std::uint32_t window_due{0};      // credit to return in WINDOW
+        std::size_t down_queued{0};       // its DATA bytes in down_
     };
     struct Queued {
         std::vector<std::uint8_t> bytes;
