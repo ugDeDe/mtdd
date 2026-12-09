@@ -335,6 +335,10 @@ Runtime::Impl::Client* Runtime::Impl::make_client(io::UniqueFd fd, Time now,
             raw->deadline_kind = Client::DeadlineKind::hello_hold;
             deadlines_.set(token, now + hold);
         } else {
+            // A zero draw from a configured range still inherited the
+            // listener's minimal buffer: open the window now, without a pause
+            // (left as is, the whole connection would crawl at ~1 KB per RTT).
+            if (config_.hello_hold_max.count() > 0 && !config_.proxy_protocol) open_hello_window(*raw);
             arm_hello_deadlines(*raw, now);
         }
         reaccount(*raw);
@@ -369,8 +373,7 @@ std::chrono::milliseconds Runtime::Impl::hello_hold_delay() {
         low + static_cast<std::chrono::milliseconds::rep>(detail::random_u32(random_) % span));
 }
 
-void Runtime::Impl::release_hello_hold(Client& client, Time now) {
-    client.hello_hold = false;
+void Runtime::Impl::open_hello_window(Client& client) {
     // The listener's minimal receive buffer (and the window clamp it set at
     // the handshake) were inherited; lift both so the window opens. With
     // window scale 0 the advertised window cannot exceed 64 KiB anyway.
@@ -378,6 +381,11 @@ void Runtime::Impl::release_hello_hold(Client& client, Time now) {
     const int clamp = 65535;
     (void)::setsockopt(client.fd.get(), SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
     (void)::setsockopt(client.fd.get(), IPPROTO_TCP, TCP_WINDOW_CLAMP, &clamp, sizeof(clamp));
+}
+
+void Runtime::Impl::release_hello_hold(Client& client, Time now) {
+    client.hello_hold = false;
+    open_hello_window(client);
     if (client.watched) {
         watch_log(client, "hello_hold",
                   "held_ms=" + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(

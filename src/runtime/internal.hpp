@@ -2120,6 +2120,8 @@ struct Runtime::Impl {
     // hello_hold_*_ms: per-connection pause, and its end (window reopened).
     std::chrono::milliseconds hello_hold_delay();
     void release_hello_hold(Client& client, Time now);
+    // Lifts the listener's minimal receive buffer from an accepted socket.
+    void open_hello_window(Client& client);
     void arm_hello_deadlines(Client& client, Time now);
     void pump_client_out(Client& client);
     // Writes client.out to the client socket: the first answer chopped
