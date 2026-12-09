@@ -1314,6 +1314,7 @@ struct Loop {
         options.rtc_fallback = web.rtc_fallback;
 #endif
         options.https_fallback = web.https_fallback;
+        options.carrier = web.carrier;
         const auto page = bridge_page(token, base, host, base64url(nonce_bytes), options);
         HttpResponse response;
         response.status = 200;

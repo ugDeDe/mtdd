@@ -477,6 +477,30 @@ bool read_ws_frame(int fd, Bytes& carry, std::uint8_t& opcode, Bytes& payload) {
 
 } // namespace
 
+// Public checkers read the page the way the reference tproxy-server writes it
+// (they run no JS): the bootstrap they find there must open a session, and
+// carrierMode must name the carrier that session gets.
+TEST(WebGateway, ThePageDeclaresTheReferenceBootstrapAndCarrierMode) {
+    for (const std::string carrier : {"websocket", "https"}) {
+        Harness h([&](mtdd::WebConfig& web) { web.carrier = carrier; web.carriers = {carrier}; });
+        Front front(h.gateway->port());
+        Response page;
+        ASSERT_TRUE(front.request("GET", std::string("/?bridge=") + kCapDd, {}, {}, page));
+        ASSERT_EQ(page.status, 200);
+        const std::string html(page.body.begin(), page.body.end());
+        std::smatch match;
+        ASSERT_TRUE(std::regex_search(
+            html, match,
+            std::regex("const relayBase=\"([^\"]*)\",bootstrap=\"([A-Za-z0-9_-]{43})\",carrierMode=\"([a-z-]+)\";")))
+            << carrier;
+        EXPECT_EQ(match[1].str(), std::string("https://") + kHost + "/");
+        EXPECT_EQ(match[3].str(), carrier);
+        Response created;
+        EXPECT_FALSE(h.create(front, match[2].str(), created).empty()) << carrier;
+        EXPECT_EQ(created.headers["x-carrier-mode"], carrier);
+    }
+}
+
 TEST(WebGateway, WebSocketCarrierRelaysAStreamAndEndsWithTheSocket) {
     Harness h;
     Front front(h.gateway->port());

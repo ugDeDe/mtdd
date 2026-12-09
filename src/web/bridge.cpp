@@ -653,6 +653,15 @@ BridgePage bridge_page(std::string_view bootstrap, std::string_view base, std::s
                   "," + std::to_string(options.rtc_return_ms) + "," + (options.rtc_fallback ? "1" : "0") + "]";
     }
     config += "};";
+    // The reference tproxy-server page declares these three; non-browser
+    // clients (public proxy checkers) read them from the page and then speak
+    // tproxy-v1 themselves. The script does not use them.
+    config += "const relayBase=\"https://";
+    config.append(host);
+    config.append(base);
+    config += "\",bootstrap=\"";
+    config.append(bootstrap);
+    config += "\",carrierMode=\"" + options.carrier + "\";";
     page.html = "<!doctype html><html><head><meta charset=\"utf-8\"><title></title></head><body><script nonce=\"";
     page.html.append(nonce);
     page.html += "\">";
