@@ -638,6 +638,8 @@ struct StatisticsSnapshot {
   // of the applied automatic delays in microseconds.
   std::map<std::string, uint64_t> server_hello_auto_delay_total;
   uint64_t server_hello_auto_delay_us_total{0};
+  uint64_t hello_paced_total{0};
+  uint64_t hello_paced_dropped_total{0};
   std::array<uint64_t, kRelayCloseReasons> relay_closes_total{};
   std::array<uint64_t, kSuspectSignals> suspect_events_total{};
   uint64_t suspect_shadow_bans_total{0};
@@ -988,6 +990,8 @@ class Statistics {
   void hello_clock_skew(int64_t skew_seconds) noexcept;
   // A ServerHello held for an automatic (measured) delay; 0 included.
   void server_hello_auto_delay(std::chrono::microseconds delay) noexcept;
+  // hello_pace_*: a ServerHello held for its turn, or (dropped) never sent.
+  void hello_paced(bool dropped) noexcept;
   // A ClientHello from a throttled address (see hello_throttled_total).
   void hello_throttled() noexcept;
   // `count` HMACs were computed to authenticate one ClientHello.

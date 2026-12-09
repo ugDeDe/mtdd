@@ -837,6 +837,28 @@ TEST(Config, WebCarriersSetTheOrderAndHttp2IsOptIn) {
 #endif
 }
 
+TEST(Config, HelloPaceIsOffByDefaultAndBounded) {
+    const auto defaults = mtdd::Config::parse(minimal_config(), "/work");
+    EXPECT_EQ(defaults.hello_pace_burst, 0U);
+    EXPECT_EQ(defaults.hello_pace_refill, std::chrono::milliseconds(6000));
+    EXPECT_EQ(defaults.hello_pace_wait_max, std::chrono::milliseconds(10000));
+    auto value = minimal_config();
+    value["hello_pace_burst"] = 3;
+    value["hello_pace_refill_ms"] = 4000;
+    value["hello_pace_wait_max_ms"] = 0;
+    const auto on = mtdd::Config::parse(value, "/work");
+    EXPECT_EQ(on.hello_pace_burst, 3U);
+    EXPECT_EQ(on.hello_pace_refill, std::chrono::milliseconds(4000));
+    EXPECT_EQ(on.hello_pace_wait_max, std::chrono::milliseconds(0));
+    EXPECT_EQ(on.public_view().at("hello_pace_burst"), 3);
+    for (const auto& [key, number] : std::vector<std::pair<const char*, int>>{
+             {"hello_pace_burst", 65}, {"hello_pace_refill_ms", 50}, {"hello_pace_wait_max_ms", 60001}}) {
+        auto bad = minimal_config();
+        bad[key] = number;
+        EXPECT_THROW(mtdd::Config::parse(bad, "/work"), std::invalid_argument) << key;
+    }
+}
+
 TEST(Config, ServerHelloChopIsOffByDefaultAndBounded) {
     const auto defaults = mtdd::Config::parse(minimal_config(), "/work");
     EXPECT_EQ(defaults.server_hello_chop_bytes, 0U);

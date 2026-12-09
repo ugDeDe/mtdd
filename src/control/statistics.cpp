@@ -599,6 +599,8 @@ struct Statistics::Impl {
   std::array<std::atomic<uint64_t>, 2 * kClockSkewBuckets> hello_clock_skew{};
   std::array<std::atomic<uint64_t>, kAutoDelayBuckets> auto_delay{};
   std::atomic<uint64_t> auto_delay_us{0};
+  std::atomic<uint64_t> hello_paced{0};
+  std::atomic<uint64_t> hello_paced_dropped{0};
   std::array<std::atomic<uint64_t>, kRelayCloseReasons> relay_closes{};
   std::atomic<uint64_t> media_throttled{0};
   std::atomic<uint64_t> media_upload_throttled{0};
@@ -928,6 +930,9 @@ void Statistics::server_hello_auto_delay(std::chrono::microseconds delay) noexce
   }
   impl_->auto_delay[bucket].fetch_add(1, std::memory_order_relaxed);
   impl_->auto_delay_us.fetch_add(static_cast<uint64_t>(us), std::memory_order_relaxed);
+}
+void Statistics::hello_paced(bool dropped) noexcept {
+  (dropped ? impl_->hello_paced_dropped : impl_->hello_paced).fetch_add(1, std::memory_order_relaxed);
 }
 void Statistics::set_replay_cache_entries(uint64_t entries) noexcept {
   set_replay_cache_entries(0, entries);
@@ -1301,6 +1306,8 @@ StatisticsSnapshot Statistics::snapshot() const {
         impl_->auto_delay[bucket].load(std::memory_order_relaxed);
   }
   out.server_hello_auto_delay_us_total = impl_->auto_delay_us.load(std::memory_order_relaxed);
+  out.hello_paced_total = impl_->hello_paced.load(std::memory_order_relaxed);
+  out.hello_paced_dropped_total = impl_->hello_paced_dropped.load(std::memory_order_relaxed);
   {
     std::lock_guard<std::mutex> lock(impl_->users_mutex);
     for (const auto& [name, metrics] : impl_->users) {
@@ -1636,6 +1643,8 @@ std::string Statistics::prometheus_text() const {
   }
   append_metric(out, "mtdd_server_hello_auto_delay_us_total", "",
                 snapshot.server_hello_auto_delay_us_total);
+  append_metric(out, "mtdd_hello_paced_total", "result=\"delayed\"", snapshot.hello_paced_total);
+  append_metric(out, "mtdd_hello_paced_total", "result=\"dropped\"", snapshot.hello_paced_dropped_total);
   for (const auto& entry : server_timings()) {
     const std::string domain = "domain=\"" + escape_label(entry.domain) + "\"";
     if (entry.flight_records != 0) {

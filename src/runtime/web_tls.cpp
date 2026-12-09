@@ -82,8 +82,28 @@ bool Runtime::Impl::start_tls_front(Client& client, std::span<const std::uint8_t
     client.hello.clear();
     wire_buffer_.clear();
     const auto status = client.tls_front->feed(records, wire_buffer_);
-    if (status == detail::TlsFront::Status::failed ||
-        (!wire_buffer_.empty() && !push_client_wire(client, wire_buffer_))) {
+    if (status == detail::TlsFront::Status::failed) {
+        close_client(token);
+        return true;
+    }
+    // hello_pace_*: the same per-address turn as FakeTLS. The flight waits
+    // (the client is not read) until the server_hello_delay deadline.
+    std::chrono::microseconds delay{0};
+    if (!wire_buffer_.empty() && status == detail::TlsFront::Status::more &&
+        !pace_server_hello(client, now, delay)) {
+        close_client(token);
+        return true;
+    }
+    if (delay.count() > 0) {
+        client.held_server_hello.assign(wire_buffer_.begin(), wire_buffer_.end());
+        client.deadline_kind = Client::DeadlineKind::server_hello_delay;
+        deadlines_.set(token, now + delay);
+        detail::trim_scratch(wire_buffer_);
+        update_client_interest(client);
+        reaccount(client);
+        return true;
+    }
+    if (!wire_buffer_.empty() && !push_client_wire(client, wire_buffer_)) {
         close_client(token);
         return true;
     }

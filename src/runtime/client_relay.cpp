@@ -448,6 +448,16 @@ void Runtime::Impl::schedule_client_deadline(Client& client, Time now) {
 void Runtime::Impl::on_client_deadline(Client& client, Time now) {
     const std::uint64_t token = client.token;
     if (client.deadline_kind == Client::DeadlineKind::server_hello_delay) {
+        if (client.paced_drop) {
+            // hello_pace_*: no turn within wait_max; never answered.
+            client.held_server_hello.clear();
+            if (client.phase == Client::Phase::tls_front) {
+                close_client(token);  // its handshake slot is long released
+            } else {
+                reject_close(client, control::RejectReason::rate_limited, control::HandshakeResult::failure);
+            }
+            return;
+        }
         release_server_hello(client, now);
         return;
     }

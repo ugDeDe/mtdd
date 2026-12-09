@@ -342,6 +342,19 @@ struct Config {
     std::chrono::milliseconds hello_hold_min{0};
     std::chrono::milliseconds hello_hold_max{0};
     static constexpr std::chrono::milliseconds kMaxHelloHold{5000};
+    // ServerHello pacing per client address (IPv4; IPv6 by /64), shared by all
+    // workers and by FakeTLS and the native TLS front of WEB (one turn per
+    // address for both): `burst` handshakes (FakeTLS: authenticated) get their
+    // ServerHello at once, then one per `refill`. A handshake over that waits
+    // for its turn unanswered (the client not read, as with
+    // server_hello_delay_*); one whose turn is further than `wait_max` away
+    // is closed at wait_max without a ServerHello. A network that counts only
+    // answered handshakes then sees a browser's pace however fast the client
+    // reconnects. Addresses behind one CGNAT share the pace. burst 0 (the
+    // default) = off.
+    std::uint32_t hello_pace_burst{0};
+    std::chrono::milliseconds hello_pace_refill{6000};
+    std::chrono::milliseconds hello_pace_wait_max{10000};
     // Relay session lifetime. Each session draws its own lifetime uniformly
     // from [min, max] when it starts relaying; past it, the session is closed
     // as soon as it has been silent for relay_max_age_idle (no bytes either

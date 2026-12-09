@@ -1333,7 +1333,11 @@ void Runtime::Impl::begin_client_tls(Client& client, const control::UserRecord& 
     // server, server_hello_delay_auto) the flight is held (and the client not
     // read) until the per-client server_hello_delay deadline releases it.
     const auto choice = server_hello_delay(server_timing);
-    const auto delay = choice.delay;
+    auto delay = choice.delay;
+    if (!pace_server_hello(client, now, delay)) {
+        reject_close(client, control::RejectReason::rate_limited, control::HandshakeResult::failure);
+        return;
+    }
     if (delay.count() > 0) {
         client.held_server_hello.assign(wire_buffer_.begin(), wire_buffer_.end());
     } else if (!push_client_wire(client, wire_buffer_)) {
@@ -1342,10 +1346,10 @@ void Runtime::Impl::begin_client_tls(Client& client, const control::UserRecord& 
                      control::HandshakeResult::failure);
         return;
     }
-    if (!admit_user_ip(client, user)) return;
+    if (!client.paced_drop && !admit_user_ip(client, user)) return;
     client.phase = Client::Phase::tls_handshake;
     // Counted once the hello is certain to go out (held or already queued).
-    if (choice.automatic) stats_.server_hello_auto_delay(delay);
+    if (choice.automatic && !client.paced_drop) stats_.server_hello_auto_delay(choice.delay);
     if (!client.held_server_hello.empty()) {
         client.deadline_kind = Client::DeadlineKind::server_hello_delay;
         deadlines_.set(client.token, now + delay);
@@ -1384,6 +1388,29 @@ detail::ServerHelloDelayChoice Runtime::Impl::server_hello_delay(
                 (static_cast<std::uint32_t>(draw[2]) << 8) | draw[3];
     }
     return detail::pick_server_hello_delay(config_, timing, value);
+}
+
+bool Runtime::Impl::pace_server_hello(Client& client, Time now, std::chrono::microseconds& delay) {
+    if (config_.hello_pace_burst == 0) return true;
+    const auto pace = shared_->hello_pacer.admit(detail::collapse_ip_key(detail::hello_ip_key(client.peer)), now,
+                                                 config_.hello_pace_burst, config_.hello_pace_refill,
+                                                 config_.hello_pace_wait_max);
+    if (pace.verdict == detail::HelloPacer::Verdict::drop) {
+        stats_.hello_paced(true);
+        if (client.watched) watch_log(client, "server_hello", "paced=drop");
+        if (config_.hello_pace_wait_max.count() == 0) return false;
+        client.paced_drop = true;
+        delay = std::chrono::duration_cast<std::chrono::microseconds>(config_.hello_pace_wait_max);
+    } else if (pace.verdict == detail::HelloPacer::Verdict::wait) {
+        stats_.hello_paced(false);
+        delay = std::max(delay, std::chrono::ceil<std::chrono::microseconds>(pace.wait));
+        if (client.watched) {
+            watch_log(client, "server_hello",
+                      "paced_ms=" + std::to_string(
+                          std::chrono::duration_cast<std::chrono::milliseconds>(pace.wait).count()));
+        }
+    }
+    return true;
 }
 
 void Runtime::Impl::release_server_hello(Client& client, Time now) {

@@ -1159,6 +1159,56 @@ struct WebTlsFront {
     Runtime::WebTlsSink sink;
 };
 
+// ServerHello pacing per address (Config::hello_pace_*): GCRA, `burst`
+// answers at once, then one per `refill`. Shared by the reactors, so one
+// address is paced as a whole whichever reactor accepts it.
+class HelloPacer {
+public:
+    using Clock = std::chrono::steady_clock;
+    enum class Verdict { now, wait, drop };
+    struct Result {
+        Verdict verdict{Verdict::now};
+        Clock::duration wait{};
+    };
+    static constexpr std::size_t kMaxEntries = 65536;
+
+    // Takes the address's next turn: now, after `wait`, or none (drop: the
+    // turn is further than wait_max; nothing is reserved then).
+    Result admit(const IpKey& key, Clock::time_point now, std::uint32_t burst, Clock::duration refill,
+                 Clock::duration wait_max) {
+        const std::lock_guard lock{mutex_};
+        if (now >= next_sweep_ || tat_.size() >= kMaxEntries) {
+            std::erase_if(tat_, [now](const auto& entry) { return entry.second <= now; });
+            next_sweep_ = now + std::chrono::seconds(60);
+        }
+        auto found = tat_.find(key);
+        if (found == tat_.end()) {
+            // Full of live addresses: answer rather than hold a stranger.
+            if (tat_.size() >= kMaxEntries) return {};
+            found = tat_.emplace(key, now).first;
+        }
+        const auto tat = std::max(found->second, now);
+        const auto tolerance = refill * static_cast<long>(burst == 0 ? 0 : burst - 1);
+        const auto turn = tat - tolerance;
+        const auto wait = turn > now ? turn - now : Clock::duration::zero();
+        if (wait > wait_max) {
+            if (found->second <= now) tat_.erase(found);
+            return {Verdict::drop, wait};
+        }
+        found->second = tat + refill;
+        return {wait > Clock::duration::zero() ? Verdict::wait : Verdict::now, wait};
+    }
+    std::size_t size() {
+        const std::lock_guard lock{mutex_};
+        return tat_.size();
+    }
+
+private:
+    std::mutex mutex_;
+    std::unordered_map<IpKey, Clock::time_point, IpKeyHash> tat_;
+    Clock::time_point next_sweep_{};
+};
+
 struct SharedState {
     SharedState(std::size_t worker_count, std::size_t budget_per_worker)
         : workers(worker_count == 0 ? 1 : worker_count),
@@ -1167,6 +1217,7 @@ struct SharedState {
 
     std::atomic<bool> stop{false};
     MaxAgeGate max_age;
+    HelloPacer hello_pacer;
     // Non-null when the native TLS front is active.
     std::unique_ptr<WebTlsFront> web_tls;
     // The WEB gateway's loops, run by the reactors: written once, then
@@ -1481,6 +1532,10 @@ struct Runtime::Impl {
         // back. Non-empty only then; the client is not read meanwhile, so no
         // byte of its can be answered before this is sent.
         std::vector<std::uint8_t> held_server_hello;
+        // hello_pace_*: its turn was too far away; when the
+        // server_hello_delay deadline fires the connection is closed and
+        // held_server_hello never sent.
+        bool paced_drop{false};
         // ME answers for this client decoded during the current ME read,
         // coalesced into open TLS records and written once per read by
         // flush_s2c_batches(). Empty outside read_me().
@@ -2053,6 +2108,10 @@ struct Runtime::Impl {
     void client_tls_ready(Client& client, Time now);
     // pick_server_hello_delay() with a fresh random draw (none when no delay
     // is possible).
+    // hello_pace_*: raises `delay` to the address's turn, or marks the client
+    // paced_drop (held until wait_max, then closed unanswered). False: no
+    // turn and wait_max 0, close now. Shared by FakeTLS and the TLS front.
+    bool pace_server_hello(Client& client, Time now, std::chrono::microseconds& delay);
     detail::ServerHelloDelayChoice server_hello_delay(
         const std::optional<detail::ServerTiming>& timing);
     // The server_hello_delay deadline: sends the held ServerHello and starts

@@ -172,6 +172,8 @@ struct TlsHarness {
     std::filesystem::path key{certs.path() / "key.pem"};
     bool written = (write_certificate(cert, key), true);
     std::uint8_t modes;
+    // hello_pace_burst for the test (0 = off).
+    std::uint32_t pace_burst{0};
     Daemon daemon{1, true, [this](mtdd::Config& config) {
                       config.direct_fallback_enabled = true;
                       config.direct_fallback_dcs = {2};
@@ -188,11 +190,15 @@ struct TlsHarness {
                       config.web.tls_cert_path = cert;
                       config.web.tls_key_path = key;
                       config.web.http2 = true;
+                      config.hello_pace_burst = pace_burst;
+                      config.hello_pace_refill = std::chrono::seconds(30);
+                      config.hello_pace_wait_max = std::chrono::milliseconds(400);
                   }};
     std::unique_ptr<mtdd::web::Gateway> gateway;
     bool active{false};
 
-    explicit TlsHarness(std::uint8_t modes_in = mtdd::kModeEe | mtdd::kModeWeb) : modes(modes_in) {
+    explicit TlsHarness(std::uint8_t modes_in = mtdd::kModeEe | mtdd::kModeWeb, std::uint32_t pace = 0)
+        : modes(modes_in), pace_burst(pace) {
         EXPECT_TRUE(daemon.services.add_user("alice", std::string(kSecretHex)));
         EXPECT_TRUE(wait_for([&] { return daemon.services.metadata->snapshot() != nullptr; }, 3s));
         mtdd::Config config = daemon.services.config;
@@ -439,4 +445,23 @@ TEST(WebTls, WithoutHttp2AlpnStaysHttp11) {
         EXPECT_EQ(status, mtdd::detail::TlsFront::Status::done);
         EXPECT_FALSE(front.negotiated_h2());
     }
+}
+
+TEST(WebTls, HelloPaceHoldsTheWebServerHelloLikeFakeTls) {
+    if (!mtdd::detail::ktls_supported()) GTEST_SKIP() << "kernel TLS unavailable (modprobe tls)";
+    TlsHarness h(mtdd::kModeEe | mtdd::kModeWeb, 1);
+    ASSERT_TRUE(h.active);
+    {
+        TlsClient first(h.daemon.port(), kTlsHost);
+        EXPECT_TRUE(first.connected());
+    }
+    // The address's next turn is 30 s away, past wait_max: no ServerHello,
+    // and the connection closes after ~400 ms.
+    const auto started = std::chrono::steady_clock::now();
+    TlsClient second(h.daemon.port(), kTlsHost);
+    const auto waited = std::chrono::steady_clock::now() - started;
+    EXPECT_FALSE(second.connected());
+    EXPECT_GE(waited, std::chrono::milliseconds(300));
+    EXPECT_LT(waited, std::chrono::seconds(4));
+    EXPECT_EQ(h.daemon.services.stats.snapshot().hello_paced_dropped_total, 1U);
 }

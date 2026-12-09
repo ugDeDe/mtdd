@@ -90,6 +90,7 @@ rate(mtdd_connections_accepted_total[5m])`.
 | `mtdd_replay_cache_evicted_total` | counter | Живые записи, вытесненные из кеша повторов из-за нехватки места |
 | `mtdd_server_hello_auto_delay_total{delay}` | counter | ServerHello, задержанные автоматически (`server_hello_delay_auto`), по корзинам `le_1ms`, `le_5ms`, `le_10ms`, `le_25ms`, `le_50ms`, `le_100ms` |
 | `mtdd_server_hello_auto_delay_us_total` | counter | Сумма автоматических задержек, мкс |
+| `mtdd_hello_paced_total{result}` | counter | Рукопожатия FakeTLS сверх темпа `hello_pace_*`: `delayed` — ServerHello ждал очереди, `dropped` — очереди не было в пределах `hello_pace_wait_max_ms`, соединение закрыто без ответа |
 | `mtdd_masking_server_processing_us{domain,quantile}` | gauge | Время обработки ClientHello настоящим сервером домена маскировки: `quantile` `0.25`, `0.5`, `0.75`, мкс; выводится, когда есть замеры |
 | `mtdd_masking_server_processing_samples{domain}` | gauge | Число замеров для квантилей выше (до 8) |
 | `mtdd_masking_server_flight_records{domain}` | gauge | Из скольких записей состоит зашифрованный полёт настоящего сервера домена. FakeTLS отвечает одной; больше 1 — расхождение заметно активной проверке, в журнал пишется предупреждение ([TECHNICAL.md](TECHNICAL.md#наблюдаемость)) |
