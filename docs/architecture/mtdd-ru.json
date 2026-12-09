@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "Архитектура mtdd",
+    "output": "docs/architecture/mtdd-ru.html",
+    "locale": "ru",
+    "quality_profile": "showcase",
+    "viewBox": [996, 418],
+    "repository": {
+      "url": "https://github.com/ugDeDe/mtdd",
+      "link_mode": "local-only",
+      "revision": "355f25c8626df928535eb6d89702bb01dc2fae7b"
+    }
+  },
+  "components": [
+    { "id": "telegram-client", "type": "external", "label": "Клиент Telegram", "sublabel": "Нативный MTProto", "pos": [22, 80], "size": [126, 80] },
+    { "id": "tcp-ingress", "type": "backend", "label": "Вход TCP", "sublabel": "Сокет на реактор", "pos": [184, 80], "size": [128, 80], "sources": [{ "path": "src/runtime.cpp", "label": "Приём TCP и epoll" }] },
+    { "id": "client-protocol", "type": "security", "label": "Протокол клиента", "sublabel": "FakeTLS", "pos": [355, 80], "size": [132, 80], "sources": [{ "path": "src/runtime/client.cpp", "line": 652, "label": "ClientHello и проверка секрета" }] },
+    { "id": "relay", "type": "backend", "label": "Релей MTProto", "sublabel": "Кадры · очереди", "pos": [522, 80], "size": [125, 80], "sources": [{ "path": "src/runtime/client.cpp", "line": 1650, "end_line": 1692, "label": "Выбор маршрута релея" }] },
+    { "id": "me-pool", "type": "backend", "label": "Пул Middle-End", "sublabel": "DC со знаком", "pos": [681, 80], "size": [128, 80], "sources": [{ "path": "src/runtime/me_relay.cpp", "label": "Пересылка через Middle-End" }] },
+    { "id": "telegram-me", "type": "external", "label": "Telegram ME", "sublabel": "Внешний сервер", "pos": [848, 80], "size": [126, 80] },
+    { "id": "management", "type": "backend", "label": "API управления", "sublabel": "Bearer HTTP", "pos": [184, 255], "size": [128, 80], "sources": [{ "path": "src/main.cpp", "line": 219, "label": "Управление и экспорт метрик" }] },
+    { "id": "users", "type": "database", "label": "Пользователи", "sublabel": "users.json", "pos": [355, 255], "size": [132, 80], "sources": [{ "path": "include/mtdd/control.hpp", "label": "UserStore и UserSnapshot" }] },
+    { "id": "web-gateway", "type": "backend", "label": "WEB-шлюз", "sublabel": "Мост · сессии", "pos": [522, 275], "size": [125, 80], "sources": [{ "path": "src/main.cpp", "line": 250, "end_line": 260, "label": "Подключение WEB-шлюза" }] },
+    { "id": "metadata", "type": "backend", "label": "Метаданные DC", "sublabel": "Адреса · секрет", "pos": [681, 275], "size": [128, 80], "sources": [{ "path": "src/metadata.cpp", "line": 209, "end_line": 212, "label": "Загрузка метаданных" }] }
+  ],
+  "boundaries": [
+    { "kind": "region", "label": "Процесс mtdd", "wraps": ["tcp-ingress", "client-protocol", "relay", "me-pool", "management", "users", "web-gateway", "metadata"], "pad": 22 },
+    { "kind": "security-group", "label": "Контур управления", "wraps": ["management", "users"], "pad": 12 }
+  ],
+  "connections": [
+    { "id": "connect", "from": "telegram-client", "to": "tcp-ingress", "label": "TCP", "variant": "emphasis" },
+    { "id": "hello", "from": "tcp-ingress", "to": "client-protocol", "variant": "emphasis" },
+    { "id": "decode", "from": "client-protocol", "to": "relay", "variant": "emphasis" },
+    { "id": "forward", "from": "relay", "to": "me-pool", "label": "RPC", "variant": "emphasis" },
+    { "id": "upstream", "from": "me-pool", "to": "telegram-me", "label": "ME", "variant": "emphasis" }
+  ],
+  "cards": [
+    { "dot": "emerald", "title": "Что принадлежит реактору", "items": ["SO_REUSEPORT распределяет TCP-подключения. Каждый epoll-реактор владеет своими клиентами, буферами пересылки и пулами ME.", "Стрелки показывают путь ee к Telegram. Ответы идут через тот же релей. Для выбранных DC возможен прямой маршрут."] },
+    { "dot": "cyan", "title": "WEB и обычный сайт", "items": ["Мост работает по WebSocket или HTTPS; доступен опциональный WebRTC. Логический поток поступает в релей своего реактора без промежуточного сокета.", "TLS завершает mtdd с kTLS или внешний фронт, например Caddy. Обычные WEB-запросы уходят на сайт-приманку."] },
+    { "dot": "violet", "title": "Управление и зависимости", "items": ["API с Bearer-токеном по умолчанию слушает локальный интерфейс. Реакторы применяют снимки пользователей; Prometheus отдельно собирает метрики.", "Метаданные обновляются через HTTPS Telegram или из локальных файлов. При включённой маскировке трафик TCP без аутентификации пересылается на сайт."] }
+  ]
+}

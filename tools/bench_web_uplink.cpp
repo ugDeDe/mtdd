@@ -1,5 +1,4 @@
-// Manual A/B microbenchmark for the WEB session uplink queue
-// (docs/anti-dpi-runtime-audit-2026-12-09.md, finding 1): Session::apply()
+// Manual A/B microbenchmark for the WEB session uplink queue: Session::apply()
 // queues client DATA, the backend writes part of it, and in most scenarios
 // always leaves a tail. Reports throughput, the heap high-water mark and the
 // largest single allocation, and checks every delivered byte, the returned

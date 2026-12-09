@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "mtdd runtime architecture",
+    "output": "docs/architecture/mtdd-en.html",
+    "locale": "en",
+    "quality_profile": "showcase",
+    "viewBox": [996, 418],
+    "repository": {
+      "url": "https://github.com/ugDeDe/mtdd",
+      "link_mode": "local-only",
+      "revision": "355f25c8626df928535eb6d89702bb01dc2fae7b"
+    }
+  },
+  "components": [
+    { "id": "telegram-client", "type": "external", "label": "Telegram client", "sublabel": "Native MTProto", "pos": [22, 80], "size": [126, 80] },
+    { "id": "tcp-ingress", "type": "backend", "label": "TCP ingress", "sublabel": "Per-worker listener", "pos": [184, 80], "size": [128, 80], "sources": [{ "path": "src/runtime.cpp", "label": "Listener and epoll" }] },
+    { "id": "client-protocol", "type": "security", "label": "Client protocol", "sublabel": "FakeTLS", "pos": [355, 80], "size": [132, 80], "sources": [{ "path": "src/runtime/client.cpp", "line": 652, "label": "ClientHello and authentication" }] },
+    { "id": "relay", "type": "backend", "label": "MTProto relay", "sublabel": "Frames · queues", "pos": [522, 80], "size": [125, 80], "sources": [{ "path": "src/runtime/client.cpp", "line": 1650, "end_line": 1692, "label": "Relay route selection" }] },
+    { "id": "me-pool", "type": "backend", "label": "Middle-End pool", "sublabel": "Per signed DC", "pos": [681, 80], "size": [128, 80], "sources": [{ "path": "src/runtime/me_relay.cpp", "label": "Middle-End relay" }] },
+    { "id": "telegram-me", "type": "external", "label": "Telegram ME", "sublabel": "Upstream", "pos": [848, 80], "size": [126, 80] },
+    { "id": "management", "type": "backend", "label": "Management API", "sublabel": "Bearer HTTP", "pos": [184, 255], "size": [128, 80], "sources": [{ "path": "src/main.cpp", "line": 219, "label": "Management and exporter" }] },
+    { "id": "users", "type": "database", "label": "User registry", "sublabel": "users.json", "pos": [355, 255], "size": [132, 80], "sources": [{ "path": "include/mtdd/control.hpp", "label": "UserStore and UserSnapshot" }] },
+    { "id": "web-gateway", "type": "backend", "label": "WEB gateway", "sublabel": "Bridge · sessions", "pos": [522, 275], "size": [125, 80], "sources": [{ "path": "src/main.cpp", "line": 250, "end_line": 260, "label": "Gateway attached to runtime" }] },
+    { "id": "metadata", "type": "backend", "label": "DC metadata", "sublabel": "Endpoints · secret", "pos": [681, 275], "size": [128, 80], "sources": [{ "path": "src/metadata.cpp", "line": 209, "end_line": 212, "label": "Metadata provider" }] }
+  ],
+  "boundaries": [
+    { "kind": "region", "label": "mtdd process", "wraps": ["tcp-ingress", "client-protocol", "relay", "me-pool", "management", "users", "web-gateway", "metadata"], "pad": 22 },
+    { "kind": "security-group", "label": "Management plane", "wraps": ["management", "users"], "pad": 12 }
+  ],
+  "connections": [
+    { "id": "connect", "from": "telegram-client", "to": "tcp-ingress", "label": "TCP", "variant": "emphasis" },
+    { "id": "hello", "from": "tcp-ingress", "to": "client-protocol", "variant": "emphasis" },
+    { "id": "decode", "from": "client-protocol", "to": "relay", "variant": "emphasis" },
+    { "id": "forward", "from": "relay", "to": "me-pool", "label": "RPC", "variant": "emphasis" },
+    { "id": "upstream", "from": "me-pool", "to": "telegram-me", "label": "ME", "variant": "emphasis" }
+  ],
+  "cards": [
+    { "dot": "emerald", "title": "Worker ownership", "items": ["SO_REUSEPORT distributes TCP accepts. Each epoll worker owns its clients, relay buffers and ME pools.", "Arrows show the ee uplink. Replies return over the same relay. Selected DCs can use a direct route."] },
+    { "dot": "cyan", "title": "WEB and unverified traffic", "items": ["WEB uses a bridge over WebSocket or HTTPS; optional WebRTC carries the same session. A logical stream reaches its worker’s relay without an intermediate socket.", "WEB can terminate TLS natively with kTLS or behind Caddy. Ordinary WEB traffic goes to the decoy site."] },
+    { "dot": "violet", "title": "Control and dependencies", "items": ["The Bearer-protected API is loopback by default. Workers apply user snapshots; Prometheus reads metrics separately.", "Metadata refresh uses Telegram HTTPS or local files. When enabled, masking relays unauthenticated TCP traffic to a configured or resolved site."] }
+  ]
+}
