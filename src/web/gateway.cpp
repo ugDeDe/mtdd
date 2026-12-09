@@ -13,6 +13,7 @@
 #include "mtdd/web_gateway.hpp"
 
 #include "bridge.hpp"
+#include "h2.hpp"
 #include "mtdd/control.hpp"
 #include "mtdd/protocol.hpp"
 #include "mtdd/web_session.hpp"
@@ -70,6 +71,8 @@ constexpr auto kRtcSlack = std::chrono::seconds(2);
 constexpr std::uint64_t kKindShift = 60;
 constexpr std::uint64_t kConnKind = 1;
 constexpr std::uint64_t kDecoyKind = 2;
+// The connection's HTTP/2 streams (H2::watch_fd): their HTTP/1.1 upstreams.
+constexpr std::uint64_t kH2Kind = 3;
 constexpr std::uint64_t kIdMask = (1ULL << kKindShift) - 1;
 
 constexpr std::size_t kReadChunk = 64U * 1024U;
@@ -215,6 +218,7 @@ struct AtomicCounters {
     std::atomic<std::uint64_t> local_404{0};
     std::atomic<std::uint64_t> stream_refused{0};
     std::atomic<std::uint64_t> native_tls{0};
+    std::atomic<std::uint64_t> h2_connections{0};
     std::atomic<std::uint64_t> handoffs{0};
     std::atomic<std::uint64_t> ws_resumes{0};
     std::atomic<std::uint64_t> ws_rotations{0};
@@ -361,7 +365,9 @@ struct Loop {
     struct SessionEntry;
 
     struct Conn {
-        enum class State { head, body, parked, websocket, decoy, closing };
+        // h2: the TLS connection speaks HTTP/2; each stream is a separate
+        // HTTP/1.1 connection of this gateway (H2, RFC 8441 for WebSocket).
+        enum class State { head, body, parked, websocket, decoy, closing, h2 };
         std::uint64_t id{0};
         io::UniqueFd fd;
         std::string peer_ip;
@@ -372,6 +378,8 @@ struct Loop {
         std::size_t out_offset{0};
         bool close_after_write{false};
         bool read_eof{false};
+        bool h2_more{false};  // H2 has output beyond what `out` took
+        std::unique_ptr<H2> h2;
         std::uint32_t armed{0};
         Clock::time_point started{};
         // Current request.
@@ -693,7 +701,9 @@ struct Loop {
         const auto found = conns.find(id);
         if (found == conns.end()) return;
         Conn& conn = *found->second;
-        if (kind == kDecoyKind) {
+        if (kind == kH2Kind) {
+            if (conn.state == Conn::State::h2) drive_h2(conn);
+        } else if (kind == kDecoyKind) {
             on_decoy(conn, events, now);
         } else {
             on_conn(conn, events, now);
@@ -705,6 +715,7 @@ struct Loop {
         io::Endpoint peer;
         Bytes prefix;  // request bytes another loop already read
         bool native{false};
+        bool h2{false};  // ALPN chose h2
     };
 
     // Thread-safe: a connection for this loop (from the native TLS front, or
@@ -741,6 +752,10 @@ struct Loop {
             if (item.native) counters.native_tls.fetch_add(1, std::memory_order_relaxed);
             Conn& raw = *conn;
             conns.emplace(conn->id, std::move(conn));
+            if (item.h2) {
+                start_h2(raw, now);
+                continue;
+            }
             // Bytes that arrived with the hand-off raise no epoll event.
             if (!raw.in.empty()) {
                 process(raw, now);
@@ -787,7 +802,68 @@ struct Loop {
 
     // --- connection I/O ---------------------------------------------------------
 
+    // HTTP/2 at the TLS edge: every request stream becomes a plain HTTP/1.1
+    // connection of this loop over a socketpair, so bridge pages, carriers and
+    // WebSockets (RFC 8441 extended CONNECT) take the same paths as over
+    // HTTP/1.1, and the decoy gets the rest.
+    void start_h2(Conn& conn, Clock::time_point now) {
+        conn.state = Conn::State::h2;
+        conn.h2 = std::make_unique<H2>(
+            [](const HttpRequest&) { return false; },
+            [this, &conn](io::UniqueFd fd, Bytes initial, std::span<const std::uint8_t>, const HttpRequest&) {
+                Adopted item;
+                item.fd = std::move(fd);
+                item.peer = {conn.peer_ip, conn.peer_port};
+                item.prefix = std::move(initial);
+                return post(std::move(item));
+            }, random, now);
+        if (!conn.h2->valid()) {
+            drop(conn);
+            return;
+        }
+        counters.h2_connections.fetch_add(1, std::memory_order_relaxed);
+        add(conn.h2->watch_fd(), tag(kH2Kind, conn.id), EPOLLIN);
+        drive_h2(conn);
+    }
+
+    void drive_h2(Conn& conn) {
+        if (conn.out_offset != 0) {
+            conn.out.erase(conn.out.begin(), conn.out.begin() + static_cast<std::ptrdiff_t>(conn.out_offset));
+            conn.out_offset = 0;
+        }
+        if (!conn.h2->run(conn.out, conn.h2_more)) {
+            drop(conn);
+            return;
+        }
+        flush(conn);
+    }
+
+    void on_h2(Conn& conn, std::uint32_t events, Clock::time_point now) {
+        if ((events & (EPOLLERR | EPOLLHUP)) != 0) {
+            drop(conn);
+            return;
+        }
+        if ((events & (EPOLLIN | EPOLLRDHUP)) != 0) {
+            const auto count = ::recv(conn.fd.get(), scratch.data(), scratch.size(), 0);
+            if (count > 0) {
+                conn.last_io = now;
+                if (!conn.h2->receive(std::span(scratch).first(static_cast<std::size_t>(count)))) {
+                    drop(conn);
+                    return;
+                }
+            } else if (count == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                drop(conn);
+                return;
+            }
+        }
+        drive_h2(conn);
+    }
+
     void on_conn(Conn& conn, std::uint32_t events, Clock::time_point now) {
+        if (conn.state == Conn::State::h2) {
+            on_h2(conn, events, now);
+            return;
+        }
         if (conn.state == Conn::State::decoy) {
             on_decoy_client(conn, events, now);
             return;
@@ -2703,14 +2779,18 @@ struct Loop {
         if (conn.state == Conn::State::decoy || !conn.fd.valid()) return;
         std::uint32_t desired = 0;
         const bool reading = conn.state == Conn::State::head || conn.state == Conn::State::body ||
-                             conn.state == Conn::State::parked ||
+                             conn.state == Conn::State::parked || conn.state == Conn::State::h2 ||
                              (conn.state == Conn::State::websocket && !conn.ws_has_pending);
         if (reading && !conn.read_eof && conn.in.size() < kMaxConnBuffer) desired |= EPOLLIN | EPOLLRDHUP;
-        if (conn.out_offset < conn.out.size()) desired |= EPOLLOUT;
+        if (conn.out_offset < conn.out.size() || conn.h2_more) desired |= EPOLLOUT;
         set(conn.fd.get(), tag(kConnKind, conn.id), conn.armed, desired);
     }
 
     void drop(Conn& conn) {
+        if (conn.h2) {
+            (void)::epoll_ctl(epoll.get(), EPOLL_CTL_DEL, conn.h2->watch_fd(), nullptr);
+            conn.h2.reset();
+        }
         if (conn.session != nullptr) {
             SessionEntry* session = conn.session;
             conn.session = nullptr;
@@ -2845,6 +2925,11 @@ struct Loop {
             }
             if (conn.state == Conn::State::decoy && now - conn.last_io > kDecoyIdle) {
                 drop(conn);
+                continue;
+            }
+            if (conn.state == Conn::State::h2) {
+                if (!conn.h2->tick(now)) drop(conn);
+                else drive_h2(conn);
                 continue;
             }
             if (conn.state == Conn::State::websocket && conn.v2 && conn.session != nullptr && !conn.retired) {
@@ -3019,13 +3104,14 @@ void Gateway::stop() noexcept {
 }
 std::uint16_t Gateway::port() const noexcept { return impl_->shared.loops.front()->bound_port; }
 
-void Gateway::adopt(io::UniqueFd fd, io::Endpoint peer) {
+void Gateway::adopt(io::UniqueFd fd, io::Endpoint peer, bool h2) {
     auto& loops = impl_->shared.loops;
     const std::size_t pick = impl_->shared.next_adopt.fetch_add(1, std::memory_order_relaxed) % loops.size();
     Loop::Adopted item;
     item.fd = std::move(fd);
     item.peer = std::move(peer);
     item.native = true;
+    item.h2 = h2;
     (void)loops[pick]->post(std::move(item));
 }
 
@@ -3043,6 +3129,7 @@ GatewayCounters Gateway::counters() const {
     out.local_404 = c.local_404.load(std::memory_order_relaxed);
     out.stream_refused = c.stream_refused.load(std::memory_order_relaxed);
     out.native_tls = c.native_tls.load(std::memory_order_relaxed);
+    out.h2_connections = c.h2_connections.load(std::memory_order_relaxed);
     out.handoffs = c.handoffs.load(std::memory_order_relaxed);
     out.ws_resumes = c.ws_resumes.load(std::memory_order_relaxed);
     out.ws_rotations = c.ws_rotations.load(std::memory_order_relaxed);

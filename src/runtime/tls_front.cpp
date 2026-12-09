@@ -41,6 +41,19 @@ void keylog_callback(const SSL* ssl, const char* line) {
     if (front != nullptr) front->keylog(line);
 }
 
+// h2 (web.http2): WebSockets as RFC 8441 streams of the connection.
+int alpn_select_h2(SSL*, const unsigned char** out, unsigned char* outlen, const unsigned char* in,
+                   unsigned int inlen, void*) {
+    static constexpr unsigned char protocols[]{2, 'h', '2', 8, 'h', 't', 't', 'p', '/', '1', '.', '1'};
+    unsigned char* selected = nullptr;
+    if (SSL_select_next_proto(&selected, outlen, protocols, sizeof(protocols), in, inlen) ==
+        OPENSSL_NPN_NEGOTIATED) {
+        *out = selected;
+        return SSL_TLSEXT_ERR_OK;
+    }
+    return SSL_TLSEXT_ERR_NOACK;
+}
+
 int alpn_select(SSL*, const unsigned char** out, unsigned char* outlen, const unsigned char* in,
                 unsigned int inlen, void*) {
     // http/1.1 only: both carriers are HTTP/1.1 (WebSocket needs it).
@@ -117,9 +130,16 @@ bool set_keys(int fd, int direction, Info info, std::string& error) {
 
 }  // namespace
 
+bool TlsFront::negotiated_h2() const {
+    const unsigned char* selected = nullptr;
+    unsigned int length = 0;
+    SSL_get0_alpn_selected(ssl_, &selected, &length);
+    return length == 2 && std::memcmp(selected, "h2", 2) == 0;
+}
+
 std::shared_ptr<TlsServerContext> TlsServerContext::load(const std::filesystem::path& cert,
                                                          const std::filesystem::path& key,
-                                                         std::string& error) {
+                                                         std::string& error, bool h2) {
     std::shared_ptr<TlsServerContext> context(new TlsServerContext());
     context->ctx_ = SSL_CTX_new(TLS_server_method());
     SSL_CTX* ctx = context->ctx_;
@@ -138,7 +158,7 @@ std::shared_ptr<TlsServerContext> TlsServerContext::load(const std::filesystem::
     // Every suite here has a kernel TLS cipher.
     SSL_CTX_set_ciphersuites(ctx, "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256");
     SSL_CTX_set_keylog_callback(ctx, keylog_callback);
-    SSL_CTX_set_alpn_select_cb(ctx, alpn_select, nullptr);
+    SSL_CTX_set_alpn_select_cb(ctx, h2 ? alpn_select_h2 : alpn_select, nullptr);
     if (SSL_CTX_use_certificate_chain_file(ctx, cert.c_str()) != 1 ||
         SSL_CTX_use_PrivateKey_file(ctx, key.c_str(), SSL_FILETYPE_PEM) != 1 ||
         SSL_CTX_check_private_key(ctx) != 1) {
@@ -155,9 +175,9 @@ TlsServerContext::~TlsServerContext() {
     if (ctx_ != nullptr) SSL_CTX_free(ctx_);
 }
 
-TlsContextHolder::TlsContextHolder(std::filesystem::path cert, std::filesystem::path key)
-    : cert_(std::move(cert)), key_(std::move(key)) {
-    context_ = TlsServerContext::load(cert_, key_, error_);
+TlsContextHolder::TlsContextHolder(std::filesystem::path cert, std::filesystem::path key, bool h2)
+    : cert_(std::move(cert)), key_(std::move(key)), h2_(h2) {
+    context_ = TlsServerContext::load(cert_, key_, error_, h2_);
     checked_ = std::chrono::steady_clock::now();
 }
 
@@ -171,7 +191,7 @@ std::shared_ptr<TlsServerContext> TlsContextHolder::current() {
         const auto key_time = std::filesystem::last_write_time(key_, code);
         if (!context_ || cert_time != context_->cert_time || key_time != context_->key_time) {
             std::string error;
-            if (auto fresh = TlsServerContext::load(cert_, key_, error)) {
+            if (auto fresh = TlsServerContext::load(cert_, key_, error, h2_)) {
                 context_ = std::move(fresh);
                 error_.clear();
             } else {

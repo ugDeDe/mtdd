@@ -99,6 +99,11 @@ LIBEVENT_TARBALL=libevent-$LIBEVENT_VERSION.tar.gz
 LIBEVENT_SHA256=f7e9383b8c0baa81b687e5b5eecc01beefaf1b19b64151d95ed61647fe7a315c
 LIBEVENT_URL=https://github.com/libevent/libevent/releases/download/release-$LIBEVENT_VERSION/$LIBEVENT_TARBALL
 
+NGHTTP2_VERSION=1.70.0
+NGHTTP2_TARBALL=nghttp2-$NGHTTP2_VERSION.tar.gz
+NGHTTP2_SHA256=d38d641fb3877b4847c774ad88b5f3ab70daf1ae0e616079bbeec4691186fc6a
+NGHTTP2_URL=https://codeload.github.com/nghttp2/nghttp2/tar.gz/refs/tags/v$NGHTTP2_VERSION
+
 CURL_VERSION=8.23.0
 CURL_TARBALL=curl-$CURL_VERSION.tar.xz
 CURL_SHA256=8dadd7d2536a314f982ad05a651b713f426bf7d02cc2c76cffb9796f2218e6c5
@@ -155,6 +160,7 @@ fetch "$TOOLCHAIN_TARBALL" "$TOOLCHAIN_SHA256" \
     "${MIRROR_URL:+$MIRROR_URL/$TOOLCHAIN_TARBALL}" "$TOOLCHAIN_URL"
 fetch "$OPENSSL_TARBALL" "$OPENSSL_SHA256" "$OPENSSL_URL"
 fetch "$LIBEVENT_TARBALL" "$LIBEVENT_SHA256" "$LIBEVENT_URL"
+fetch "$NGHTTP2_TARBALL" "$NGHTTP2_SHA256" "$NGHTTP2_URL"
 fetch "$CURL_TARBALL" "$CURL_SHA256" "$CURL_URL"
 if ((MIMALLOC)); then fetch "$MIMALLOC_TARBALL" "$MIMALLOC_SHA256" "$MIMALLOC_URL"; fi
 if ((WEBRTC)); then fetch "$USRSCTP_TARBALL" "$USRSCTP_SHA256" "$USRSCTP_URL"; fi
@@ -172,6 +178,7 @@ extract() { # extract <tarball> <target-dir> <sentinel-path>
 extract "$TOOLCHAIN_TARBALL" "$TOOLCHAIN_ROOT" "$TOOLCHAIN_ROOT/$TOOLCHAIN_NAME/bin"
 extract "$OPENSSL_TARBALL" "$SRC" "$SRC/openssl-$OPENSSL_VERSION/Configure"
 extract "$LIBEVENT_TARBALL" "$SRC" "$SRC/libevent-$LIBEVENT_VERSION/configure"
+extract "$NGHTTP2_TARBALL" "$SRC" "$SRC/nghttp2-$NGHTTP2_VERSION/CMakeLists.txt"
 extract "$CURL_TARBALL" "$SRC" "$SRC/curl-$CURL_VERSION/configure"
 if ((MIMALLOC)); then
     extract "$MIMALLOC_TARBALL" "$SRC" "$SRC/mimalloc-$MIMALLOC_VERSION/CMakeLists.txt"
@@ -282,6 +289,24 @@ build_libevent() {
     printf '%s\n' "$LIBEVENT_VERSION" >"$PREFIX/.libevent-version"
 }
 
+build_nghttp2() {
+    if [[ -f $PREFIX/lib/libnghttp2.a && -f $PREFIX/.nghttp2-version ]] \
+        && [[ $(<"$PREFIX/.nghttp2-version") == "$NGHTTP2_VERSION" ]]; then
+        return
+    fi
+    log "building nghttp2 $NGHTTP2_VERSION (musl)"
+    cmake -S "$SRC/nghttp2-$NGHTTP2_VERSION" -B "$BUILD/nghttp2" -G Ninja \
+        -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" \
+        -DCMAKE_INSTALL_PREFIX="$PREFIX" -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_BUILD_TYPE=Release \
+        -DENABLE_LIB_ONLY=ON -DENABLE_DOC=OFF -DBUILD_TESTING=OFF \
+        -DBUILD_SHARED_LIBS=OFF -DBUILD_STATIC_LIBS=ON \
+        >"$LOGS/nghttp2-configure.log" 2>&1
+    cmake --build "$BUILD/nghttp2" -j "$JOBS" >"$LOGS/nghttp2-build.log" 2>&1
+    cmake --install "$BUILD/nghttp2" >>"$LOGS/nghttp2-build.log" 2>&1
+    [[ -f $PREFIX/lib/libnghttp2.a ]] || die "nghttp2 static library was not installed"
+    printf '%s\n' "$NGHTTP2_VERSION" >"$PREFIX/.nghttp2-version"
+}
+
 build_curl() {
     local args=(
         --host="$HOST_TRIPLE" --build="$(uname -m)-pc-linux-gnu"
@@ -343,6 +368,7 @@ build_mimalloc() {
 
 build_openssl
 build_libevent
+build_nghttp2
 build_curl
 if ((WEBRTC)); then
     log "building usrsctp $USRSCTP_VERSION (musl)"
@@ -430,7 +456,7 @@ BIN="$BUILD_DIR/mtdd"
 [[ -x $BIN ]] || die "mtdd executable was not produced"
 
 # gcc/ld diagnostics from the mtdd build must not reference host paths.
-if grep -E '/usr/lib/x86_64-linux-gnu|/usr/include/(openssl|curl|event2)' "$LOGS/cmake-configure.log" >/dev/null; then
+if grep -E '/usr/lib/x86_64-linux-gnu|/usr/include/(openssl|curl|event2|nghttp2)' "$LOGS/cmake-configure.log" >/dev/null; then
     die "CMake resolved host glibc dependency paths; refusing to package"
 fi
 LINK_COMMAND=$(ninja -C "$BUILD_DIR" -t commands mtdd | tail -n 1)
@@ -573,6 +599,7 @@ SIZE=$(stat -c %s "$BIN")
     echo "openssl=$OPENSSL_VERSION"
     echo "openssl_build_id=$OPENSSL_BUILD_ID"
     echo "libevent=$LIBEVENT_VERSION"
+    echo "nghttp2=$NGHTTP2_VERSION"
     echo "curl=$CURL_VERSION"
     echo "nlohmann_json=3.12.0"
 } | tee "$OUT/build-info.txt"

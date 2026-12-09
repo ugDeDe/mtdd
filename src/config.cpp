@@ -440,7 +440,7 @@ void parse_web(const nlohmann::json& value, Config& config, const std::filesyste
                std::optional<bool> forced) {
     if (!value.is_object()) throw std::invalid_argument("web must be an object");
     const std::set<std::string> allowed{
-        "enabled", "listen", "trusted_proxies", "hosts", "base_path", "carrier", "users", "decoy",
+        "enabled", "listen", "trusted_proxies", "hosts", "base_path", "carrier", "http2", "users", "decoy",
         "token_key_path", "tls_cert_path", "tls_key_path", "long_poll_seconds", "reconnect_grace_seconds", "batch_bytes",
         "max_sessions", "max_sessions_per_user", "max_streams_per_session", "rotate_kib_min", "rotate_kib_max",
         "rotate_seconds_min", "rotate_seconds_max", "pad_bucket_max_bytes", "coalesce_ms", "stall_seconds",
@@ -482,6 +482,7 @@ void parse_web(const nlohmann::json& value, Config& config, const std::filesyste
     web.carrier = text(value, "carrier", web.carrier);
     if (web.carrier != "websocket" && web.carrier != "https")
         throw std::invalid_argument("web.carrier must be \"websocket\" or \"https\"");
+    web.http2 = boolean(value, "http2", false);
     web.users = string_list(value, "users", 4096);
     if (value.contains("decoy")) {
         if (!split_address(text(value, "decoy", ""), web.decoy_host, web.decoy_port))
@@ -529,6 +530,8 @@ void parse_web(const nlohmann::json& value, Config& config, const std::filesyste
     web.coalesce = std::chrono::milliseconds(number(value, "coalesce_ms", 0, 0, 50));
     web.stripes = number(value, "stripes", 0, 0, 8);
     if (web.stripes == 1) throw std::invalid_argument("web.stripes must be 0 (off) or 2..8");
+    if (web.stripes && web.http2)
+        throw std::invalid_argument("web.stripes needs separate connections: turn web.http2 off");
     web.stripe_kib_min = number(value, "stripe_kib_min", 8, 4, 4096);
     web.stripe_kib_max = number(value, "stripe_kib_max", std::max<std::uint64_t>(web.stripe_kib_min, 12), 4, 4096);
     if (web.stripe_kib_min > web.stripe_kib_max)
@@ -1044,6 +1047,7 @@ nlohmann::json Config::public_view() const {
           {"hosts", web.hosts},
           {"base_path", web.base_path},
           {"carrier", web.carrier},
+          {"http2", web.http2},
           {"users", web.users},
           {"decoy", (web.decoy_host.find(':') != std::string::npos ? "[" + web.decoy_host + "]"
                                                                    : web.decoy_host) +

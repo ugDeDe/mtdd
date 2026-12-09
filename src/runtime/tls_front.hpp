@@ -25,10 +25,11 @@ namespace mtdd::detail {
 class TlsServerContext {
 public:
     // TLS 1.3 only, AES-GCM and ChaCha20 suites (all kTLS ciphers), ALPN
-    // http/1.1, no tickets. nullptr with `error` set on a bad file.
+    // h2 (when `h2`, the client's preference) or http/1.1, no tickets.
+    // nullptr with `error` set on a bad file.
     static std::shared_ptr<TlsServerContext> load(const std::filesystem::path& cert,
                                                   const std::filesystem::path& key,
-                                                  std::string& error);
+                                                  std::string& error, bool h2 = false);
     ~TlsServerContext();
     TlsServerContext(const TlsServerContext&) = delete;
     TlsServerContext& operator=(const TlsServerContext&) = delete;
@@ -45,7 +46,7 @@ private:
 // Certificate files reloaded when they change (renewal by the ACME client).
 class TlsContextHolder {
 public:
-    TlsContextHolder(std::filesystem::path cert, std::filesystem::path key);
+    TlsContextHolder(std::filesystem::path cert, std::filesystem::path key, bool h2 = false);
     // The current context; reloads first when the files changed. Never null
     // after a successful first load.
     std::shared_ptr<TlsServerContext> current();
@@ -55,6 +56,7 @@ public:
 private:
     std::filesystem::path cert_;
     std::filesystem::path key_;
+    bool h2_{false};
     std::mutex mutex_;
     std::shared_ptr<TlsServerContext> context_;
     std::string error_;
@@ -77,6 +79,8 @@ public:
     // TLS_TX and TLS_RX). False when the kernel refuses; the socket must then
     // be closed.
     bool enable_ktls(int fd, std::string& error);
+    // After done: ALPN chose h2.
+    bool negotiated_h2() const;
 
     void keylog(const char* line);
 

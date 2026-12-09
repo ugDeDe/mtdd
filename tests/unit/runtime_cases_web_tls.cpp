@@ -85,6 +85,23 @@ public:
     TlsClient& operator=(const TlsClient&) = delete;
     bool connected() const { return connected_; }
 
+    std::string_view negotiated_alpn() const {
+        const unsigned char* protocol = nullptr;
+        unsigned int size = 0;
+        SSL_get0_alpn_selected(ssl_, &protocol, &size);
+        return size == 0 ? std::string_view{} :
+                           std::string_view(reinterpret_cast<const char*>(protocol), size);
+    }
+
+    bool read_exact(std::span<std::uint8_t> bytes) {
+        while (!bytes.empty()) {
+            std::size_t count = 0;
+            if (SSL_read_ex(ssl_, bytes.data(), bytes.size(), &count) != 1 || count == 0) return false;
+            bytes = bytes.subspan(count);
+        }
+        return true;
+    }
+
     bool request(const std::string& method, const std::string& target,
                  std::vector<std::pair<std::string, std::string>> headers, const Bytes& body,
                  TlsResponse& response) {
@@ -170,6 +187,7 @@ struct TlsHarness {
                       config.web.listen_port = 0;
                       config.web.tls_cert_path = cert;
                       config.web.tls_key_path = key;
+                      config.web.http2 = true;
                   }};
     std::unique_ptr<mtdd::web::Gateway> gateway;
     bool active{false};
@@ -184,8 +202,8 @@ struct TlsHarness {
         deps.users = daemon.services.store.get();
         gateway = std::make_unique<mtdd::web::Gateway>(config, std::move(deps));
         daemon.set_web_driver(gateway->driver());
-        active = daemon.set_web_tls_sink([this](mtdd::io::UniqueFd fd, mtdd::io::Endpoint peer) {
-            gateway->adopt(std::move(fd), std::move(peer));
+        active = daemon.set_web_tls_sink([this](mtdd::io::UniqueFd fd, mtdd::io::Endpoint peer, bool h2) {
+            gateway->adopt(std::move(fd), std::move(peer), h2);
         });
     }
     ~TlsHarness() {
@@ -310,4 +328,115 @@ TEST(WebTls, HandshakeHelpersStopAtRecordBoundaries) {
     two.insert(two.end(), {0x17, 0x03, 0x03, 0x00});
     EXPECT_EQ(mtdd::detail::tls_complete_records(two), one.size());
     EXPECT_EQ(mtdd::detail::tls_record_want(two), 1U);
+}
+
+TEST(WebTls, NegotiatesHttp2AndAdvertisesExtendedConnectThroughKernelTls) {
+    if (!mtdd::detail::ktls_supported()) GTEST_SKIP() << "kernel TLS unavailable (modprobe tls)";
+    TlsHarness h;
+    ASSERT_TRUE(h.active);
+    TlsClient client(h.daemon.port(), kTlsHost, "h2");
+    ASSERT_TRUE(client.connected());
+    ASSERT_EQ(client.negotiated_alpn(), "h2");
+    std::array<std::uint8_t, 9> head{};
+    ASSERT_TRUE(client.read_exact(head));
+    ASSERT_EQ(head[3], 0x04);  // SETTINGS
+    ASSERT_EQ(head[4], 0);
+    const std::size_t length = (static_cast<std::size_t>(head[0]) << 16) |
+                               (static_cast<std::size_t>(head[1]) << 8) | head[2];
+    ASSERT_LE(length, 256U);
+    ASSERT_EQ(length % 6, 0U);
+    Bytes settings(length);
+    ASSERT_TRUE(client.read_exact(settings));
+    bool connect = false;
+    for (std::size_t offset = 0; offset < settings.size(); offset += 6) {
+        const auto field = std::span(settings).subspan(offset, 6);
+        if (std::ranges::equal(field, std::array<std::uint8_t, 6>{0, 8, 0, 0, 0, 1})) connect = true;
+    }
+    EXPECT_TRUE(connect);
+}
+
+TEST(WebTls, AlpnPrefersH2AndStillAcceptsHttp11) {
+    TempDir files;
+    const auto cert = files.path() / "cert.pem";
+    const auto key = files.path() / "key.pem";
+    write_certificate(cert, key);
+    std::string error;
+    const auto server = mtdd::detail::TlsServerContext::load(cert, key, error, true);
+    ASSERT_TRUE(server) << error;
+    const std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> client_context(
+        SSL_CTX_new(TLS_client_method()), SSL_CTX_free);
+    ASSERT_TRUE(client_context);
+    const Bytes http1{8, 'h', 't', 't', 'p', '/', '1', '.', '1'};
+    auto both = http1;
+    both.insert(both.end(), {2, 'h', '2'});  // the server chooses its own preference
+    for (const auto& protocols : {http1, both}) {
+        mtdd::detail::TlsFront front(server);
+        const std::unique_ptr<SSL, decltype(&SSL_free)> client(SSL_new(client_context.get()), SSL_free);
+        ASSERT_TRUE(client);
+        BIO* incoming = BIO_new(BIO_s_mem());
+        BIO* outgoing = BIO_new(BIO_s_mem());
+        ASSERT_TRUE(incoming && outgoing);
+        SSL_set_bio(client.get(), incoming, outgoing);
+        SSL_set_connect_state(client.get());
+        ASSERT_EQ(SSL_set_alpn_protos(client.get(), protocols.data(), static_cast<unsigned>(protocols.size())), 0);
+        auto status = mtdd::detail::TlsFront::Status::more;
+        std::array<std::uint8_t, 32768> flight{};
+        for (int step = 0; step < 5 && status == mtdd::detail::TlsFront::Status::more; ++step) {
+            const auto result = SSL_do_handshake(client.get());
+            ASSERT_TRUE(result == 1 || SSL_get_error(client.get(), result) == SSL_ERROR_WANT_READ);
+            const auto bytes = BIO_read(outgoing, flight.data(), static_cast<int>(flight.size()));
+            ASSERT_GT(bytes, 0);
+            Bytes response;
+            status = front.feed(std::span(flight).first(static_cast<std::size_t>(bytes)), response);
+            if (!response.empty()) {
+                ASSERT_EQ(BIO_write(incoming, response.data(), static_cast<int>(response.size())),
+                          static_cast<int>(response.size()));
+            }
+        }
+        EXPECT_EQ(status, mtdd::detail::TlsFront::Status::done);
+        EXPECT_EQ(front.negotiated_h2(), protocols == both);
+    }
+}
+
+TEST(WebTls, WithoutHttp2AlpnStaysHttp11) {
+    TempDir files;
+    const auto cert = files.path() / "cert.pem";
+    const auto key = files.path() / "key.pem";
+    write_certificate(cert, key);
+    std::string error;
+    const auto server = mtdd::detail::TlsServerContext::load(cert, key, error);
+    ASSERT_TRUE(server) << error;
+    const std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> client_context(
+        SSL_CTX_new(TLS_client_method()), SSL_CTX_free);
+    ASSERT_TRUE(client_context);
+    const Bytes http1{8, 'h', 't', 't', 'p', '/', '1', '.', '1'};
+    auto both = http1;
+    both.insert(both.end(), {2, 'h', '2'});  // web.http2 off: never h2
+    for (const auto& protocols : {http1, both}) {
+        mtdd::detail::TlsFront front(server);
+        const std::unique_ptr<SSL, decltype(&SSL_free)> client(SSL_new(client_context.get()), SSL_free);
+        ASSERT_TRUE(client);
+        BIO* incoming = BIO_new(BIO_s_mem());
+        BIO* outgoing = BIO_new(BIO_s_mem());
+        ASSERT_TRUE(incoming && outgoing);
+        SSL_set_bio(client.get(), incoming, outgoing);
+        SSL_set_connect_state(client.get());
+        ASSERT_EQ(SSL_set_alpn_protos(client.get(), protocols.data(), static_cast<unsigned>(protocols.size())), 0);
+        auto status = mtdd::detail::TlsFront::Status::more;
+        std::array<std::uint8_t, 32768> flight{};
+        for (int step = 0; step < 5 && status == mtdd::detail::TlsFront::Status::more; ++step) {
+            const auto result = SSL_do_handshake(client.get());
+            ASSERT_TRUE(result == 1 || SSL_get_error(client.get(), result) == SSL_ERROR_WANT_READ);
+            const auto bytes = BIO_read(outgoing, flight.data(), static_cast<int>(flight.size()));
+            ASSERT_GT(bytes, 0);
+            Bytes response;
+            status = front.feed(std::span(flight).first(static_cast<std::size_t>(bytes)), response);
+            if (!response.empty()) {
+                ASSERT_EQ(BIO_write(incoming, response.data(), static_cast<int>(response.size())),
+                          static_cast<int>(response.size()));
+            }
+        }
+        EXPECT_EQ(status, mtdd::detail::TlsFront::Status::done);
+        EXPECT_FALSE(front.negotiated_h2());
+    }
 }

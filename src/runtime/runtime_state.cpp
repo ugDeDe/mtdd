@@ -137,7 +137,8 @@ Runtime::RuntimeState::RuntimeState(const Config& config,
         } else {
             auto front = std::make_unique<detail::WebTlsFront>();
             front->contexts = std::make_unique<detail::TlsContextHolder>(config.web.tls_cert_path,
-                                                                         config.web.tls_key_path);
+                                                                         config.web.tls_key_path,
+                                                                         config.web.http2);
             if (!front->contexts->loaded()) {
                 throw std::invalid_argument(front->contexts->last_error());
             }

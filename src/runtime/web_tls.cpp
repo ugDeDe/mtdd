@@ -135,10 +135,11 @@ void Runtime::Impl::finish_tls_front(Client& client) {
     client.armed = 0;
     io::UniqueFd fd = std::move(client.fd);
     const io::Endpoint peer{address_text(client.peer), client.peer.port};
+    const bool h2 = client.tls_front->negotiated_h2();
     client.tls_front.reset();
     close_client(token);
     if (const auto* front = shared_->web_tls.get(); front != nullptr && front->sink) {
-        front->sink(std::move(fd), peer);
+        front->sink(std::move(fd), peer, h2);
     }
 }
 

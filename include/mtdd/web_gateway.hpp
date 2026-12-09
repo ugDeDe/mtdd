@@ -132,6 +132,7 @@ struct GatewayCounters {
     std::uint64_t local_404{0};
     std::uint64_t stream_refused{0};
     std::uint64_t native_tls{0};  // connections adopted from the native TLS front
+    std::uint64_t h2_connections{0};  // native TLS connections that chose h2 (ALPN)
     std::uint64_t handoffs{0};    // requests moved to the event loop owning their token
     std::uint64_t ws_resumes{0};  // v2 sessions continued on a new WebSocket after a loss
     std::uint64_t ws_rotations{0};  // v2 WebSockets replaced as planned (web.rotate_*)
@@ -194,7 +195,8 @@ public:
     GatewayCounters counters() const;
     // Thread-safe. Takes a client connection whose TLS already runs in the
     // kernel (native TLS front): plain HTTP from `peer`, the real client.
-    void adopt(io::UniqueFd fd, io::Endpoint peer);
+    // `h2`: ALPN chose HTTP/2 (web.http2).
+    void adopt(io::UniqueFd fd, io::Endpoint peer, bool h2 = false);
 
 private:
     struct Impl;

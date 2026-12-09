@@ -259,8 +259,8 @@ int serve(const mtdd::Config& config, const std::filesystem::path& config_path) 
         web_gateway = std::make_unique<mtdd::web::Gateway>(config, std::move(deps));
         runtime.set_web_driver(web_gateway->driver());
         if (runtime.set_web_tls_sink([gateway = web_gateway.get()](mtdd::io::UniqueFd fd,
-                                                                    mtdd::io::Endpoint peer) {
-                gateway->adopt(std::move(fd), std::move(peer));
+                                                                    mtdd::io::Endpoint peer, bool h2) {
+                gateway->adopt(std::move(fd), std::move(peer), h2);
             })) {
             std::cerr << "mtdd: web: native TLS front active\n";
         }

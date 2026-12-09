@@ -1,4 +1,5 @@
 #include "../support/runtime_fixture.hpp"
+#include "../support/h2_client.hpp"
 
 #include "mtdd/web.hpp"
 #include "mtdd/web_gateway.hpp"
@@ -532,6 +533,102 @@ TEST(WebGateway, WebSocketCarrierRelaysAStreamAndEndsWithTheSocket) {
     const auto counters = h.gateway->counters();
     EXPECT_EQ(counters.session_ends[static_cast<std::size_t>(mtdd::web::SessionEnd::ws_closed)], 1U);
     EXPECT_EQ(counters.misses[static_cast<std::size_t>(mtdd::web::Miss::session_gone)], 1U);
+}
+
+namespace {
+
+// A connection adopted as if ALPN had chosen h2 at the native TLS front.
+mtdd::io::UniqueFd h2_socket(mtdd::web::Gateway& gateway) {
+    int sockets[2]{};
+    if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) != 0 ||
+        ::fcntl(sockets[0], F_SETFL, O_NONBLOCK) != 0) throw std::runtime_error("h2 socketpair");
+    gateway.adopt(mtdd::io::UniqueFd(sockets[0]), {"127.0.0.1", 443}, true);
+    return mtdd::io::UniqueFd(sockets[1]);
+}
+
+mtdd::test::H2Client::Headers h2_headers(std::string method, std::string path) {
+    return {{":method", std::move(method)}, {":scheme", "https"},
+            {":authority", kHost}, {":path", std::move(path)}};
+}
+
+// One unmasked server WebSocket message (no 64-bit lengths) from an h2 stream.
+std::optional<Bytes> read_h2_ws_message(mtdd::test::H2Client& client, std::int32_t id, std::uint8_t& opcode) {
+    auto& input = client.stream(id).incoming;
+    std::size_t offset = 0;
+    std::size_t length = 0;
+    if (!client.until([&] {
+            if (input.size() < 2) return false;
+            offset = 2;
+            length = input[1] & 0x7f;
+            if (length == 126) {
+                if (input.size() < 4) return false;
+                offset = 4;
+                length = (static_cast<std::size_t>(input[2]) << 8) | input[3];
+            }
+            return input.size() >= offset + length;
+        })) return std::nullopt;
+    opcode = input[0] & 0x0f;
+    using Difference = Bytes::difference_type;
+    Bytes message(input.begin() + static_cast<Difference>(offset),
+                  input.begin() + static_cast<Difference>(offset + length));
+    input.erase(input.begin(), input.begin() + static_cast<Difference>(offset + length));
+    return message;
+}
+
+}  // namespace
+
+TEST(WebGateway, Http2CarriesTheSiteAndAWebSocketSessionOverOneConnection) {
+    Harness h;
+    Front front(h.gateway->port());
+    mtdd::test::H2Client client(h2_socket(*h.gateway));
+    // The bridge page comes over h2; the session is created over HTTP/1.1.
+    const auto page = client.request(h2_headers("GET", "/?bridge=" + std::string(kCapDd)), false);
+    ASSERT_GT(page, 0);
+    ASSERT_TRUE(client.until([&] { return client.stream(page).response_done; }));
+    EXPECT_EQ(client.stream(page).status, 200);
+    const std::string html(client.stream(page).incoming.begin(), client.stream(page).incoming.end());
+    std::smatch match;
+    ASSERT_TRUE(std::regex_search(html, match, std::regex("bootstrap:\"([A-Za-z0-9_-]{43})\""))) << html;
+    Response created;
+    const auto token = h.create(front, match[1], created);
+    ASSERT_FALSE(token.empty());
+
+    // RFC 8441: the bridge's WebSocket is a stream of the same connection.
+    ASSERT_TRUE(client.until([&] { return client.connect_enabled(); }));
+    auto connect = h2_headers("CONNECT", "/api/v1/ws");
+    connect.emplace_back(":protocol", "websocket");
+    connect.emplace_back("sec-websocket-version", "13");
+    connect.emplace_back("sec-websocket-protocol", "tproxy-v1." + token);
+    const auto ws = client.request(std::move(connect), true);
+    ASSERT_GT(ws, 0);
+    ASSERT_TRUE(client.until([&] { return client.stream(ws).status != 0; }));
+    ASSERT_EQ(client.stream(ws).status, 200);
+    EXPECT_EQ(client.stream(ws).headers["sec-websocket-protocol"], "tproxy-v1." + token);
+    EXPECT_FALSE(client.stream(ws).headers.contains("sec-websocket-accept"));
+
+    StreamCrypto stream(2);
+    const Bytes payload(1000, 0x6b);
+    Bytes batch = frame_bytes(FrameType::open, 5);
+    append(batch, frame_bytes(FrameType::data, 5, stream.first_bytes(payload)));
+    ASSERT_TRUE(client.send(ws, ws_client_frame(0x2, batch)));
+    Bytes relayed;
+    bool done = false;
+    for (int i = 0; i < 20 && !done; ++i) {
+        std::uint8_t opcode = 0;
+        const auto message = read_h2_ws_message(client, ws, opcode);
+        ASSERT_TRUE(message);
+        ASSERT_EQ(opcode, 0x2);
+        for (const auto& frame : frames_of(*message)) {
+            if (frame.type == FrameType::data && frame.stream == 5) done = stream.feed(frame.payload, relayed);
+        }
+    }
+    ASSERT_TRUE(done);
+    EXPECT_EQ(relayed, payload);
+    const auto counters = h.gateway->counters();
+    EXPECT_EQ(counters.h2_connections, 1U);
+    EXPECT_EQ(counters.bridge_pages, 1U);
+    EXPECT_TRUE(wait_for([&] { return h.gateway->counters().sessions_live == 1; }, 3000ms));
+    EXPECT_EQ(h.site.accepted(), 0U);
 }
 
 TEST(WebGateway, DisablingTheUserEndsItsSession) {

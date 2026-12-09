@@ -87,6 +87,11 @@ struct WebConfig {
     // Carrier of new sessions: "websocket" (the bridge falls back to https
     // when the socket does not open) or "https".
     std::string carrier{"websocket"};
+    // HTTP/2 at the native TLS front (ALPN h2): Chromium (Android WebView,
+    // WebView2) then runs the bridge's WebSockets as streams of the page's
+    // connection (RFC 8441) instead of separate http/1.1 connections. Off by
+    // default; not with stripes (they would share one TCP connection).
+    bool http2{false};
     // Users allowed on WEB; empty = every enabled user.
     std::vector<std::string> users;
     std::string decoy_host{"127.0.0.1"};
