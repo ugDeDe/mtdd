@@ -397,7 +397,16 @@ WebRTC-ассоциация сессии живёт в том же цикле.
 ```
 
 Это поля объекта `web`; в `rtc_public_ip` указывается доступный клиентам
-IPv4-адрес. UDP-порты из `rtc_listen` должны быть доступны напрямую; HTTP-сигналинг
+IPv4-адрес.
+
+Место WebRTC задаёт `web.carriers`. `["webrtc", "websocket", "https"]` (так
+же без ключа) — WebRTC основной: сессия переходит на DataChannel через
+`rtc_delay_seconds`. `["websocket", "webrtc", "https"]` — WebRTC запасной: пока
+WebSocket работает, мост его не предлагает, а после того как WebSocket сессии
+замёрз (`stall_seconds`), замолчал или оборвался, предлагает сразу, без
+`rtc_delay_seconds`. Дальше действуют те же `rtc_attempts`, `rtc_retry_seconds`
+и `rtc_return_seconds`; на WebSocket сессия возвращается, только когда канал
+потерян. UDP-порты из `rtc_listen` должны быть доступны напрямую; HTTP-сигналинг
 проходит через существующий HTTPS-фронт. Без `CFG.rtc` мост не начинает
 сигналинг.
 

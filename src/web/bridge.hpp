@@ -34,6 +34,8 @@ struct BridgeOptions {
     // rtc_return_ms: the first wait after a working channel ends.
     std::int64_t rtc_delay_ms{0}, rtc_probe_ms{0}, rtc_retry_ms{0}, rtc_return_ms{0};
     std::uint64_t rtc_attempts{0};
+    bool rtc_fallback{false};    // WebRTC only after the WebSocket path froze or dropped
+    bool https_fallback{true};   // HTTPS when no WebSocket opens
 };
 
 // `bootstrap`: base64url bootstrap token; `base`: "/" or "/<base_path>/";

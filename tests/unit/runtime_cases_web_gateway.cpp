@@ -1334,11 +1334,13 @@ void run_bridge_under_node(const std::string& carrier, const std::string& bounda
             web.stripe_resend = 500ms;
         }
 #ifdef MTDD_WEBRTC
-        if (scenario == "rtc-unavailable") {
+        if (scenario == "rtc-unavailable" || scenario.starts_with("rtc-")) {
             web.rtc_listen = {{"127.0.0.1", 0}};
             web.rtc_public_ip = "127.0.0.1";
             web.rtc_delay = 0s;
+            web.rtc_fallback = scenario.starts_with("rtc-fallback");
         }
+        if (scenario == "rtc-fallback-freeze") web.stall = 3s;
 #endif
     });
     Bytes dd{0xdd};
@@ -1390,6 +1392,16 @@ TEST(WebGateway, BridgeScriptRunsEndToEndOverWebSocket) { run_bridge_under_node(
 #ifdef MTDD_WEBRTC
 TEST(WebGateway, WebRtcBridgeKeepsWebSocketWhenTheApiIsAbsent) {
     run_bridge_under_node("websocket", "port", "rtc-unavailable");
+}
+
+TEST(WebGateway, PreferredWebRtcIsOfferedAtOnce) { run_bridge_under_node("websocket", "webview", "rtc-preferred"); }
+
+TEST(WebGateway, FallbackWebRtcWaitsWhileTheWebSocketWorks) {
+    run_bridge_under_node("websocket", "webview", "rtc-fallback");
+}
+
+TEST(WebGateway, FallbackWebRtcIsOfferedAfterAFrozenWebSocket) {
+    run_bridge_under_node("websocket", "webview", "rtc-fallback-freeze");
 }
 
 TEST(WebGateway, WebRtcOfferRequiresAV2WebSocketAndRateLimitsRetries) {

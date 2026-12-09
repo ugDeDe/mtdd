@@ -1300,7 +1300,9 @@ struct Loop {
         options.rtc_retry_ms = std::chrono::milliseconds(web.rtc_retry).count();
         options.rtc_attempts = web.rtc_attempts;
         options.rtc_return_ms = std::chrono::milliseconds(web.rtc_return).count();
+        options.rtc_fallback = web.rtc_fallback;
 #endif
+        options.https_fallback = web.https_fallback;
         const auto page = bridge_page(token, base, host, base64url(nonce_bytes), options);
         HttpResponse response;
         response.status = 200;

@@ -440,7 +440,7 @@ void parse_web(const nlohmann::json& value, Config& config, const std::filesyste
                std::optional<bool> forced) {
     if (!value.is_object()) throw std::invalid_argument("web must be an object");
     const std::set<std::string> allowed{
-        "enabled", "listen", "trusted_proxies", "hosts", "base_path", "carrier", "http2", "users", "decoy",
+        "enabled", "listen", "trusted_proxies", "hosts", "base_path", "carrier", "carriers", "http2", "users", "decoy",
         "token_key_path", "tls_cert_path", "tls_key_path", "long_poll_seconds", "reconnect_grace_seconds", "batch_bytes",
         "max_sessions", "max_sessions_per_user", "max_streams_per_session", "rotate_kib_min", "rotate_kib_max",
         "rotate_seconds_min", "rotate_seconds_max", "pad_bucket_max_bytes", "coalesce_ms", "stall_seconds",
@@ -482,6 +482,31 @@ void parse_web(const nlohmann::json& value, Config& config, const std::filesyste
     web.carrier = text(value, "carrier", web.carrier);
     if (web.carrier != "websocket" && web.carrier != "https")
         throw std::invalid_argument("web.carrier must be \"websocket\" or \"https\"");
+    if (value.contains("carriers") && value.contains("carrier"))
+        throw std::invalid_argument("web.carrier and web.carriers are exclusive; keep web.carriers");
+    const bool explicit_carriers = value.contains("carriers");
+    if (explicit_carriers) {
+        web.carriers = string_list(value, "carriers", 3);
+        const std::set<std::string> known{"websocket", "https", "webrtc"};
+        std::set<std::string> seen;
+        for (const auto& name : web.carriers) {
+            if (!known.contains(name))
+                throw std::invalid_argument("web.carriers entries must be \"websocket\", \"https\" or \"webrtc\"");
+            if (!seen.insert(name).second) throw std::invalid_argument("web.carriers must not repeat a carrier");
+        }
+        const auto tcp = std::find_if(web.carriers.begin(), web.carriers.end(),
+                                      [](const std::string& name) { return name != "webrtc"; });
+        if (tcp == web.carriers.end())
+            throw std::invalid_argument("web.carriers needs \"websocket\" or \"https\": WebRTC starts on one");
+        web.carrier = *tcp;
+    } else {
+        web.carriers = {web.carrier};
+        if (web.carrier == "websocket") web.carriers.push_back("https");
+    }
+    const auto position = [&web](std::string_view name) {
+        return static_cast<std::size_t>(std::find(web.carriers.begin(), web.carriers.end(), name) - web.carriers.begin());
+    };
+    web.https_fallback = web.carrier == "websocket" && position("https") < web.carriers.size();
     web.http2 = boolean(value, "http2", false);
     web.users = string_list(value, "users", 4096);
     if (value.contains("decoy")) {
@@ -576,9 +601,15 @@ void parse_web(const nlohmann::json& value, Config& config, const std::filesyste
             throw std::invalid_argument("web.rtc_public_ip must be a unicast IPv4 address");
         if (!web.enabled || web.stripes || web.carrier != "websocket")
             throw std::invalid_argument("WebRTC requires WEB with the non-striped websocket carrier");
+        if (!explicit_carriers) web.carriers.insert(web.carriers.begin(), "webrtc");
+        if (position("webrtc") == web.carriers.size())
+            throw std::invalid_argument("web.rtc_listen is set but web.carriers has no \"webrtc\"");
+        web.rtc_fallback = position("webrtc") > position("websocket");
     } else if (!web.rtc_public_ip.empty()) {
         throw std::invalid_argument("web.rtc_public_ip requires web.rtc_listen");
     }
+    if (rtc_listen.empty() && position("webrtc") < web.carriers.size())
+        throw std::invalid_argument("web.carriers has \"webrtc\" but web.rtc_listen is not set");
     if (!web.enabled) return;
     if (web.hosts.empty()) throw std::invalid_argument("web.hosts is required when tls_domain is not set");
     if (web.decoy_port == 0) throw std::invalid_argument("web.decoy is required: the site the WEB hosts serve");
@@ -1047,6 +1078,7 @@ nlohmann::json Config::public_view() const {
           {"hosts", web.hosts},
           {"base_path", web.base_path},
           {"carrier", web.carrier},
+          {"carriers", web.carriers},
           {"http2", web.http2},
           {"users", web.users},
           {"decoy", (web.decoy_host.find(':') != std::string::npos ? "[" + web.decoy_host + "]"

@@ -26,12 +26,20 @@ namespace {
 constexpr std::string_view kScript = R"JS((()=>{'use strict';
 const S={token:null,closed:false,started:false,queue:[],queued:0,ws:null,upSeq:0,cursor:0,
  downSeq:0,ackedDown:0,recvSinceAck:0,sent:[],sentBytes:0,wsOpened:false,retryUntil:0,retryDelay:250,next:null,rotateAfter:0,holdUntil:0,stalled:false,
- rtcAttempts:0,rtcAfter:0,rtcStop:null,rtcBackoff:0,loopback:false,rtcEnd:null};
+ rtcAttempts:0,rtcAfter:0,rtcStop:null,rtcBackoff:0,loopback:false,rtcEnd:null,tcpTrouble:false};
 const MAX_PAYLOAD=1048576,MAX_BATCH=1048576,MAX_QUEUED=32*1048576,MAX_SENT=16*1048576,ACK_BYTES=524288;
  const RTC_BATCH=49152,RTC_BUFFER=262144;
  let rtcApi=false;
  try{rtcApi=typeof window.RTCPeerConnection==='function';}catch(e){}
  const rtcAvailable=!!CFG.rtc&&rtcApi;
+ // Carrier order (web.carriers). CFG.hf 0: no HTTPS after a WebSocket that
+ // never opened. CFG.rtc[5] 1: WebRTC is a fallback, tried only once a
+ // WebSocket of this session froze or dropped (S.tcpTrouble), and then at
+ // once; otherwise CFG.rtc[0] ms after the session starts.
+ const HTTPS_FALLBACK=CFG.hf!==0,RTC_FALLBACK=!!CFG.rtc&&CFG.rtc[5]===1;
+ const rtcWanted=()=>rtcAvailable&&(!RTC_FALLBACK||S.tcpTrouble);
+ const rtcDueAt=()=>Date.now()+(RTC_FALLBACK?0:CFG.rtc[0]);
+ const noWebSocket=()=>{if(HTTPS_FALLBACK)startHttps();else reconnect();};
  // Offered WebRTC, the bridge tells the server whether this document has the
  // API and, with a trailing 'l', that it runs framed by Desktop's loopback page.
  // After the bridge left a channel, the next socket also says why and how
@@ -202,7 +210,7 @@ const reconnect=()=>{
  const limitMs=Math.min(CFG.rot[3]?draw(CFG.rot[2],CFG.rot[3])*1000:Infinity,
   S.stalled&&CFG.sr&&CFG.sr[1]?draw(CFG.sr[0],CFG.sr[1])*1000:Infinity);
  try{ws=new WebSocket('wss://'+location.host+api('ws'),['tproxy-v2.'+S.token+'.'+S.downSeq+(rotating?'.r':''),'tproxy-gone'].concat(rtcSay()));}
-  catch(e){if(rotating)return;if(S.wsOpened)reconnect();else startHttps();return;}
+  catch(e){if(rotating)return;if(S.wsOpened)reconnect();else noWebSocket();return;}
   carrier=ws;
  ws.binaryType='arraybuffer';
  if(rotating)S.next=ws;else S.ws=ws;
@@ -222,6 +230,7 @@ const reconnect=()=>{
   if(ackTimer){clearTimeout(ackTimer);ackTimer=null;}
    if(S.ws!==carrier){try{ws.close()}catch(e){}return;}
    if(carrier!==ws)S.rtcEnd=[why||'other',Math.max(0,Math.round((Date.now()-lastRx)/1000))];
+   else S.tcpTrouble=true;
    S.ws=null;
    if(stopRtc)stopRtc();
    try{ws.close()}catch(e){}
@@ -340,7 +349,7 @@ const reconnect=()=>{
   if(S.closed||seq<=S.downSeq)return;
   if(seq!==S.downSeq+1){fail();return;}
    S.downSeq=seq;toApp(b.slice(19,b.byteLength-pad));
-   if(!rtcDue&&rtcAvailable)rtcDue=Date.now()+CFG.rtc[0];
+   if(!rtcDue&&rtcWanted())rtcDue=rtcDueAt();
   S.recvSinceAck+=b.byteLength;
   if(S.recvSinceAck>=ACK_BYTES)sendAck();else if(!ackTimer)ackTimer=setTimeout(sendAck,100);
   };
@@ -365,7 +374,8 @@ const reconnect=()=>{
   if(S.closed||S.next)return;
   // A first socket that never opened (a front or network without
   // WebSocket): the same session continues over HTTPS.
-  if(!S.wsOpened){startHttps();return;}
+  if(!S.wsOpened){noWebSocket();return;}
+  S.tcpTrouble=true;
   reconnect();
  };
   pump=()=>{
@@ -388,7 +398,7 @@ const reconnect=()=>{
     const body=takeBatch(rtcAvailable?RTC_BATCH:0),pad=padFor(19+body.length),buf=new ArrayBuffer(19+body.length+pad),v=new DataView(buf);
    v.setUint8(0,1);put64(v,1,++S.upSeq);put64(v,9,S.downSeq);v.setUint16(17,pad);new Uint8Array(buf,19).set(body);
    S.ackedDown=S.downSeq;S.recvSinceAck=0;
-    if(!rtcDue&&rtcAvailable)rtcDue=Date.now()+CFG.rtc[0];
+    if(!rtcDue&&rtcWanted())rtcDue=rtcDueAt();
     if(rtc&&!S.sent.length)rtcProgress=Date.now();
     S.sent.push({seq:S.upSeq,buf,at:Date.now(),rtcSent:rtc});S.sentBytes+=buf.byteLength;
     try{carrier.send(buf);io(buf.byteLength);}catch(e){abandon();return;}
@@ -420,7 +430,7 @@ const startStripes=()=>{
   if(!k.opened)failures++;
   // Not one socket ever opened (a front or network without WebSocket):
   // the same session continues over HTTPS.
-  if(!S.wsOpened&&failures>=K){stop();startHttps();return;}
+  if(!S.wsOpened&&failures>=K){stop();if(HTTPS_FALLBACK)startHttps();else fail();return;}
   schedule();pump();
  };
  const leave=k=>{if(detach(k)){try{k.ws.close()}catch(e){}gone(k);}};
@@ -636,11 +646,11 @@ BridgePage bridge_page(std::string_view bootstrap, std::string_view base, std::s
               std::to_string(options.stall_rotate_seconds_min) + "," +
               std::to_string(options.stall_rotate_seconds_max) + "],sp:[" + std::to_string(options.stripes) + "," +
               std::to_string(options.stripe_kib_min) + "," + std::to_string(options.stripe_kib_max) + "," +
-              std::to_string(options.stripe_resend_ms) + "]";
+              std::to_string(options.stripe_resend_ms) + "],hf:" + (options.https_fallback ? "1" : "0");
     if (options.rtc) {
         config += ",rtc:[" + std::to_string(options.rtc_delay_ms) + "," + std::to_string(options.rtc_probe_ms) +
                   "," + std::to_string(options.rtc_retry_ms) + "," + std::to_string(options.rtc_attempts) +
-                  "," + std::to_string(options.rtc_return_ms) + "]";
+                  "," + std::to_string(options.rtc_return_ms) + "," + (options.rtc_fallback ? "1" : "0") + "]";
     }
     config += "};";
     page.html = "<!doctype html><html><head><meta charset=\"utf-8\"><title></title></head><body><script nonce=\"";

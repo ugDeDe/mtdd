@@ -772,6 +772,71 @@ TEST(Config, WebRtcRequiresTheBuildOptionAndCompatibleConfiguration) {
     EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
 }
 
+TEST(Config, WebCarriersSetTheOrderAndHttp2IsOptIn) {
+    auto value = minimal_config();
+    value["web"] = {{"enabled", true}, {"decoy", "127.0.0.1:18081"}};
+    const auto defaults = mtdd::Config::parse(value, "/work");
+    EXPECT_EQ(defaults.web.carriers, (std::vector<std::string>{"websocket", "https"}));
+    EXPECT_EQ(defaults.web.carrier, "websocket");
+    EXPECT_TRUE(defaults.web.https_fallback);
+    EXPECT_FALSE(defaults.web.rtc_fallback);
+    EXPECT_FALSE(defaults.web.http2);
+    auto legacy = value;
+    legacy["web"]["carrier"] = "https";
+    const auto https = mtdd::Config::parse(legacy, "/work");
+    EXPECT_EQ(https.web.carriers, (std::vector<std::string>{"https"}));
+    EXPECT_FALSE(https.web.https_fallback);
+
+    auto ordered = value;
+    ordered["web"]["carriers"] = {"websocket"};
+    ordered["web"]["http2"] = true;
+    const auto only_ws = mtdd::Config::parse(ordered, "/work");
+    EXPECT_EQ(only_ws.web.carrier, "websocket");
+    EXPECT_FALSE(only_ws.web.https_fallback);
+    EXPECT_TRUE(only_ws.web.http2);
+    EXPECT_EQ(only_ws.public_view()["web"]["carriers"], nlohmann::json({"websocket"}));
+    ordered["web"]["carriers"] = {"https", "websocket"};
+    EXPECT_EQ(mtdd::Config::parse(ordered, "/work").web.carrier, "https");
+
+    for (const auto& bad : {nlohmann::json::array(), nlohmann::json({"websocket", "websocket"}),
+                            nlohmann::json({"quic"}), nlohmann::json({"webrtc"}), nlohmann::json("websocket")}) {
+        auto broken = value;
+        broken["web"]["carriers"] = bad;
+        EXPECT_THROW(mtdd::Config::parse(broken, "/work"), std::invalid_argument) << bad.dump();
+    }
+    auto both = value;
+    both["web"]["carrier"] = "websocket";
+    both["web"]["carriers"] = {"websocket"};
+    EXPECT_THROW(mtdd::Config::parse(both, "/work"), std::invalid_argument);
+    // webrtc needs its sockets, and h2 would put all stripes on one connection.
+    auto rtc = value;
+    rtc["web"]["carriers"] = {"websocket", "webrtc"};
+    EXPECT_THROW(mtdd::Config::parse(rtc, "/work"), std::invalid_argument);
+    auto striped = value;
+    striped["web"]["stripes"] = 3;
+    striped["web"]["http2"] = true;
+    EXPECT_THROW(mtdd::Config::parse(striped, "/work"), std::invalid_argument);
+#ifdef MTDD_WEBRTC
+    rtc["web"]["rtc_listen"] = "0.0.0.0:443";
+    rtc["web"]["rtc_public_ip"] = "203.0.113.10";
+    const auto fallback = mtdd::Config::parse(rtc, "/work");
+    EXPECT_TRUE(fallback.web.rtc_fallback);
+    EXPECT_FALSE(fallback.web.https_fallback);
+    rtc["web"]["carriers"] = {"webrtc", "websocket", "https"};
+    const auto preferred = mtdd::Config::parse(rtc, "/work");
+    EXPECT_FALSE(preferred.web.rtc_fallback);
+    EXPECT_TRUE(preferred.web.https_fallback);
+    rtc["web"].erase("carriers");
+    const auto implied = mtdd::Config::parse(rtc, "/work");
+    EXPECT_EQ(implied.web.carriers, (std::vector<std::string>{"webrtc", "websocket", "https"}));
+    EXPECT_FALSE(implied.web.rtc_fallback);
+    rtc["web"]["carriers"] = {"websocket", "https"};
+    EXPECT_THROW(mtdd::Config::parse(rtc, "/work"), std::invalid_argument) << "rtc_listen without webrtc";
+    rtc["web"]["carriers"] = {"https", "webrtc"};
+    EXPECT_THROW(mtdd::Config::parse(rtc, "/work"), std::invalid_argument) << "WebRTC starts on a WebSocket";
+#endif
+}
+
 TEST(Config, ServerHelloChopIsOffByDefaultAndBounded) {
     const auto defaults = mtdd::Config::parse(minimal_config(), "/work");
     EXPECT_EQ(defaults.server_hello_chop_bytes, 0U);

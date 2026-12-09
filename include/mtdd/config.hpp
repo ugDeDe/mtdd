@@ -84,9 +84,18 @@ struct WebConfig {
     // Public hostnames (lowercase); default: tls_domain.
     std::vector<std::string> hosts;
     std::string base_path;
-    // Carrier of new sessions: "websocket" (the bridge falls back to https
-    // when the socket does not open) or "https".
+    // Carrier of new sessions: "websocket" or "https" (the first of the two in
+    // `carriers`).
     std::string carrier{"websocket"};
+    // Carriers by priority (web.carriers): "websocket", "https", "webrtc".
+    // https after websocket: the bridge moves to it when no WebSocket opens.
+    // webrtc before websocket: a session moves to the DataChannel
+    // rtc_delay after it starts; after websocket: only once its WebSocket
+    // path froze or dropped (rtc_fallback). Without the key: "carrier", then
+    // https after a websocket, and webrtc first when rtc_listen is set.
+    std::vector<std::string> carriers{"websocket", "https"};
+    bool https_fallback{true};
+    bool rtc_fallback{false};
     // HTTP/2 at the native TLS front (ALPN h2): Chromium (Android WebView,
     // WebView2) then runs the bridge's WebSockets as streams of the page's
     // connection (RFC 8441) instead of separate http/1.1 connections. Off by

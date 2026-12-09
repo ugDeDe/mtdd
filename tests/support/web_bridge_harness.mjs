@@ -84,6 +84,18 @@ globalThis.WebSocket = class extends RealWebSocket {
     super.send(data);
   }
 };
+// `rtc-preferred`, `rtc-fallback`, `rtc-fallback-freeze`: a document with an
+// RTCPeerConnection that never connects; offers are only counted. Preferred
+// WebRTC is offered right away (rtc_delay 0); as a fallback it is not offered
+// while the WebSocket works, and is offered once a frozen one was left.
+let offers = 0;
+if (scenario.startsWith('rtc-') && scenario !== 'rtc-unavailable') {
+  globalThis.RTCPeerConnection = class {
+    createDataChannel() { return {}; }
+    createOffer() { offers++; return Promise.reject(new Error('test: no WebRTC')); }
+    close() {}
+  };
+}
 (0, eval)(match[1]);
 
 let send;
@@ -208,6 +220,26 @@ if (scenario === 'freeze') {
   await new Promise((resolve) => setTimeout(resolve, 2500));
   if (sockets.length <= count || !sockets.slice(count).some((s) => s.protocol.endsWith('.r')))
     fail('no age rotation after the stall');
+}
+if (scenario === 'rtc-preferred' || scenario === 'rtc-fallback') {
+  await new Promise((resolve) => setTimeout(resolve, 1500));
+  if (scenario === 'rtc-preferred' && offers === 0) fail('preferred WebRTC was never offered');
+  if (scenario === 'rtc-fallback' && offers !== 0) fail('fallback WebRTC offered on a working WebSocket');
+}
+if (scenario === 'rtc-fallback-freeze') {
+  if (carrier !== 'websocket' || sockets.length !== 1) fail('no WebSocket to freeze');
+  await new Promise((resolve) => setTimeout(resolve, 1000));
+  if (offers !== 0) fail('fallback WebRTC offered before the freeze');
+  sockets[0].frozen = true;
+  const again = crypto.randomBytes(4096);
+  const next = Buffer.alloc(4 + again.length);
+  next.writeUInt32LE(again.length, 0);
+  again.copy(next, 4);
+  send(buffer(frame(0x02, 1, c2s.update(next))));
+  await echo(again);
+  if (sockets.length < 2) fail('the bridge did not leave the frozen socket');
+  await new Promise((resolve) => setTimeout(resolve, 1000));
+  if (offers === 0) fail('fallback WebRTC was not offered after the freeze');
 }
 const roundTrip = async (size) => {
   const again = crypto.randomBytes(size);

@@ -85,7 +85,9 @@ capability = base64url без паддинга (43 символа)
 | `websocket-lanes` | WebSocket на каждый поток | 4 |
 | `webrtc` | DataChannel поверх DTLS/UDP при наличии `RTCPeerConnection` в документе моста, включая iframe в системном браузере Desktop. См. [webrtc-transport.md](webrtc-transport.md) | экспериментально, `MTDD_WEBRTC` и `web.rtc_listen` |
 
-Режим задаётся сервером при создании сессии (`X-Carrier-Mode`). С `web.http2` собственный TLS-вход предлагает ALPN
+Режим задаётся сервером при создании сессии (`X-Carrier-Mode`). Порядок
+транспортов и роль WebRTC (основной или запасной) задаёт `web.carriers`
+([CONFIG.md](CONFIG.md)). С `web.http2` собственный TLS-вход предлагает ALPN
 `h2`: Chromium ведёт WebSocket моста потоками одного соединения (RFC 8441),
 каждый поток шлюз разбирает как обычное соединение HTTP/1.1.
 
