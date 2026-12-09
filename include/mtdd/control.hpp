@@ -360,6 +360,13 @@ inline constexpr std::size_t kBudgetRefusalKinds = 3;
 
 enum class HandshakeResult { success, failure, timeout, replay };
 
+// How a TLS handshake of the native WEB front ended (not FakeTLS, so never
+// in mtdd_handshakes_total): `done` handed to the gateway under kernel TLS,
+// `tls_failed` the TLS handshake (or writing its flight) failed,
+// `ktls_failed` the kernel did not take the keys.
+enum class WebTlsResult { done, tls_failed, ktls_failed };
+inline constexpr std::size_t kWebTlsResults = 3;
+
 // ClientHellos whose HMAC matched a user's secret but whose timestamp was
 // outside the accepted window. Fixed labels: the client clock relative to the
 // server ("behind", "ahead") x |skew| ("le_300s", "le_600s", "le_1200s",
@@ -623,6 +630,7 @@ struct StatisticsSnapshot {
   uint64_t connections_rejected_total{0};
   std::map<std::string, uint64_t> rejected_by_reason;
   std::map<std::string, uint64_t> handshakes_by_result;
+  std::map<std::string, uint64_t> web_tls_by_result;  // native WEB TLS front
   std::map<std::string, UserMetricsSnapshot> users;
   std::array<uint64_t, 3> buffer_bytes{};  // indexed by BufferState
   uint64_t buffer_budget_used{0};          // global relay-buffer budget in use
@@ -992,6 +1000,7 @@ class Statistics {
   void connection_closed() noexcept;
   void connection_rejected(RejectReason reason) noexcept;
   void handshake(HandshakeResult result) noexcept;
+  void web_tls(WebTlsResult result) noexcept;
   // A valid-secret ClientHello outside the timestamp window. `skew_seconds` is
   // server clock - client timestamp: positive when the client clock is behind.
   void hello_clock_skew(int64_t skew_seconds) noexcept;

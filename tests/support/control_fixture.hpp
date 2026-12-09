@@ -48,6 +48,7 @@ using mtdd::control::DeleteUserRequest;
 using mtdd::control::Direction;
 using mtdd::control::ErrorCode;
 using mtdd::control::HandshakeResult;
+using mtdd::control::WebTlsResult;
 using mtdd::control::HttpOptions;
 using mtdd::control::MeResult;
 using mtdd::control::MeAnswerResult;

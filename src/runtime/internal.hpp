@@ -2133,6 +2133,8 @@ struct Runtime::Impl {
     void release_hello_hold(Client& client, Time now);
     // Lifts the listener's minimal receive buffer from an accepted socket.
     void open_hello_window(Client& client);
+    // Gives the handshake slot back without counting a FakeTLS result.
+    void release_handshake_slot(Client& client);
     void arm_hello_deadlines(Client& client, Time now);
     void pump_client_out(Client& client);
     // Writes client.out to the client socket: the first answer chopped

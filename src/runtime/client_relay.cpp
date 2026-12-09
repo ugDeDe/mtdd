@@ -525,10 +525,15 @@ void Runtime::Impl::on_client_deadline(Client& client, Time now) {
 
 void Runtime::Impl::record_handshake(Client& client, control::HandshakeResult result) {
     if (!client.handshake_pending) return;
+    release_handshake_slot(client);
+    stats_.handshake(result);
+}
+
+void Runtime::Impl::release_handshake_slot(Client& client) {
+    if (!client.handshake_pending) return;
     client.handshake_pending = false;
     if (handshake_count_ > 0) --handshake_count_;
     shared_->release_handshake();
-    stats_.handshake(result);
 }
 
 void Runtime::Impl::reject_close(Client& client, control::RejectReason reason,
@@ -558,9 +563,7 @@ void Runtime::Impl::close_client(std::uint64_t token, bool record_pending_handsh
         if (record_pending_handshake) {
             record_handshake(client, control::HandshakeResult::failure);
         } else {
-            client.handshake_pending = false;
-            if (handshake_count_ > 0) --handshake_count_;
-            shared_->release_handshake();
+            release_handshake_slot(client);
         }
     }
 

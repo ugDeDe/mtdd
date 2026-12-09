@@ -74,8 +74,10 @@ bool Runtime::Impl::start_tls_front(Client& client, std::span<const std::uint8_t
     auto context = shared_->web_tls->contexts->current();
     if (!context) return false;
     const std::uint64_t token = client.token;
-    // Not a proxy session: the handshake slot is released like masking does.
-    record_handshake(client, control::HandshakeResult::failure);
+    // Not a proxy session: the handshake slot goes back as with masking, but
+    // the outcome is counted apart (mtdd_web_tls_handshakes_total), never as a
+    // failed FakeTLS handshake.
+    release_handshake_slot(client);
     if (client.watched) watch_log(client, "web_tls", "start");
     client.tls_front = std::make_unique<detail::TlsFront>(std::move(context));
     client.phase = Client::Phase::tls_front;
@@ -83,6 +85,7 @@ bool Runtime::Impl::start_tls_front(Client& client, std::span<const std::uint8_t
     wire_buffer_.clear();
     const auto status = client.tls_front->feed(records, wire_buffer_);
     if (status == detail::TlsFront::Status::failed) {
+        stats_.web_tls(control::WebTlsResult::tls_failed);
         close_client(token);
         return true;
     }
@@ -104,6 +107,7 @@ bool Runtime::Impl::start_tls_front(Client& client, std::span<const std::uint8_t
         return true;
     }
     if (!wire_buffer_.empty() && !push_client_wire(client, wire_buffer_)) {
+        stats_.web_tls(control::WebTlsResult::tls_failed);
         close_client(token);
         return true;
     }
@@ -130,6 +134,7 @@ void Runtime::Impl::feed_tls_front(Client& client, Time now) {
     client.hello.erase(client.hello.begin(), client.hello.begin() + static_cast<std::ptrdiff_t>(complete));
     if (status == detail::TlsFront::Status::failed ||
         (!wire_buffer_.empty() && !push_client_wire(client, wire_buffer_))) {
+        stats_.web_tls(control::WebTlsResult::tls_failed);
         close_client(token);
         return;
     }
@@ -146,10 +151,12 @@ void Runtime::Impl::finish_tls_front(Client& client) {
     std::string error;
     if (!clean || !client.tls_front->enable_ktls(client.fd.get(), error)) {
         if (client.watched) watch_log(client, "web_tls", "ktls_failed " + error);
+        stats_.web_tls(control::WebTlsResult::ktls_failed);
         close_client(token);
         return;
     }
     if (client.watched) watch_log(client, "web_tls", "ktls");
+    stats_.web_tls(control::WebTlsResult::done);
     // Leave the reactor without closing the socket.
     (void)::epoll_ctl(epoll_.get(), EPOLL_CTL_DEL, client.fd.get(), nullptr);
     client.armed = 0;

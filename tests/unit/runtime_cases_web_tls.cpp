@@ -247,6 +247,10 @@ TEST(WebTls, BridgeAndSessionThroughKernelTls) {
     ASSERT_TRUE(std::regex_search(html, match, std::regex("bootstrap:\"([A-Za-z0-9_-]{43})\"")));
     const std::string bootstrap = match[1];
     EXPECT_EQ(h.gateway->counters().native_tls, 1U);
+    // A WEB TLS connection is not a FakeTLS handshake: no "failure" there.
+    const auto stats = h.daemon.services.stats.snapshot();
+    EXPECT_EQ(stats.handshakes_by_result.count("failure"), 0U);
+    EXPECT_EQ(stats.web_tls_by_result.at("done"), 1U);
 
     // A whole session on the same kernel-TLS connection (keep-alive).
     TlsResponse created;
