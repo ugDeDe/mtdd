@@ -18,7 +18,7 @@
 #   tools/build-static.sh --jobs 4
 #   tools/build-static.sh --jobs4       # same, compact form
 #   MTDD_BUILD_VERSION=1.2.3 tools/build-static.sh   # version embedded in the binary
-#   MTDD_STATIC_WEBRTC=1 tools/build-static.sh       # include WebRTC and usrsctp
+#   MTDD_STATIC_WEBRTC=0 tools/build-static.sh       # leave out WebRTC and usrsctp (included by default)
 #
 # Requirements on the host: bash, coreutils, curl, tar, xz, sha256sum,
 # cmake >= 3.20, ninja, pkg-config, python3, file, readelf (binutils).
@@ -41,7 +41,7 @@ TOOLCHAIN_ROOT="$ROOT/toolchain"
 JOBS=${MTDD_STATIC_JOBS:-8}
 CLEAN=0
 VERIFY=1
-WEBRTC=${MTDD_STATIC_WEBRTC:-0}
+WEBRTC=${MTDD_STATIC_WEBRTC:-1}
 
 while (($#)); do
     case "$1" in
