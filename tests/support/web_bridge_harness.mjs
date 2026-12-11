@@ -22,6 +22,9 @@
 // `https-after-ws` loses the WebSocket after the first echo on a path that
 // takes no new one: after its tries the bridge must go on over HTTPS in the
 // same session, and the next message must come back that way.
+// `https-after-ws-noclose` does the same with a WebSocket that reports a
+// connection that never opened by an error alone, without a close event, as
+// some implementations do.
 import crypto from 'node:crypto';
 
 const [port, capability, secretHex, payloadSize, boundary = 'webview', scenario = ''] = process.argv.slice(2);
@@ -82,6 +85,13 @@ globalThis.WebSocket = class extends RealWebSocket {
       this.received += event.data.byteLength;
       this.handler(event);
     });
+  }
+  get onclose() { return this.closer; }
+  set onclose(fn) {
+    this.closer = fn;
+    if (scenario !== 'https-after-ws-noclose') { super.onclose = fn; return; }
+    super.onclose = (event) => { if (this.wasOpen) fn(event); };
+    this.addEventListener('open', () => { this.wasOpen = true; });
   }
   get onmessage() { return this.handler; }
   set onmessage(fn) { this.handler = fn; }
@@ -209,7 +219,7 @@ if (scenario === 'resume') {
   await echo(again);
   if (sockets.length < 2) fail('the bridge did not reconnect');
 }
-if (scenario === 'https-after-ws') {
+if (scenario.startsWith('https-after-ws')) {
   if (carrier !== 'websocket' || sockets.length !== 1) fail('no WebSocket to lose');
   blockWs = true;
   sockets[0].close();

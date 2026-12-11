@@ -1683,7 +1683,7 @@ void run_bridge_under_node(const std::string& carrier, const std::string& bounda
     if (scenario == "resume") {
         EXPECT_EQ(h.gateway->counters().ws_resumes, 1U);
     }
-    if (scenario == "https-after-ws") {
+    if (scenario.starts_with("https-after-ws")) {
         EXPECT_EQ(h.gateway->counters().ws_resumes, 0U);
         EXPECT_EQ(h.gateway->counters().https_resumes, 1U);
     }
@@ -1958,6 +1958,10 @@ TEST(WebGateway, BridgeScriptPadsAndCoalesces) { run_bridge_under_node("websocke
 
 TEST(WebGateway, BridgeScriptGoesOnOverHttpsWhenWebSocketsFail) {
     run_bridge_under_node("websocket", "webview", "https-after-ws");
+}
+
+TEST(WebGateway, BridgeScriptGoesOnOverHttpsWhenFailedSocketsReportOnlyAnError) {
+    run_bridge_under_node("websocket", "webview", "https-after-ws-noclose");
 }
 
 TEST(WebGateway, BridgeScriptRotatesItsWebSocket) { run_bridge_under_node("websocket", "webview", "rotate"); }

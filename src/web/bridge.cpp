@@ -494,7 +494,7 @@ const startHttpsV2=()=>{
  // the last two take over once open.
  const startWs=kind=>{
   const rotating=kind===1,candidate=kind>0;
-  let opened=false,standby=false,ws,ackTimer=null,watch=null,lastRx=0,lastIo=0,born=0,bytes=0,dueAt=0,busyAt=0;
+  let opened=false,ended=false,standby=false,ws,ackTimer=null,watch=null,lastRx=0,lastIo=0,born=0,bytes=0,dueAt=0,busyAt=0;
   let rtcDue=0,buffered=0,handed=0;
   // The downlink position this socket announced: the server replays after it.
   const announced=S.downSeq;
@@ -508,7 +508,8 @@ const startHttpsV2=()=>{
  const io=n=>{bytes+=n;lastIo=Date.now();};
  // Bytes handed to the socket since the watchdog last looked at its buffer.
  const tx=n=>{io(n);handed+=n;};
- const timer=setTimeout(()=>{if(!opened){try{ws.close()}catch(e){}}},10000);
+ // A socket that has not opened in 10 s is over, whether or not a close follows.
+ const timer=setTimeout(()=>{if(!opened){try{ws.close()}catch(e){}closed();}},10000);
  const sendAck=()=>{
   if(ackTimer){clearTimeout(ackTimer);ackTimer=null;}
   if(S.ws!==ws||!opened||S.ackedDown===S.downSeq)return;
@@ -583,9 +584,13 @@ const startHttpsV2=()=>{
   if(receive(ev.data,{now:sendAck,soon:ackSoon},()=>{})&&!rtcDue&&rtcWanted())rtcDue=rtcDueAt();
  };
  ws.onmessage=ev=>{if(!standby)consume(ev);};
- ws.onerror=()=>{};
- ws.onclose=ev=>{
-  if(standby)return;  // under a channel: its end decides
+ // Some WebSocket implementations report a connection that never opened
+ // with an error alone, without a close: that ends the socket as well.
+ ws.onerror=()=>{if(!opened)closed();};
+ ws.onclose=ev=>closed(ev);
+ const closed=ev=>{
+  if(ended||standby)return;  // once; under a channel: its end decides
+  ended=true;
   clearTimeout(timer);if(watch)clearInterval(watch);if(ackTimer)clearTimeout(ackTimer);
   // 4404: the session has ended on the server; the app starts a new one.
   if(ev&&ev.code===4404&&(S.ws===ws||S.next===ws)){if(S.next===ws)S.next=null;fail();return;}
