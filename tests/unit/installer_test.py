@@ -501,6 +501,80 @@ bash "$MTDD_TEST_INSTALLER" --repo example/mtdd --branch dev --base-url "$MTDD_T
         self.assertEqual(config["tls_domain"], "ya.ru")
         self.assertEqual(config["web"]["hosts"], ["web.example.org"], "the WEB domain comes from the config")
 
+    def test_selfsteal_serves_the_faketls_domain_with_mtdd_and_caddy_off_the_path(self):
+        sandbox, env = self.mode_sandbox("selfsteal", {
+            "caddy": "#!/bin/sh\nexit 0\n",
+            "modprobe": "#!/bin/sh\nexit 0\n",
+        })
+        certs = sandbox / "varlib/caddy/.local/share/caddy/certificates/acme-v02.api.letsencrypt.org-directory"
+        for host in ("own.example.org", "web.example.org"):
+            (certs / host).mkdir(parents=True)
+            (certs / host / f"{host}.crt").write_text(f"CERT {host}\n")
+            (certs / host / f"{host}.key").write_text(f"KEY {host}\n")
+        result = self.run_in_sandbox(env, '''
+bash "$MTDD_TEST_INSTALLER" --repo example/mtdd --branch dev --base-url "$MTDD_TEST_URL" \\
+  --modes ee --domain Own.Example.ORG --selfsteal --ad-tag 00112233445566778899aabbccddeeff \\
+  --port 14443 --user alice --public-host 203.0.113.5 --public-port 443
+''')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        config = json.loads((sandbox / "etc/mtdd/config.json").read_text())
+        users = json.loads((sandbox / "varlib/mtdd/users.json").read_text())
+        self.assertEqual(config["tls_domain"], "own.example.org")
+        self.assertEqual(config["own_tls"], {"cert_path": "/etc/mtdd/own-tls/cert.pem",
+                                             "key_path": "/etc/mtdd/own-tls/key.pem",
+                                             "site": "127.0.0.1:18081"})
+        self.assertNotIn("web", config, "selfsteal needs no WEB section")
+        self.assertEqual((sandbox / "etc/mtdd/own-tls/cert.pem").read_text(), "CERT own.example.org\n")
+        self.assertEqual((sandbox / "etc/mtdd/own-tls/key.pem").stat().st_mode & 0o777, 0o640)
+        snippet = (sandbox / "etc/caddy/mtdd.caddy").read_text()
+        self.assertIn("http://own.example.org {", snippet)
+        self.assertIn("https://own.example.org:18443 {", snippet)
+        self.assertIn("http://:18081 {", snippet)
+        self.assertIn("header -Server", snippet)
+        self.assertNotIn(":443 {", snippet.replace(":18443 {", ""), "Caddy never takes the proxy port")
+        self.assertIn("own.example.org.crt",
+                      (sandbox / "etc/systemd/system/mtdd-owncert-sync.path").read_text())
+        self.assertFalse((sandbox / "etc/systemd/system/mtdd-webcert-sync.path").exists())
+        self.assertIn("alice: https://t.me/proxy?server=203.0.113.5&port=443&secret=ee"
+                      + users["users"][0]["secret"], result.stdout)
+
+        # WEB added later: both hosts in Caddy, own_tls kept.
+        again = self.run_in_sandbox(env, '''
+bash "$MTDD_TEST_INSTALLER" --repo example/mtdd --branch dev --base-url "$MTDD_TEST_URL" \\
+  --modes ee,web --web-domain web.example.org
+''')
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        config = json.loads((sandbox / "etc/mtdd/config.json").read_text())
+        self.assertIn("own_tls", config)
+        self.assertEqual(config["web"]["hosts"], ["web.example.org"])
+        snippet = (sandbox / "etc/caddy/mtdd.caddy").read_text()
+        self.assertIn("https://own.example.org:18443 {", snippet)
+        self.assertIn("https://web.example.org:18443 {", snippet)
+        self.assertEqual(snippet.count("http://:18081 {"), 1)
+
+        # A foreign FakeTLS domain without --selfsteal: own_tls and its copy go.
+        back = self.run_in_sandbox(env, '''
+bash "$MTDD_TEST_INSTALLER" --repo example/mtdd --branch dev --base-url "$MTDD_TEST_URL" \\
+  --modes ee,web --domain ya.ru
+''')
+        self.assertEqual(back.returncode, 0, back.stdout + back.stderr)
+        config = json.loads((sandbox / "etc/mtdd/config.json").read_text())
+        self.assertEqual(config["tls_domain"], "ya.ru")
+        self.assertNotIn("own_tls", config)
+        self.assertFalse((sandbox / "etc/systemd/system/mtdd-owncert-sync.path").exists())
+        self.assertFalse((sandbox / "etc/mtdd/own-tls").exists())
+        self.assertNotIn("own.example.org", (sandbox / "etc/caddy/mtdd.caddy").read_text())
+
+    def test_selfsteal_needs_ee(self):
+        sandbox, env = self.mode_sandbox("selfstealbad")
+        result = self.run_in_sandbox(env, '''
+bash "$MTDD_TEST_INSTALLER" --repo example/mtdd --branch dev --base-url "$MTDD_TEST_URL" \\
+  --modes dd --selfsteal --ad-tag 00112233445566778899aabbccddeeff --port 14443 --public-host 203.0.113.5
+''')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("нужен режим ee", result.stdout + result.stderr)
+        self.assertFalse((sandbox / "etc/mtdd/config.json").exists())
+
     def test_web_requires_its_domain_and_port_443(self):
         sandbox, env = self.mode_sandbox("webbad")
         for args, text in (

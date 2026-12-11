@@ -28,6 +28,11 @@ readonly MTDD_CADDY_SNIPPET=/etc/caddy/mtdd.caddy
 readonly MTDD_CERT_SYNC=/usr/local/bin/mtdd-webcert-sync
 readonly MTDD_CERT_UNIT=mtdd-webcert-sync
 readonly MTDD_TLS_MODULE_CONF=/etc/modules-load.d/mtdd-tls.conf
+# Selfsteal (--selfsteal): the FakeTLS domain is this server's own; mtdd
+# answers it with its own TLS (own_tls) and a copy of Caddy's certificate.
+readonly MTDD_OWN_TLS=/etc/mtdd/own-tls
+readonly MTDD_OWN_CERT_SYNC=/usr/local/bin/mtdd-owncert-sync
+readonly MTDD_OWN_CERT_UNIT=mtdd-owncert-sync
 MTDD_CADDY_DATA=${MTDD_CADDY_DATA:-/var/lib/caddy/.local/share/caddy}
 
 repo=${MTDD_REPOSITORY:-ugDeDe/mtdd}
@@ -50,6 +55,9 @@ modes_set=0
 web_domain=       # --web-domain HOST: the WEB proxy's own domain (A record to this server)
 acme_email=       # --acme-email: contact for Let's Encrypt (optional)
 user_secret=      # --secret HEX: the user's secret instead of a random one
+selfsteal=0       # --selfsteal: --domain is this server's own domain, served by mtdd (own_tls)
+selfsteal_host=   # the own_tls domain after the inputs are known (empty: none)
+selfsteal_state=  # for write_mode_config: 1 set own_tls, 0 remove it, empty keep
 
 invocation_args=$#
 command=
@@ -218,6 +226,7 @@ mtdd — установка и управление MTProto-прокси
   links [ИМЯ]                     Ссылки подключения (все или одного): ee, dd, WEB
   modes [СПИСОК]                  Режимы сервера: показать или сменить (ee,dd,web);
                                   для web: --web-domain ДОМЕН, для ee: --domain ДОМЕН
+                                  [--selfsteal]
   web                             WEB-прокси: хосты, транспорт, TLS, сессии и потоки
   shaping                         Медиа-шейпинг: правила, источник, живая нагрузка
   shaping set ПРАВИЛО ПОЛЕ ЗНАЧ.  Изменить без перезапуска: media_download|media_upload,
@@ -245,6 +254,10 @@ mtdd — установка и управление MTProto-прокси
                             web — WEB-прокси через свой домен и сайт (порт 443,
                                   ставит Caddy для сертификата и сайта-приманки)
   --domain HOST           Домен маскировки FakeTLS (для ee)
+  --selfsteal             Домен FakeTLS — ваш (A-запись на сервер): его сайт отвечает
+                          сам mtdd со своим сертификатом (own_tls). Caddy выпускает
+                          сертификат на порту 80 и отдаёт сайт-приманку на loopback,
+                          трафик через него не идёт
   --web-domain HOST       Свой домен WEB-прокси с A-записью на сервер (для web)
   --acme-email EMAIL      Почта для Let's Encrypt (необязательно)
   --secret HEX            Секрет первого пользователя (32 hex) вместо случайного
@@ -289,6 +302,7 @@ while (($#)); do
             esac
             shift 2 ;;
         --binary-only) binary_only=1; shift ;;
+        --selfsteal) selfsteal=1; shift ;;
         --yes) yes_flag=1; shift ;;
         -h|--help) usage; exit 0 ;;
         -*)
@@ -1433,7 +1447,15 @@ cmd_modes() {
     if ((${#cargs[@]} == 0)); then
         section 'mtdd · режимы'
         kv 'Включены' "${current//,/, }"
-        has_mode "$current" ee && kv 'ee' "FakeTLS под $(cfg_get tls_domain '?')" || kv 'ee' 'выключен'
+        if has_mode "$current" ee; then
+            if [[ -n $(cfg_get own_tls '') ]]; then
+                kv 'ee' "FakeTLS, свой сайт $(cfg_get tls_domain '?') (selfsteal)"
+            else
+                kv 'ee' "FakeTLS под $(cfg_get tls_domain '?')"
+            fi
+        else
+            kv 'ee' 'выключен'
+        fi
         has_mode "$current" dd && kv 'dd' 'обфускация без TLS (заметна для DPI)' || kv 'dd' 'выключен'
         if has_mode "$current" web; then
             kv 'web' "WEB-прокси: $(python3 -c 'import json,sys; print(", ".join((json.load(open(sys.argv[1])).get("web") or {}).get("hosts") or []))' "$MTDD_CONF")"
@@ -1441,19 +1463,19 @@ cmd_modes() {
             kv 'web' 'выключен'
         fi
         printf '\n'
-        step 'Сменить: sudo mtdd-ctl modes ee,dd,web [--domain FAKETLS-ДОМЕН] [--web-domain WEB-ДОМЕН]'
+        step 'Сменить: sudo mtdd-ctl modes ee,dd,web [--domain FAKETLS-ДОМЕН [--selfsteal]] [--web-domain WEB-ДОМЕН]'
         step 'Режимы пользователя: sudo mtdd-ctl users set ИМЯ modes ee,web (none — все режимы сервера)'
         return 0
     fi
     modes=$(normalize_modes "${cargs[0]}") || { err 'Режимы: список из ee, dd, web через запятую'; return 1; }
-    if [[ $modes == "$current" && -z $web_domain && -z $domain ]]; then
+    if [[ $modes == "$current" && -z $web_domain && -z $domain ]] && ((!selfsteal)); then
         ok "Режимы не изменились: ${modes//,/, }"
         return 0
     fi
     public_host=$(cfg_get public_host '')
     public_port=$(cfg_get public_port '')
     mode_inputs_from_config
-    has_mode "$modes" web && web_setup "$web_domain"
+    mode_sites_setup
     candidate=$(mktemp /etc/mtdd/.config.XXXXXXXX)
     write_mode_config "$MTDD_CONF" "$candidate"
     chown root:mtdd "$candidate"
@@ -1464,6 +1486,7 @@ cmd_modes() {
         return 1
     fi
     mv -f -- "$candidate" "$MTDD_CONF"
+    if [[ $selfsteal_state == 0 ]]; then own_cert_sync_remove; fi
     ok "Режимы: ${modes//,/, }"
     systemctl restart "$MTDD_SERVICE" || { err 'Не удалось перезапустить службу'; return 1; }
     ok 'Служба перезапущена; ссылки:'
@@ -2579,6 +2602,9 @@ cmd_uninstall() {
     # WEB: copies of the certificate and our Caddy sites; Caddy itself stays.
     systemctl disable --now "$MTDD_CERT_UNIT.path" "$MTDD_CERT_UNIT.timer" 2>/dev/null || true
     rm -f -- "/etc/systemd/system/$MTDD_CERT_UNIT".{service,path,timer} "$MTDD_CERT_SYNC" "$MTDD_TLS_MODULE_CONF"
+    # Selfsteal: the copy of the own domain's certificate.
+    systemctl disable --now "$MTDD_OWN_CERT_UNIT.path" "$MTDD_OWN_CERT_UNIT.timer" 2>/dev/null || true
+    rm -f -- "/etc/systemd/system/$MTDD_OWN_CERT_UNIT".{service,path,timer} "$MTDD_OWN_CERT_SYNC"
     if [[ -f $MTDD_CADDY_SNIPPET ]]; then
         rm -f -- "$MTDD_CADDY_SNIPPET"
         if [[ -f $MTDD_CADDY_FILE ]]; then
@@ -3144,7 +3170,11 @@ run_install() {
                 modes=$(normalize_modes "$modes") || die 'Режимы: список из ee, dd, web через запятую (например ee,web)'
             fi
             if has_mode "$modes" ee; then
-                step 'FakeTLS-домен — маскировка, а не адрес вашего сервера.'
+                if ((selfsteal)); then
+                    step 'Свой домен FakeTLS (selfsteal) — A-запись на этот сервер, сайт отвечает mtdd.'
+                else
+                    step 'FakeTLS-домен — маскировка, а не адрес вашего сервера.'
+                fi
                 [[ -n $domain ]] || prompt domain 'Домен FakeTLS'
             fi
             if has_mode "$modes" web; then
@@ -3176,12 +3206,11 @@ run_install() {
             valid_dns_name "$web_domain" || die 'Неверное DNS-имя WEB-прокси'
             [[ ${public_port:-$proxy_port} == 443 ]] ||
                 die 'Режим web работает только на порту 443 (ссылки tg://webproxy не несут порта)'
-            if has_mode "$modes" ee && [[ ${domain,,} == "$web_domain" ]]; then
-                warn 'FakeTLS и WEB на одном домене различимы при активной проверке; дайте ee другой домен'
-            fi
         fi
-    elif [[ -n $modes ]]; then
-        # Обновление с --modes: недостающее берём из текущей конфигурации.
+        selfsteal_inputs "" 0
+    elif [[ -n $modes ]] || ((selfsteal)); then
+        # Обновление с --modes (или --selfsteal): недостающее берём из текущей конфигурации.
+        [[ -n $modes ]] || modes=$(config_modes) || die 'Не удалось прочитать конфигурацию'
         modes=$(normalize_modes "$modes") || die 'Режимы: список из ee, dd, web через запятую (например ee,web)'
         mode_inputs_from_config
     fi
@@ -3207,7 +3236,11 @@ run_install() {
     section 'Параметры установки'
     if ((fresh)); then
         step "Новая установка · канал: $channel · режимы: ${modes//,/, }"
-        has_mode "$modes" ee && step "FakeTLS (ee): $domain · маскировка проб: релей по SNI на реальный сайт"
+        if [[ -n $selfsteal_host ]]; then
+            step "FakeTLS (ee): $selfsteal_host · свой сайт (selfsteal): TLS отвечает сам mtdd, сертификат через Caddy"
+        elif has_mode "$modes" ee; then
+            step "FakeTLS (ee): $domain · маскировка проб: релей по SNI на реальный сайт"
+        fi
         has_mode "$modes" dd && warn 'dd: обфускация без TLS — работает там, где DPI не фильтрует'
         has_mode "$modes" web && step "WEB: https://$web_domain · сертификат Let's Encrypt через Caddy"
         step "Локальный порт: $proxy_port · пользователь: $user_name"
@@ -3285,7 +3318,7 @@ with open(path, 'r+') as f:  # открытие на месте сохраняе
 PY
     fi
     if [[ -n $modes ]]; then
-        has_mode "$modes" web && web_setup "$web_domain"
+        mode_sites_setup
         if ((!fresh)); then
             local modes_candidate
             modes_candidate=$(mktemp /etc/mtdd/.config.XXXXXXXX)
@@ -3293,6 +3326,7 @@ PY
             chown root:mtdd "$modes_candidate"
             chmod 0640 "$modes_candidate"
             mv -f -- "$modes_candidate" "$MTDD_CONF"
+            if [[ $selfsteal_state == 0 ]]; then own_cert_sync_remove; fi
         fi
     fi
     config_candidate=$(mktemp /etc/mtdd/.config.XXXXXXXX)
@@ -3416,9 +3450,9 @@ except OSError:
 PY
 )
     if [[ -z $resolved ]]; then
-        warn "WEB: $host пока не резолвится; сертификат выпускается, только когда A-запись указывает на этот сервер"
+        warn "$host пока не резолвится; сертификат выпускается, только когда A-запись указывает на этот сервер"
     elif [[ -n $expected && " $resolved " != *" $expected "* ]]; then
-        warn "WEB: $host указывает на $resolved, а не на $expected — сертификат не выпустится"
+        warn "$host указывает на $resolved, а не на $expected — сертификат не выпустится"
     fi
 }
 
@@ -3471,14 +3505,13 @@ PY
     fi
 }
 
-# web_setup ДОМЕН — kTLS, Caddy (сертификат, приманка), копия сертификата.
-web_setup() {
-    local host=$1 waited=0
-    section 'WEB-прокси'
-    step "WEB: домен $host · сертификат Let's Encrypt через Caddy, HTTPS отвечает сам mtdd"
-    web_dns_check "$host" "$public_host"
+# sites_setup ХОСТ… — kTLS и Caddy: сертификаты хостов (HTTP-01 на порту 80)
+# и сайт-приманка на loopback. Caddy не стоит в пути данных: порт прокси
+# держит mtdd, а Caddy видит только выпуск сертификата и запросы к приманке.
+sites_setup() {
+    local host
     if ! modprobe tls 2>/dev/null && [[ ! -d /sys/module/tls ]]; then
-        die 'WEB: нет модуля ядра tls (kTLS); нужно ядро Linux 4.13+ с CONFIG_TLS'
+        die 'Нет модуля ядра tls (kTLS); нужно ядро Linux 4.13+ с CONFIG_TLS'
     fi
     install -d -m 0755 "$(dirname "$MTDD_TLS_MODULE_CONF")"
     printf 'tls\n' >"$MTDD_TLS_MODULE_CONF"
@@ -3497,17 +3530,19 @@ HTML
     local email_line=
     [[ -n $acme_email ]] && email_line=$'\n\t\t\temail '"$acme_email"
     install -d -m 0755 /etc/caddy
-    cat >"$MTDD_CADDY_SNIPPET" <<EOF
-# mtdd WEB proxy for $host (written by the mtdd installer; rewritten on reinstall).
-# mtdd owns the public HTTPS port: Caddy only issues the certificate and
-# serves the decoy site, both on loopback, plus port 80 for issuance.
+    {
+        printf '# mtdd sites (written by the mtdd installer; rewritten on reinstall).\n'
+        printf '# mtdd owns the public HTTPS port: Caddy only issues the certificates and\n'
+        printf '# serves the decoy site, both on loopback, plus port 80 for issuance.\n'
+        for host in "$@"; do
+            cat <<EOF
 
 # Port 80: certificate issuance (HTTP-01) and the redirect to HTTPS.
 http://$host {
 	redir https://{host}{uri} permanent
 }
 
-# Holds the certificate for $host; mtdd-webcert-sync copies it for mtdd.
+# Holds the certificate for $host; mtdd gets a copy (mtdd-*cert-sync).
 https://$host:18443 {
 	bind 127.0.0.1
 	tls {
@@ -3517,81 +3552,150 @@ https://$host:18443 {
 	}
 	respond 404
 }
+EOF
+        done
+        cat <<EOF
 
-# The decoy site: what everyone but the Telegram bridge sees on $host.
-# Any Host (the gateway passes the visitor's), bound to loopback only.
+# The decoy site: what everyone but Telegram sees on these hosts, behind
+# mtdd's own TLS. Any Host (mtdd passes the visitor's), loopback only; no
+# Server header (the TLS in front is mtdd's, not Caddy's).
 http://:18081 {
 	bind 127.0.0.1
+	header -Server
 	root * $MTDD_SITE
 	file_server
 }
 EOF
+    } >"$MTDD_CADDY_SNIPPET"
     chmod 0644 "$MTDD_CADDY_SNIPPET"
     caddy_wire_snippet
     systemctl enable caddy >/dev/null 2>&1 || true
-    systemctl reload caddy 2>/dev/null || systemctl restart caddy || die 'WEB: не удалось запустить Caddy'
-    install -d -m 0755 "$(dirname "$MTDD_CERT_SYNC")" /etc/systemd/system
-    install -m 0755 /dev/stdin "$MTDD_CERT_SYNC" <<EOF
+    systemctl reload caddy 2>/dev/null || systemctl restart caddy || die 'Не удалось запустить Caddy'
+}
+
+# cert_sync_setup СКРИПТ ЮНИТ ХОСТ КАТАЛОГ — копия сертификата хоста из Caddy
+# в КАТАЛОГ для mtdd (группа mtdd): сразу (ждёт выпуска до 3 минут), затем по
+# изменению файлов Caddy и раз в сутки. mtdd перечитывает файлы сам.
+cert_sync_setup() {
+    local script=$1 unit=$2 host=$3 dest=$4 waited=0 crt
+    install -d -m 0755 "$(dirname "$script")" /etc/systemd/system
+    install -m 0755 /dev/stdin "$script" <<EOF
 #!/bin/sh
-# Copies the certificate Caddy keeps for the WEB host to where mtdd reads it
+# Copies the certificate Caddy keeps for $host to where mtdd reads it
 # (mtdd notices the change and reloads it). mtdd installer.
 set -eu
 host=$host
 data=\${MTDD_CADDY_DATA:-$MTDD_CADDY_DATA}
 crt=\$(ls -t "\$data"/certificates/*/"\$host"/"\$host".crt 2>/dev/null | head -n 1)
-[ -n "\$crt" ] || { echo "mtdd-webcert-sync: no certificate for \$host yet" >&2; exit 1; }
+[ -n "\$crt" ] || { echo "$(basename "$script"): no certificate for \$host yet" >&2; exit 1; }
 key=\${crt%.crt}.key
-install -d -m 0750 -o root -g mtdd $MTDD_WEB_TLS
-install -m 0640 -o root -g mtdd "\$key" $MTDD_WEB_TLS/key.pem.new
-install -m 0640 -o root -g mtdd "\$crt" $MTDD_WEB_TLS/cert.pem.new
-mv -f $MTDD_WEB_TLS/key.pem.new $MTDD_WEB_TLS/key.pem
-mv -f $MTDD_WEB_TLS/cert.pem.new $MTDD_WEB_TLS/cert.pem
+install -d -m 0750 -o root -g mtdd $dest
+install -m 0640 -o root -g mtdd "\$key" $dest/key.pem.new
+install -m 0640 -o root -g mtdd "\$crt" $dest/cert.pem.new
+mv -f $dest/key.pem.new $dest/key.pem
+mv -f $dest/cert.pem.new $dest/cert.pem
 EOF
-    step 'WEB: жду сертификат от Let'"'"'s Encrypt (до 3 минут)…'
-    until MTDD_CADDY_DATA=$MTDD_CADDY_DATA "$MTDD_CERT_SYNC" 2>/dev/null; do
+    step "Жду сертификат Let's Encrypt для $host (до 3 минут)…"
+    until MTDD_CADDY_DATA=$MTDD_CADDY_DATA "$script" 2>/dev/null; do
         ((waited < ${MTDD_CERT_WAIT_SECONDS:-180})) ||
-            die "WEB: сертификат для $host не получен. Проверьте A-запись домена и что порт 80 открыт; журнал: journalctl -u caddy"
+            die "Сертификат для $host не получен. Проверьте A-запись домена и что порт 80 открыт; журнал: journalctl -u caddy"
         sleep 3
         waited=$((waited + 3))
     done
-    local crt
     crt=$(ls -t "$MTDD_CADDY_DATA"/certificates/*/"$host"/"$host".crt | head -n 1)
-    install -m 0644 /dev/stdin "/etc/systemd/system/$MTDD_CERT_UNIT.service" <<EOF
+    install -m 0644 /dev/stdin "/etc/systemd/system/$unit.service" <<EOF
 [Unit]
-Description=Copy the mtdd WEB host certificate from Caddy
+Description=Copy the certificate of $host from Caddy for mtdd
 
 [Service]
 Type=oneshot
-ExecStart=$MTDD_CERT_SYNC
+ExecStart=$script
 EOF
-    install -m 0644 /dev/stdin "/etc/systemd/system/$MTDD_CERT_UNIT.path" <<EOF
+    install -m 0644 /dev/stdin "/etc/systemd/system/$unit.path" <<EOF
 [Unit]
-Description=Watch the mtdd WEB host certificate kept by Caddy
+Description=Watch the certificate of $host kept by Caddy
 
 [Path]
 PathChanged=$crt
 PathChanged=${crt%.crt}.key
-Unit=$MTDD_CERT_UNIT.service
+Unit=$unit.service
 
 [Install]
 WantedBy=multi-user.target
 EOF
-    install -m 0644 /dev/stdin "/etc/systemd/system/$MTDD_CERT_UNIT.timer" <<EOF
+    install -m 0644 /dev/stdin "/etc/systemd/system/$unit.timer" <<EOF
 [Unit]
-Description=Daily copy of the mtdd WEB host certificate (renewals the path unit missed)
+Description=Daily copy of the certificate of $host (renewals the path unit missed)
 
 [Timer]
 OnCalendar=daily
 RandomizedDelaySec=1h
 Persistent=true
-Unit=$MTDD_CERT_UNIT.service
+Unit=$unit.service
 
 [Install]
 WantedBy=timers.target
 EOF
     systemctl daemon-reload
-    systemctl enable --now "$MTDD_CERT_UNIT.path" "$MTDD_CERT_UNIT.timer" >/dev/null 2>&1 || true
-    ok "WEB: сертификат для $host получен"
+    systemctl enable --now "$unit.path" "$unit.timer" >/dev/null 2>&1 || true
+    ok "Сертификат для $host получен"
+}
+
+# own_cert_sync_remove — selfsteal выключен: копия сертификата больше не нужна.
+own_cert_sync_remove() {
+    systemctl disable --now "$MTDD_OWN_CERT_UNIT.path" "$MTDD_OWN_CERT_UNIT.timer" 2>/dev/null || true
+    rm -f -- "/etc/systemd/system/$MTDD_OWN_CERT_UNIT".{service,path,timer} "$MTDD_OWN_CERT_SYNC"
+    rm -rf -- "$MTDD_OWN_TLS"
+}
+
+# mode_sites_setup — сертификаты и приманка для WEB-домена (режим web) и своего
+# домена FakeTLS (selfsteal_host). Без них ничего не делает.
+mode_sites_setup() {
+    local hosts=()
+    has_mode "$modes" web && hosts+=("$web_domain")
+    if [[ -n $selfsteal_host ]] && ! { has_mode "$modes" web && [[ $selfsteal_host == "$web_domain" ]]; }; then
+        hosts+=("$selfsteal_host")
+    fi
+    ((${#hosts[@]})) || return 0
+    if has_mode "$modes" web; then
+        section 'WEB-прокси'
+        step "WEB: домен $web_domain · сертификат Let's Encrypt через Caddy, HTTPS отвечает сам mtdd"
+        web_dns_check "$web_domain" "$public_host"
+    fi
+    if [[ -n $selfsteal_host ]]; then
+        section 'Свой сайт FakeTLS (selfsteal)'
+        step "ee: домен $selfsteal_host · сертификат Let's Encrypt через Caddy, TLS сайта отвечает сам mtdd"
+        web_dns_check "$selfsteal_host" "$public_host"
+    fi
+    sites_setup "${hosts[@]}"
+    if has_mode "$modes" web; then
+        cert_sync_setup "$MTDD_CERT_SYNC" "$MTDD_CERT_UNIT" "$web_domain" "$MTDD_WEB_TLS"
+    fi
+    if [[ -n $selfsteal_host ]]; then
+        cert_sync_setup "$MTDD_OWN_CERT_SYNC" "$MTDD_OWN_CERT_UNIT" "$selfsteal_host" "$MTDD_OWN_TLS"
+    fi
+}
+
+# selfsteal_inputs ТЕКУЩИЙ_TLS_DOMAIN ЕСТЬ_OWN_TLS — свой домен FakeTLS после
+# --selfsteal и --domain: включить (selfsteal_state=1), оставить как есть
+# (пусто) или убрать own_tls (0), если ee выключен или домен FakeTLS сменился
+# без --selfsteal.
+selfsteal_inputs() {
+    local current_domain=$1 current_own=$2
+    selfsteal_host= selfsteal_state=
+    if ((selfsteal)); then
+        has_mode "$modes" ee || die '--selfsteal: свой сайт отвечает за домен FakeTLS, нужен режим ee'
+        [[ -n $domain ]] || die '--selfsteal: укажите свой домен через --domain'
+        selfsteal_host=${domain,,}
+        selfsteal_state=1
+    elif ((current_own)); then
+        if ! has_mode "$modes" ee || [[ -n $domain && ${domain,,} != "${current_domain,,}" ]]; then
+            warn 'Свой сайт FakeTLS (own_tls) выключается: режим ee убран или домен FakeTLS сменён'
+            selfsteal_state=0
+        else
+            selfsteal_host=${current_domain,,}
+        fi
+    fi
 }
 
 # mode_inputs_from_config — для смены режимов на установленном сервере:
@@ -3605,10 +3709,11 @@ hosts = (config.get("web") or {}).get("hosts") or [""]
 print(config.get("tls_domain", ""))
 print(hosts[0])
 print(config.get("public_port") or config.get("proxy_port") or "")
+print(1 if config.get("own_tls") else 0)
 PY
 ) || die 'Не удалось прочитать конфигурацию'
-    local current_domain current_web current_port
-    { IFS= read -r current_domain; IFS= read -r current_web; IFS= read -r current_port; } <<<"$current"
+    local current_domain current_web current_port current_own
+    { IFS= read -r current_domain; IFS= read -r current_web; IFS= read -r current_port; IFS= read -r current_own; } <<<"$current"
     domain=${domain:-$current_domain}
     web_domain=${web_domain:-$current_web}
     web_domain=${web_domain,,}
@@ -3622,12 +3727,14 @@ PY
         [[ ${public_port:-$current_port} == 443 ]] ||
             die 'Режим web работает только на порту 443 (ссылки tg://webproxy не несут порта)'
     fi
+    selfsteal_inputs "$current_domain" "$current_own"
 }
 
 # write_mode_config ИСТОЧНИК ЦЕЛЬ — конфигурация с режимами MODES (ee,dd,web):
 # tls_domain из TLS_DOMAIN (если задан), раздел web для WEB_DOMAIN.
 write_mode_config() {
-    MODES=$modes TLS_DOMAIN=$domain WEB_DOMAIN=$web_domain python3 - "$1" "$2" <<'PY'
+    MODES=$modes TLS_DOMAIN=$domain WEB_DOMAIN=$web_domain SELFSTEAL=$selfsteal_state \
+        OWN_TLS_DIR=$MTDD_OWN_TLS python3 - "$1" "$2" <<'PY'
 import json, os, sys
 from pathlib import Path
 config = json.loads(Path(sys.argv[1]).read_text())
@@ -3637,6 +3744,14 @@ if modes != ["ee"] or "modes" in config:
     config["modes"] = modes
 if os.environ["TLS_DOMAIN"]:
     config["tls_domain"] = os.environ["TLS_DOMAIN"]
+# Selfsteal: mtdd is the site of tls_domain (own_tls), Caddy's decoy behind it.
+if os.environ["SELFSTEAL"] == "1":
+    config["tls_domain"] = config["tls_domain"].lower()
+    own = os.environ["OWN_TLS_DIR"]
+    config["own_tls"] = {"cert_path": own + "/cert.pem", "key_path": own + "/key.pem",
+                         "site": "127.0.0.1:18081"}
+elif os.environ["SELFSTEAL"] == "0":
+    config.pop("own_tls", None)
 web = config.get("web")
 if "web" in modes or web is not None:
     web = config.setdefault("web", {})
