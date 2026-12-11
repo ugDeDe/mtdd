@@ -69,7 +69,7 @@ public:
         fd_ = connect_loopback(port);
         ssl_ = SSL_new(ctx_);
         SSL_set_fd(ssl_, fd_);
-        SSL_set_tlsext_host_name(ssl_, sni);
+        if (sni != nullptr) SSL_set_tlsext_host_name(ssl_, sni);
         std::string wire(1, static_cast<char>(std::strlen(alpn)));
         wire += alpn;
         SSL_set_alpn_protos(ssl_, reinterpret_cast<const unsigned char*>(wire.data()),
@@ -93,6 +93,20 @@ public:
         SSL_get0_alpn_selected(ssl_, &protocol, &size);
         return size == 0 ? std::string_view{} :
                            std::string_view(reinterpret_cast<const char*>(protocol), size);
+    }
+
+    bool write_all(std::span<const std::uint8_t> bytes) {
+        return SSL_write(ssl_, bytes.data(), static_cast<int>(bytes.size())) == static_cast<int>(bytes.size());
+    }
+
+    // The certificate's common name.
+    std::string peer_name() const {
+        X509* peer = SSL_get1_peer_certificate(ssl_);
+        if (peer == nullptr) return {};
+        char name[256] = {};
+        X509_NAME_get_text_by_NID(X509_get_subject_name(peer), NID_commonName, name, sizeof(name));
+        X509_free(peer);
+        return name;
     }
 
     bool read_exact(std::span<std::uint8_t> bytes) {
@@ -654,4 +668,150 @@ TEST(WebTls, ClientWithBadFinishedGetsAnAlertItCanRead) {
     ERR_error_string_n(ERR_peek_last_error(), reason, sizeof(reason));
     EXPECT_NE(std::string(reason).find("alert"), std::string::npos) << reason;
     ERR_clear_error();
+}
+
+// ---------------------------------------------------------------------------
+// own_tls: mtdd is the site of the FakeTLS domain itself (self-steal without a
+// front), with FakeTLS alone, no WEB section.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct OwnTlsHarness {
+    TempDir certs;
+    mtdd::test::FakeDirectDc dc{2};
+    TlsDirectScope scope{dc.port()};
+    EchoBackend site;  // the HTTP site behind own TLS
+    std::filesystem::path cert{certs.path() / "cert.pem"};
+    std::filesystem::path key{certs.path() / "key.pem"};
+    bool written = (write_certificate(cert, key), true);
+    Daemon daemon{1, true, [this](mtdd::Config& config) {
+                      config.direct_fallback_enabled = true;
+                      config.direct_fallback_dcs = {2};
+                      config.modes = mtdd::kModeEe;
+                      config.tls_domain = kTlsHost;
+                      config.masking = true;
+                      config.fallback_port = 0;
+                      config.web.enabled = false;
+                      config.own_tls.cert_path = cert;
+                      config.own_tls.key_path = key;
+                      config.own_tls.site_host = "127.0.0.1";
+                      config.own_tls.site_port = site.port();
+                  }};
+
+    OwnTlsHarness() { EXPECT_TRUE(daemon.services.add_user("alice", std::string(kSecretHex))); }
+    ~OwnTlsHarness() { daemon.stop(); }
+
+    std::uint64_t own_tls(const char* result) const {
+        const auto snapshot = daemon.services.stats.snapshot();
+        const auto found = snapshot.own_tls_by_result.find(result);
+        return found == snapshot.own_tls_by_result.end() ? 0 : found->second;
+    }
+};
+
+}  // namespace
+
+TEST(OwnTls, TheFakeTlsDomainIsServedByMtddAndItsSite) {
+    if (!mtdd::detail::ktls_supported()) GTEST_SKIP() << "kernel TLS unavailable (modprobe tls)";
+    OwnTlsHarness h;
+    TlsClient browser(h.daemon.port(), kTlsHost);
+    ASSERT_TRUE(browser.connected());
+    EXPECT_EQ(browser.peer_name(), kTlsHost);
+    // Plain bytes through kernel TLS to the site and back (the site echoes).
+    const std::string request = "GET / HTTP/1.1\r\nHost: proxy.example.com\r\n\r\n";
+    ASSERT_TRUE(browser.write_all(std::span(reinterpret_cast<const std::uint8_t*>(request.data()), request.size())));
+    Bytes echoed(request.size());
+    ASSERT_TRUE(browser.read_exact(echoed));
+    EXPECT_EQ(std::string(echoed.begin(), echoed.end()), request);
+    EXPECT_EQ(h.site.accepted(), 1U);
+    EXPECT_EQ(h.own_tls("done"), 1U);
+}
+
+TEST(OwnTls, AnyOtherNameOrNoNameGetsTheSameSite) {
+    if (!mtdd::detail::ktls_supported()) GTEST_SKIP() << "kernel TLS unavailable (modprobe tls)";
+    OwnTlsHarness h;
+    for (const char* sni : {"other.example.org", static_cast<const char*>(nullptr), "www.proxy.example.com"}) {
+        SCOPED_TRACE(sni == nullptr ? "(no SNI)" : sni);
+        TlsClient client(h.daemon.port(), sni);
+        ASSERT_TRUE(client.connected()) << "like a server with one site: never tls_domain:443, this server";
+        EXPECT_EQ(client.peer_name(), kTlsHost);
+        const Bytes ping{'p', 'i', 'n', 'g'};
+        ASSERT_TRUE(client.write_all(ping));
+        Bytes back(ping.size());
+        ASSERT_TRUE(client.read_exact(back));
+        EXPECT_EQ(back, ping);
+    }
+    EXPECT_EQ(h.own_tls("done"), 3U);
+}
+
+TEST(OwnTls, BytesThatAreNotTlsAreClosedNotRelayedToItself) {
+    if (!mtdd::detail::ktls_supported()) GTEST_SKIP() << "kernel TLS unavailable (modprobe tls)";
+    OwnTlsHarness h;
+    const auto accepted_before = h.daemon.services.stats.snapshot().connections_accepted_total;
+    const int fd = connect_loopback(h.daemon.port());
+    ASSERT_GE(fd, 0);
+    const std::string text = "GET / HTTP/1.1\r\nHost: proxy.example.com\r\n\r\n";
+    ASSERT_EQ(::send(fd, text.data(), text.size(), MSG_NOSIGNAL), static_cast<ssize_t>(text.size()));
+    pollfd waiter{fd, POLLIN, 0};
+    ASSERT_EQ(::poll(&waiter, 1, 5000), 1);
+    std::array<std::uint8_t, 64> sink{};
+    EXPECT_LE(::recv(fd, sink.data(), sink.size(), 0), 0) << "closed, nothing relayed";
+    ::close(fd);
+    std::this_thread::sleep_for(200ms);
+    // Only the test's connection (and the flight probe's) reached the
+    // listener: no masking connection back to this server.
+    EXPECT_LE(h.daemon.services.stats.snapshot().connections_accepted_total - accepted_before, 2U);
+    EXPECT_EQ(h.site.accepted(), 0U);
+}
+
+TEST(OwnTls, AcmeChallengeIsNotAnsweredWithTheCertificate) {
+    if (!mtdd::detail::ktls_supported()) GTEST_SKIP() << "kernel TLS unavailable (modprobe tls)";
+    OwnTlsHarness h;
+    TlsClient acme(h.daemon.port(), kTlsHost, "acme-tls/1");
+    EXPECT_FALSE(acme.connected());
+    EXPECT_EQ(h.own_tls("done"), 0U);
+}
+
+TEST(OwnTls, FakeTlsClientsAreUnaffected) {
+    if (!mtdd::detail::ktls_supported()) GTEST_SKIP() << "kernel TLS unavailable (modprobe tls)";
+    OwnTlsHarness h;
+    TestClient client(h.daemon.port(), secret_bytes());
+    ASSERT_TRUE(client.valid());
+    client.send_hello_bytes(make_client_hello(secret_bytes(), static_cast<std::uint32_t>(
+                                                                  std::chrono::duration_cast<std::chrono::seconds>(
+                                                                      std::chrono::system_clock::now().time_since_epoch())
+                                                                      .count()),
+                                              kTlsHost, 1));
+    std::array<std::uint8_t, 5> header{};
+    ASSERT_TRUE(recv_exact(client.fd(), header.data(), header.size(), 3000));
+    EXPECT_EQ(header[0], 0x16) << "an authenticated FakeTLS hello still gets the FakeTLS ServerHello";
+    EXPECT_EQ(h.own_tls("done"), 0U);
+}
+
+TEST(OwnTls, FakeTlsMirrorsTheOwnFlightOfOneRecord) {
+    if (!mtdd::detail::ktls_supported()) GTEST_SKIP() << "kernel TLS unavailable (modprobe tls)";
+    // Probe at once; no name may be resolved (tls_domain is this server).
+    struct Hooks {
+        std::atomic<int> lookups{0};
+        Hooks() {
+            mtdd::detail::MaskingResolveHooks hooks;
+            hooks.resolve = [this](const std::string&) -> std::optional<std::string> {
+                ++lookups;
+                return std::nullopt;
+            };
+            hooks.probe_delay = 0ms;
+            mtdd::detail::set_masking_resolve_hooks_for_test(std::move(hooks));
+        }
+        ~Hooks() { mtdd::detail::set_masking_resolve_hooks_for_test(std::nullopt); }
+    } hooks;
+    OwnTlsHarness h;
+    // The flight probe measures this server's own TLS on loopback.
+    EXPECT_TRUE(wait_for(
+        [&] {
+            return h.daemon.services.stats.prometheus_text().find(
+                       "mtdd_masking_server_flight_records{domain=\"" + std::string(kTlsHost) + "\"} 1") !=
+                   std::string::npos;
+        },
+        5000ms));
+    EXPECT_EQ(hooks.lookups.load(), 0) << "tls_domain is never resolved: masking never dials it";
 }

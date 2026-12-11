@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <stdexcept>
 #include <string>
 #include <nlohmann/json.hpp>
@@ -914,6 +915,51 @@ TEST(Config, FallbackProxyProtocolNeedsAFixedTarget) {
     EXPECT_EQ(parsed.public_view().at("fallback_proxy_protocol"), true);
     value["fallback_proxy_protocol"] = "yes";
     EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+}
+
+TEST(Config, OwnTlsServesTheFakeTlsDomainWithoutWeb) {
+    EXPECT_FALSE(mtdd::Config::parse(minimal_config(), "/work").own_tls.enabled());
+    auto value = minimal_config();
+    value["own_tls"] = {{"cert_path", "tls/fullchain.pem"}, {"key_path", "/etc/tls/key.pem"},
+                        {"site", "127.0.0.1:18081"}};
+    const auto parsed = mtdd::Config::parse(value, "/work");
+    ASSERT_TRUE(parsed.own_tls.enabled());
+    EXPECT_EQ(parsed.own_tls.cert_path, "/work/tls/fullchain.pem");
+    EXPECT_EQ(parsed.own_tls.key_path, "/etc/tls/key.pem");
+    EXPECT_EQ(parsed.own_tls.site_host, "127.0.0.1");
+    EXPECT_EQ(parsed.own_tls.site_port, 18081);
+    EXPECT_EQ(parsed.modes, mtdd::kModeEe) << "own_tls needs no web section";
+    EXPECT_EQ(parsed.public_view().at("own_tls").at("site"), "127.0.0.1:18081");
+    EXPECT_TRUE(mtdd::Config::parse(minimal_config(), "/work").public_view().at("own_tls").is_null());
+    value["own_tls"]["site"] = "[::1]:18081";
+    EXPECT_EQ(mtdd::Config::parse(value, "/work").own_tls.site_host, "::1");
+}
+
+TEST(Config, OwnTlsRejectsIncompleteOrLoopingSetups) {
+    const auto rejects = [](const std::function<void(nlohmann::json&)>& change) {
+        auto value = minimal_config();
+        value["own_tls"] = {{"cert_path", "/c.pem"}, {"key_path", "/k.pem"}, {"site", "127.0.0.1:18081"}};
+        change(value);
+        EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument) << value.dump();
+    };
+    rejects([](auto& v) { v["own_tls"].erase("key_path"); });
+    rejects([](auto& v) { v["own_tls"]["cert_path"] = ""; });
+    rejects([](auto& v) { v["own_tls"].erase("site"); });
+    rejects([](auto& v) { v["own_tls"]["site"] = "localhost:80"; });
+    rejects([](auto& v) { v["own_tls"]["site"] = "0.0.0.0:80"; });
+    rejects([](auto& v) { v["own_tls"]["site"] = "127.0.0.1:0"; });
+    rejects([](auto& v) { v["own_tls"]["unknown"] = 1; });
+    rejects([](auto& v) { v["own_tls"] = "yes"; });
+    rejects([](auto& v) { v["masking"] = false; });
+    rejects([](auto& v) {
+        v["proxy_host"] = "127.0.0.1";
+        v["proxy_port"] = 14443;
+        v["own_tls"]["site"] = "127.0.0.1:14443";
+    });
+    rejects([](auto& v) {
+        v["modes"] = {"web"};
+        v["web"] = {{"hosts", {"web.example.com"}}, {"decoy", "127.0.0.1:18082"}};
+    });
 }
 
 TEST(Config, FallbackAcceptsRemoteMaskingTargets) {

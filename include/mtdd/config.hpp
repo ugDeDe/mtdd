@@ -225,6 +225,20 @@ struct Config {
     std::string metrics_token_env;
     std::vector<std::string> metrics_allow{"127.0.0.0/8", "::1"};
     std::string tls_domain;
+    // Own TLS for tls_domain ("own_tls"; self-steal without a front): a TLS
+    // client that FakeTLS did not authenticate gets mtdd's own TLS 1.3
+    // handshake with this certificate (any name but a user's personal
+    // tls_domain, like a server with one site), the session moves into kernel
+    // TLS and its plain HTTP is relayed to `site`. Needs "ee" and the kernel
+    // "tls" module. Files reloaded when they change.
+    struct OwnTls {
+        std::filesystem::path cert_path;
+        std::filesystem::path key_path;
+        std::string site_host{"127.0.0.1"};
+        std::uint16_t site_port{0};
+        bool enabled() const noexcept { return !cert_path.empty(); }
+    };
+    OwnTls own_tls;
     // Connection modes the server offers (kModeEe | kModeDd | kModeWeb, see
     // modes.hpp; config key "modes": ["ee", "dd", "web"]). Without the key:
     // ee, plus web when web.enabled. With it, web.enabled follows it.

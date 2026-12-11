@@ -84,6 +84,7 @@ rate(mtdd_connections_accepted_total[5m])`.
 | --- | --- | --- |
 | `mtdd_handshakes_total{result}` | counter | Завершённые рукопожатия: `success`, `failure`, `timeout`, `replay` |
 | `mtdd_web_tls_handshakes_total{result}` | counter | TLS-рукопожатия собственного WEB-входа (не FakeTLS, в `mtdd_handshakes_total` не входят): `done` (сокет передан шлюзу под kTLS), `tls_failed` (ошибка TLS или записи полёта), `ktls_failed` (ядро не приняло ключи) |
+| `mtdd_own_tls_handshakes_total{result}` | counter | TLS-рукопожатия своего сайта `tls_domain` (`own_tls`, не FakeTLS, в `mtdd_handshakes_total` не входят): `done` (сессия под kTLS релеится на `own_tls.site`), `tls_failed`, `ktls_failed` — как у WEB-входа |
 | `mtdd_handshake_clock_skew_total{client_clock,skew}` | counter | ClientHello с отклонением часов клиента: `client_clock` — `behind`/`ahead`, `skew` — `le_300s`, `le_600s`, `le_1200s`, `gt_1200s`. Окно — `client_clock_skew_seconds` ([CONFIG.md](CONFIG.md)) |
 | `mtdd_handshake_throttled_total` | counter | ClientHello с адреса, превысившего порог неудачных проверок: ключи проверялись только по подсказкам |
 | `mtdd_handshake_hmac_attempts_total` | counter | Вычисления HMAC при проверке ClientHello (по одному на ключ-кандидат) |

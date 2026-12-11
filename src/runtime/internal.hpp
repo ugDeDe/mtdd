@@ -1159,6 +1159,12 @@ struct WebTlsFront {
     Runtime::WebTlsSink sink;
 };
 
+// Own TLS for tls_domain (config own_tls): shared by every reactor, set
+// before run(). The plain HTTP of each session goes to config own_tls.site.
+struct OwnTlsFront {
+    std::unique_ptr<TlsContextHolder> contexts;
+};
+
 // server_hello_split: client.chop_left until the first flush decides.
 inline constexpr std::uint32_t kChopUndecided = 0xffffffffU;
 
@@ -1256,6 +1262,8 @@ struct SharedState {
     HelloPacer hello_pacer;
     // Non-null when the native TLS front is active.
     std::unique_ptr<WebTlsFront> web_tls;
+    // Non-null when own_tls is configured (kernel TLS is then required).
+    std::unique_ptr<OwnTlsFront> own_tls;
     // The WEB gateway's loops, run by the reactors: written once, then
     // web_driver_set (release); a reactor reads it only after seeing the flag.
     WebLoopDriver web_driver;
@@ -1760,6 +1768,9 @@ struct Runtime::Impl {
         bool web_stream{false};
         // Native TLS front handshake (Phase::tls_front).
         std::unique_ptr<detail::TlsFront> tls_front;
+        // The TLS front runs own_tls (plain HTTP to own_tls.site afterwards),
+        // not a WEB host (the socket goes to the gateway).
+        bool tls_front_own{false};
         // A WEB stream without a socket (open_web_stream): bytes come and go
         // through the gateway's port, fd stays invalid.
         std::unique_ptr<PipeStream> pipe;
@@ -2086,9 +2097,20 @@ struct Runtime::Impl {
     bool native_tls_target(std::span<const std::uint8_t> hello) const;
     // SNI of this (single-record) ClientHello is a WEB host.
     bool web_host_hello(std::span<const std::uint8_t> record) const;
-    bool start_tls_front(Client& client, std::span<const std::uint8_t> records, Time now);
+    // own_tls: this ClientHello gets mtdd's own TLS for tls_domain (any name
+    // but a user's personal tls_domain; not the ACME challenge).
+    bool own_tls_target(std::span<const std::uint8_t> hello);
+    bool start_tls_front(Client& client, std::span<const std::uint8_t> records, Time now,
+                         bool own = false);
+    // own_tls after kernel TLS: relays the plain session to own_tls.site.
+    void start_own_site(Client& client, Time now);
+    // The masking relay's connection to the first reachable target.
+    // `automatic`: the test endpoint override and hooks may replace it.
+    void connect_masking_backend(Client& client,
+                                 const std::vector<std::pair<std::string, std::uint16_t>>& targets,
+                                 Time now, bool automatic);
     void feed_tls_front(Client& client, Time now);
-    void finish_tls_front(Client& client);
+    void finish_tls_front(Client& client, Time now);
     void drain_inbox(Time now);
     void start_web_stream(WebStreamHandoff handoff, Time now);
     // Admission shared by FakeTLS and WEB streams after the user is known:

@@ -625,6 +625,34 @@ void parse_web(const nlohmann::json& value, Config& config, const std::filesyste
         throw std::invalid_argument("web.decoy must not point at web.listen");
 }
 
+// own_tls: mtdd's own TLS for tls_domain (needs FakeTLS, see config.hpp).
+void parse_own_tls(const nlohmann::json& value, Config& config, const std::filesystem::path& base) {
+    if (!value.is_object()) throw std::invalid_argument("own_tls must be an object");
+    for (const auto& [key, ignored] : value.items()) {
+        (void)ignored;
+        if (key != "cert_path" && key != "key_path" && key != "site")
+            throw std::invalid_argument("unknown own_tls option: " + key);
+    }
+    auto& own = config.own_tls;
+    const auto cert = text(value, "cert_path", "");
+    const auto key = text(value, "key_path", "");
+    if (cert.empty() || key.empty()) throw std::invalid_argument("own_tls needs cert_path and key_path");
+    own.cert_path = resolve(base, cert);
+    own.key_path = resolve(base, key);
+    if ((config.modes & kModeEe) == 0)
+        throw std::invalid_argument("own_tls serves the FakeTLS domain: modes must have \"ee\"");
+    if (!config.masking)
+        throw std::invalid_argument("own_tls answers in place of masking: masking must stay on");
+    if (!value.contains("site") || !split_address(text(value, "site", ""), own.site_host, own.site_port) ||
+        own.site_port == 0)
+        throw std::invalid_argument("own_tls.site must be IPv4:port or [IPv6]:port of the HTTP site");
+    if (own.site_host == "0.0.0.0" || own.site_host == "::")
+        throw std::invalid_argument("own_tls.site must not be a wildcard address");
+    if (own.site_port == config.proxy_port &&
+        (own.site_host == config.proxy_host || wildcard(config.proxy_host)))
+        throw std::invalid_argument("own_tls.site must not point at the proxy listener");
+}
+
 } // namespace
 
 Config Config::parse(const nlohmann::json& value, const std::filesystem::path& base) {
@@ -644,7 +672,7 @@ Config Config::parse(const nlohmann::json& value, const std::filesystem::path& b
         "api_read_token_env", "control_allow",
         "metrics_host", "metrics_port", "metrics_token_env", "metrics_allow", "unique_ip_min_bytes",
         "proxy_protocol", "proxy_protocol_allow", "upstreams", "masking_scope", "me_nat_ip",
-        "me_connections_per_dc_total", "me_ipv6", "me_config_v6_path", "shaping", "web", "modes"};
+        "me_connections_per_dc_total", "me_ipv6", "me_config_v6_path", "shaping", "web", "modes", "own_tls"};
     for (const auto& [key, ignored] : value.items()) {
         (void)ignored;
         if (!allowed.contains(key)) throw std::invalid_argument("unknown configuration option: " + key);
@@ -963,6 +991,7 @@ Config Config::parse(const nlohmann::json& value, const std::filesystem::path& b
     if (!web_forced) {
         config.modes = static_cast<std::uint8_t>(kModeEe | (config.web.enabled ? kModeWeb : 0));
     }
+    if (value.contains("own_tls")) parse_own_tls(value.at("own_tls"), config, base);
     return config;
 }
 
@@ -1091,6 +1120,15 @@ nlohmann::json Config::public_view() const {
         {"masking_scope", masking_scope},
         {"me_nat_ip", me_nat_ip},
         {"shaping", shaping_view(shaping)},
+        {"own_tls",
+         own_tls.enabled()
+             ? nlohmann::json{{"cert_path", own_tls.cert_path.string()},
+                              {"key_path", own_tls.key_path.string()},
+                              {"site", (own_tls.site_host.find(':') != std::string::npos
+                                            ? "[" + own_tls.site_host + "]"
+                                            : own_tls.site_host) +
+                                           ":" + std::to_string(own_tls.site_port)}}
+             : nlohmann::json(nullptr)},
         {"web",
          {{"enabled", web.enabled},
           {"listen", (web.listen_host.find(':') != std::string::npos ? "[" + web.listen_host + "]"

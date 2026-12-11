@@ -616,6 +616,7 @@ struct Statistics::Impl {
   std::array<std::atomic<uint64_t>, kRejectReasonCount> rejected_by_reason;
   std::array<std::atomic<uint64_t>, kHandshakeResultCount> handshakes;
   std::array<std::atomic<uint64_t>, kWebTlsResults> web_tls{};
+  std::array<std::atomic<uint64_t>, kWebTlsResults> own_tls{};
   std::unique_ptr<IpHistory> ip_history;
   PoolProfiles pool;
   std::atomic<uint64_t> ip_history_failures{0};
@@ -756,6 +757,11 @@ void Statistics::handshake(HandshakeResult result) noexcept {
 void Statistics::web_tls(WebTlsResult result) noexcept {
   const auto index = static_cast<size_t>(result);
   if (index < kWebTlsResults) impl_->web_tls[index].fetch_add(1, std::memory_order_relaxed);
+}
+
+void Statistics::own_tls(WebTlsResult result) noexcept {
+  const auto index = static_cast<size_t>(result);
+  if (index < kWebTlsResults) impl_->own_tls[index].fetch_add(1, std::memory_order_relaxed);
 }
 
 std::shared_ptr<UserMetrics> Statistics::user(std::string_view name) {
@@ -1297,6 +1303,10 @@ StatisticsSnapshot Statistics::snapshot() const {
     const uint64_t value = impl_->web_tls[i].load(std::memory_order_relaxed);
     if (value != 0) out.web_tls_by_result[kWebTlsLabels[i]] = value;
   }
+  for (size_t i = 0; i < kWebTlsResults; ++i) {
+    const uint64_t value = impl_->own_tls[i].load(std::memory_order_relaxed);
+    if (value != 0) out.own_tls_by_result[kWebTlsLabels[i]] = value;
+  }
   // Every kind is present (zero included) so a dashboard can tell "never
   // refused" from "not reported by this build".
   for (size_t i = 0; i < kBudgetRefusalKinds; ++i) {
@@ -1641,6 +1651,10 @@ std::string Statistics::prometheus_text() const {
   }
   for (const auto& [result, value] : snapshot.web_tls_by_result) {
     append_metric(out, "mtdd_web_tls_handshakes_total",
+                  "result=\"" + escape_label(result) + "\"", value);
+  }
+  for (const auto& [result, value] : snapshot.own_tls_by_result) {
+    append_metric(out, "mtdd_own_tls_handshakes_total",
                   "result=\"" + escape_label(result) + "\"", value);
   }
   for (const auto& [side, buckets] : snapshot.hello_clock_skew_total) {

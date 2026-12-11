@@ -631,6 +631,7 @@ struct StatisticsSnapshot {
   std::map<std::string, uint64_t> rejected_by_reason;
   std::map<std::string, uint64_t> handshakes_by_result;
   std::map<std::string, uint64_t> web_tls_by_result;  // native WEB TLS front
+  std::map<std::string, uint64_t> own_tls_by_result;  // own TLS for tls_domain (own_tls)
   std::map<std::string, UserMetricsSnapshot> users;
   std::array<uint64_t, 3> buffer_bytes{};  // indexed by BufferState
   uint64_t buffer_budget_used{0};          // global relay-buffer budget in use
@@ -1003,6 +1004,7 @@ class Statistics {
   void connection_rejected(RejectReason reason) noexcept;
   void handshake(HandshakeResult result) noexcept;
   void web_tls(WebTlsResult result) noexcept;
+  void own_tls(WebTlsResult result) noexcept;
   // A valid-secret ClientHello outside the timestamp window. `skew_seconds` is
   // server clock - client timestamp: positive when the client clock is behind.
   void hello_clock_skew(int64_t skew_seconds) noexcept;
