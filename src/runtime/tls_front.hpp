@@ -6,6 +6,12 @@
 // fed whole records; no session tickets are sent, and the reactor reads no
 // byte past the client's Finished, so both record sequences start at zero
 // when the traffic keys move into the kernel.
+//
+// OpenSSL writes the encrypted flight (EncryptedExtensions..Finished) as one
+// record per message; FakeTLS can only answer with one record. The front
+// decrypts that output with the server handshake key and packs the messages
+// into as few records as fit (one for any usual certificate chain), so the
+// own WEB host and FakeTLS answer an active check alike.
 
 #include <chrono>
 #include <cstdint>
@@ -73,7 +79,8 @@ public:
     TlsFront& operator=(const TlsFront&) = delete;
 
     // Feeds whole TLS records; handshake output for the client is appended
-    // to `out`. `done` once the client's Finished verified.
+    // to `out`, the encrypted handshake messages packed into as few records
+    // as fit. `done` once the client's Finished verified.
     Status feed(std::span<const std::uint8_t> records, std::vector<std::uint8_t>& out);
     // After done: moves the traffic keys into the kernel (TCP_ULP "tls",
     // TLS_TX and TLS_RX). False when the kernel refuses; the socket must then
@@ -85,12 +92,23 @@ public:
     void keylog(const char* line);
 
 private:
+    // Appends OpenSSL's output to `out`, handshake-epoch records repacked.
+    bool repack(std::span<const std::uint8_t> records, std::vector<std::uint8_t>& out);
+
     std::shared_ptr<TlsServerContext> context_;
     SSL* ssl_{nullptr};
     BIO* in_{nullptr};
     BIO* out_{nullptr};
     std::vector<std::uint8_t> client_secret_;
     std::vector<std::uint8_t> server_secret_;
+    // Server handshake traffic secret and the two record sequences of that
+    // epoch: OpenSSL's (records it wrote) and the wire's (records sent).
+    // After the batch with the encrypted flight (or without a usable key)
+    // OpenSSL's records go out as written.
+    std::vector<std::uint8_t> server_handshake_secret_;
+    std::uint64_t written_seq_{0};
+    std::uint64_t wire_seq_{0};
+    bool passthrough_{false};
 };
 
 // Bytes to read next so that the buffer ends exactly at a record boundary:

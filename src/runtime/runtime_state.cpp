@@ -113,22 +113,6 @@ Runtime::RuntimeState::RuntimeState(const Config& config,
         protocol::crypto::secure_zero(warm);
     }
 
-    // FakeTLS answers with one encrypted record after the ServerHello (the
-    // Telegram apps verify exactly that); the real TLS server of a WEB host
-    // (mtdd's own OpenSSL front, or Caddy/Go) sends one record per handshake
-    // message. On a shared name an active check tells the two apart.
-    if (config.web.enabled && !config.tls_domain.empty()) {
-        std::string domain = config.tls_domain;
-        std::transform(domain.begin(), domain.end(), domain.begin(),
-                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        if (std::find(config.web.hosts.begin(), config.web.hosts.end(), domain) != config.web.hosts.end()) {
-            std::cerr << "mtdd: web: tls_domain " << domain
-                      << " is also a WEB host: FakeTLS (ee) links there answer with one encrypted "
-                         "record, the host's real TLS server with several, and an active check "
-                         "tells them apart. Give FakeTLS another tls_domain (a site whose server "
-                         "sends its flight in one record) and keep this host for WEB\n";
-        }
-    }
     // Native TLS front: certificate loaded and the kernel can take the keys.
     if (config.web.enabled && !config.web.tls_cert_path.empty()) {
         if (!detail::ktls_supported()) {
@@ -146,6 +130,24 @@ Runtime::RuntimeState::RuntimeState(const Config& config,
             shared->web_tls = std::move(front);
             std::cerr << "mtdd: web: native TLS with kernel TLS for " << config.web.hosts.size()
                       << " host(s)\n";
+        }
+    }
+    // FakeTLS answers with one encrypted record after the ServerHello (the
+    // Telegram apps verify exactly that). mtdd's own TLS front packs its
+    // flight the same way, but an external front of a WEB host (Caddy/Go)
+    // sends one record per handshake message: on a shared name an active
+    // check tells the two apart.
+    if (config.web.enabled && !config.tls_domain.empty() && !shared->web_tls) {
+        std::string domain = config.tls_domain;
+        std::transform(domain.begin(), domain.end(), domain.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (std::find(config.web.hosts.begin(), config.web.hosts.end(), domain) != config.web.hosts.end()) {
+            std::cerr << "mtdd: web: tls_domain " << domain
+                      << " is also a WEB host served by an external TLS front: FakeTLS (ee) links "
+                         "there answer with one encrypted record, the front with several, and an "
+                         "active check tells them apart. Serve the host with mtdd's own TLS "
+                         "(web.tls_cert_path, web.tls_key_path), or give FakeTLS another tls_domain "
+                         "(a site whose server sends its flight in one record)\n";
         }
     }
     masking_dns = std::make_unique<detail::MaskingResolver>(config, users);

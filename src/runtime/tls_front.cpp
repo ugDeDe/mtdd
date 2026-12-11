@@ -1,5 +1,6 @@
 // Native TLS front of the WEB proxy: TLS 1.3 handshake in OpenSSL on memory
-// BIOs, traffic keys into kernel TLS (see tls_front.hpp).
+// BIOs, the encrypted flight packed into one record, traffic keys into
+// kernel TLS (see tls_front.hpp).
 
 #include "tls_front.hpp"
 
@@ -16,6 +17,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstring>
 #include <string_view>
@@ -108,6 +110,105 @@ std::vector<std::uint8_t> expand_label(const EVP_MD* md, std::span<const std::ui
     std::vector<std::uint8_t> out(block.begin(), block.begin() + static_cast<std::ptrdiff_t>(length));
     OPENSSL_cleanse(block.data(), block.size());
     return out;
+}
+
+// TLS 1.3 record protection (RFC 8446, 5.2) for the server's handshake
+// epoch: AEAD keyed from the server handshake traffic secret, nonce = iv XOR
+// the record's sequence number, the 5-byte record header as AAD.
+constexpr std::size_t kTagLength = 16;
+constexpr std::size_t kMaxInnerContent = 16384;  // 2^14 bytes before the content type
+
+struct RecordKeys {
+    const EVP_CIPHER* cipher{nullptr};
+    std::vector<std::uint8_t> key;
+    std::vector<std::uint8_t> iv;
+
+    ~RecordKeys() {
+        OPENSSL_cleanse(key.data(), key.size());
+        OPENSSL_cleanse(iv.data(), iv.size());
+    }
+};
+
+bool record_keys(const SSL* ssl, std::span<const std::uint8_t> secret, RecordKeys& keys) {
+    const SSL_CIPHER* cipher = SSL_get_current_cipher(ssl);
+    const auto suite = cipher ? static_cast<std::uint16_t>(SSL_CIPHER_get_protocol_id(cipher)) : 0;
+    const EVP_MD* md = suite == 0x1302 ? EVP_sha384() : EVP_sha256();
+    std::size_t key_length = 32;
+    if (suite == 0x1301) {
+        keys.cipher = EVP_aes_128_gcm();
+        key_length = 16;
+    } else if (suite == 0x1302) {
+        keys.cipher = EVP_aes_256_gcm();
+    } else if (suite == 0x1303) {
+        keys.cipher = EVP_chacha20_poly1305();
+    } else {
+        return false;
+    }
+    keys.key = expand_label(md, secret, "key", key_length);
+    keys.iv = expand_label(md, secret, "iv", 12);
+    return keys.key.size() == key_length && keys.iv.size() == 12;
+}
+
+std::array<std::uint8_t, 12> record_nonce(const RecordKeys& keys, std::uint64_t seq) {
+    std::array<std::uint8_t, 12> nonce{};
+    std::memcpy(nonce.data(), keys.iv.data(), nonce.size());
+    for (int i = 0; i < 8; ++i) nonce[11 - i] ^= static_cast<std::uint8_t>(seq >> (8 * i));
+    return nonce;
+}
+
+// Inner plaintext (content || type) of one ApplicationData record.
+bool open_record(const RecordKeys& keys, std::uint64_t seq, std::span<const std::uint8_t> record,
+                 std::vector<std::uint8_t>& inner) {
+    if (record.size() < 5 + kTagLength + 1) return false;
+    const auto body = record.subspan(5);
+    const auto ciphertext = body.first(body.size() - kTagLength);
+    const auto nonce = record_nonce(keys, seq);
+    EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
+    if (ctx == nullptr) return false;
+    inner.resize(ciphertext.size());
+    int length = 0;
+    int final_length = 0;
+    const bool ok =
+        EVP_DecryptInit_ex(ctx, keys.cipher, nullptr, nullptr, nullptr) == 1 &&
+        EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_IVLEN, 12, nullptr) == 1 &&
+        EVP_DecryptInit_ex(ctx, nullptr, nullptr, keys.key.data(), nonce.data()) == 1 &&
+        EVP_DecryptUpdate(ctx, nullptr, &length, record.data(), 5) == 1 &&
+        EVP_DecryptUpdate(ctx, inner.data(), &length, ciphertext.data(), static_cast<int>(ciphertext.size())) == 1 &&
+        EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_TAG, static_cast<int>(kTagLength),
+                            const_cast<std::uint8_t*>(body.data() + ciphertext.size())) == 1 &&
+        EVP_DecryptFinal_ex(ctx, inner.data() + length, &final_length) == 1;
+    EVP_CIPHER_CTX_free(ctx);
+    return ok;
+}
+
+// Appends one ApplicationData record carrying `content` of inner type `type`.
+bool seal_record(const RecordKeys& keys, std::uint64_t seq, std::uint8_t type,
+                 std::span<const std::uint8_t> content, std::vector<std::uint8_t>& out) {
+    const std::size_t body = content.size() + 1 + kTagLength;
+    const std::array<std::uint8_t, 5> header{0x17, 0x03, 0x03, static_cast<std::uint8_t>(body >> 8),
+                                             static_cast<std::uint8_t>(body)};
+    std::vector<std::uint8_t> inner(content.begin(), content.end());
+    inner.push_back(type);
+    const auto nonce = record_nonce(keys, seq);
+    const std::size_t start = out.size();
+    out.insert(out.end(), header.begin(), header.end());
+    out.resize(start + 5 + body);
+    std::uint8_t* sealed = out.data() + start + 5;
+    EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
+    if (ctx == nullptr) return false;
+    int length = 0;
+    int final_length = 0;
+    const bool ok =
+        EVP_EncryptInit_ex(ctx, keys.cipher, nullptr, nullptr, nullptr) == 1 &&
+        EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_IVLEN, 12, nullptr) == 1 &&
+        EVP_EncryptInit_ex(ctx, nullptr, nullptr, keys.key.data(), nonce.data()) == 1 &&
+        EVP_EncryptUpdate(ctx, nullptr, &length, header.data(), static_cast<int>(header.size())) == 1 &&
+        EVP_EncryptUpdate(ctx, sealed, &length, inner.data(), static_cast<int>(inner.size())) == 1 &&
+        EVP_EncryptFinal_ex(ctx, sealed + length, &final_length) == 1 &&
+        EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_GET_TAG, static_cast<int>(kTagLength), sealed + inner.size()) == 1;
+    EVP_CIPHER_CTX_free(ctx);
+    OPENSSL_cleanse(inner.data(), inner.size());
+    return ok;
 }
 
 // struct tls12_crypto_info_chacha20_poly1305 (Linux 5.11), spelled out: older
@@ -234,6 +335,7 @@ TlsFront::~TlsFront() {
     }
     OPENSSL_cleanse(client_secret_.data(), client_secret_.size());
     OPENSSL_cleanse(server_secret_.data(), server_secret_.size());
+    OPENSSL_cleanse(server_handshake_secret_.data(), server_handshake_secret_.size());
 }
 
 void TlsFront::keylog(const char* line) {
@@ -245,6 +347,75 @@ void TlsFront::keylog(const char* line) {
     };
     take("CLIENT_TRAFFIC_SECRET_0 ", client_secret_);
     take("SERVER_TRAFFIC_SECRET_0 ", server_secret_);
+    take("SERVER_HANDSHAKE_TRAFFIC_SECRET ", server_handshake_secret_);
+}
+
+bool TlsFront::repack(std::span<const std::uint8_t> records, std::vector<std::uint8_t>& out) {
+    // The whole server handshake epoch (EncryptedExtensions..Finished) is
+    // written by one SSL_do_handshake call; right after its Finished OpenSSL
+    // writes under the application keys, whose sequence the repacking left
+    // untouched. Earlier output (HelloRetryRequest, clear alerts) has no
+    // encrypted record and passes through below.
+    if (passthrough_) {
+        out.insert(out.end(), records.begin(), records.end());
+        return true;
+    }
+    RecordKeys keys;
+    bool keyed = false;
+    std::vector<std::uint8_t> packed;   // handshake messages waiting for a record
+    std::vector<std::uint8_t> result;
+    std::vector<std::uint8_t> inner;
+    const auto flush = [&]() {
+        for (std::size_t offset = 0; offset < packed.size(); offset += kMaxInnerContent) {
+            const auto piece = std::span<const std::uint8_t>(packed).subspan(
+                offset, std::min(kMaxInnerContent, packed.size() - offset));
+            if (!seal_record(keys, wire_seq_++, 0x16, piece, result)) return false;
+        }
+        OPENSSL_cleanse(packed.data(), packed.size());
+        packed.clear();
+        return true;
+    };
+    std::size_t pos = 0;
+    while (pos < records.size()) {
+        if (records.size() - pos < 5) return false;
+        const std::size_t length = (static_cast<std::size_t>(records[pos + 3]) << 8) | records[pos + 4];
+        if (records.size() - pos < 5 + length) return false;
+        const auto record = records.subspan(pos, 5 + length);
+        pos += 5 + length;
+        if (record[0] != 0x17) {
+            // ServerHello, the compatibility ChangeCipherSpec, a clear alert.
+            if (!flush()) return false;
+            result.insert(result.end(), record.begin(), record.end());
+            continue;
+        }
+        if (!keyed) {
+            if (server_handshake_secret_.empty() || !record_keys(ssl_, server_handshake_secret_, keys)) {
+                // Nothing repacked yet: the flight goes out as OpenSSL wrote it.
+                if (wire_seq_ != 0 || written_seq_ != 0) return false;
+                passthrough_ = true;
+                out.insert(out.end(), records.begin(), records.end());
+                return true;
+            }
+            keyed = true;
+        }
+        if (!open_record(keys, written_seq_++, record, inner)) return false;
+        // Strip the padding: the content type is the last non-zero byte.
+        while (!inner.empty() && inner.back() == 0) inner.pop_back();
+        if (inner.empty()) return false;
+        const std::uint8_t type = inner.back();
+        inner.pop_back();
+        if (type == 0x16) {
+            packed.insert(packed.end(), inner.begin(), inner.end());
+        } else {
+            // An alert keeps a record of its own, after the messages before it.
+            if (!flush() || !seal_record(keys, wire_seq_++, type, inner, result)) return false;
+        }
+        OPENSSL_cleanse(inner.data(), inner.size());
+    }
+    if (!flush()) return false;
+    out.insert(out.end(), result.begin(), result.end());
+    if (keyed) passthrough_ = true;  // the handshake epoch is over
+    return true;
 }
 
 TlsFront::Status TlsFront::feed(std::span<const std::uint8_t> records, std::vector<std::uint8_t>& out) {
@@ -259,8 +430,14 @@ TlsFront::Status TlsFront::feed(std::span<const std::uint8_t> records, std::vect
     char* data = nullptr;
     const long pending = BIO_get_mem_data(wbio, &data);
     if (pending > 0) {
-        out.insert(out.end(), data, data + pending);
+        const bool packed = repack(
+            std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(data), static_cast<std::size_t>(pending)),
+            out);
         (void)BIO_reset(wbio);
+        if (!packed) {
+            ERR_clear_error();
+            return Status::failed;
+        }
     }
     if (result == 1) {
         // The keys go to the kernel only when every record of the input was

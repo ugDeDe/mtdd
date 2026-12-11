@@ -258,8 +258,8 @@ void MaskingResolver::run_probe(std::unique_lock<std::mutex>& lock, const std::s
         profile->timing = probe.timing.summary();
         probe.profile = profile;
         const bool self = std::find(self_hosts_.begin(), self_hosts_.end(), name) != self_hosts_.end();
-        // This process's own TLS front (OpenSSL writes the flight as one
-        // record per message) is a known gap, not a choice of domain.
+        // This process's own TLS front packs its flight into one record; a
+        // larger count there (a chain past 16 KiB) is not a choice of domain.
         if (!self && profile->flight_records > 1 && profile->flight_records != probe.warned_records) {
             probe.warned_records = profile->flight_records;
             // One write per line keeps it whole in the journal.

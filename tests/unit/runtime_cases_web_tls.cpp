@@ -4,10 +4,12 @@
 #include "mtdd/web.hpp"
 #include "mtdd/web_gateway.hpp"
 
+#include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
+#include <openssl/x509v3.h>
 #include <poll.h>
 
 #include <cctype>
@@ -468,4 +470,188 @@ TEST(WebTls, HelloPaceHoldsTheWebServerHelloLikeFakeTls) {
     EXPECT_GE(waited, std::chrono::milliseconds(300));
     EXPECT_LT(waited, std::chrono::seconds(4));
     EXPECT_EQ(h.daemon.services.stats.snapshot().hello_paced_dropped_total, 1U);
+}
+
+namespace {
+
+// Self-signed P-256 certificate for kTlsHost carrying a Netscape comment of
+// `comment` bytes: a chain too large for one record.
+void write_large_certificate(const std::filesystem::path& cert, const std::filesystem::path& key,
+                             std::size_t comment) {
+    EVP_PKEY* pkey = EVP_EC_gen("P-256");
+    X509* x509 = X509_new();
+    X509_set_version(x509, 2);
+    ASN1_INTEGER_set(X509_get_serialNumber(x509), 1);
+    X509_gmtime_adj(X509_getm_notBefore(x509), 0);
+    X509_gmtime_adj(X509_getm_notAfter(x509), 86400);
+    X509_set_pubkey(x509, pkey);
+    X509_NAME* name = X509_get_subject_name(x509);
+    X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>(kTlsHost), -1, -1, 0);
+    X509_set_issuer_name(x509, name);
+    std::string text(comment, 'c');
+    X509_EXTENSION* extension = X509V3_EXT_conf_nid(nullptr, nullptr, NID_netscape_comment, text.c_str());
+    X509_add_ext(x509, extension, -1);
+    X509_EXTENSION_free(extension);
+    X509_sign(x509, pkey, EVP_sha256());
+    FILE* out = std::fopen(cert.c_str(), "w");
+    PEM_write_X509(out, x509);
+    std::fclose(out);
+    out = std::fopen(key.c_str(), "w");
+    PEM_write_PrivateKey(out, pkey, nullptr, nullptr, 0, nullptr, nullptr);
+    std::fclose(out);
+    X509_free(x509);
+    EVP_PKEY_free(pkey);
+}
+
+struct FrontHandshake {
+    mtdd::detail::TlsFront::Status status{mtdd::detail::TlsFront::Status::more};
+    std::vector<Bytes> answers;  // the front's output per step
+    bool client_done{false};
+};
+
+// Runs an OpenSSL client against the front on memory BIOs.
+FrontHandshake run_front_handshake(const std::shared_ptr<mtdd::detail::TlsServerContext>& server,
+                                   const char* suites, const char* groups = nullptr) {
+    FrontHandshake run;
+    mtdd::detail::TlsFront front(server);
+    const std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> context(SSL_CTX_new(TLS_client_method()), SSL_CTX_free);
+    SSL_CTX_set_min_proto_version(context.get(), TLS1_3_VERSION);
+    SSL_CTX_set_ciphersuites(context.get(), suites);
+    if (groups != nullptr) SSL_CTX_set1_groups_list(context.get(), groups);
+    const std::unique_ptr<SSL, decltype(&SSL_free)> client(SSL_new(context.get()), SSL_free);
+    BIO* incoming = BIO_new(BIO_s_mem());
+    BIO* outgoing = BIO_new(BIO_s_mem());
+    SSL_set_bio(client.get(), incoming, outgoing);
+    SSL_set_connect_state(client.get());
+    SSL_set_tlsext_host_name(client.get(), kTlsHost);
+    std::array<std::uint8_t, 65536> wire{};
+    for (int step = 0; step < 6 && run.status == mtdd::detail::TlsFront::Status::more; ++step) {
+        const auto result = SSL_do_handshake(client.get());
+        if (result != 1 && SSL_get_error(client.get(), result) != SSL_ERROR_WANT_READ) break;
+        const auto bytes = BIO_read(outgoing, wire.data(), static_cast<int>(wire.size()));
+        if (bytes <= 0) break;
+        Bytes answer;
+        run.status = front.feed(std::span(wire).first(static_cast<std::size_t>(bytes)), answer);
+        if (!answer.empty()) BIO_write(incoming, answer.data(), static_cast<int>(answer.size()));
+        run.answers.push_back(std::move(answer));
+    }
+    run.client_done = SSL_is_init_finished(client.get()) == 1;
+    return run;
+}
+
+// Record types of a run of TLS records, in order.
+std::vector<std::uint8_t> record_types(const Bytes& records) {
+    std::vector<std::uint8_t> types;
+    for (std::size_t pos = 0; pos + 5 <= records.size();) {
+        types.push_back(records[pos]);
+        pos += 5 + ((static_cast<std::size_t>(records[pos + 3]) << 8) | records[pos + 4]);
+    }
+    return types;
+}
+
+std::size_t application_records(const Bytes& records) {
+    const auto types = record_types(records);
+    return static_cast<std::size_t>(std::count(types.begin(), types.end(), std::uint8_t{0x17}));
+}
+
+}  // namespace
+
+TEST(WebTls, FlightGoesOutAsOneRecordForEverySuite) {
+    TempDir files;
+    const auto cert = files.path() / "cert.pem";
+    const auto key = files.path() / "key.pem";
+    write_certificate(cert, key);
+    std::string error;
+    const auto server = mtdd::detail::TlsServerContext::load(cert, key, error);
+    ASSERT_TRUE(server) << error;
+    for (const char* suite : {"TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256"}) {
+        SCOPED_TRACE(suite);
+        const auto run = run_front_handshake(server, suite);
+        EXPECT_EQ(run.status, mtdd::detail::TlsFront::Status::done);
+        EXPECT_TRUE(run.client_done);
+        ASSERT_FALSE(run.answers.empty());
+        // ServerHello, the compatibility ChangeCipherSpec, then one record
+        // with EncryptedExtensions..Finished (OpenSSL alone writes four).
+        const auto types = record_types(run.answers.front());
+        ASSERT_FALSE(types.empty());
+        EXPECT_EQ(types.front(), 0x16);
+        EXPECT_EQ(types.back(), 0x17);
+        EXPECT_EQ(application_records(run.answers.front()), 1U);
+    }
+}
+
+TEST(WebTls, FlightLargerThanARecordTakesTheFewestRecords) {
+    TempDir files;
+    const auto cert = files.path() / "cert.pem";
+    const auto key = files.path() / "key.pem";
+    write_large_certificate(cert, key, 20000);
+    std::string error;
+    const auto server = mtdd::detail::TlsServerContext::load(cert, key, error);
+    ASSERT_TRUE(server) << error;
+    const auto run = run_front_handshake(server, "TLS_AES_128_GCM_SHA256");
+    EXPECT_EQ(run.status, mtdd::detail::TlsFront::Status::done);
+    EXPECT_TRUE(run.client_done);
+    ASSERT_FALSE(run.answers.empty());
+    EXPECT_EQ(application_records(run.answers.front()), 2U);
+}
+
+TEST(WebTls, HelloRetryRequestKeepsTheFlightInOneRecord) {
+    TempDir files;
+    const auto cert = files.path() / "cert.pem";
+    const auto key = files.path() / "key.pem";
+    write_certificate(cert, key);
+    std::string error;
+    const auto server = mtdd::detail::TlsServerContext::load(cert, key, error);
+    ASSERT_TRUE(server) << error;
+    ASSERT_EQ(SSL_CTX_set1_groups_list(server->get(), "P-256"), 1);
+    // The client's only key share is X25519: the server asks again for P-256.
+    const auto run = run_front_handshake(server, "TLS_AES_128_GCM_SHA256", "X25519:P-256");
+    EXPECT_EQ(run.status, mtdd::detail::TlsFront::Status::done);
+    EXPECT_TRUE(run.client_done);
+    ASSERT_GE(run.answers.size(), 2U);
+    EXPECT_EQ(application_records(run.answers[0]), 0U);  // HelloRetryRequest in the clear
+    EXPECT_EQ(application_records(run.answers[1]), 1U);
+}
+
+TEST(WebTls, ClientWithBadFinishedGetsAnAlertItCanRead) {
+    TempDir files;
+    const auto cert = files.path() / "cert.pem";
+    const auto key = files.path() / "key.pem";
+    write_certificate(cert, key);
+    std::string error;
+    const auto server = mtdd::detail::TlsServerContext::load(cert, key, error);
+    ASSERT_TRUE(server) << error;
+    mtdd::detail::TlsFront front(server);
+    const std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> context(SSL_CTX_new(TLS_client_method()), SSL_CTX_free);
+    const std::unique_ptr<SSL, decltype(&SSL_free)> client(SSL_new(context.get()), SSL_free);
+    BIO* incoming = BIO_new(BIO_s_mem());
+    BIO* outgoing = BIO_new(BIO_s_mem());
+    SSL_set_bio(client.get(), incoming, outgoing);
+    SSL_set_connect_state(client.get());
+    std::array<std::uint8_t, 65536> wire{};
+    ASSERT_EQ(SSL_get_error(client.get(), SSL_do_handshake(client.get())), SSL_ERROR_WANT_READ);
+    auto bytes = BIO_read(outgoing, wire.data(), static_cast<int>(wire.size()));
+    ASSERT_GT(bytes, 0);
+    Bytes flight;
+    ASSERT_EQ(front.feed(std::span(wire).first(static_cast<std::size_t>(bytes)), flight),
+              mtdd::detail::TlsFront::Status::more);
+    BIO_write(incoming, flight.data(), static_cast<int>(flight.size()));
+    ASSERT_EQ(SSL_do_handshake(client.get()), 1);  // the repacked flight verifies
+    bytes = BIO_read(outgoing, wire.data(), static_cast<int>(wire.size()));
+    ASSERT_GT(bytes, 0);
+    wire[static_cast<std::size_t>(bytes) - 1] ^= 0x01;  // break the Finished record's tag
+    Bytes alert;
+    EXPECT_EQ(front.feed(std::span(wire).first(static_cast<std::size_t>(bytes)), alert),
+              mtdd::detail::TlsFront::Status::failed);
+    // The alert is written under the application keys, past the repacked
+    // epoch, and reaches the client intact.
+    ASSERT_FALSE(alert.empty());
+    BIO_write(incoming, alert.data(), static_cast<int>(alert.size()));
+    std::array<std::uint8_t, 16> sink{};
+    EXPECT_LE(SSL_read(client.get(), sink.data(), static_cast<int>(sink.size())), 0);
+    EXPECT_EQ(SSL_get_error(client.get(), -1), SSL_ERROR_SSL);
+    char reason[256] = {};
+    ERR_error_string_n(ERR_peek_last_error(), reason, sizeof(reason));
+    EXPECT_NE(std::string(reason).find("alert"), std::string::npos) << reason;
+    ERR_clear_error();
 }
