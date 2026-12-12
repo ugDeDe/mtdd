@@ -138,3 +138,12 @@ if(BUILD_TESTING)
   target_link_libraries(runtime_support_tests PRIVATE mtdd_options Threads::Threads GTest::gtest_main)
   gtest_discover_tests(runtime_support_tests PROPERTIES TIMEOUT 30)
 endif()
+
+# Per-connection cost benchmark (tools/bench_connections.cpp); built on request:
+# cmake --build BUILD --target mtdd_bench_connections
+if(BUILD_TESTING AND TARGET mtdd_runtime AND TARGET mtdd_web)
+  add_executable(mtdd_bench_connections EXCLUDE_FROM_ALL tools/bench_connections.cpp)
+  target_link_libraries(mtdd_bench_connections PRIVATE mtdd_runtime mtdd_web GTest::gtest)
+  # GCC false positive inside the inlined fake ME of the test fixture at -O2.
+  target_compile_options(mtdd_bench_connections PRIVATE -Wno-array-bounds)
+endif()
