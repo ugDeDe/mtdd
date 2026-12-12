@@ -2208,6 +2208,63 @@ TEST(WebGateway, StallNeedsBackoffWithoutAcksForTheWholePeriod) {
     }
 }
 
+TEST(WebGateway, StallCheckSettlesOnlyWithNothingInFlightOrQueued) {
+    using mtdd::web::TcpProgress;
+    const std::chrono::steady_clock::time_point none{};
+    const auto t0 = std::chrono::steady_clock::now();
+    EXPECT_TRUE(mtdd::web::stall_settled(TcpProgress{0, 5000, 0, 0, true}, none));
+    // Data unacknowledged or not yet sent, a backoff, a running stall clock,
+    // or a kernel that cannot say what is queued: keep checking.
+    EXPECT_FALSE(mtdd::web::stall_settled(TcpProgress{0, 5000, 1, 0, true}, none));
+    EXPECT_FALSE(mtdd::web::stall_settled(TcpProgress{0, 5000, 0, 10, true}, none));
+    EXPECT_FALSE(mtdd::web::stall_settled(TcpProgress{1, 5000, 0, 0, true}, none));
+    EXPECT_FALSE(mtdd::web::stall_settled(TcpProgress{0, 5000, 0, 0, true}, t0));
+    EXPECT_FALSE(mtdd::web::stall_settled(TcpProgress{0, 5000, 0, 0, false}, none));
+}
+
+// An idle carrier socket whose bytes were all acknowledged is read once by
+// the 1 Hz stall check, then skipped until the gateway writes to it again.
+TEST(WebGateway, StallCheckSkipsSettledSocketsUntilTheNextWrite) {
+    Harness h([](mtdd::WebConfig& web) { web.stall = 30s; });
+    Front front(h.gateway->port());
+    const auto bootstrap = h.bridge(front);
+    ASSERT_FALSE(bootstrap.empty());
+    Response created;
+    const auto token = h.create(front, bootstrap, created);
+    ASSERT_FALSE(token.empty());
+    const int fd = connect_loopback(h.gateway->port());
+    ASSERT_GE(fd, 0);
+    const std::string upgrade = std::string("GET /api/v1/ws HTTP/1.1\r\nHost: ") + kHost +
+                                "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
+                                "Sec-WebSocket-Protocol: tproxy-v1." + token + "\r\n\r\n";
+    ASSERT_TRUE(send_all(fd, text_of(upgrade)));
+    Bytes carry;
+    Response switched;
+    ASSERT_TRUE(read_response(fd, switched, carry));
+    ASSERT_EQ(switched.status, 101);
+    // Two sockets (the front's and the WebSocket), idle: a first read each,
+    // then none. Without the skip it is two per second.
+    ASSERT_TRUE(wait_for([&] { return h.gateway->counters().stall_probes >= 2; }, 3000ms));
+    std::this_thread::sleep_for(500ms);
+    const auto settled = h.gateway->counters().stall_probes;
+    std::this_thread::sleep_for(3200ms);
+    EXPECT_EQ(h.gateway->counters().stall_probes, settled);
+
+    // A write unsettles the socket: the next check reads it again.
+    StreamCrypto stream(2);
+    const Bytes payload(100, 0x6b);
+    Bytes batch = frame_bytes(FrameType::open, 5);
+    append(batch, frame_bytes(FrameType::data, 5, stream.first_bytes(payload)));
+    ASSERT_TRUE(send_all(fd, ws_client_frame(0x2, batch)));
+    std::uint8_t opcode = 0;
+    Bytes message;
+    ASSERT_TRUE(read_ws_frame(fd, carry, opcode, message));
+    EXPECT_TRUE(wait_for([&] { return h.gateway->counters().stall_probes > settled; }, 2500ms));
+    EXPECT_EQ(h.gateway->counters().stalled, 0U);
+    ::close(fd);
+}
+
 TEST(WebGateway, BridgeScriptServesTheLoopbackParentBoundary) {
     run_bridge_under_node("websocket", "port");
 }

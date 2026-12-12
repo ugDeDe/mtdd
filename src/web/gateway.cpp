@@ -38,6 +38,7 @@
 #include <cerrno>
 #include <charconv>
 #include <chrono>
+#include <cstddef>
 #include <cstring>
 #include <iostream>
 #include <mutex>
@@ -265,6 +266,7 @@ struct AtomicCounters {
                kRtcBridgeEndNames.size()> rtc_bridge_ends{};
     std::array<Histogram, kRtcBridgeEndNames.size()> rtc_bridge_silence_ms{};
     std::atomic<std::uint64_t> stalled{0};
+    std::atomic<std::uint64_t> stall_probes{0};
     std::atomic<std::uint64_t> stripe_sockets{0};
     std::atomic<std::uint64_t> stripe_retired{0};
     std::atomic<std::uint64_t> stripe_frozen{0};
@@ -431,6 +433,9 @@ struct Loop {
         // Since when the client has acknowledged nothing while data waits
         // and TCP retransmits (epoch = not stalling).
         Clock::time_point stall_since{};
+        // stall_settled() at the last check and nothing sent since: the
+        // stall check skips its TCP_INFO read. flush() clears it.
+        bool stall_settled{false};
         bool v2{false};               // resumable carrier protocol (tproxy-v2)
         std::uint64_t ws_ack{0};      // v2: the client's last downlink batch
         bool ws_rotation{false};      // v2: a planned replacement (".r")
@@ -3085,6 +3090,7 @@ struct Loop {
                                         conn.out.size() - conn.out_offset, MSG_NOSIGNAL);
             if (sent > 0) {
                 conn.out_offset += static_cast<std::size_t>(sent);
+                conn.stall_settled = false;
             } else if (sent < 0 && errno == EINTR) {
                 continue;
             } else if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
@@ -3098,6 +3104,7 @@ struct Loop {
         if (conn.out.empty() && conn.decoy_eof && !conn.client_write_shut) {
             (void)::shutdown(conn.fd.get(), SHUT_WR);
             conn.client_write_shut = true;
+            conn.stall_settled = false;  // the FIN is in flight
             // A response FIN doesn't acknowledge the upload. Bound the
             // remaining drain even if the client keeps sending.
             conn.deadline = Clock::now() + kDecoyUploadGrace;
@@ -3131,6 +3138,7 @@ struct Loop {
                                         conn.out.size() - conn.out_offset, MSG_NOSIGNAL);
             if (sent > 0) {
                 conn.out_offset += static_cast<std::size_t>(sent);
+                conn.stall_settled = false;
                 if (conn.stripe) conn.stripe_tx += static_cast<std::uint64_t>(sent);
                 continue;
             }
@@ -3251,13 +3259,18 @@ struct Loop {
     // probes) and no ACK has come for web.stall. Some mobile networks freeze a connection this
     // way, silently and in both directions; a v2 bridge resumes on a new
     // socket, which reaches us while this one would still look alive.
-    bool stalled(Conn& conn, Clock::time_point now) const {
-        if (conn.via_h2) return false;
+    bool stalled(Conn& conn, Clock::time_point now) {
+        if (conn.via_h2 || conn.stall_settled) return false;
         tcp_info info{};
         socklen_t length = sizeof(info);
+        counters.stall_probes.fetch_add(1, std::memory_order_relaxed);
         if (::getsockopt(conn.fd.get(), IPPROTO_TCP, TCP_INFO, &info, &length) != 0) return false;
-        const TcpProgress progress{info.tcpi_backoff, info.tcpi_last_ack_recv};
-        return stall_step(progress, now, conn.stall_since, web.stall);
+        const TcpProgress progress{info.tcpi_backoff, info.tcpi_last_ack_recv, info.tcpi_unacked,
+                                   info.tcpi_notsent_bytes,
+                                   length >= offsetof(tcp_info, tcpi_notsent_bytes) + sizeof(info.tcpi_notsent_bytes)};
+        if (stall_step(progress, now, conn.stall_since, web.stall)) return true;
+        conn.stall_settled = stall_settled(progress, conn.stall_since);
+        return false;
     }
 
     void drop_stalled(Clock::time_point now) {
@@ -3593,6 +3606,7 @@ GatewayCounters Gateway::counters() const {
         c.rtc_channel_ends[i].silence_ms.load(out.rtc_channel_ends[i].silence_ms);
     }
     out.stalled = c.stalled.load(std::memory_order_relaxed);
+    out.stall_probes = c.stall_probes.load(std::memory_order_relaxed);
     out.stripe_sockets = c.stripe_sockets.load(std::memory_order_relaxed);
     out.stripe_retired = c.stripe_retired.load(std::memory_order_relaxed);
     out.stripe_frozen = c.stripe_frozen.load(std::memory_order_relaxed);
@@ -3614,6 +3628,11 @@ bool stall_step(const TcpProgress& progress, std::chrono::steady_clock::time_poi
         return false;
     }
     return now - since >= stall;
+}
+
+bool stall_settled(const TcpProgress& progress, std::chrono::steady_clock::time_point since) {
+    return progress.has_notsent && progress.backoff == 0 && progress.unacked == 0 && progress.notsent == 0 &&
+           since == std::chrono::steady_clock::time_point{};
 }
 
 }  // namespace mtdd::web

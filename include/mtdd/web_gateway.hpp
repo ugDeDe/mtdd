@@ -165,6 +165,7 @@ struct GatewayCounters {
         rtc_bridge_ends{};
     std::array<RtcHistogram, kRtcBridgeEndNames.size()> rtc_bridge_silence_ms{};
     std::uint64_t stalled{0};       // carrier sockets dropped as frozen (web.stall)
+    std::uint64_t stall_probes{0};  // TCP_INFO reads of the stall check
     std::uint64_t stripe_sockets{0};  // WebSockets that joined a striped session
     std::uint64_t stripe_retired{0};  // striped sockets closed at their volume limit
     std::uint64_t stripe_frozen{0};   // striped sockets left with an unacked batch (web.stripe_resend_ms)
@@ -181,9 +182,18 @@ struct GatewayCounters {
 struct TcpProgress {
     std::uint32_t backoff{0};      // tcpi_backoff
     std::uint32_t last_ack_ms{0};  // tcpi_last_ack_recv
+    std::uint32_t unacked{0};      // tcpi_unacked (segments)
+    std::uint32_t notsent{0};      // tcpi_notsent_bytes
+    bool has_notsent{false};       // the kernel reported tcpi_notsent_bytes
 };
 bool stall_step(const TcpProgress& progress, std::chrono::steady_clock::time_point now,
                 std::chrono::steady_clock::time_point& since, std::chrono::seconds stall);
+// After a stall_step() that found no stall: nothing of ours is in flight or
+// queued in the kernel and no stall clock runs. Such a socket cannot start to
+// back off (retransmits and zero-window probes need data, a FIN needs a
+// shutdown) until the gateway writes to it again, so its next checks may be
+// skipped until then.
+bool stall_settled(const TcpProgress& progress, std::chrono::steady_clock::time_point since);
 
 class Gateway {
 public:
