@@ -111,11 +111,11 @@ void Runtime::Impl::finish_eof_clients(Time now, bool force) {
             // client EPOLLOUT being dispatched. Re-evaluate the Direct mask even
             // when no DC FIN is pending, otherwise a half-closed client can keep
             // the DC read side disarmed forever (idle_timeout).
-            if (client->route == Client::Route::direct && client->direct_token != 0) {
+            if (client->route == Client::Route::direct && client->direct_view().token != 0) {
                 update_direct_interest(*client);
             }
             const bool direct_pending = client->route == Client::Route::direct &&
-                                        client->direct_out && !client->direct_out->empty();
+                                        client->direct_backlog();
             if (direct_pending) {
                 detail::direct_drain_telemetry().pumps.fetch_add(1, std::memory_order_relaxed);
             }
@@ -133,18 +133,18 @@ void Runtime::Impl::finish_eof_clients(Time now, bool force) {
             // read_eof_at + shutdown_timeout expiry below remains the bound, so
             // this is not an indefinite half-close wait.
             const bool direct_open =
-                client->route == Client::Route::direct && client->direct_fd.valid() &&
-                !client->direct_eof;
+                client->route == Client::Route::direct && client->direct_view().fd.valid() &&
+                !client->direct_view().eof;
             const bool drained = client->c2s.empty() && !client_wants_write(*client) &&
                                  !client->awaiting_reply && !direct_open &&
-                                 (!client->direct_out || client->direct_out->empty());
+                                 !client->direct_backlog();
             // Nothing left to deliver except a hoped-for ME reply: the peer has
             // closed its side, so wait only a short grace instead of the full
             // shutdown_timeout. Each such client holds a socket in CLOSE_WAIT
             // and a conn id on the shared ME writer.
             const bool reply_only = client->awaiting_reply && client->c2s.empty() &&
                                     !client_wants_write(*client) && !direct_open &&
-                                    (!client->direct_out || client->direct_out->empty());
+                                    !client->direct_backlog();
             const Time expiry =
                 client->read_eof_at + (reply_only ? std::min<std::chrono::nanoseconds>(
                                                         detail::kEofReplyGrace,

@@ -443,7 +443,8 @@ void Runtime::Impl::handle_client(Client& client, std::uint32_t events, Time now
             handle_fallback_client(client, events, now);
             return;
         }
-        if (client.route == Client::Route::direct && client.direct_flush.pending()) {
+        if (client.route == Client::Route::direct &&
+            client.direct_view().flush.pending()) {
             pump_direct_c2s(client);
             if (clients_.find(token) == clients_.end()) return;
         }
@@ -1475,12 +1476,12 @@ void Runtime::Impl::feed_client_tls(Client& client, std::span<const std::uint8_t
             return;
         }
         try {
-            client.direct_encrypt->apply(plain_buffer_);
+            client.direct_view().encrypt->apply(plain_buffer_);
         } catch (const std::exception&) {
             close_client(token);
             return;
         }
-        if (!client.direct_out || !client.direct_fd.valid()) {
+        if (!client.direct_view().out || !client.direct_view().fd.valid()) {
             close_client(token);
             return;
         }

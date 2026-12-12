@@ -179,7 +179,7 @@ void Runtime::Impl::feed_tls_front(Client& client, Time now) {
 void Runtime::Impl::start_own_site(Client& client, Time now) {
     // The socket now reads and writes plain HTTP through kernel TLS: the same
     // byte relay as masking, to the fixed local site.
-    if (!client.c2b) client.c2b.emplace(config_.connection_queue_bytes);
+    if (!client.fb().c2b) client.fb().c2b.emplace(config_.connection_queue_bytes);
     client.phase = Client::Phase::fallback;
     client.last_activity = now;
     reaccount(client);

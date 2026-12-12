@@ -429,7 +429,7 @@ bool Runtime::Impl::append_fallback_bytes(Client& client, io::ByteQueue& queue,
     if (bytes.size() > queue.max_bytes() - queue.bytes()) return false;
     const auto status = queue.append(bytes);
     if (status != io::AppendStatus::ok) {
-        const bool c2b = client.c2b && &queue == &*client.c2b;
+        const bool c2b = client.c2b() == &queue;
         stats_.add_backpressure(c2b ? control::Direction::client_to_server
                                     : control::Direction::server_to_client);
         reaccount(client);
@@ -494,8 +494,8 @@ bool Runtime::Impl::start_fallback(Client& client, std::span<const std::uint8_t>
     const std::size_t c2b_capacity =
         std::max(config_.connection_queue_bytes,
                  protocol::kFakeTlsMaxClientHello + 5U * protocol::kFakeTlsMaxHelloRecords + 64U);
-    if (!client.c2b) {
-        client.c2b.emplace(c2b_capacity);
+    if (!client.fb().c2b) {
+        client.fb().c2b.emplace(c2b_capacity);
     }
     if (config_.fallback_proxy_protocol && fallback_enabled()) {
         // The fixed local target learns the client address: PROXY v2 before
@@ -504,7 +504,7 @@ bool Runtime::Impl::start_fallback(Client& client, std::span<const std::uint8_t>
         const auto destination = local ? to_protocol_endpoint(*local) : std::nullopt;
         const auto header =
             protocol::encode_proxy_v2(client.peer, destination ? *destination : client.peer);
-        if (client.c2b->append(header) != io::AppendStatus::ok) {
+        if (client.fb().c2b->append(header) != io::AppendStatus::ok) {
             reaccount(client);
             close_client(client.token);
             return true;
@@ -512,11 +512,11 @@ bool Runtime::Impl::start_fallback(Client& client, std::span<const std::uint8_t>
     }
     if (!prefetched.empty()) {
         if (!budget_allows(prefetched.size() + 1024U) ||
-            prefetched.size() > client.c2b->max_bytes()) {
+            prefetched.size() > client.fb().c2b->max_bytes()) {
             close_client(client.token);
             return true;
         }
-        const auto status = client.c2b->append(prefetched);
+        const auto status = client.fb().c2b->append(prefetched);
         if (status != io::AppendStatus::ok) {
             reaccount(client);
             close_client(client.token);
@@ -570,7 +570,7 @@ bool Runtime::Impl::start_fallback(Client& client, std::span<const std::uint8_t>
 void Runtime::Impl::connect_masking_backend(
     Client& client, const std::vector<std::pair<std::string, std::uint16_t>>& targets, Time now,
     bool automatic) {
-    client.backend_token = add_target(Target{Kind::fallback_backend, nullptr, client.token});
+    client.fb().backend_token = add_target(Target{Kind::fallback_backend, nullptr, client.token});
     auto connected = io::FdResult{};
     std::unique_ptr<protocol::Socks5Client> socks;
     bool dialled = false;
@@ -604,12 +604,12 @@ void Runtime::Impl::connect_masking_backend(
         close_client(client.token);
         return;
     }
-    client.backend = std::move(connected.fd);
-    client.backend_socks = std::move(socks);
-    client.backend_connecting = true;
+    client.fb().backend = std::move(connected.fd);
+    client.fb().backend_socks = std::move(socks);
+    client.fb().backend_connecting = true;
     client.deadline_kind = Client::DeadlineKind::fallback_connect;
-    deadlines_.set(client.backend_token, now + config_.handshake_timeout);
-    client.fallback_tracked = true;
+    deadlines_.set(client.fb().backend_token, now + config_.handshake_timeout);
+    client.fb().fallback_tracked = true;
     fallback_clients_.push_back(client.token);
     reaccount(client);
     update_fallback_client_interest(client);
@@ -620,7 +620,8 @@ void Runtime::Impl::connect_masking_backend(
 void Runtime::Impl::update_fallback_client_interest(Client& client) {
     if (client.token == 0 || !client.fd.valid()) return;
     std::uint32_t desired = 0;
-    const bool source_room = client.c2b && client.c2b->bytes() < client.c2b->max_bytes();
+    const io::ByteQueue* c2b = client.c2b();
+    const bool source_room = c2b && c2b->bytes() < c2b->max_bytes();
     if (!client.read_eof && !client.draining && !client.budget_paused &&
         !client.close_requested && source_room) {
         desired |= EPOLLIN;
@@ -631,52 +632,57 @@ void Runtime::Impl::update_fallback_client_interest(Client& client) {
 }
 
 void Runtime::Impl::update_fallback_backend_interest(Client& client) {
-    if (client.backend_token == 0 || !client.backend.valid()) return;
+    if (client.fb().backend_token == 0 || !client.fb().backend.valid()) return;
     std::uint32_t desired = 0;
-    if (client.backend_connecting) {
+    if (client.fb().backend_connecting) {
         // Through SOCKS5 the proxy's handshake reply is read after the connect;
         // nothing of c2b is written before the handshake is done.
-        desired |= client.backend_socks && client.backend_socks->started() ? EPOLLIN : EPOLLOUT;
+        desired |= client.fb().backend_socks && client.fb().backend_socks->started() ? EPOLLIN
+                                                                                     : EPOLLOUT;
     } else {
         const bool room = client.out && client.out->bytes() < client.out->max_bytes();
-        if (!client.backend_eof && !client.backend_budget_paused && room) desired |= EPOLLIN;
-        if (!client.backend_fin_pending && !client.backend_eof) desired |= EPOLLRDHUP;
-        if (client.c2b && !client.c2b->empty()) desired |= EPOLLOUT;
+        if (!client.fb().backend_eof && !client.fb().backend_budget_paused && room) {
+            desired |= EPOLLIN;
+        }
+        if (!client.fb().backend_fin_pending && !client.fb().backend_eof) desired |= EPOLLRDHUP;
+        if (client.fb().c2b && !client.fb().c2b->empty()) desired |= EPOLLOUT;
     }
-    set_interest(client.backend_token, client.backend.get(), client.backend_armed, desired);
+    set_interest(client.fb().backend_token, client.fb().backend.get(), client.fb().backend_armed,
+                 desired);
 }
 
 void Runtime::Impl::on_fallback_connected(Client& client, Time now) {
-    if (!client.backend.valid()) {
+    if (!client.fb().backend.valid()) {
         close_client(client.token);
         return;
     }
     int error = 0;
     socklen_t length = sizeof(error);
-    if (::getsockopt(client.backend.get(), SOL_SOCKET, SO_ERROR, &error, &length) != 0 ||
+    if (::getsockopt(client.fb().backend.get(), SOL_SOCKET, SO_ERROR, &error, &length) != 0 ||
         error != 0) {
         close_client(client.token);
         return;
     }
-    if (client.backend_socks &&
-        client.backend_socks->status() != protocol::Socks5Client::Status::Done) {
+    if (client.fb().backend_socks &&
+        client.fb().backend_socks->status() != protocol::Socks5Client::Status::Done) {
         // Connected to the SOCKS5 proxy; entered again once its handshake is Done.
-        if (client.backend_socks->started()) return;
-        if (socks_start(client.backend.get(), *client.backend_socks) == SocksProgress::failed) {
+        if (client.fb().backend_socks->started()) return;
+        if (socks_start(client.fb().backend.get(), *client.fb().backend_socks) ==
+            SocksProgress::failed) {
             close_client(client.token);
             return;
         }
         update_fallback_backend_interest(client);
         return;
     }
-    client.backend_connecting = false;
+    client.fb().backend_connecting = false;
     client.last_activity = now;
     // The fallback backend carries the same small MTProto records as the ME
     // route; Nagle would add the same avoidable latency here.
-    (void)io::set_tcp_nodelay(client.backend.get());
-    (void)io::set_tcp_keepalive(client.backend.get());
+    (void)io::set_tcp_nodelay(client.fb().backend.get());
+    (void)io::set_tcp_keepalive(client.fb().backend.get());
     client.deadline_kind = Client::DeadlineKind::fallback_idle;
-    deadlines_.set(client.backend_token, now + config_.idle_timeout);
+    deadlines_.set(client.fb().backend_token, now + config_.idle_timeout);
     update_fallback_client_interest(client);
     update_fallback_backend_interest(client);
     pump_fallback_c2b(client);
@@ -685,7 +691,7 @@ void Runtime::Impl::on_fallback_connected(Client& client, Time now) {
 
 void Runtime::Impl::read_fallback_client(Client& client, Time now) {
     if (client.draining || client.budget_paused || client.read_eof || client.close_requested) return;
-    if (!client.c2b) return;
+    if (!client.fb().c2b) return;
     if (!budget_allows(detail::kClientReadReservation)) {
         client.budget_paused = true;
         paused_clients_.push_back(client.token);
@@ -696,7 +702,7 @@ void Runtime::Impl::read_fallback_client(Client& client, Time now) {
     const std::uint64_t token = client.token;
     std::size_t total = 0;
     while (total < detail::kReadBatch) {
-        const std::size_t room = client.c2b->max_bytes() - client.c2b->bytes();
+        const std::size_t room = client.fb().c2b->max_bytes() - client.fb().c2b->bytes();
         if (room == 0) {
             stats_.add_backpressure(control::Direction::client_to_server);
             break;
@@ -708,7 +714,7 @@ void Runtime::Impl::read_fallback_client(Client& client, Time now) {
             total += bytes;
             touch(client, now);
             if (!append_fallback_bytes(
-                    client, *client.c2b,
+                    client, *client.fb().c2b,
                     std::span<const std::uint8_t>(read_buffer_).first(bytes))) {
                 return;
             }
@@ -733,11 +739,11 @@ void Runtime::Impl::read_fallback_client(Client& client, Time now) {
 }
 
 void Runtime::Impl::read_fallback_backend(Client& client, Time now) {
-    if (client.backend_connecting || client.backend_eof) return;
+    if (client.fb().backend_connecting || client.fb().backend_eof) return;
     if (!client.out) return;
     if (!budget_allows(detail::kClientReadReservation)) {
-        if (!client.backend_budget_paused) {
-            client.backend_budget_paused = true;
+        if (!client.fb().backend_budget_paused) {
+            client.fb().backend_budget_paused = true;
             paused_clients_.push_back(client.token);
         }
         stats_.add_backpressure(control::Direction::server_to_client);
@@ -753,7 +759,7 @@ void Runtime::Impl::read_fallback_backend(Client& client, Time now) {
             break;
         }
         const std::size_t limit = std::min(detail::kReadBatch - total, room);
-        const ssize_t received = ::recv(client.backend.get(), read_buffer_.data(), limit,
+        const ssize_t received = ::recv(client.fb().backend.get(), read_buffer_.data(), limit,
                                         MSG_DONTWAIT);
         if (received > 0) {
             const auto bytes = static_cast<std::size_t>(received);
@@ -765,8 +771,8 @@ void Runtime::Impl::read_fallback_backend(Client& client, Time now) {
                 return;
             }
         } else if (received == 0) {
-            client.backend_eof = true;
-            client.backend_fin_pending = true;
+            client.fb().backend_eof = true;
+            client.fb().backend_fin_pending = true;
             update_fallback_backend_interest(client);
             break;
         } else if (errno == EINTR) {
@@ -785,9 +791,10 @@ void Runtime::Impl::read_fallback_backend(Client& client, Time now) {
 
 void Runtime::Impl::pump_fallback_c2b(Client& client) {
     const std::uint64_t token = client.token;
-    if (client.backend.valid() && !client.backend_connecting && client.c2b) {
-        while (!client.c2b->empty()) {
-            const auto result = client.c2b->flush_to(client.backend.get(), detail::kWriteBatch);
+    if (client.fb().backend.valid() && !client.fb().backend_connecting && client.fb().c2b) {
+        while (!client.fb().c2b->empty()) {
+            const auto result =
+                client.fb().c2b->flush_to(client.fb().backend.get(), detail::kWriteBatch);
             if (result.status == io::FlushStatus::error) {
                 close_client(token);
                 return;
@@ -795,9 +802,9 @@ void Runtime::Impl::pump_fallback_c2b(Client& client) {
             if (result.bytes_written > 0) touch(client, Clock::now());
             if (result.status != io::FlushStatus::drained) break;
         }
-        if (client.c2b->empty() && client.read_eof && !client.backend_write_shutdown) {
-            ::shutdown(client.backend.get(), SHUT_WR);
-            client.backend_write_shutdown = true;
+        if (client.fb().c2b->empty() && client.read_eof && !client.fb().backend_write_shutdown) {
+            ::shutdown(client.fb().backend.get(), SHUT_WR);
+            client.fb().backend_write_shutdown = true;
         }
     }
     reaccount(client);
@@ -817,9 +824,9 @@ void Runtime::Impl::pump_fallback_b2c(Client& client) {
             if (result.bytes_written > 0) touch(client, Clock::now());
             if (result.status != io::FlushStatus::drained) break;
         }
-        if (client.out->empty() && client.backend_eof && !client.client_write_shutdown) {
+        if (client.out->empty() && client.fb().backend_eof && !client.fb().client_write_shutdown) {
             ::shutdown(client.fd.get(), SHUT_WR);
-            client.client_write_shutdown = true;
+            client.fb().client_write_shutdown = true;
         }
     }
     reaccount(client);
@@ -862,14 +869,14 @@ void Runtime::Impl::handle_fallback_backend(Client& client, std::uint32_t events
         close_client(token);
         return;
     }
-    if (client.backend_connecting) {
+    if (client.fb().backend_connecting) {
         if ((events & EPOLLHUP) != 0) {
             close_client(token);
             return;
         }
-        if (client.backend_socks && client.backend_socks->started()) {
+        if (client.fb().backend_socks && client.fb().backend_socks->started()) {
             if ((events & (EPOLLIN | EPOLLRDHUP)) == 0) return;
-            const auto progress = socks_read(client.backend.get(), *client.backend_socks);
+            const auto progress = socks_read(client.fb().backend.get(), *client.fb().backend_socks);
             if (progress == SocksProgress::failed) {
                 close_client(token);
             } else if (progress == SocksProgress::done) {
@@ -889,7 +896,7 @@ void Runtime::Impl::handle_fallback_backend(Client& client, std::uint32_t events
         // Backend fully closed: keep the client pair only long enough to flush
         // the already-read B2C bytes, then close. This avoids a level-triggered
         // HUP spin and an unbounded retained pair.
-        client.backend_eof = true;
+        client.fb().backend_eof = true;
         close_fallback_backend(client);
         client.deadline_kind = Client::DeadlineKind::fallback_idle;
         deadlines_.set(client.token, now + config_.idle_timeout);
@@ -897,25 +904,26 @@ void Runtime::Impl::handle_fallback_backend(Client& client, std::uint32_t events
         return;
     }
     if ((events & EPOLLRDHUP) != 0) {
-        client.backend_fin_pending = true;
-        client.backend_fin_at = now;
+        client.fb().backend_fin_pending = true;
+        client.fb().backend_fin_at = now;
         update_fallback_backend_interest(client);
     }
     if ((events & EPOLLOUT) != 0) pump_fallback_c2b(client);
 }
 
 void Runtime::Impl::close_fallback_backend(Client& client) {
-    if (client.backend_token == 0 && !client.backend.valid()) return;
-    deadlines_.erase(client.backend_token);
-    if (client.backend.valid()) {
-        set_interest(client.backend_token, client.backend.get(), client.backend_armed, 0);
+    if (client.fb().backend_token == 0 && !client.fb().backend.valid()) return;
+    deadlines_.erase(client.fb().backend_token);
+    if (client.fb().backend.valid()) {
+        set_interest(client.fb().backend_token, client.fb().backend.get(),
+                     client.fb().backend_armed, 0);
     }
-    remove_target(client.backend_token);
-    client.backend.close();
-    client.backend_token = 0;
-    client.backend_armed = 0;
-    client.backend_connecting = false;
-    client.backend_eof = true;
+    remove_target(client.fb().backend_token);
+    client.fb().backend.close();
+    client.fb().backend_token = 0;
+    client.fb().backend_armed = 0;
+    client.fb().backend_connecting = false;
+    client.fb().backend_eof = true;
 }
 
 void Runtime::Impl::on_fallback_deadline(Client& client, Time now) {
@@ -929,7 +937,7 @@ void Runtime::Impl::on_fallback_deadline(Client& client, Time now) {
         close_client(client.token);
     } else {
         const std::uint64_t token =
-            client.backend_token != 0 ? client.backend_token : client.token;
+            client.fb().backend_token != 0 ? client.fb().backend_token : client.token;
         deadlines_.set(token, client.last_activity + idle);
     }
 }
@@ -950,8 +958,8 @@ void Runtime::Impl::finish_fallback_pairs(Time now) {
             close_client(token);
             continue;
         }
-        if (client.backend_fin_pending && !client.backend_eof &&
-            now >= client.backend_fin_at + config_.shutdown_timeout) {
+        if (client.fb().backend_fin_pending && !client.fb().backend_eof &&
+            now >= client.fb().backend_fin_at + config_.shutdown_timeout) {
             stats_.add_backpressure(control::Direction::server_to_client);
             stats_.connection_rejected(control::RejectReason::other);
             close_client(token);
@@ -961,11 +969,12 @@ void Runtime::Impl::finish_fallback_pairs(Time now) {
         if (clients_.find(token) == clients_.end()) continue;
         pump_fallback_b2c(*clients_.find(token)->second);
         if (clients_.find(token) == clients_.end()) continue;
-        const bool c2b_empty = !client.c2b || client.c2b->empty();
+        const bool c2b_empty = !client.fb().c2b || client.fb().c2b->empty();
         const bool b2c_empty = !client.out || client.out->empty();
-        const bool backend_gone = !client.backend.valid();
+        const bool backend_gone = !client.fb().backend.valid();
         const bool done =
-            b2c_empty && ((client.read_eof && client.backend_eof && c2b_empty) || backend_gone);
+            b2c_empty &&
+            ((client.read_eof && client.fb().backend_eof && c2b_empty) || backend_gone);
         if (done || client.close_requested || (stopping_ && now >= shutdown_deadline_)) {
             close_client(token);
         } else {

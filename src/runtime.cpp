@@ -603,15 +603,15 @@ void Runtime::Impl::run() {
                         trim_idle_client(*client);
                     }
                     queued += client->s2c_wire.size() + client->c2s_capacity;
-                    if (client->c2b) queued += client->c2b->bytes();
+                    if (client->c2b()) queued += client->c2b()->bytes();
                     if (client->out) pending_write += client->out->bytes();
                     if (client->tls) relay += client->tls->retained_bytes();
                     if (client->decoder) relay += client->decoder->retained_bytes();
-                    if (client->direct_out) {
+                    if (client->direct_view().out) {
                         // Direct keeps its client->DC backlog here; include it in
                         // the diagnostic gauges or an exhausted budget looks idle.
-                        queued += client->direct_out->bytes();
-                        pending_write += client->direct_out->bytes();
+                        queued += client->direct_view().out->bytes();
+                        pending_write += client->direct_view().out->bytes();
                     }
                     if (client->route == Client::Route::direct) {
                         ++direct_active[client->route_dc];
@@ -1013,7 +1013,7 @@ void Runtime::Impl::handle_event(const Target& target, std::uint32_t events, Tim
         Client& client = *found->second;
         // The target table is authoritative for this backend registration; it
         // is removed on close, so no stale pointer/token can reach this branch.
-        if (!client.backend.valid()) break;
+        if (!client.fallback_link || !client.fallback_link->backend.valid()) break;
         handle_fallback_backend(client, events, now);
         break;
     }
@@ -1053,20 +1053,20 @@ void Runtime::Impl::process_deadlines(Time now) {
                 if (found == clients_.end()) continue;
                 Client& client = *found->second;
                 if (client.route != Client::Route::direct) continue;
-                if (client.direct_connecting) {
+                if (client.direct_view().connecting) {
                     ++direct_connect_fail_[client.route_dc];
                     close_client(client.token);
-                } else if ((client.direct_eof &&
-                            now >= client.direct_eof_at + config_.shutdown_timeout) ||
-                           (client.direct_fin_pending && !client.direct_eof &&
-                            now >= client.direct_fin_at + config_.shutdown_timeout)) {
+                } else if ((client.direct_view().eof &&
+                            now >= client.direct_view().eof_at + config_.shutdown_timeout) ||
+                           (client.direct_view().fin_pending && !client.direct_view().eof &&
+                            now >= client.direct_view().fin_at + config_.shutdown_timeout)) {
                     close_client(client.token);
                 }
             } else if (kind == Kind::fallback_backend) {
                 const auto found = clients_.find(owner);
                 if (found == clients_.end()) continue;
                 Client& client = *found->second;
-                if (client.backend_token == token) on_fallback_deadline(client, now);
+                if (client.backend_token() == token) on_fallback_deadline(client, now);
             }
         } catch (...) {
             if (kind == Kind::client) close_client(token);

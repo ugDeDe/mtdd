@@ -525,26 +525,27 @@ TEST(MeAudit, DirectSendQueuesOnlyUnwrittenBytesAndPreservesOrder) {
     mtdd::Runtime::Impl::Client client;
     if (!reactor.epoll_.valid()) reactor.epoll_.reset(::epoll_create1(EPOLL_CLOEXEC));
     ASSERT_TRUE(reactor.epoll_.valid());
-    client.direct_token = reactor.add_target({mtdd::Runtime::Impl::Kind::direct_backend, nullptr, 1});
+    client.direct().token =
+        reactor.add_target({mtdd::Runtime::Impl::Kind::direct_backend, nullptr, 1});
     int sockets[2];
     ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets), 0);
-    client.direct_fd.reset(sockets[0]);
+    client.direct().fd.reset(sockets[0]);
     mtdd::io::UniqueFd peer(sockets[1]);
-    client.direct_out.emplace(128 * 1024);
+    client.direct().out.emplace(128 * 1024);
     const int small = 4096;
     ASSERT_EQ(::setsockopt(sockets[0], SOL_SOCKET, SO_SNDBUF, &small, sizeof(small)), 0);
     const Bytes first(32, 1), bulk(65536, 2), last(256, 3);
     ASSERT_TRUE(reactor.send_direct_bytes(client, first));
-    EXPECT_EQ(client.direct_out->capacity_bytes(), 0U);
+    EXPECT_EQ(client.direct().out->capacity_bytes(), 0U);
     ASSERT_TRUE(reactor.send_direct_bytes(client, bulk));
-    const auto pending = client.direct_out->bytes();
+    const auto pending = client.direct().out->bytes();
     ASSERT_GT(pending, 0U);
     ASSERT_LT(pending, bulk.size());
-    EXPECT_NE(client.direct_armed & EPOLLOUT, 0U);
-    EXPECT_FALSE(client.direct_flush.pending());
+    EXPECT_NE(client.direct().armed & EPOLLOUT, 0U);
+    EXPECT_FALSE(client.direct().flush.pending());
     ASSERT_TRUE(reactor.send_direct_bytes(client, last));
-    EXPECT_FALSE(client.direct_flush.pending());
-    EXPECT_EQ(client.direct_out->bytes(), pending + last.size());
+    EXPECT_FALSE(client.direct().flush.pending());
+    EXPECT_EQ(client.direct().out->bytes(), pending + last.size());
     Bytes expected = first;
     expected.insert(expected.end(), bulk.begin(), bulk.end());
     expected.insert(expected.end(), last.begin(), last.end());
@@ -557,12 +558,12 @@ TEST(MeAudit, DirectSendQueuesOnlyUnwrittenBytesAndPreservesOrder) {
     }
     EXPECT_EQ(received, expected);
     EXPECT_EQ(reactor.direct_tx_bytes_[client.route_dc], expected.size());
-    EXPECT_TRUE(client.direct_out->empty());
-    EXPECT_EQ(client.direct_armed & EPOLLOUT, 0U);
+    EXPECT_TRUE(client.direct().out->empty());
+    EXPECT_EQ(client.direct().armed & EPOLLOUT, 0U);
 
-    client.direct_connecting = true;
+    client.direct().connecting = true;
     ASSERT_TRUE(reactor.send_direct_bytes(client, first));
-    EXPECT_EQ(client.direct_out->bytes(), first.size());
+    EXPECT_EQ(client.direct().out->bytes(), first.size());
     EXPECT_EQ(reactor.direct_tx_bytes_[client.route_dc], expected.size());
 }
 
@@ -572,19 +573,67 @@ TEST(MeAudit, DrainingAnIdleQueueMakesItEligibleForAnotherTrim) {
     mtdd::Runtime::Impl::Client client;
     int sockets[2];
     ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets), 0);
-    client.direct_fd.reset(sockets[0]);
+    client.direct().fd.reset(sockets[0]);
     mtdd::io::UniqueFd peer(sockets[1]);
-    client.direct_out.emplace(4096);
-    ASSERT_EQ(client.direct_out->append(Bytes(256, 1)), mtdd::io::AppendStatus::ok);
+    client.direct().out.emplace(4096);
+    ASSERT_EQ(client.direct().out->append(Bytes(256, 1)), mtdd::io::AppendStatus::ok);
     reactor.trim_idle_client(client);
     EXPECT_TRUE(client.idle_trimmed);
-    EXPECT_EQ(client.direct_out->bytes(), 256U);
+    EXPECT_EQ(client.direct().out->bytes(), 256U);
     reactor.flush_direct(client);
-    ASSERT_TRUE(client.direct_out->empty());
+    ASSERT_TRUE(client.direct().out->empty());
     EXPECT_FALSE(client.idle_trimmed);
     reactor.trim_idle_client(client);
     EXPECT_EQ(client.accounted, 0U);
     EXPECT_TRUE(client.idle_trimmed);
+}
+
+// Direct and fallback state lives outside Client: the shared paths (accounting,
+// idle trim, gauges, close) read it without creating it, so an ME client never
+// pays for it, and closing a client releases what was created.
+TEST(MeAudit, RouteSideStateIsCreatedOnlyOnFirstUse) {
+    AuditReactor test("route-state");
+    auto& reactor = *test.reactor;
+    auto owned = std::make_unique<mtdd::Runtime::Impl::Client>();
+    auto& client = *owned;
+    client.token = 4242;
+    reactor.reaccount(client);
+    reactor.trim_idle_client(client);
+    EXPECT_EQ(client.direct_link, nullptr);
+    EXPECT_EQ(client.fallback_link, nullptr);
+    EXPECT_FALSE(client.direct_backlog());
+    EXPECT_EQ(client.direct_view().token, 0U);
+    EXPECT_FALSE(client.direct_view().out.has_value());
+    EXPECT_EQ(client.c2b(), nullptr);
+    EXPECT_EQ(client.backend_token(), 0U);
+
+    client.direct().out.emplace(4096);
+    ASSERT_EQ(client.direct().out->append(Bytes(16, 1)), mtdd::io::AppendStatus::ok);
+    EXPECT_TRUE(client.direct_backlog());
+    client.fb().c2b.emplace(4096);
+    ASSERT_EQ(client.fb().c2b->append(Bytes(8, 2)), mtdd::io::AppendStatus::ok);
+    ASSERT_NE(client.c2b(), nullptr);
+    EXPECT_EQ(client.c2b()->bytes(), 8U);
+    reactor.reaccount(client);
+    EXPECT_EQ(client.accounted,
+              client.direct().out->capacity_bytes() + client.c2b()->capacity_bytes());
+
+    int sockets[2];
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets), 0);
+    client.direct().fd.reset(sockets[0]);
+    mtdd::io::UniqueFd peer(sockets[1]);
+    reactor.clients_.emplace(client.token, std::move(owned));
+    reactor.close_client(4242);
+    EXPECT_EQ(reactor.clients_.count(4242), 0U);
+    char byte = 0;
+    EXPECT_EQ(::recv(peer.get(), &byte, 1, 0), 0) << "the Direct socket outlived its client";
+
+    mtdd::Runtime::Impl::Client recycled;
+    recycled.direct().token = 1;
+    recycled.fb().backend_token = 2;
+    recycled = mtdd::Runtime::Impl::Client{};
+    EXPECT_EQ(recycled.direct_link, nullptr);
+    EXPECT_EQ(recycled.fallback_link, nullptr);
 }
 
 TEST(MeAudit, LiveQuotaReloadAndCloseAffectOnlyTheMatchingUsersRemainingSessions) {

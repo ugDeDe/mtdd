@@ -131,7 +131,7 @@ bool Runtime::Impl::start_direct(Client& client, std::int16_t dc, Time now) {
     client.route = Client::Route::direct;
     client.route_dc = dc;
     try {
-        client.direct_out.emplace(config_.connection_queue_bytes);
+        client.direct().out.emplace(config_.connection_queue_bytes);
     } catch (const std::exception&) {
         ++direct_connect_fail_[dc];
         close_client(client.token);
@@ -176,24 +176,24 @@ bool Runtime::Impl::start_direct(Client& client, std::int16_t dc, Time now) {
     std::array<std::uint8_t, 16> iv{};
     std::copy_n(header.begin() + 8, 32, key.begin());
     std::copy_n(header.begin() + 40, 16, iv.begin());
-    client.direct_encrypt = std::make_unique<protocol::crypto::AesCtr>(key, iv);
+    client.direct().encrypt = std::make_unique<protocol::crypto::AesCtr>(key, iv);
 
     std::array<std::uint8_t, 32> read_key{};
     std::array<std::uint8_t, 16> read_iv{};
     for (std::size_t i = 0; i < 32; ++i) read_key[i] = header[63 - 8 - i];
     for (std::size_t i = 0; i < 16; ++i) read_iv[i] = header[63 - 40 - i];
-    client.direct_decrypt = std::make_unique<protocol::crypto::AesCtr>(read_key, read_iv);
+    client.direct().decrypt = std::make_unique<protocol::crypto::AesCtr>(read_key, read_iv);
 
     std::array<std::uint8_t, 64> encrypted = header;
-    client.direct_encrypt->apply(encrypted);
+    client.direct().encrypt->apply(encrypted);
     std::copy(encrypted.begin() + 56, encrypted.end(), header.begin() + 56);
-    if (client.direct_out->append(header) != io::AppendStatus::ok) {
+    if (client.direct().out->append(header) != io::AppendStatus::ok) {
         ++direct_connect_fail_[dc];
         close_client(client.token);
         return false;
     }
 
-    client.direct_token =
+    client.direct().token =
         add_target(Target{Kind::direct_backend, nullptr, client.token});
     auto dialed = dial({}, host, port);
     auto connected = std::move(dialed.connected);
@@ -202,15 +202,15 @@ bool Runtime::Impl::start_direct(Client& client, std::int16_t dc, Time now) {
         close_client(client.token);
         return false;
     }
-    client.direct_fd = std::move(connected.fd);
-    client.direct_socks = std::move(dialed.socks);
+    client.direct().fd = std::move(connected.fd);
+    client.direct().socks = std::move(dialed.socks);
     // Small MTProto records: Nagle adds avoidable latency on the opt-in Direct
     // route too. Advisory only (errors are ignored, documented Linux target).
-    (void)io::set_tcp_nodelay(client.direct_fd.get());
+    (void)io::set_tcp_nodelay(client.direct().fd.get());
     // A SOCKS5 handshake keeps the socket "connecting" after the TCP connect.
-    client.direct_connecting = connected.in_progress || client.direct_socks != nullptr;
+    client.direct().connecting = connected.in_progress || client.direct().socks != nullptr;
     client.last_activity = now;
-    deadlines_.set(client.direct_token, now + config_.handshake_timeout);
+    deadlines_.set(client.direct().token, now + config_.handshake_timeout);
     reaccount(client);
     update_direct_interest(client);
     if (connected.in_progress) return true;
@@ -219,43 +219,44 @@ bool Runtime::Impl::start_direct(Client& client, std::int16_t dc, Time now) {
 }
 
 void Runtime::Impl::update_direct_interest(Client& client) {
-    if (client.direct_token == 0 || !client.direct_fd.valid()) return;
+    if (client.direct().token == 0 || !client.direct().fd.valid()) return;
     std::uint32_t desired = 0;
-    if (client.direct_connecting) {
-        desired |= client.direct_socks && client.direct_socks->started() ? EPOLLIN : EPOLLOUT;
+    if (client.direct().connecting) {
+        desired |= client.direct().socks && client.direct().socks->started() ? EPOLLIN : EPOLLOUT;
     } else {
         const bool room = client.out && client.out->bytes() < client.out->max_bytes();
-        if (!client.direct_eof && !client.direct_budget_paused && !client.rate_pause_s2c) {
+        if (!client.direct().eof && !client.direct().budget_paused && !client.rate_pause_s2c) {
             // While paused, keep EPOLLIN out of the mask or a level-triggered
             // epoll wakes forever on the unread DC bytes. RDHUP is persistent
             // once seen, so it is also removed during pause and after latching
             // direct_fin_pending; only recv()==0 latches EOF.
             if (room) desired |= EPOLLIN;
-            if (!client.direct_fin_pending) desired |= EPOLLRDHUP;
+            if (!client.direct().fin_pending) desired |= EPOLLRDHUP;
         }
-        if (client.direct_out && !client.direct_out->empty()) desired |= EPOLLOUT;
+        if (client.direct().out && !client.direct().out->empty()) desired |= EPOLLOUT;
     }
-    set_interest(client.direct_token, client.direct_fd.get(), client.direct_armed, desired);
+    set_interest(client.direct().token, client.direct().fd.get(), client.direct().armed, desired);
 }
 
 void Runtime::Impl::on_direct_connected(Client& client, Time now) {
-    if (!client.direct_fd.valid()) {
+    if (!client.direct().fd.valid()) {
         close_client(client.token);
         return;
     }
     int error = 0;
     socklen_t length = sizeof(error);
-    if (::getsockopt(client.direct_fd.get(), SOL_SOCKET, SO_ERROR, &error, &length) != 0 ||
+    if (::getsockopt(client.direct().fd.get(), SOL_SOCKET, SO_ERROR, &error, &length) != 0 ||
         error != 0) {
         ++direct_connect_fail_[client.route_dc];
         close_client(client.token);
         return;
     }
-    if (client.direct_socks &&
-        client.direct_socks->status() != protocol::Socks5Client::Status::Done) {
+    if (client.direct().socks &&
+        client.direct().socks->status() != protocol::Socks5Client::Status::Done) {
         // Connected to the SOCKS5 proxy; entered again once its handshake is Done.
-        if (client.direct_socks->started()) return;
-        if (socks_start(client.direct_fd.get(), *client.direct_socks) == SocksProgress::failed) {
+        if (client.direct().socks->started()) return;
+        if (socks_start(client.direct().fd.get(), *client.direct().socks) ==
+            SocksProgress::failed) {
             ++direct_connect_fail_[client.route_dc];
             close_client(client.token);
             return;
@@ -263,8 +264,8 @@ void Runtime::Impl::on_direct_connected(Client& client, Time now) {
         update_direct_interest(client);
         return;
     }
-    client.direct_connecting = false;
-    deadlines_.erase(client.direct_token);
+    client.direct().connecting = false;
+    deadlines_.erase(client.direct().token);
     client.last_activity = now;
     // "accepted" means an established upstream connection, not an attempt. The
     // handshake result is also only successful once SO_ERROR is clear; a failed
@@ -279,13 +280,13 @@ void Runtime::Impl::on_direct_connected(Client& client, Time now) {
 
 bool Runtime::Impl::send_direct_bytes(Client& client, std::span<const std::uint8_t> wire) {
     const auto token = client.token;
-    auto& out = *client.direct_out;
+    auto& out = *client.direct().out;
     // Never overtake the obfuscated header, a SOCKS handshake or queued data.
     // Keep the queue bound even when the kernel could accept a larger write.
     const bool immediate =
-        !client.direct_connecting && out.empty() && wire.size() <= out.max_bytes();
+        !client.direct().connecting && out.empty() && wire.size() <= out.max_bytes();
     if (immediate) {
-        const auto sent = ::send(client.direct_fd.get(), wire.data(), wire.size(),
+        const auto sent = ::send(client.direct().fd.get(), wire.data(), wire.size(),
                                  MSG_DONTWAIT | MSG_NOSIGNAL);
         if (sent > 0) {
             const auto written = static_cast<std::size_t>(sent);
@@ -311,19 +312,19 @@ bool Runtime::Impl::send_direct_bytes(Client& client, std::span<const std::uint8
     // A short write already tried the socket. Wait for writability rather
     // than issuing another send at the end of the same read event.
     if (immediate) update_direct_interest(client);
-    if ((client.direct_armed & EPOLLOUT) == 0) client.direct_flush.mark();
+    if ((client.direct().armed & EPOLLOUT) == 0) client.direct().flush.mark();
     return true;
 }
 
 void Runtime::Impl::flush_direct(Client& client) {
-    (void)client.direct_flush.take();
-    if (!client.direct_fd.valid() || !client.direct_out) return;
+    (void)client.direct().flush.take();
+    if (!client.direct().fd.valid() || !client.direct().out) return;
     // Not before the connect (and a SOCKS5 handshake) completed: the queue is
     // flushed by on_direct_connected(), and a byte written into a SOCKS5
     // handshake would corrupt it.
-    if (client.direct_connecting) return;
-    while (!client.direct_out->empty()) {
-        const auto result = client.direct_out->flush_to(client.direct_fd.get(),
+    if (client.direct().connecting) return;
+    while (!client.direct().out->empty()) {
+        const auto result = client.direct().out->flush_to(client.direct().fd.get(),
                                                         detail::kWriteBatch);
         if (result.bytes_written > 0) {
             direct_tx_bytes_[client.route_dc] += result.bytes_written;
@@ -351,14 +352,14 @@ void Runtime::Impl::pump_direct_c2s(Client& client) {
 }
 
 void Runtime::Impl::read_direct_backend(Client& client, Time now) {
-    if (client.direct_connecting || client.direct_eof || !client.out) return;
+    if (client.direct().connecting || client.direct().eof || !client.out) return;
     if (client.rate_pause_s2c) return;  // resumed by process_rate_resumes()
     if (client.rate_down != 0 && rate_gate(client, control::Direction::server_to_client, now)) {
         return;
     }
     if (!budget_allows(detail::kDirectReadReservation)) {
-        if (!client.direct_budget_paused) {
-            client.direct_budget_paused = true;
+        if (!client.direct().budget_paused) {
+            client.direct().budget_paused = true;
             paused_clients_.push_back(client.token);
             stats_.direct_budget_pause(client.route_dc);
             stats_.add_backpressure(control::Direction::server_to_client);
@@ -381,7 +382,7 @@ void Runtime::Impl::read_direct_backend(Client& client, Time now) {
             break;
         }
         const std::size_t limit = std::min(detail::kReadBatch - total, room);
-        const ssize_t received = ::recv(client.direct_fd.get(), read_buffer_.data(), limit,
+        const ssize_t received = ::recv(client.direct().fd.get(), read_buffer_.data(), limit,
                                         MSG_DONTWAIT);
         if (received > 0) {
             const auto bytes = static_cast<std::size_t>(received);
@@ -393,7 +394,7 @@ void Runtime::Impl::read_direct_backend(Client& client, Time now) {
             // up in as few records as possible and in one send below, instead
             // of a queue copy plus an EPOLLOUT round trip per chunk.
             auto plain = std::span<std::uint8_t>(read_buffer_).first(bytes);
-            client.direct_decrypt->apply(plain);
+            client.direct().decrypt->apply(plain);
             if (client.tls->send(std::span<const std::uint8_t>(plain), client.s2c_batch,
                                  &client.s2c_open_record) != protocol::Status::Ok) {
                 close_client(token);
@@ -432,9 +433,9 @@ void Runtime::Impl::read_direct_backend(Client& client, Time now) {
         client.s2c_open_record = protocol::FakeTlsConnection::kNoOpenRecord;
     }
     if (eof) {
-        client.direct_eof = true;
-        client.direct_fin_pending = false;
-        client.direct_eof_at = now;
+        client.direct().eof = true;
+        client.direct().fin_pending = false;
+        client.direct().eof_at = now;
         client.awaiting_reply = false;
         direct_eof_clients_.push_back(token);
     }
@@ -451,14 +452,14 @@ void Runtime::Impl::handle_direct_backend(Client& client, std::uint32_t events, 
     if ((events & EPOLLERR) != 0) {
         // A refused/failed non-blocking connect surfaces here before
         // on_direct_connected(); otherwise it would close without being counted.
-        if (client.direct_connecting) ++direct_connect_fail_[client.route_dc];
+        if (client.direct().connecting) ++direct_connect_fail_[client.route_dc];
         close_client(client.token);
         return;
     }
-    if (client.direct_connecting) {
-        if (client.direct_socks && client.direct_socks->started()) {
+    if (client.direct().connecting) {
+        if (client.direct().socks && client.direct().socks->started()) {
             if ((events & (EPOLLIN | EPOLLHUP | EPOLLRDHUP)) == 0) return;
-            const auto progress = socks_read(client.direct_fd.get(), *client.direct_socks);
+            const auto progress = socks_read(client.direct().fd.get(), *client.direct().socks);
             if (progress == SocksProgress::failed) {
                 ++direct_connect_fail_[client.route_dc];
                 close_client(client.token);
@@ -480,17 +481,17 @@ void Runtime::Impl::handle_direct_backend(Client& client, std::uint32_t events, 
         pump_direct_c2s(client);
         if (clients_.find(client.token) == clients_.end()) return;
     }
-    if ((events & (EPOLLRDHUP | EPOLLHUP)) != 0 && !client.direct_eof) {
+    if ((events & (EPOLLRDHUP | EPOLLHUP)) != 0 && !client.direct().eof) {
         // A FIN is not EOF. Latch the pending state, stop level-triggered
         // RDHUP, and drain until recv()==0 (EOF) or the shutdown bound.
-        if (!client.direct_fin_pending) {
-            client.direct_fin_pending = true;
-            client.direct_fin_at = now;
-            deadlines_.set(client.direct_token, now + config_.shutdown_timeout);
+        if (!client.direct().fin_pending) {
+            client.direct().fin_pending = true;
+            client.direct().fin_at = now;
+            deadlines_.set(client.direct().token, now + config_.shutdown_timeout);
         }
         update_direct_interest(client);
         const bool room = client.out && client.out->bytes() < client.out->max_bytes();
-        if (room && !client.direct_budget_paused && !client.rate_pause_s2c) {
+        if (room && !client.direct().budget_paused && !client.rate_pause_s2c) {
             read_direct_backend(client, now);
             if (clients_.find(client.token) == clients_.end()) return;
         }
@@ -505,12 +506,12 @@ void Runtime::Impl::finish_direct_eof(Time now) {
         const auto found = clients_.find(token);
         if (found == clients_.end()) continue;
         Client& client = *found->second;
-        if (client.route != Client::Route::direct || !client.direct_eof) continue;
+        if (client.route != Client::Route::direct || !client.direct().eof) continue;
         const bool drained = (!client.out || client.out->empty()) &&
                              client.s2c_wire.empty() && client.c2s.empty() &&
-                             (!client.direct_out || client.direct_out->empty());
+                             !client.direct_backlog();
         if (drained || client.close_requested ||
-            now >= client.direct_eof_at + config_.shutdown_timeout) {
+            now >= client.direct().eof_at + config_.shutdown_timeout) {
             close_client(token);
         } else {
             remaining.push_back(token);

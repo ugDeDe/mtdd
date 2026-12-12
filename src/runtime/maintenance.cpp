@@ -207,7 +207,7 @@ void Runtime::Impl::retire_aged_clients(Time now) {
             client.rate_pause_c2s || client.rate_pause_s2c || client.in_s2c_batch ||
             !client.c2s.empty() || (client.out && !client.out->empty()) ||
             client.s2c_offset < client.s2c_wire.size() ||
-            (client.direct_out && !client.direct_out->empty())) {
+            client.direct_backlog()) {
             continue;
         }
         due.push_back(token);
@@ -289,8 +289,8 @@ void Runtime::Impl::reaccount(Client& client) {
     if (client.tls) next += client.tls->retained_bytes();
     if (client.decoder) next += client.decoder->retained_bytes();
     if (client.out) next += client.out->capacity_bytes();
-    if (client.c2b) next += client.c2b->capacity_bytes();
-    if (client.direct_out) next += client.direct_out->capacity_bytes();
+    if (const auto* c2b = client.c2b()) next += c2b->capacity_bytes();
+    if (client.direct_view().out) next += client.direct_view().out->capacity_bytes();
     next += client.s2c_wire.capacity();
     next += client.held_server_hello.capacity();
     next += client.s2c_batch.capacity();
@@ -364,20 +364,22 @@ void Runtime::Impl::unpause_clients_if_possible(Time now) {
         if (found == clients_.end()) continue;
         Client& client = *found->second;
         bool keep = false;
-        if (client.direct_budget_paused) {
+        if (client.direct_view().budget_paused) {
             if (!direct_can_resume) {
                 keep = true;
             } else {
-                client.direct_budget_paused = false;
+                client.direct().budget_paused = false;
                 // EPOLLIN (and a FIN-induced readable state) resumes the read.
                 // Do not call read_direct_backend() here: it may push a new
                 // pause token while this vector is being iterated.
                 update_direct_interest(client);
             }
         }
-        const bool was_other = client.budget_paused || client.backend_budget_paused;
+        bool* backend_paused =
+            client.fallback_link ? &client.fallback_link->backend_budget_paused : nullptr;
+        const bool was_other = client.budget_paused || (backend_paused && *backend_paused);
         client.budget_paused = false;
-        client.backend_budget_paused = false;
+        if (backend_paused) *backend_paused = false;
         if (was_other) {
             update_client_interest(client);
             if (client.phase == Client::Phase::fallback) update_fallback_backend_interest(client);
@@ -481,7 +483,7 @@ void Runtime::Impl::shutdown_pump(Time now) {
             const auto current = clients_.find(token);
             if (current == clients_.end()) continue;
             const bool drained = (!current->second->out || current->second->out->empty()) &&
-                                 (!current->second->c2b || current->second->c2b->empty());
+                                 (!current->second->c2b() || current->second->c2b()->empty());
             if (drained || current->second->close_requested || now >= shutdown_deadline_) {
                 closing.push_back(token);
             }
@@ -496,12 +498,11 @@ void Runtime::Impl::shutdown_pump(Time now) {
         // A FIN whose tail has not reached recv()==0 is not drained even if the
         // user-space queues happen to be empty.
         const bool direct_tail =
-            current->second->direct_fin_pending && !current->second->direct_eof;
+            current->second->direct_view().fin_pending && !current->second->direct_view().eof;
         const bool drained = (!current->second->out || current->second->out->empty()) &&
                              current->second->s2c_wire.empty() &&
                              current->second->c2s.empty() && !current->second->awaiting_reply &&
-                             (!current->second->direct_out ||
-                              current->second->direct_out->empty()) &&
+                             !current->second->direct_backlog() &&
                              !direct_tail;
         if (drained || current->second->close_requested || now >= shutdown_deadline_) {
             closing.push_back(token);

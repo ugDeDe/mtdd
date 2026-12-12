@@ -199,7 +199,7 @@ void DeviceTable::prune(Clock::time_point now, std::chrono::seconds window,
 
 bool Runtime::Impl::register_device(Client& client, std::uint64_t auth_key_id, Time now) {
     client.device_scan_left = 0;
-    client.direct_scan_skip = 0;
+    if (client.direct_link) client.direct_link->scan_skip = 0;
     if (client.device_registered || auth_key_id == 0 || client.user_name.empty()) return true;
     // A real key: this address hosts a real client (suspect detection).
     if (config_.suspects) shared_->suspects.mark_real(client.peer, now);
@@ -246,30 +246,30 @@ bool Runtime::Impl::scan_direct_auth_key(Client& client, std::span<const std::ui
     // inspected; the relayed bytes are never modified.
     std::size_t offset = 0;
     while (client.device_scan_left != 0 && offset < plain.size()) {
-        if (client.direct_scan_skip != 0) {
+        if (client.direct().scan_skip != 0) {
             const std::size_t take =
-                std::min<std::size_t>(client.direct_scan_skip, plain.size() - offset);
-            client.direct_scan_skip -= static_cast<std::uint32_t>(take);
+                std::min<std::size_t>(client.direct().scan_skip, plain.size() - offset);
+            client.direct().scan_skip -= static_cast<std::uint32_t>(take);
             offset += take;
             continue;
         }
-        const std::size_t want = client.direct_scan_head.size() - client.direct_scan_have;
+        const std::size_t want = client.direct().scan_head.size() - client.direct().scan_have;
         const std::size_t take = std::min(want, plain.size() - offset);
-        std::memcpy(client.direct_scan_head.data() + client.direct_scan_have,
+        std::memcpy(client.direct().scan_head.data() + client.direct().scan_have,
                     plain.data() + offset, take);
-        client.direct_scan_have = static_cast<std::uint8_t>(client.direct_scan_have + take);
+        client.direct().scan_have = static_cast<std::uint8_t>(client.direct().scan_have + take);
         offset += take;
-        if (client.direct_scan_have < client.direct_scan_head.size()) break;
+        if (client.direct().scan_have < client.direct().scan_head.size()) break;
         std::uint32_t length = 0;
         std::uint64_t key = 0;
-        for (int i = 3; i >= 0; --i) length = (length << 8) | client.direct_scan_head[i];
-        for (int i = 11; i >= 4; --i) key = (key << 8) | client.direct_scan_head[i];
+        for (int i = 3; i >= 0; --i) length = (length << 8) | client.direct().scan_head[i];
+        for (int i = 11; i >= 4; --i) key = (key << 8) | client.direct().scan_head[i];
         length &= 0x7fffffffU;
         if (client.watched) {
-            watch_frame(client, std::span<const std::uint8_t>(client.direct_scan_head).subspan(4),
+            watch_frame(client, std::span<const std::uint8_t>(client.direct().scan_head).subspan(4),
                         length);
         }
-        client.direct_scan_have = 0;
+        client.direct().scan_have = 0;
         --client.device_scan_left;
         if (key != 0) return register_device(client, key, now);
         if (client.zero_key_frames != 255) ++client.zero_key_frames;
@@ -277,13 +277,15 @@ bool Runtime::Impl::scan_direct_auth_key(Client& client, std::span<const std::ui
         // header. req_DH_params / set_client_DH_params prove a key is being
         // created from this address (see the ME path in client.cpp).
         std::uint32_t constructor = 0;
-        for (int i = 27; i >= 24; --i) constructor = (constructor << 8) | client.direct_scan_head[i];
+        for (int i = 27; i >= 24; --i) {
+            constructor = (constructor << 8) | client.direct().scan_head[i];
+        }
         if (constructor == 0xd712e4beU || constructor == 0xf5045f1fU) {
             client.saw_req_dh = true;
             shared_->suspects.mark_real(client.peer, now);
         }
         // Skip the rest of this frame (we already consumed 24 payload bytes).
-        client.direct_scan_skip = length > 24 ? length - 24 : 0;
+        client.direct().scan_skip = length > 24 ? length - 24 : 0;
     }
     return true;
 }

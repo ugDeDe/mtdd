@@ -53,7 +53,8 @@ std::size_t Runtime::Impl::pipe_input(std::uint64_t token, std::span<const std::
         consume_client_bytes(client, data.subspan(taken, size), now);
         taken += size;
         if (clients_.find(token) == clients_.end()) return taken;
-        if (client.route == Client::Route::direct && client.direct_flush.pending()) {
+        if (client.route == Client::Route::direct &&
+            client.direct_view().flush.pending()) {
             pump_direct_c2s(client);
             if (clients_.find(token) == clients_.end()) return taken;
         }
@@ -72,7 +73,9 @@ void Runtime::Impl::pipe_output(std::uint64_t token) {
     pump_client_out(client);
     if (clients_.find(token) == clients_.end()) return;
     // Room in `out` again: a Direct route reads its DC again.
-    if (client.route == Client::Route::direct && client.direct_token != 0) update_direct_interest(client);
+    if (client.route == Client::Route::direct && client.direct_view().token != 0) {
+        update_direct_interest(client);
+    }
     pump_c2s(client, Clock::now());
     if (clients_.find(token) == clients_.end()) return;
     enqueue_ready(client);

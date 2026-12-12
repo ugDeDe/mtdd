@@ -426,9 +426,9 @@ void Runtime::Impl::update_c2s_backpressure(Client& client) {
     std::size_t target = 0;
     std::size_t slack = detail::kReadBatch + protocol::kFakeTlsMaxRecordBody;
     if (client.route == Client::Route::direct) {
-        if (!client.direct_out) return;
-        backlog = client.direct_out->bytes();
-        hard_limit = client.direct_out->max_bytes();
+        if (!client.direct_view().out) return;
+        backlog = client.direct_view().out->bytes();
+        hard_limit = client.direct_view().out->max_bytes();
         target = hard_limit;
     } else {
         backlog = client.c2s_capacity;
@@ -602,7 +602,7 @@ void Runtime::Impl::close_client(std::uint64_t token, bool record_pending_handsh
         clients_by_conn_.erase(client.conn_id);
         client.conn_registered = false;
     }
-    if (client.backend_token != 0) close_fallback_backend(client);
+    if (client.backend_token() != 0) close_fallback_backend(client);
 
     deadlines_.erase(token);
     // No EPOLL_CTL_DEL: close() below removes the descriptor from the epoll
@@ -625,12 +625,15 @@ void Runtime::Impl::close_client(std::uint64_t token, bool record_pending_handsh
         if (bound_me->clients > 0) --bound_me->clients;
         client.me = nullptr;
     }
-    if (client.direct_token != 0) {
-        deadlines_.erase(client.direct_token);
-        remove_target(client.direct_token);
-        client.direct_token = 0;
+    if (client.direct_link) {
+        auto& direct = *client.direct_link;
+        if (direct.token != 0) {
+            deadlines_.erase(direct.token);
+            remove_target(direct.token);
+            direct.token = 0;
+        }
+        direct.fd.close();
     }
-    client.direct_fd.close();
     remove_target(token);
     // TCP_USER_TIMEOUT also governs the orphaned socket after close(): with
     // 90 s a client that never ACKs our FIN kept FIN_WAIT1 for 90 s instead of
@@ -679,8 +682,10 @@ void Runtime::Impl::trim_idle_client(Client& client) {
     // The Direct upstream queue holds one retained 16 KiB block after its first
     // append (the 64-byte obfuscated2 header). Without this it would stay
     // charged to the global budget for every idle Direct connection.
-    if (client.direct_out) client.direct_out->release_idle();
-    if (client.c2b) client.c2b->release_idle();
+    if (client.direct_link && client.direct_link->out) {
+        client.direct_link->out->release_idle();
+    }
+    if (auto* c2b = client.c2b()) c2b->release_idle();
     if (client.tls) client.tls->release_idle();
     if (client.decoder) client.decoder->release_idle();
     // Staged TLS wire is only releasable when every staged byte was already

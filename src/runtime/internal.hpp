@@ -1720,51 +1720,94 @@ struct Runtime::Impl {
         // it to the low watermark. See update_c2s_backpressure().
         bool c2s_backpressured{false};
         // Raw-TLS fallback pair state (phase == fallback). `out` is the
-        // backend->client queue; c2b is client->backend.
-        io::UniqueFd backend;
-        std::uint64_t backend_token{0};
-        std::optional<io::ByteQueue> c2b;
-        std::uint32_t backend_armed{0};
-        bool backend_connecting{false};
-        bool backend_eof{false};
-        bool backend_fin_pending{false};
-        Time backend_fin_at{};
-        bool backend_budget_paused{false};
-        bool backend_write_shutdown{false};
-        bool client_write_shutdown{false};
-        bool fallback_tracked{false};
+        // backend->client queue; c2b is client->backend. Most connections
+        // never fall back, so it lives outside Client and fb() creates it on
+        // first use; a recycled Client frees it.
+        struct FallbackLink {
+            io::UniqueFd backend;
+            std::uint64_t backend_token{0};
+            std::optional<io::ByteQueue> c2b;
+            std::uint32_t backend_armed{0};
+            bool backend_connecting{false};
+            bool backend_eof{false};
+            bool backend_fin_pending{false};
+            Time backend_fin_at{};
+            bool backend_budget_paused{false};
+            bool backend_write_shutdown{false};
+            bool client_write_shutdown{false};
+            bool fallback_tracked{false};
+            // SOCKS5 upstream handshake of the masking socket; the socket
+            // counts as connecting until it is Done.
+            std::unique_ptr<protocol::Socks5Client> backend_socks;
+        };
+        std::unique_ptr<FallbackLink> fallback_link;
+        FallbackLink& fb() {
+            if (!fallback_link) fallback_link = std::make_unique<FallbackLink>();
+            return *fallback_link;
+        }
+        // Read-only checks that must not create the state.
+        [[nodiscard]] std::uint64_t backend_token() const noexcept {
+            return fallback_link ? fallback_link->backend_token : 0;
+        }
+        [[nodiscard]] io::ByteQueue* c2b() const noexcept {
+            return fallback_link && fallback_link->c2b ? &*fallback_link->c2b : nullptr;
+        }
 
         // Direct Telegram DC route (opt-in per signed DC). The client's FakeTLS
         // state stays independent; the direct socket owns its own obfuscated2
         // stream. The authenticated padded-intermediate bytes are relayed
         // verbatim, never decoded and re-framed.
-        io::UniqueFd direct_fd;
-        std::uint64_t direct_token{0};
-        std::uint32_t direct_armed{0};
-        bool direct_connecting{false};
-        bool direct_eof{false};
-        Time direct_eof_at{};
-        // RDHUP only says a FIN is queued; like the client path, EOF is latched
-        // only on recv()==0. While set, RDHUP is removed from the interest mask
-        // (level-triggered) and EPOLLIN stays armed while the client queue has
-        // room so the tail can be drained.
-        bool direct_fin_pending{false};
-        Time direct_fin_at{};
-        // The DC->client budget gate refused a read event. While set EPOLLIN is
-        // removed so a level-triggered reactor cannot spin on unread data.
-        bool direct_budget_paused{false};
-        std::optional<io::ByteQueue> direct_out;
-        // One or more client records were appended since the last upstream
-        // flush. The read event drains the whole client batch (up to kReadBatch)
-        // and then flushes once, instead of one sendmsg per FakeTLS record.
-        // Pending data always remains covered by EPOLLOUT.
-        detail::DirectFlushGate direct_flush;
-        std::unique_ptr<protocol::crypto::AesCtr> direct_encrypt;
-        std::unique_ptr<protocol::crypto::AesCtr> direct_decrypt;
-        // SOCKS5 upstream handshakes of the Direct DC and masking sockets;
-        // the socket counts as connecting until they are Done.
-        std::unique_ptr<protocol::Socks5Client> direct_socks;
-        std::unique_ptr<protocol::Socks5Client> backend_socks;
+        // Only Direct connections need this state, so it lives outside Client:
+        // direct() creates it on first use, direct_view() reads it (defaults when
+        // absent) and a recycled Client frees it.
+        struct DirectLink {
+            io::UniqueFd fd;
+            std::uint64_t token{0};
+            std::uint32_t armed{0};
+            bool connecting{false};
+            bool eof{false};
+            Time eof_at{};
+            // RDHUP only says a FIN is queued; like the client path, EOF is latched
+            // only on recv()==0. While set, RDHUP is removed from the interest mask
+            // (level-triggered) and EPOLLIN stays armed while the client queue has
+            // room so the tail can be drained.
+            bool fin_pending{false};
+            Time fin_at{};
+            // The DC->client budget gate refused a read event. While set EPOLLIN is
+            // removed so a level-triggered reactor cannot spin on unread data.
+            bool budget_paused{false};
+            std::optional<io::ByteQueue> out;
+            // One or more client records were appended since the last upstream
+            // flush. The read event drains the whole client batch (up to kReadBatch)
+            // and then flushes once, instead of one sendmsg per FakeTLS record.
+            // Pending data always remains covered by EPOLLOUT.
+            detail::DirectFlushGate flush;
+            std::unique_ptr<protocol::crypto::AesCtr> encrypt;
+            std::unique_ptr<protocol::crypto::AesCtr> decrypt;
+            // SOCKS5 upstream handshake of the Direct DC socket; the socket
+            // counts as connecting until it is Done.
+            std::unique_ptr<protocol::Socks5Client> socks;
+            // Direct route: auth_key_id scan over the relayed padded-intermediate
+            // stream (frame length prefix, then the MTProto message).
+            std::uint32_t scan_skip{0};
+            std::uint8_t scan_have{0};
+            // 4-byte length + the first 24 payload bytes: auth_key_id(8), and for
+            // unencrypted key exchange msg_id(8) + msg_len(4) + the TL constructor.
+            std::array<std::uint8_t, 28> scan_head{};
+        };
+        std::unique_ptr<DirectLink> direct_link;
+        DirectLink& direct() {
+            if (!direct_link) direct_link = std::make_unique<DirectLink>();
+            return *direct_link;
+        }
+        [[nodiscard]] const DirectLink& direct_view() const noexcept {
+            static const DirectLink none{};
+            return direct_link ? *direct_link : none;
+        }
+        // Client->DC bytes still queued on the Direct socket.
+        [[nodiscard]] bool direct_backlog() const noexcept {
+            return direct_link && direct_link->out && !direct_link->out->empty();
+        }
 
         bool ip_counted{false};
         detail::IpKey ip_key{};
@@ -1835,13 +1878,6 @@ struct Runtime::Impl {
         std::uint32_t max_devices{0};   // user's policy, 0 = unlimited
         std::uint8_t device_scan_left{0};  // messages still inspected for a key
         bool device_registered{false};
-        // Direct route: auth_key_id scan over the relayed padded-intermediate
-        // stream (frame length prefix, then the MTProto message).
-        std::uint32_t direct_scan_skip{0};
-        std::uint8_t direct_scan_have{0};
-        // 4-byte length + the first 24 payload bytes: auth_key_id(8), and for
-        // unencrypted key exchange msg_id(8) + msg_len(4) + the TL constructor.
-        std::array<std::uint8_t, 28> direct_scan_head{};
     };
 
     struct StagedFrame {
