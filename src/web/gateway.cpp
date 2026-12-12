@@ -916,6 +916,12 @@ struct Loop {
                 conn.last_io = now;
                 conn.last_rx = now;
                 if (conn.stripe) conn.stripe_rx += static_cast<std::uint64_t>(got);
+                // A short read drained the socket (kTLS also returns every
+                // complete record it holds). WEB sockets are level-triggered,
+                // so leftover bytes or a FIN raise EPOLLIN again; the extra
+                // recv only returned EAGAIN (~15% of the process's recv calls
+                // on a live node).
+                if (static_cast<std::size_t>(got) < chunk.size()) break;
                 continue;
             }
             if (got == 0) {

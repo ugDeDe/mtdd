@@ -340,6 +340,30 @@ TEST(WebGateway, DecoyResponseFinStillAllowsUploadUntilClientFin) {
     EXPECT_TRUE(eof(site.get()));
 }
 
+TEST(WebGateway, RequestSplitAcrossShortReadsIsStillServed) {
+    // read_conn stops after a short read instead of probing for EAGAIN; the
+    // level-triggered socket must still deliver the bytes that arrive later.
+    Harness h;
+    const int fd = connect_loopback(h.gateway->port());
+    ASSERT_GE(fd, 0);
+    const std::string request = std::string("GET /about.html HTTP/1.1\r\nHost: ") + kHost +
+                                "\r\nAccept: */*\r\n\r\n";
+    const std::size_t cuts[] = {7, 23, request.size() - 3};
+    std::size_t sent = 0;
+    for (const std::size_t cut : cuts) {
+        ASSERT_TRUE(send_all(fd, text_of(std::string_view(request).substr(sent, cut - sent))));
+        sent = cut;
+        std::this_thread::sleep_for(30ms);
+    }
+    ASSERT_TRUE(send_all(fd, text_of(std::string_view(request).substr(sent))));
+    const std::string expected = std::string("GET /about.html HTTP/1.1\r\nHost: ") + kHost +
+                                 "\r\nAccept: */*\r\nConnection: close\r\n\r\n";
+    Bytes echoed(expected.size());
+    ASSERT_TRUE(recv_exact(fd, echoed.data(), echoed.size(), 3000));
+    EXPECT_EQ(std::string(echoed.begin(), echoed.end()), expected);
+    ::close(fd);
+}
+
 TEST(WebGateway, EverythingElseGoesToTheSiteVerbatim) {
     Harness h;
     const std::vector<std::pair<std::string, std::string>> cases = {
