@@ -172,8 +172,15 @@ private:
     void consume(std::size_t count) noexcept;
     /// Trims pending bytes back to @p target (strong-exception rollback).
     void trim_to(std::size_t target) noexcept;
+    /// Drops the front chunk (chunks_[head_]).
+    void pop_front_chunk() noexcept;
+    [[nodiscard]] bool no_chunks() const noexcept { return head_ == chunks_.size(); }
 
-    std::deque<Chunk> chunks_;
+    // Live chunks are chunks_[head_..]. A vector, not a std::deque: libstdc++
+    // allocates a 512-byte node and its map for every deque, even an empty
+    // one, and most queues of idle connections hold nothing.
+    std::vector<Chunk> chunks_;
+    std::size_t head_{0};
     std::vector<std::uint8_t> spare_;
     std::size_t bytes_{0};
     std::size_t max_bytes_{0};

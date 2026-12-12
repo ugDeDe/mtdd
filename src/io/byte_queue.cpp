@@ -21,9 +21,12 @@ static_assert(ByteQueue::kRetainedIdleChunks == 1,
 
 ByteQueue::ByteQueue(ByteQueue&& other) noexcept
     : chunks_(std::move(other.chunks_)),
+      head_(other.head_),
       spare_(std::move(other.spare_)),
       bytes_(other.bytes_),
       max_bytes_(other.max_bytes_) {
+    other.chunks_.clear();
+    other.head_ = 0;
     other.bytes_ = 0;
     other.max_bytes_ = 0;
 }
@@ -31,9 +34,12 @@ ByteQueue::ByteQueue(ByteQueue&& other) noexcept
 ByteQueue& ByteQueue::operator=(ByteQueue&& other) noexcept {
     if (this != &other) {
         chunks_ = std::move(other.chunks_);
+        head_ = other.head_;
         spare_ = std::move(other.spare_);
         bytes_ = other.bytes_;
         max_bytes_ = other.max_bytes_;
+        other.chunks_.clear();
+        other.head_ = 0;
         other.bytes_ = 0;
         other.max_bytes_ = 0;
     }
@@ -42,16 +48,30 @@ ByteQueue& ByteQueue::operator=(ByteQueue&& other) noexcept {
 
 std::size_t ByteQueue::capacity_bytes() const noexcept {
     std::size_t total = spare_.capacity();
-    for (const Chunk& chunk : chunks_) {
-        total += chunk.data.capacity();
+    for (std::size_t i = head_; i < chunks_.size(); ++i) {
+        total += chunks_[i].data.capacity();
     }
     return total;
 }
 
+void ByteQueue::pop_front_chunk() noexcept {
+    ++head_;
+    if (head_ == chunks_.size()) {
+        // Empty again: reuse the slots from the start (no deallocation).
+        chunks_.clear();
+        head_ = 0;
+    } else if (head_ >= 32 && head_ * 2 >= chunks_.size()) {
+        // A long queue drained at the front: move the live tail down so the
+        // dead prefix cannot grow without bound. Amortized O(1) per chunk.
+        chunks_.erase(chunks_.begin(), chunks_.begin() + static_cast<std::ptrdiff_t>(head_));
+        head_ = 0;
+    }
+}
+
 ByteQueue::Chunk& ByteQueue::tail_chunk() {
-    if (chunks_.empty() || chunks_.back().data.size() >= kChunkBytes) {
+    if (no_chunks() || chunks_.back().data.size() >= kChunkBytes) {
         Chunk chunk;
-        if (chunks_.empty() && spare_.capacity() >= kChunkBytes) {
+        if (no_chunks() && spare_.capacity() >= kChunkBytes) {
             chunk.data = std::move(spare_);
         } else {
             // Reserve the fixed block once so appends never reallocate it.
@@ -94,8 +114,8 @@ AppendStatus ByteQueue::append(std::span<const std::uint8_t> data) {
 
 void ByteQueue::consume(std::size_t count) noexcept {
     const std::size_t requested = count;
-    while (count > 0 && !chunks_.empty()) {
-        Chunk& front = chunks_.front();
+    while (count > 0 && !no_chunks()) {
+        Chunk& front = chunks_[head_];
         const std::size_t available = front.data.size() - front.offset;
         const std::size_t take = std::min(available, count);
         front.offset += take;
@@ -108,7 +128,7 @@ void ByteQueue::consume(std::size_t count) noexcept {
             if (spare_.capacity() < kChunkBytes && front.data.capacity() >= kChunkBytes) {
                 spare_ = std::move(front.data);
             }
-            chunks_.pop_front();
+            pop_front_chunk();
         }
     }
     bytes_ = bytes_ >= requested ? bytes_ - requested : 0;
@@ -116,11 +136,11 @@ void ByteQueue::consume(std::size_t count) noexcept {
 
 void ByteQueue::trim_to(std::size_t target) noexcept {
     std::size_t total = 0;
-    for (const Chunk& chunk : chunks_) {
-        total += chunk.data.size() - chunk.offset;
+    for (std::size_t i = head_; i < chunks_.size(); ++i) {
+        total += chunks_[i].data.size() - chunks_[i].offset;
     }
 
-    while (total > target && !chunks_.empty()) {
+    while (total > target && !no_chunks()) {
         Chunk& tail = chunks_.back();
         const std::size_t excess = total - target;
         const std::size_t removable = tail.data.size() - tail.offset;
@@ -138,6 +158,10 @@ void ByteQueue::trim_to(std::size_t target) noexcept {
                 spare_ = std::move(tail.data);
             }
             chunks_.pop_back();
+            if (no_chunks()) {
+                chunks_.clear();
+                head_ = 0;
+            }
         }
     }
     bytes_ = target;
@@ -145,7 +169,8 @@ void ByteQueue::trim_to(std::size_t target) noexcept {
 
 std::size_t ByteQueue::peek(std::span<std::uint8_t> out) const noexcept {
     std::size_t copied = 0;
-    for (const Chunk& chunk : chunks_) {
+    for (std::size_t i = head_; i < chunks_.size(); ++i) {
+        const Chunk& chunk = chunks_[i];
         if (copied == out.size()) break;
         const std::size_t available = chunk.data.size() - chunk.offset;
         const std::size_t take = std::min(available, out.size() - copied);
@@ -159,8 +184,8 @@ std::size_t ByteQueue::peek(std::span<std::uint8_t> out) const noexcept {
 std::size_t ByteQueue::drain_to(const std::function<std::size_t(std::span<const std::uint8_t>)>& sink,
                                std::size_t byte_budget) {
     std::size_t taken = 0;
-    while (bytes_ != 0 && taken < byte_budget && !chunks_.empty()) {
-        Chunk& front = chunks_.front();
+    while (bytes_ != 0 && taken < byte_budget && !no_chunks()) {
+        Chunk& front = chunks_[head_];
         const std::size_t available = front.data.size() - front.offset;
         const std::size_t offer = std::min(available, byte_budget - taken);
         if (offer == 0) {
@@ -199,7 +224,8 @@ FlushResult ByteQueue::flush_to(int fd, std::size_t byte_budget) {
         iovec iov[kMaxIovecs];
         std::size_t iov_count = 0;
         std::size_t wanted = 0;
-        for (Chunk& chunk : chunks_) {
+        for (std::size_t i = head_; i < chunks_.size(); ++i) {
+            Chunk& chunk = chunks_[i];
             if (iov_count == kMaxIovecs || wanted == budget_left) {
                 break;
             }
@@ -272,7 +298,9 @@ FlushResult ByteQueue::flush_to(int fd, std::size_t byte_budget) {
 void ByteQueue::release_idle() noexcept {
     if (bytes_ != 0) return;
     // Only the retained idle block can exist for an empty queue: consume()
-    // pops every fully drained chunk.
+    // pops every fully drained chunk. The chunk slots go too.
+    if (chunks_.capacity() != 0) std::vector<Chunk>().swap(chunks_);
+    head_ = 0;
     spare_.clear();
     if (spare_.capacity() == 0) return;
     std::vector<std::uint8_t>().swap(spare_);
@@ -280,6 +308,7 @@ void ByteQueue::release_idle() noexcept {
 
 void ByteQueue::clear() noexcept {
     chunks_.clear();
+    head_ = 0;
     bytes_ = 0;
     // clear() is non-allocating: keep the single retained block as-is. The
     // spare never exceeds kChunkBytes (only reserved blocks are recycled).

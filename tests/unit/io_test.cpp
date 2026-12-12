@@ -25,9 +25,54 @@
 #include <string>
 #include <vector>
 
+#include <atomic>
+#include <cstdlib>
+#include <new>
+
 #include <gtest/gtest.h>
 
 namespace {
+std::atomic<bool> track_allocations{false};
+std::atomic<std::size_t> allocations{0};
+}  // namespace
+
+// Test-executable-only interposition: counts C++ allocations while a test
+// asks for it. Never linked into mtdd or another test executable.
+#pragma GCC diagnostic ignored "-Wmismatched-new-delete"
+void* operator new(std::size_t size) {
+    if (void* value = std::malloc(size == 0 ? 1 : size)) {
+        if (track_allocations.load(std::memory_order_relaxed)) {
+            allocations.fetch_add(1, std::memory_order_relaxed);
+        }
+        return value;
+    }
+    throw std::bad_alloc();
+}
+void operator delete(void* value) noexcept { std::free(value); }
+void operator delete(void* value, std::size_t) noexcept { std::free(value); }
+void* operator new[](std::size_t size) { return ::operator new(size); }
+void operator delete[](void* value) noexcept { ::operator delete(value); }
+void operator delete[](void* value, std::size_t) noexcept { ::operator delete(value); }
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
+    try { return ::operator new(size); } catch (...) { return nullptr; }
+}
+void* operator new[](std::size_t size, const std::nothrow_t&) noexcept {
+    try { return ::operator new[](size); } catch (...) { return nullptr; }
+}
+void operator delete(void* value, const std::nothrow_t&) noexcept { ::operator delete(value); }
+void operator delete[](void* value, const std::nothrow_t&) noexcept { ::operator delete[](value); }
+
+namespace {
+
+// Allocations made by `body` (operator new calls).
+template <typename Body>
+std::size_t count_allocations(Body&& body) {
+    allocations.store(0);
+    track_allocations.store(true);
+    body();
+    track_allocations.store(false);
+    return allocations.load();
+}
 
 using mtdd::io::AppendStatus;
 using mtdd::io::ByteQueue;
@@ -183,6 +228,64 @@ TEST(ByteQueueTest, StartsEmptyAndLazilyAllocated) {
     EXPECT_EQ(queue.bytes(), 0U);
     EXPECT_EQ(queue.capacity_bytes(), 0U);
     EXPECT_EQ(queue.max_bytes(), 1024U);
+}
+
+// Most queues of idle connections hold nothing: an empty queue, a moved one
+// and one emptied by release_idle() own no heap block at all.
+TEST(ByteQueueTest, EmptyQueuesOwnNoHeapMemory) {
+    EXPECT_EQ(count_allocations([] {
+        ByteQueue queue(1024);
+        ByteQueue moved(std::move(queue));
+        ByteQueue assigned(16);
+        assigned = std::move(moved);
+        EXPECT_EQ(assigned.append({}), AppendStatus::ok);
+        EXPECT_EQ(assigned.drain_to([](auto) { return std::size_t{0}; }, 100), 0U);
+        assigned.release_idle();
+        assigned.clear();
+    }), 0U);
+
+    ByteQueue queue(256 * 1024);
+    ASSERT_EQ(queue.append(pattern(3 * ByteQueue::kChunkBytes, 5)), AppendStatus::ok);
+    std::vector<std::uint8_t> out;
+    queue.drain_to([&](std::span<const std::uint8_t> data) {
+        out.insert(out.end(), data.begin(), data.end());
+        return data.size();
+    }, queue.bytes());
+    EXPECT_EQ(out, pattern(3 * ByteQueue::kChunkBytes, 5));
+    queue.release_idle();
+    EXPECT_EQ(queue.capacity_bytes(), 0U);
+    // Refilling after the release works and starts from scratch.
+    ASSERT_EQ(queue.append(pattern(10, 6)), AppendStatus::ok);
+    EXPECT_EQ(queue.bytes(), 10U);
+}
+
+// A long backlog drained from the front while it keeps growing at the back
+// (the front index compacts the chunk list): order and accounting hold.
+TEST(ByteQueueTest, LongBacklogDrainedWhileGrowingKeepsOrder) {
+    ByteQueue queue(4 * 1024 * 1024);
+    std::vector<std::uint8_t> expected;
+    std::vector<std::uint8_t> got;
+    std::uint8_t seed = 0;
+    const auto sink = [&](std::span<const std::uint8_t> data) {
+        got.insert(got.end(), data.begin(), data.end());
+        return data.size();
+    };
+    for (int round = 0; round < 40; ++round) {
+        for (int i = 0; i < 6; ++i) {
+            const auto part = pattern(ByteQueue::kChunkBytes / 2 + 777, ++seed);
+            ASSERT_EQ(queue.append(part), AppendStatus::ok);
+            expected.insert(expected.end(), part.begin(), part.end());
+        }
+        queue.drain_to(sink, 2 * ByteQueue::kChunkBytes + 13);
+        EXPECT_EQ(queue.bytes(), expected.size() - got.size());
+        EXPECT_LE(queue.capacity_bytes(), queue.bytes() + 3 * ByteQueue::kChunkBytes);
+    }
+    std::array<std::uint8_t, 64> head{};
+    ASSERT_EQ(queue.peek(head), head.size());
+    EXPECT_TRUE(std::equal(head.begin(), head.end(), expected.begin() + static_cast<std::ptrdiff_t>(got.size())));
+    queue.drain_to(sink, queue.bytes());
+    EXPECT_TRUE(queue.empty());
+    EXPECT_EQ(got, expected);
 }
 
 TEST(ByteQueueTest, EmptyAppendIsAccepted) {
