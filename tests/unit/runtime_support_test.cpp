@@ -14,6 +14,8 @@ std::atomic<std::size_t> allocations{0};
 
 // Test-executable-only interposition: count C++ payload allocations made by the
 // header under test. Never linked into mtdd or another test executable.
+// GCC sees malloc/free behind the replaced operators and flags the pairing.
+#pragma GCC diagnostic ignored "-Wmismatched-new-delete"
 void* operator new(std::size_t size) {
     if (void* value = std::malloc(size == 0 ? 1 : size)) {
         if (track_allocations.load(std::memory_order_relaxed)) {
