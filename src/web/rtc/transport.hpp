@@ -82,6 +82,8 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+class Peer;
+
 class Context {
 public:
     // sctp_buffer: each association's SCTP send and receive buffer (usrsctp
@@ -89,7 +91,12 @@ public:
     explicit Context(std::size_t sctp_buffer = 1 << 20);
     ~Context();
     const Fingerprint& fingerprint() const;
+    // SCTP timers of every association (whichever reactor calls it first).
     void tick(Clock::time_point now);
+    // Peers created with `owner` whose SCTP queued packets since the last
+    // call, e.g. from a timer run by another reactor's tick: they need a
+    // tick() to send them. Replaces the contents of `out`.
+    void take_ready(std::size_t owner, std::vector<Peer*>& out);
 
 private:
     friend class Peer;
@@ -135,6 +142,7 @@ public:
     bool receive(Bytes& message);
 
 private:
+    friend class Context;
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

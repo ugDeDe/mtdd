@@ -146,17 +146,9 @@ Clock::time_point last_sctp_tick;
 std::once_flag sctp_init;
 using Packets = std::deque<Bytes>;
 
-int sctp_output(void* address, void* buffer, std::size_t size, std::uint8_t, std::uint8_t) {
-    auto& queue = *static_cast<Packets*>(address);
-    if (size > kDatagram || queue.size() >= kPacketQueue) return ENOBUFS;
-    try {
-        const auto* first = static_cast<const std::uint8_t*>(buffer);
-        queue.emplace_back(first, first + size);
-    } catch (const std::bad_alloc&) {
-        return ENOMEM;
-    }
-    return 0;
-}
+// Peers with packets queued since their reactor last looked, per owner
+// (kOwnerCharacters indexes owners). Guarded by sctp_mutex.
+using ReadyList = std::vector<Peer*>;
 
 struct Sctp {
     struct socket* listener{nullptr};
@@ -165,19 +157,25 @@ struct Sctp {
     Bytes partial;
     bool registered{false};
     bool peer_closed{false};  // the last failed send met a closed association
+    // The owner's ready list and this peer's entry in it (sctp_mutex).
+    ReadyList* ready{nullptr};
+    Peer* peer{nullptr};
+    bool listed{false};
 
     ~Sctp() {
         const std::lock_guard lock{sctp_mutex};
         if (conn) usrsctp_close(conn);
         if (listener) usrsctp_close(listener);
-        if (registered) usrsctp_deregister_address(&outgoing);
+        if (registered) usrsctp_deregister_address(this);
+        // Last: closing may still have queued an ABORT (and listed us).
+        if (listed && ready) std::erase(*ready, peer);
     }
 
     // buffer: SO_SNDBUF and SO_RCVBUF of the listener; the association it
     // accepts inherits them, and the receive one sets the window it offers.
     bool listen(int buffer) {
         const std::lock_guard lock{sctp_mutex};
-        usrsctp_register_address(&outgoing);
+        usrsctp_register_address(this);
         registered = true;
         listener = usrsctp_socket(AF_CONN, SOCK_STREAM, IPPROTO_SCTP, nullptr, nullptr, 0, nullptr);
         if (!listener || usrsctp_set_non_blocking(listener, 1) != 0) return false;
@@ -199,7 +197,7 @@ struct Sctp {
         sockaddr_conn address{};
         address.sconn_family = AF_CONN;
         address.sconn_port = htons(kSctpPort);
-        address.sconn_addr = &outgoing;
+        address.sconn_addr = this;
         return usrsctp_bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0 &&
                usrsctp_listen(listener, 1) == 0;
     }
@@ -209,7 +207,7 @@ struct Sctp {
             (packet[0] << 8 | packet[1]) != remote_port ||
             (packet[2] << 8 | packet[3]) != kSctpPort) return false;
         const std::lock_guard lock{sctp_mutex};
-        usrsctp_conninput(&outgoing, packet.data(), packet.size(), 0);
+        usrsctp_conninput(this, packet.data(), packet.size(), 0);
         if (conn) return true;
         conn = usrsctp_accept(listener, nullptr, nullptr);
         if (!conn) return errno == EAGAIN || errno == EWOULDBLOCK;
@@ -257,6 +255,30 @@ struct Sctp {
         }
     }
 };
+
+// usrsctp's output callback; `address` is the association's Sctp. Runs under
+// sctp_mutex, also from another reactor's Context::tick().
+int sctp_output(void* address, void* buffer, std::size_t size, std::uint8_t, std::uint8_t) {
+    auto& sctp = *static_cast<Sctp*>(address);
+    auto& queue = sctp.outgoing;
+    if (size > kDatagram || queue.size() >= kPacketQueue) return ENOBUFS;
+    try {
+        const auto* first = static_cast<const std::uint8_t*>(buffer);
+        queue.emplace_back(first, first + size);
+    } catch (const std::bad_alloc&) {
+        return ENOMEM;
+    }
+    if (!sctp.listed && sctp.ready) {
+        // Without the entry the packet still leaves at the owner's next
+        // visit of this peer; only the prompt flush is lost.
+        try {
+            sctp.ready->push_back(sctp.peer);
+            sctp.listed = true;
+        } catch (const std::bad_alloc&) {
+        }
+    }
+    return 0;
+}
 
 }  // namespace
 
@@ -307,11 +329,12 @@ struct Context::Impl {
     Handle<BIO_METHOD, BIO_meth_free> bio{BIO_meth_new(BIO_TYPE_DGRAM, "mtdd datagram"), BIO_meth_free};
     Fingerprint fingerprint{};
     int sctp_buffer{1 << 20};
+    std::array<ReadyList, kOwnerCharacters.size()> ready;  // sctp_mutex
 };
 
 Context::Context(std::size_t sctp_buffer) : impl_(std::make_unique<Impl>()) {
     impl_->sctp_buffer = static_cast<int>(std::clamp<std::size_t>(sctp_buffer, 64 << 10, 64 << 20));
-    auto& [ctx, bio, fingerprint, buffer] = *impl_;
+    auto& [ctx, bio, fingerprint, buffer, ready] = *impl_;
     Handle<EVP_PKEY, EVP_PKEY_free> key(EVP_EC_gen("P-256"), EVP_PKEY_free);
     const auto cert = key ? certificate(key.get()) : Handle<X509, X509_free>{nullptr, X509_free};
     if (!ctx || !bio || !cert || !digest(cert.get(), fingerprint) ||
@@ -343,6 +366,7 @@ Context::Context(std::size_t sctp_buffer) : impl_(std::make_unique<Impl>()) {
 
 Context::~Context() = default;
 const Fingerprint& Context::fingerprint() const { return impl_->fingerprint; }
+
 
 void Context::tick(Clock::time_point now) {
     const std::lock_guard lock{sctp_mutex};
@@ -509,6 +533,8 @@ Peer::Peer(Context& context, std::vector<Udp*> sockets, const Offer& offer, std:
            Clock::time_point now)
     : impl_(std::make_unique<Impl>(std::move(sockets), context.impl_->ctx.get(), offer, owner, now)) {
     impl_->sctp_buffer = context.impl_->sctp_buffer;
+    impl_->sctp.peer = this;
+    impl_->sctp.ready = &context.impl_->ready.at(owner);
     auto& peer = *impl_;
     if (!peer.ssl || RAND_bytes(peer.bio.cookie.data(), static_cast<int>(peer.bio.cookie.size())) != 1)
         throw std::runtime_error("create WebRTC DTLS peer failed");
@@ -522,6 +548,14 @@ Peer::Peer(Context& context, std::vector<Udp*> sockets, const Offer& offer, std:
 }
 
 Peer::~Peer() = default;
+
+void Context::take_ready(std::size_t owner, std::vector<Peer*>& out) {
+    out.clear();
+    if (owner >= impl_->ready.size()) return;
+    const std::lock_guard lock{sctp_mutex};
+    out.swap(impl_->ready[owner]);
+    for (Peer* peer : out) peer->impl_->sctp.listed = false;
+}
 const std::string& Peer::ufrag() const { return impl_->local_ufrag; }
 const std::string& Peer::password() const { return impl_->local_password; }
 const Paths& Peer::paths() const { return impl_->paths; }

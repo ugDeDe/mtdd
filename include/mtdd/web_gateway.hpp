@@ -146,6 +146,7 @@ struct GatewayCounters {
     std::uint64_t sessions_webrtc{0};
     std::uint64_t rtc_offers{0};       // SDP offers accepted
     std::uint64_t rtc_established{0};  // channels that became the session's carrier
+    std::uint64_t rtc_visits{0};       // channel visits by the WebRTC tick (its CPU)
     std::uint64_t rtc_returns{0};      // ...in a session that had one before
     std::uint64_t rtc_fallbacks{0};    // channels lost while the session went on over a WebSocket
     std::uint64_t rtc_path_moves{0};   // channels whose path moved (NAT rebinding, other network or port)

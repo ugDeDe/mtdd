@@ -12,7 +12,7 @@ import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "tests" / "support"))
 
-from aiohttp import ClientSession  # noqa: E402
+from aiohttp import ClientSession, TCPConnector  # noqa: E402
 from web_rtc_peer import HOST, open_channel  # noqa: E402
 
 
@@ -27,7 +27,8 @@ async def main(port, tokens_file, hold):
     tokens = pathlib.Path(tokens_file).read_text().split()
     base = f"http://127.0.0.1:{port}/api/v1/"
     held = []
-    async with ClientSession(headers={"Host": HOST}) as http:
+    # Each WebSocket holds its connection: no pool limit (aiohttp's is 100).
+    async with ClientSession(headers={"Host": HOST}, connector=TCPConnector(limit=0)) as http:
         try:
             for start in range(0, len(tokens), 16):
                 held += await asyncio.gather(*(one(http, base, t) for t in tokens[start:start + 16]))

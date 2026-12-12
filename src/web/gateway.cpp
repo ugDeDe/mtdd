@@ -41,6 +41,7 @@
 #include <cstring>
 #include <iostream>
 #include <mutex>
+#include <set>
 #include <shared_mutex>
 #include <stdexcept>
 #include <thread>
@@ -68,6 +69,10 @@ constexpr auto kRtcHealthy = std::chrono::seconds(60);
 // The bridge keeps its own copy of the schedule; the server allows an offer
 // this much earlier so the two clocks never disagree into a 429.
 constexpr auto kRtcSlack = std::chrono::seconds(2);
+// A channel with nothing in flight is visited by the WebRTC tick at least
+// this often (consent and the other slow checks); SCTP timers and every
+// event that gives it work wake it at once.
+constexpr auto kRtcIdleVisit = std::chrono::seconds(1);
 #endif
 constexpr std::uint64_t kKindShift = 60;
 constexpr std::uint64_t kConnKind = 1;
@@ -233,6 +238,7 @@ struct AtomicCounters {
     std::atomic<std::uint64_t> https_resumes{0};
     std::atomic<std::uint64_t> https_returns{0};
     std::atomic<std::uint64_t> sessions_webrtc{0}, rtc_offers{0}, rtc_established{0}, rtc_fallbacks{0};
+    std::atomic<std::uint64_t> rtc_visits{0};
     std::atomic<std::uint64_t> rtc_returns{0}, rtc_path_moves{0};
     std::array<std::atomic<std::uint64_t>, 4> rtc_bridges{}, rtc_bridges_live{}, rtc_channels_live{};  // kRtcBridgeNames
     std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(RtcEnd::count)> rtc_setup_failures{};
@@ -501,6 +507,10 @@ struct Loop {
         Bytes ack;
         bool probed{false};
         bool active{false};
+        // rtc_tick() scheduling: a hot channel is visited at every tick (in
+        // rtc_hot); an idle one waits in rtc_idle until idle_until.
+        bool hot{false};
+        Clock::time_point idle_until{};
     };
 #endif
 
@@ -2019,6 +2029,7 @@ struct Loop {
             if (!rtc_sessions.try_emplace(state->peer->ufrag(), session).second)
                 throw std::runtime_error("WebRTC ICE credential collision");
             session->rtc_state = std::move(state);
+            rtc_wake(*session);
         } catch (const std::exception&) {
             shared.release_rtc(session->user);
             local_404(conn, false);
@@ -2109,6 +2120,7 @@ struct Loop {
             counters.rtc_setup_failures[static_cast<std::size_t>(why)].fetch_add(1, std::memory_order_relaxed);
         }
         rtc_sessions.erase(state->peer->ufrag());
+        rtc_unschedule(session, *state);
         const auto paths = state->peer->paths().all();
         if (!paths.empty()) {
             const std::lock_guard lock{shared.rtc_paths_mutex};
@@ -2215,6 +2227,7 @@ struct Loop {
         if (change) rtc_path_change(*change, from);
         session.rtc_state->last_heard = now;
         rtc_uplink(session, now);
+        rtc_wake(session);  // SCTP state moved (acks, window): look again
     }
 
     static std::uint64_t rtc_read_seq(std::span<const std::uint8_t> message, std::size_t offset) {
@@ -2340,26 +2353,91 @@ struct Loop {
         }
     }
 
+    // The channel may have work: visit it at the next tick.
+    void rtc_wake(SessionEntry& session) {
+        auto* state = session.rtc_state.get();
+        if (state == nullptr || state->hot) return;
+        if (state->idle_until != Clock::time_point{}) {
+            rtc_idle.erase({state->idle_until, &session});
+            state->idle_until = {};
+        }
+        rtc_hot.push_back(&session);
+        state->hot = true;
+    }
+
+    // The channel goes (rtc_reset): no tick may reach it any more.
+    void rtc_unschedule(SessionEntry& session, RtcState& state) {
+        std::erase(rtc_hot, &session);
+        std::replace(rtc_visiting.begin(), rtc_visiting.end(), &session, static_cast<SessionEntry*>(nullptr));
+        if (state.idle_until != Clock::time_point{}) rtc_idle.erase({state.idle_until, &session});
+        state.hot = false;
+        state.idle_until = {};
+    }
+
+    // After a visit: hot again while anything is in flight or due, otherwise
+    // idle until the earliest deadline only a tick notices.
+    void rtc_settle(SessionEntry& session, Clock::time_point now) {
+        auto& state = *session.rtc_state;
+        const auto& logic = *session.logic;
+        // Setup (DTLS retransmits, the deadline), uplink waiting for room,
+        // unsent or unacknowledged downlink (the stall check), an ACK owed.
+        const bool busy = !state.active || !state.incoming.empty() || !state.ack.empty() ||
+                          state.last_sent > state.last_acked || logic.has_downlink() ||
+                          logic.last_down_seq() > state.last_sent || logic.ack_due(0);
+        auto until = std::min(now + kRtcIdleVisit, state.last_tx + web.long_poll);  // the keepalive ACK
+        if (session.ws) until = std::min(until, state.standby);
+        if (busy || until <= now) {
+            rtc_hot.push_back(&session);
+            state.hot = true;
+            return;
+        }
+        rtc_idle.emplace(until, &session);
+        state.idle_until = until;
+    }
+
+    void rtc_visit(SessionEntry& session, Clock::time_point now) {
+        auto& state = *session.rtc_state;
+        state.peer->tick(now);
+        const bool stalled = state.active && web.stall.count() != 0 && state.last_sent > state.last_acked &&
+            now - state.last_progress > web.stall + std::chrono::milliseconds(
+                static_cast<std::int64_t>(session.logic->journal_bytes() / 32));
+        if (state.peer->failed()) {
+            rtc_fail(session, now, rtc_reason(state.peer->failure(), RtcEnd::sctp));
+            return;
+        }
+        if (stalled || (!state.active && now >= state.deadline)) {
+            rtc_fail(session, now, stalled ? RtcEnd::stalled : RtcEnd::timeout);
+            return;
+        }
+        if (state.active && session.ws && now >= state.standby) drop(*session.ws);
+        rtc_uplink(session, now);
+    }
+
+    // Every 20 ms while channels exist: the SCTP timers of all associations,
+    // then a visit of each channel that has work. An idle channel costs
+    // nothing here until its deadline, an SCTP timer queues a packet of it
+    // (take_ready) or an event wakes it (rtc_wake).
     void rtc_tick(Clock::time_point now) {
         shared.rtc_context->tick(now);
-        for (auto it = rtc_sessions.begin(); it != rtc_sessions.end();) {
-            auto& session = *it++->second;
-            auto& state = *session.rtc_state;
-            state.peer->tick(now);
-            const bool stalled = state.active && web.stall.count() != 0 && state.last_sent > state.last_acked &&
-                now - state.last_progress > web.stall + std::chrono::milliseconds(
-                    static_cast<std::int64_t>(session.logic->journal_bytes() / 32));
-            if (state.peer->failed()) {
-                rtc_fail(session, now, rtc_reason(state.peer->failure(), RtcEnd::sctp));
-                continue;
-            }
-            if (stalled || (!state.active && now >= state.deadline)) {
-                rtc_fail(session, now, stalled ? RtcEnd::stalled : RtcEnd::timeout);
-                continue;
-            }
-            if (state.active && session.ws && now >= state.standby) drop(*session.ws);
-            rtc_uplink(session, now);
+        shared.rtc_context->take_ready(index, rtc_ready);
+        for (const auto* peer : rtc_ready) {
+            const auto found = rtc_sessions.find(peer->ufrag());
+            if (found != rtc_sessions.end()) rtc_wake(*found->second);
         }
+        while (!rtc_idle.empty() && rtc_idle.begin()->first <= now) rtc_wake(*rtc_idle.begin()->second);
+        rtc_visiting.swap(rtc_hot);
+        rtc_hot.clear();
+        counters.rtc_visits.fetch_add(rtc_visiting.size(), std::memory_order_relaxed);
+        for (std::size_t i = 0; i < rtc_visiting.size(); ++i) {
+            SessionEntry* session = rtc_visiting[i];
+            if (session == nullptr) continue;
+            session->rtc_state->hot = false;
+            rtc_visit(*session, now);
+            // A reset during the visit cleared the slot (rtc_unschedule).
+            if (rtc_visiting[i] != nullptr && session->rtc_state && !session->rtc_state->hot)
+                rtc_settle(*session, now);
+        }
+        rtc_visiting.clear();
     }
 #endif
 
@@ -2687,7 +2765,13 @@ struct Loop {
     }
 
     void queue_pump(SessionEntry& session) {
-        if (session.pump_queued || session.closing) return;
+        if (session.closing) return;
+#ifdef MTDD_WEBRTC
+        // Whatever moves the session may give its channel work (downlink,
+        // room for a held uplink message, a new WebSocket in standby).
+        rtc_wake(session);
+#endif
+        if (session.pump_queued) return;
         session.pump_queued = true;
         pending_pumps.push_back(session.token);
     }
@@ -3356,6 +3440,12 @@ struct Loop {
     std::vector<rtc::Udp*> rtc_sockets;  // web.rtc_listen order; reactor 0 reads them
     io::UniqueFd rtc_timer;
     std::unordered_map<std::string, SessionEntry*> rtc_sessions;
+    // rtc_tick() scheduling (see RtcState::hot): channels to visit at the
+    // next tick, the ones being visited now, idle ones by deadline.
+    std::vector<SessionEntry*> rtc_hot;
+    std::vector<SessionEntry*> rtc_visiting;
+    std::set<std::pair<Clock::time_point, SessionEntry*>> rtc_idle;
+    std::vector<rtc::Peer*> rtc_ready;  // scratch for Context::take_ready
     std::unordered_map<std::uint64_t, SessionEntry*> rtc_paths;
     std::vector<std::pair<rtc::Path, Bytes>> rtc_packets;  // guarded by adopt_mutex
 #endif
@@ -3472,6 +3562,7 @@ GatewayCounters Gateway::counters() const {
     out.sessions_webrtc = c.sessions_webrtc.load(std::memory_order_relaxed);
     out.rtc_offers = c.rtc_offers.load(std::memory_order_relaxed);
     out.rtc_established = c.rtc_established.load(std::memory_order_relaxed);
+    out.rtc_visits = c.rtc_visits.load(std::memory_order_relaxed);
     out.rtc_fallbacks = c.rtc_fallbacks.load(std::memory_order_relaxed);
     out.rtc_returns = c.rtc_returns.load(std::memory_order_relaxed);
     out.rtc_path_moves = c.rtc_path_moves.load(std::memory_order_relaxed);
