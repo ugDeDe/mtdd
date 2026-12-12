@@ -6,6 +6,7 @@
 #include "mtdd/web_gateway.hpp"
 
 #include <poll.h>
+#include <sys/resource.h>
 
 #include <regex>
 
@@ -2048,6 +2049,72 @@ TEST(WebGateway, WebRtcBridgeGoesFromHttpsToAChannelInDesktopIframe) {
     for (const auto& by_server : counters.rtc_bridge_ends) told += sum(by_server);
     EXPECT_EQ(told, 1U) << "X-Rtc-End is counted once";
     EXPECT_EQ(sum(counters.rtc_bridge_ends[7]), 0U) << "a reason the server does not know";
+}
+
+// Manual benchmark: the gateway's CPU while many WebRTC channels stay silent
+// (tools/bench_rtc_idle.py). MTDD_WEBRTC_BENCH_CHANNELS sets the count.
+TEST(WebGateway, BenchRtcIdleChannels) {
+    const char* python = std::getenv("MTDD_WEBRTC_BENCH_PYTHON");
+    if (!python || !*python) GTEST_SKIP() << "set MTDD_WEBRTC_BENCH_PYTHON to a Python with aiortc and aiohttp";
+    const char* count_env = std::getenv("MTDD_WEBRTC_BENCH_CHANNELS");
+    const std::size_t channels = count_env ? std::strtoull(count_env, nullptr, 10) : 200;
+    Harness h([&](mtdd::WebConfig& web) {
+        web.rtc_listen = {{"127.0.0.1", 0}};
+        web.rtc_public_ip = "127.0.0.1";
+        web.rtc_standby = 0s;
+        web.long_poll = 25s;
+        web.max_rtc_associations = channels + 16;
+        web.max_rtc_associations_per_user = channels + 16;
+    }, 2);
+    std::string tokens;
+    for (std::size_t i = 0; i < channels; ++i) {
+        Front front(h.gateway->port());
+        Response created;
+        const auto token = h.create(front, h.bridge(front), created);
+        ASSERT_FALSE(token.empty());
+        tokens += token + "\n";
+    }
+    const auto file = h.daemon.services.dir.path() / "tokens.txt";
+    std::ofstream(file) << tokens;
+    const auto script = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path() / "tools" /
+                        "bench_rtc_idle.py";
+    constexpr int kWindow = 20;
+    const std::string command = std::string("\"") + python + "\" \"" + script.string() + "\" " +
+                                std::to_string(h.gateway->port()) + " " + file.string() + " " +
+                                std::to_string(kWindow + 4) + " 2>&1";
+    FILE* pipe = ::popen(command.c_str(), "r");
+    ASSERT_NE(pipe, nullptr);
+    std::array<char, 512> line{};
+    bool ready = false;
+    while (std::fgets(line.data(), static_cast<int>(line.size()), pipe)) {
+        std::fputs(line.data(), stdout);
+        if (std::string_view(line.data()).starts_with("READY")) {
+            ready = true;
+            break;
+        }
+    }
+    const auto cpu = [] {
+        rusage usage{};
+        ::getrusage(RUSAGE_SELF, &usage);
+        return static_cast<double>(usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) +
+               static_cast<double>(usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1e6;
+    };
+    double used = 0;
+    if (ready) {
+        std::this_thread::sleep_for(2s);
+        const double start = cpu();
+        std::this_thread::sleep_for(std::chrono::seconds(kWindow - 2));
+        used = cpu() - start;
+    }
+    std::string rest;
+    while (std::fgets(line.data(), static_cast<int>(line.size()), pipe)) rest += line.data();
+    ::pclose(pipe);
+    ASSERT_TRUE(ready) << rest;
+    const auto counters = h.gateway->counters();
+    std::printf("rtc idle: %zu channels (%llu live), process CPU %.3f s over %d s = %.2f ms/s\n", channels,
+                static_cast<unsigned long long>(counters.sessions_webrtc), used, kWindow - 2,
+                used * 1000.0 / (kWindow - 2));
+    EXPECT_EQ(sum(counters.rtc_ends), 0U);
 }
 #endif
 
