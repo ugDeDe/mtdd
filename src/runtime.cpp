@@ -599,7 +599,7 @@ void Runtime::Impl::run() {
                         client->rate_down != 0 || rate_limited(*client)) {
                         recompute_rate_share(*client);
                     }
-                    if (now - client->last_activity >= detail::kIdleTrimAfter) {
+                    if (!client->idle_trimmed && now - client->last_activity >= detail::kIdleTrimAfter) {
                         trim_idle_client(*client);
                     }
                     queued += client->s2c_wire.size() + client->c2s_capacity;

@@ -290,6 +290,8 @@ void Runtime::Impl::flush_direct(Client& client) {
                                                         detail::kWriteBatch);
         if (result.bytes_written > 0) {
             direct_tx_bytes_[client.route_dc] += result.bytes_written;
+            // An EPOLLOUT-only drain can free a queue skipped by the last trim.
+            if (client.idle_trimmed) reaccount(client);
         }
         if (result.status == io::FlushStatus::error) {
             close_client(client.token);

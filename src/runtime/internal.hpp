@@ -1611,6 +1611,7 @@ struct Runtime::Impl {
         Time last_activity{};
         std::uint32_t armed{0};
         std::size_t accounted{0};
+        bool idle_trimmed{false};
         bool connection_counted{false};
         bool metrics_counted{false};
         bool handshake_pending{false};

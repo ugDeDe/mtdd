@@ -283,6 +283,8 @@ std::size_t Runtime::Impl::shared_bytes() const noexcept {
 }
 
 void Runtime::Impl::reaccount(Client& client) {
+    // Queue drains can make a block releasable even without a capacity change.
+    client.idle_trimmed = false;
     std::size_t next = client.hello.capacity();
     if (client.tls) next += client.tls->retained_bytes();
     if (client.decoder) next += client.decoder->retained_bytes();

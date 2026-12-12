@@ -691,6 +691,7 @@ void Runtime::Impl::trim_idle_client(Client& client) {
         client.s2c_offset = 0;
     }
     reaccount(client);
+    client.idle_trimmed = true;
 }
 
 } // namespace mtdd

@@ -519,6 +519,27 @@ TEST(MeAudit, StagedFrameCapacityStaysChargedUntilTheLastByteMoves) {
     EXPECT_EQ(me.frame_bytes, 0U);
 }
 
+TEST(MeAudit, DrainingAnIdleQueueMakesItEligibleForAnotherTrim) {
+    AuditReactor test("idle-trim");
+    auto& reactor = *test.reactor;
+    mtdd::Runtime::Impl::Client client;
+    int sockets[2];
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets), 0);
+    client.direct_fd.reset(sockets[0]);
+    mtdd::io::UniqueFd peer(sockets[1]);
+    client.direct_out.emplace(4096);
+    ASSERT_EQ(client.direct_out->append(Bytes(256, 1)), mtdd::io::AppendStatus::ok);
+    reactor.trim_idle_client(client);
+    EXPECT_TRUE(client.idle_trimmed);
+    EXPECT_EQ(client.direct_out->bytes(), 256U);
+    reactor.flush_direct(client);
+    ASSERT_TRUE(client.direct_out->empty());
+    EXPECT_FALSE(client.idle_trimmed);
+    reactor.trim_idle_client(client);
+    EXPECT_EQ(client.accounted, 0U);
+    EXPECT_TRUE(client.idle_trimmed);
+}
+
 TEST(MeAudit, IncompleteMeFrameMustRespectGlobalBufferBudget) {
     AuditReactor test("budget");
     auto ready = make_ready();
