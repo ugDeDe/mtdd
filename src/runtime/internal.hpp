@@ -65,6 +65,9 @@ inline constexpr std::size_t kEpollBatch = 512;
 // Sockets accepted per listener readiness event. Bounded so a connection burst
 // cannot monopolise one reactor; the listen backlog holds the remainder.
 inline constexpr std::size_t kAcceptBatch = 128;
+// An epoll_wait() that returned sooner than this found its events already
+// pending: the reactor is behind, so a full accept burst means a backlog.
+inline constexpr std::chrono::microseconds kWaitSleptAfter{20};
 // Masking-target DNS refresh period. Names are resolved by MaskingResolver's
 // background thread, never on a reactor. A failed lookup is retried after
 // kMaskingResolveRetryMin, doubling up to kMaskingResolveRetryMax, while the
@@ -2633,6 +2636,12 @@ struct Runtime::Impl {
     std::shared_ptr<const control::UserSnapshot> users_snapshot_;
     std::vector<std::uint64_t> s2c_batch_tokens_;
     std::size_t accept_burst_{1};
+    // epoll_wait() rounds of this reactor, whether the last one had to sleep
+    // for its events, and the round in which the last listener event
+    // accepted a full burst (accept_clients()).
+    std::uint64_t wait_round_{0};
+    bool wait_slept_{true};
+    std::uint64_t accept_full_round_{0};
     Time next_device_prune_{};
     std::vector<detail::WatchNet> watch_;
     std::vector<detail::WatchNet> proxy_allow_;  // Config::proxy_protocol_allow

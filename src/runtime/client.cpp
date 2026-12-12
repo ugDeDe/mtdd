@@ -161,9 +161,14 @@ void Runtime::Impl::release_client_pool() noexcept {
 void Runtime::Impl::accept_clients(Time now) {
     // Adaptive burst: the listener is level-triggered and the loop turns over
     // far more often than connections arrive, so normally one accept per event
-    // is enough and the EAGAIN-only probe (~half of all accept4 calls) is
-    // skipped. A burst that fills the limit doubles it for the next event; a
-    // drained backlog (EAGAIN) shrinks it back to one.
+    // is enough and the EAGAIN-only probe is skipped. A burst that fills the
+    // limit doubles it for the next event once there is a backlog; a drained
+    // backlog (EAGAIN) shrinks it back to one. A burst of one fills on every
+    // lone connection, so it grows only on signs of a backlog: the listener
+    // was ready again on the very next epoll round, and that round's
+    // epoll_wait() found its events pending instead of sleeping for them.
+    // Doubling it on every lone connection made every other accept4 an
+    // EAGAIN-only probe at ordinary connection rates.
     const std::size_t burst = accept_burst_;
     bool drained = false;
     std::size_t accepted_now = 0;
@@ -186,6 +191,10 @@ void Runtime::Impl::accept_clients(Time now) {
         if (fd < 0) {
             if (errno == EINTR) continue;
             drained = errno == EAGAIN || errno == EWOULDBLOCK;
+            if (drained) {
+                detail::reactor_syscall_telemetry().accept_eagain.fetch_add(
+                    1, std::memory_order_relaxed);
+            }
             break;
         }
         ++accepted_now;
@@ -226,7 +235,10 @@ void Runtime::Impl::accept_clients(Time now) {
     if (drained) {
         accept_burst_ = 1;
     } else if (accepted_now == burst) {
-        accept_burst_ = std::min(burst * 2, detail::kAcceptBatch);
+        if (burst > 1 || (accept_full_round_ + 1 == wait_round_ && !wait_slept_)) {
+            accept_burst_ = std::min(burst * 2, detail::kAcceptBatch);
+        }
+        accept_full_round_ = wait_round_;
     }
     update_listener_interest();
 }

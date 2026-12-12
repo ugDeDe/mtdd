@@ -697,6 +697,7 @@ void Runtime::Impl::run() {
             // closes, deadlines and housekeeping: one write per ME socket.
             flush_pending_me(now);
             const int timeout = wait_timeout_ms(now);
+            const Time wait_from = Clock::now();
             const int count = ::epoll_wait(epoll_.get(), events.data(),
                                            static_cast<int>(events.size()), timeout);
             if (count < 0) {
@@ -705,6 +706,8 @@ void Runtime::Impl::run() {
                 throw std::system_error(error, std::generic_category(), "epoll_wait");
             }
             now = Clock::now();
+            ++wait_round_;
+            wait_slept_ = now - wait_from >= detail::kWaitSleptAfter;
             for (int i = 0; i < count; ++i) {
                 const std::uint64_t token = events[static_cast<std::size_t>(i)].data.u64;
                 const auto found = targets_.find(token);

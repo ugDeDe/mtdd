@@ -13,7 +13,9 @@
 // the public header would change the production API for tests alone, so the
 // access adjustment is confined to this translation unit.
 
+#include <arpa/inet.h>
 #include <gtest/gtest.h>
+#include <netinet/in.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -565,6 +567,61 @@ TEST(MeAudit, DirectSendQueuesOnlyUnwrittenBytesAndPreservesOrder) {
     ASSERT_TRUE(reactor.send_direct_bytes(client, first));
     EXPECT_EQ(client.direct().out->bytes(), first.size());
     EXPECT_EQ(reactor.direct_tx_bytes_[client.route_dc], expected.size());
+}
+
+// accept_clients(): a lone connection is accepted with one accept4 (no
+// EAGAIN-only probe); a backlog grows the burst once the listener is ready
+// again on the next round of an epoll_wait that did not sleep, and every
+// queued connection is accepted with a single EAGAIN at the end.
+TEST(MeAudit, AcceptBurstGrowsOnlyOnABacklog) {
+    AuditReactor test("accept-burst");
+    auto& reactor = *test.reactor;
+    if (!reactor.epoll_.valid()) reactor.epoll_.reset(::epoll_create1(EPOLL_CLOEXEC));
+    ASSERT_TRUE(reactor.epoll_.valid());
+    const auto connect_one = [&] {
+        const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_port = htons(reactor.port());
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        EXPECT_EQ(::connect(fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)), 0);
+        return mtdd::io::UniqueFd(fd);
+    };
+    const auto eagain = [] {
+        return mtdd::detail::reactor_syscall_telemetry().accept_eagain.load();
+    };
+    std::vector<mtdd::io::UniqueFd> peers;
+    std::uint64_t round = 100;
+    const auto event = [&](bool slept) {
+        reactor.wait_round_ = ++round;
+        reactor.wait_slept_ = slept;
+        reactor.accept_clients(std::chrono::steady_clock::now());
+    };
+
+    // Lone connections on an idle reactor (its waits sleep): one accept each.
+    const auto lone_before = eagain();
+    for (std::size_t i = 1; i <= 4; ++i) {
+        peers.push_back(connect_one());
+        event(true);
+        EXPECT_EQ(reactor.clients_.size(), i);
+        EXPECT_EQ(reactor.accept_burst_, 1U);
+    }
+    EXPECT_EQ(eagain(), lone_before);
+
+    // A backlog of 20 found by waits that did not sleep.
+    for (int i = 0; i < 20; ++i) peers.push_back(connect_one());
+    const auto backlog_before = eagain();
+    std::vector<std::size_t> bursts;
+    for (int i = 0; i < 12 && reactor.clients_.size() < 24; ++i) {
+        event(false);
+        bursts.push_back(reactor.accept_burst_);
+    }
+    EXPECT_EQ(reactor.clients_.size(), 24U);
+    EXPECT_EQ(bursts.front(), 2U);  // the lone burst just before was adjacent
+    EXPECT_GE(*std::max_element(bursts.begin(), bursts.end()), 8U);
+    // Drained: one EAGAIN in all, and the burst is back to one.
+    EXPECT_EQ(eagain() - backlog_before, 1U);
+    EXPECT_EQ(reactor.accept_burst_, 1U);
 }
 
 TEST(MeAudit, DrainingAnIdleQueueMakesItEligibleForAnotherTrim) {

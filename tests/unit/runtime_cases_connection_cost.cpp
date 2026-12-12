@@ -174,3 +174,20 @@ TEST(ConnectionCost, MaskedHelloIsRelayedWithoutEpolloutOrEagainProbes) {
     }
     EXPECT_TRUE(wait_for([&] { return daemon.services.stats.snapshot().connections_active == 0; }, 3s));
 }
+
+TEST(ConnectionCost, LoneConnectionsAreAcceptedWithoutEagainProbes) {
+    Daemon daemon(1, false);
+    std::this_thread::sleep_for(50ms);
+    const auto before = SyscallCounts::read();
+    std::vector<int> fds;
+    for (std::uint64_t i = 1; i <= 8; ++i) {
+        const int fd = connect_loopback(daemon.port());
+        ASSERT_GE(fd, 0);
+        fds.push_back(fd);
+        ASSERT_TRUE(wait_accepted(daemon, i));
+        std::this_thread::sleep_for(15ms);
+    }
+    // One accept4 per connection: none returned only EAGAIN.
+    EXPECT_EQ((SyscallCounts::read() - before).accept_eagain, 0U);
+    for (const int fd : fds) ::close(fd);
+}
