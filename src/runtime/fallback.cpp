@@ -683,8 +683,9 @@ void Runtime::Impl::on_fallback_connected(Client& client, Time now) {
     (void)io::set_tcp_keepalive(client.fb().backend.get());
     client.deadline_kind = Client::DeadlineKind::fallback_idle;
     deadlines_.set(client.fb().backend_token, now + config_.idle_timeout);
-    update_fallback_client_interest(client);
-    update_fallback_backend_interest(client);
+    // pump_fallback_c2b() writes what the client sent so far and only then
+    // sets both interest masks: arming EPOLLOUT for bytes written at once
+    // would cost an epoll_ctl pair per masked connection.
     pump_fallback_c2b(client);
     if (clients_.find(client.token) != clients_.end()) pump_fallback_b2c(client);
 }
@@ -718,6 +719,10 @@ void Runtime::Impl::read_fallback_client(Client& client, Time now) {
                     std::span<const std::uint8_t>(read_buffer_).first(bytes))) {
                 return;
             }
+            // Short read: the socket is drained. EPOLLIN is level-triggered,
+            // so later bytes or a FIN raise it again; probing on would only
+            // return EAGAIN.
+            if (bytes < limit) break;
         } else if (received == 0) {
             client.read_eof = true;
             client.read_eof_at = now;
@@ -727,6 +732,7 @@ void Runtime::Impl::read_fallback_client(Client& client, Time now) {
         } else if (errno == EINTR) {
             continue;
         } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            detail::reactor_syscall_telemetry().recv_eagain.fetch_add(1, std::memory_order_relaxed);
             break;
         } else {
             close_client(token);
@@ -770,6 +776,7 @@ void Runtime::Impl::read_fallback_backend(Client& client, Time now) {
                     std::span<const std::uint8_t>(read_buffer_).first(bytes))) {
                 return;
             }
+            if (bytes < limit) break;  // drained (see read_fallback_client)
         } else if (received == 0) {
             client.fb().backend_eof = true;
             client.fb().backend_fin_pending = true;
@@ -778,6 +785,7 @@ void Runtime::Impl::read_fallback_backend(Client& client, Time now) {
         } else if (errno == EINTR) {
             continue;
         } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            detail::reactor_syscall_telemetry().recv_eagain.fetch_add(1, std::memory_order_relaxed);
             break;
         } else {
             close_client(token);

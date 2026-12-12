@@ -127,3 +127,50 @@ TEST(ConnectionCost, ClientSpeakingDuringAHeldHelloIsReadOnlyAfterTheRelease) {
     // EPOLLIN: a level-triggered spin would show as many more.
     EXPECT_LE(spent.epoll_ctl, 4U);
 }
+
+namespace {
+
+struct MaskingTarget {
+    explicit MaskingTarget(std::uint16_t port) {
+        mtdd::detail::set_masking_endpoint_override(
+            mtdd::detail::DirectEndpointOverride{"127.0.0.1", port});
+    }
+    ~MaskingTarget() { mtdd::detail::set_masking_endpoint_override(std::nullopt); }
+    MaskingTarget(const MaskingTarget&) = delete;
+    MaskingTarget& operator=(const MaskingTarget&) = delete;
+};
+
+}  // namespace
+
+TEST(ConnectionCost, MaskedHelloIsRelayedWithoutEpolloutOrEagainProbes) {
+    EchoBackend echo;
+    MaskingTarget target(echo.port());
+    Daemon daemon(1, false, [](mtdd::Config& config) { config.masking = true; });
+    ASSERT_TRUE(daemon.services.add_user("alice", std::string(kSecretHex)));
+    A16 wrong{};
+    wrong.fill(0x5a);
+    for (std::uint8_t variant = 1; variant <= 3; ++variant) {
+        const int fd = connect_loopback(daemon.port());
+        ASSERT_GE(fd, 0);
+        ASSERT_TRUE(wait_accepted(daemon, variant));
+        std::this_thread::sleep_for(20ms);
+        const auto before = SyscallCounts::read();
+        const Bytes hello = make_client_hello(wrong, current_timestamp(), kDomain, variant);
+        ASSERT_TRUE(send_all(fd, hello));
+        // The site's answer (the echo) comes back verbatim.
+        Bytes answer(hello.size());
+        ASSERT_TRUE(recv_exact(fd, answer.data(), answer.size(), 3000)) << variant;
+        EXPECT_EQ(answer, hello);
+        std::this_thread::sleep_for(20ms);
+        const auto spent = SyscallCounts::read() - before;
+        // The backend's ADD while it connects, then one MOD once the hello
+        // went out: no EPOLLOUT pair around that first write, and no read
+        // that could only return EAGAIN (client after the classified hello,
+        // backend after a short read).
+        EXPECT_EQ(spent.epoll_ctl, 2U) << variant;
+        EXPECT_EQ(spent.recv_eagain, 0U) << variant;
+        // The client closes; the pair still winds down cleanly.
+        ::close(fd);
+    }
+    EXPECT_TRUE(wait_for([&] { return daemon.services.stats.snapshot().connections_active == 0; }, 3s));
+}

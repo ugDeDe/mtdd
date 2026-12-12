@@ -439,8 +439,10 @@ void Runtime::Impl::handle_client(Client& client, std::uint32_t events, Time now
         if (client.phase == Client::Phase::fallback) {
             // Classification happened during this read; continue the event in
             // the fallback handler so RDHUP/OUT are not interpreted by the
-            // FakeTLS drain list.
-            handle_fallback_client(client, events, now);
+            // FakeTLS drain list. EPOLLIN is spent: the hello was read
+            // exactly and the masking backend is still connecting, so another
+            // read would only return EAGAIN; later bytes raise EPOLLIN again.
+            handle_fallback_client(client, events & ~static_cast<std::uint32_t>(EPOLLIN), now);
             return;
         }
         if (client.route == Client::Route::direct &&
