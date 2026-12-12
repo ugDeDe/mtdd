@@ -234,7 +234,8 @@ struct Sctp {
     int receive(Bytes& message) {
         const std::lock_guard lock{sctp_mutex};
         if (!conn) return 0;
-        std::array<std::uint8_t, 4096> bytes{};
+        // Only the prefix written by recvv is consumed, including on partial reads.
+        std::array<std::uint8_t, 4096> bytes;
         for (;;) {
             sctp_rcvinfo info{};
             socklen_t length = sizeof(info);
@@ -487,11 +488,13 @@ struct Peer::Impl {
 
     void flush() {
         if (!ready || failed()) return;
+        // Timer callbacks can enqueue from another reactor. Check under the
+        // lock before allocating a temporary deque on every idle tick/poll.
+        std::unique_lock lock{sctp_mutex};
+        if (sctp.outgoing.empty()) return;
         Packets packets;
-        {
-            const std::lock_guard lock{sctp_mutex};
-            packets.swap(sctp.outgoing);
-        }
+        packets.swap(sctp.outgoing);
+        lock.unlock();
         for (const auto& packet : packets) {
             const auto count = static_cast<int>(packet.size());
             if (SSL_write(ssl.get(), packet.data(), count) != count) {
