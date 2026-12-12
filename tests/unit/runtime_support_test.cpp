@@ -1,4 +1,5 @@
 #include "mtdd/runtime_support.hpp"
+#include "../../src/runtime/cpu_limits.hpp"
 
 #include <atomic>
 #include <cstdlib>
@@ -38,6 +39,28 @@ void operator delete[](void* value, const std::nothrow_t&) noexcept { ::operator
 
 namespace {
 using namespace std::chrono_literals;
+
+TEST(RuntimeCpu, AppliesTightestVisibleQuotaAndRoundsUp) {
+    const auto read = [](const std::string& path) {
+        if (path == "/team/job") return "400000 100000";
+        if (path == "/team") return "75000 50000";
+        return "max 100000";
+    };
+    EXPECT_EQ(mtdd::detail::auto_workers(16, 8, "/team/job", read), 2U);
+    EXPECT_EQ(mtdd::detail::auto_workers(16, 1, "/team/job", read), 1U);
+    EXPECT_EQ(mtdd::detail::auto_workers(16, 0, "/team/job", [](auto) {
+        return "25000 100000";
+    }), 1U);
+}
+
+TEST(RuntimeCpu, FallsBackWhenLimitsAreUnavailable) {
+    for (const auto* value : {"", "max 100000", "1 0", "0 1", "1 -1", "1 2x"}) {
+        const auto read = [value](auto) { return value; };
+        EXPECT_EQ(mtdd::detail::auto_workers(8, 3, "/", read), 3U);
+        EXPECT_EQ(mtdd::detail::auto_workers(8, 0, "/", read), 8U);
+        EXPECT_EQ(mtdd::detail::auto_workers(0, 0, "/", read), 1U);
+    }
+}
 
 std::size_t count_due_allocations(mtdd::Deadlines& timers, mtdd::Deadlines::Time now,
                                   std::vector<std::uint64_t>& batch,

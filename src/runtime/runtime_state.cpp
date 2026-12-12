@@ -1,4 +1,5 @@
 #include "internal.hpp"
+#include "cpu_limits.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -15,6 +16,7 @@
 #include <cerrno>
 #include <cstring>
 #include <exception>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <system_error>
@@ -35,6 +37,24 @@ std::vector<int> allowed_cpus() {
         if (CPU_ISSET(cpu, &set)) cpus.push_back(cpu);
     }
     return cpus;
+}
+
+std::size_t detect_workers() {
+    std::ifstream groups("/proc/self/cgroup");
+    std::string group;
+    for (std::string line; std::getline(groups, line);) {
+        if (line.starts_with("0::/")) {
+            group = line.substr(3);
+            break;
+        }
+    }
+    return detail::auto_workers(std::thread::hardware_concurrency(), allowed_cpus().size(),
+                                group, [](const std::string& path) {
+        std::ifstream file("/sys/fs/cgroup" + path + "/cpu.max");
+        std::string line;
+        std::getline(file, line);
+        return line;
+    });
 }
 
 // Thread name for top -H and /proc (15 characters at most).
@@ -59,8 +79,7 @@ Runtime::RuntimeState::RuntimeState(const Config& config,
                                    MetadataProvider& metadata,
                                    RevisionBarrier& barrier) {
     std::size_t requested = config.workers == 0
-                                ? static_cast<std::size_t>(
-                                      std::max(std::thread::hardware_concurrency(), 1U))
+                                ? detect_workers()
                                 : static_cast<std::size_t>(config.workers);
     if (requested == 0) requested = 1;
     if (requested > detail::kMaxWorkers) requested = detail::kMaxWorkers;
