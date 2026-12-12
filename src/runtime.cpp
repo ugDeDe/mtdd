@@ -799,6 +799,7 @@ void Runtime::Impl::set_interest(std::uint64_t token, int fd, std::uint32_t& arm
     } else if (armed == 0) {
         operation = EPOLL_CTL_ADD;
     }
+    detail::reactor_syscall_telemetry().epoll_ctl.fetch_add(1, std::memory_order_relaxed);
     if (::epoll_ctl(epoll_.get(), operation, fd, &event) == 0 || desired == 0) {
         armed = desired;
     }
@@ -825,10 +826,16 @@ void Runtime::Impl::update_client_interest(Client& client) {
         client.rate_pause_c2s ||
         (client.rate_pause_s2c && client.route != Client::Route::direct);
     // A held ServerHello stops reading too: nothing the client sends may be
-    // processed (or answered) before the hello is out.
+    // processed (or answered) before the hello is out. That EPOLLIN is
+    // dropped lazily: the client waits for the hello and normally sends
+    // nothing meanwhile, so an armed bit stays in place (saving an epoll_ctl
+    // pair per held hello). A client that does send reaches
+    // client_may_read(), which marks it and drops the bit then.
     if (!client.read_eof && !client.draining && !client.budget_paused &&
         !client.close_requested && !rate_paused && !client.c2s_backpressured &&
-        client.held_server_hello.empty() && !client.hello_hold) {
+        !client.hello_hold &&
+        (client.held_server_hello.empty() ||
+         (!client.held_input_seen && (client.armed & EPOLLIN) != 0))) {
         desired |= EPOLLIN;
     }
     if (client_wants_write(client)) desired |= EPOLLOUT;

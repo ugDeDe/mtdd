@@ -266,6 +266,18 @@ struct EofDrainTelemetry {
 
 EofDrainTelemetry& eof_drain_telemetry() noexcept;
 
+// Per-connection syscall counters (tests): epoll_ctl calls made by
+// set_interest() and recv()/accept4() calls that only returned EAGAIN. The
+// reactor is single-threaded; relaxed atomics only make test-side reads
+// well-defined. Each is bumped next to the syscall it counts.
+struct ReactorSyscallTelemetry {
+    std::atomic<std::uint64_t> epoll_ctl{0};
+    std::atomic<std::uint64_t> recv_eagain{0};
+    std::atomic<std::uint64_t> accept_eagain{0};
+};
+
+ReactorSyscallTelemetry& reactor_syscall_telemetry() noexcept;
+
 // Client object lifecycle counters. The reactor is single-threaded; relaxed
 // atomics only make test-side reads well-defined. These are incremented once
 // per connection, not per packet.
@@ -1653,6 +1665,9 @@ struct Runtime::Impl {
         bool handshake_pending{false};
         // Unread on purpose until its hello_hold deadline (hello_hold_*_ms).
         bool hello_hold{false};
+        // Input arrived while the ServerHello was held: EPOLLIN is dropped
+        // until the release (see update_client_interest()).
+        bool held_input_seen{false};
         // Bytes of the first answer still to leave chopped
         // (server_hello_chop_bytes); 0 = written normally.
         std::uint32_t chop_left{0};

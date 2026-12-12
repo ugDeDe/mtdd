@@ -470,7 +470,15 @@ void Runtime::Impl::handle_client(Client& client, std::uint32_t events, Time now
 
 bool Runtime::Impl::client_may_read(Client& client, Time now) {
     if (client.draining || client.budget_paused || client.read_eof || client.close_requested) return false;
-    if (!client.held_server_hello.empty()) return false;  // released by its deadline
+    if (!client.held_server_hello.empty()) {
+        // Released by its deadline. Stop the level-triggered EPOLLIN that
+        // update_client_interest() left armed while the client was quiet.
+        if (!client.held_input_seen) {
+            client.held_input_seen = true;
+            update_client_interest(client);
+        }
+        return false;
+    }
     if (client.hello_hold) return false;  // released by its deadline
     if (client.c2s_backpressured) return false;  // resumed by flush_direct()/pump_c2s()
     if (client.rate_pause_c2s) return false;  // resumed by process_rate_resumes()
@@ -531,10 +539,19 @@ void Runtime::Impl::read_client(Client& client, Time now) {
             const auto bytes = static_cast<std::size_t>(received);
             total += bytes;
             touch(client, now);
+            const bool reading_hello = client.phase == Client::Phase::tls_hello ||
+                                       client.phase == Client::Phase::proxy_header;
             consume_client_bytes(client, std::span<const std::uint8_t>(read_buffer_).first(bytes),
                                  now);
             if (clients_.find(token) == clients_.end()) return;
             if (client.phase == Client::Phase::fallback) return;
+            // The ClientHello was read exactly and answered: the client waits
+            // for that answer, so probing on would only return EAGAIN. Bytes
+            // it sent anyway raise EPOLLIN again (level-triggered).
+            if (reading_hello && client.phase != Client::Phase::tls_hello &&
+                client.phase != Client::Phase::proxy_header) {
+                break;
+            }
             // The ServerHello is held back: read nothing past the ClientHello.
             if (!client.held_server_hello.empty()) break;
             // Leave the rest in the kernel once the upstream queue is full.
@@ -550,6 +567,7 @@ void Runtime::Impl::read_client(Client& client, Time now) {
         } else if (errno == EINTR) {
             continue;
         } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            detail::reactor_syscall_telemetry().recv_eagain.fetch_add(1, std::memory_order_relaxed);
             break;
         } else {
             close_client(token, errno == ETIMEDOUT ? control::RelayCloseReason::client_timeout
@@ -1353,7 +1371,7 @@ void Runtime::Impl::begin_client_tls(Client& client, const control::UserRecord& 
     }
     if (delay.count() > 0) {
         client.held_server_hello.assign(wire_buffer_.begin(), wire_buffer_.end());
-    } else if (!push_client_wire(client, wire_buffer_)) {
+    } else if (!push_client_wire(client, wire_buffer_, false)) {
         stats_.add_backpressure(control::Direction::server_to_client);
         reject_close(client, control::RejectReason::overload,
                      control::HandshakeResult::failure);
@@ -1379,10 +1397,19 @@ void Runtime::Impl::begin_client_tls(Client& client, const control::UserRecord& 
         client.deadline_kind = Client::DeadlineKind::handshake;
         deadlines_.set(client.token, now + config_.handshake_timeout);
     }
-    update_client_interest(client);
     detail::trim_buffer(wire_buffer_);
     detail::trim_buffer(plain_buffer_);
     reaccount(client);
+    if (client.held_server_hello.empty()) {
+        // Write the flight now rather than arming EPOLLOUT for the next
+        // epoll round: the new socket is writable, and this saves an
+        // epoll_ctl pair and a wakeup per handshake. pump_client_out() arms
+        // EPOLLOUT only for what the kernel did not take; the chopped/split
+        // first answer goes through the same flush_client_out().
+        pump_client_out(client);
+    } else {
+        update_client_interest(client);
+    }
 }
 
 detail::ServerHelloDelayChoice Runtime::Impl::server_hello_delay(
@@ -1429,7 +1456,8 @@ bool Runtime::Impl::pace_server_hello(Client& client, Time now, std::chrono::mic
 void Runtime::Impl::release_server_hello(Client& client, Time now) {
     std::vector<std::uint8_t> wire;
     wire.swap(client.held_server_hello);
-    if (!push_client_wire(client, wire)) {
+    // Queued without arming EPOLLOUT: pump_client_out() below writes it.
+    if (!push_client_wire(client, wire, false)) {
         stats_.add_backpressure(control::Direction::server_to_client);
         reaccount(client);
         reject_close(client, control::RejectReason::overload,

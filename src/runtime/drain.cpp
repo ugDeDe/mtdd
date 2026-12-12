@@ -14,6 +14,11 @@ EofDrainTelemetry& eof_drain_telemetry() noexcept {
     return telemetry;
 }
 
+ReactorSyscallTelemetry& reactor_syscall_telemetry() noexcept {
+    static ReactorSyscallTelemetry telemetry;
+    return telemetry;
+}
+
 } // namespace detail
 
 void Runtime::Impl::defer_close(std::uint64_t token) {
