@@ -288,6 +288,26 @@ std::uint64_t rd64(std::span<const std::uint8_t> b, std::size_t at) {
     return v;
 }
 
+TEST(WebSession, JournalOnlyCarrierReplaysTheSamePaddedWireAsWebSocket) {
+    SessionLimits limits;
+    limits.pad_bucket_max = 1024;
+    Harness rtc(limits), ws(limits);
+    for (auto* session : {&rtc.session, &ws.session}) {
+        ASSERT_EQ(session->apply_message(v2_batch(1, 0, frames({{FrameType::open, 1, {}}}))), Session::Uplink::ok);
+        session->push_downlink(1, Bytes(300, 0x22));
+    }
+    Bytes wire;
+    ws.session.append_message(wire);
+    rtc.session.journal_message();
+    ASSERT_EQ(rtc.session.journal_size(), 1U);
+    const auto replay = rtc.session.journal(0);
+    EXPECT_TRUE(std::equal(wire.begin(), wire.end(), replay.begin(), replay.end()));
+    EXPECT_EQ(rtc.session.journal_bytes(), wire.size());
+    EXPECT_FALSE(rtc.session.ack_due(0));
+    ASSERT_EQ(rtc.session.apply_message(v2_ack(1)), Session::Uplink::ok);
+    EXPECT_EQ(rtc.session.journal_bytes(), 0U);
+}
+
 TEST(WebSession, V2BatchesAreNumberedAndJournaledUntilAcknowledged) {
     SessionLimits limits;
     limits.downlink_bytes = 1000;  // below kMaxRelayData, so the journal shows in the room

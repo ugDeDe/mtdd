@@ -2291,8 +2291,7 @@ struct Loop {
         for (std::size_t sent = 0; sent < 64; ++sent, ++i) {
             if (i == logic.journal_size()) {
                 if (!logic.has_downlink()) break;
-                Bytes wire;
-                logic.append_message(wire);
+                logic.journal_message();
             }
             const auto seq = logic.journal_sequence(i);
             const auto result = state.peer->send(logic.journal(i));

@@ -148,6 +148,8 @@ public:
     Uplink apply_message(std::span<const std::uint8_t> message);
     // The next BATCH (journaled) appended to `out`; call when has_downlink().
     void append_message(std::vector<std::uint8_t>& out);
+    // For carriers that send directly from the replay journal.
+    void journal_message();
     // An ACK of the uplink is owed: at least `min_bytes` of client batch
     // bytes applied since the last acknowledgment (0: any).
     bool ack_due(std::size_t min_bytes) const;
@@ -220,7 +222,8 @@ private:
     std::vector<std::uint8_t> build_batch();
     void build_batch_into(std::vector<std::uint8_t>& out, std::size_t max_bytes = 0);
     void begin_message(std::vector<std::uint8_t>& out, std::size_t& start);
-    void end_message(std::vector<std::uint8_t>& out, std::size_t start, std::uint64_t carrier, TimePoint at);
+    void end_message(std::vector<std::uint8_t>& out, std::size_t start, std::uint64_t carrier, TimePoint at,
+                     bool journal_only = false);
     void track(std::uint64_t carrier, std::size_t bytes, bool add);
 
     SessionLimits limits_;

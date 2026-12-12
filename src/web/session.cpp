@@ -453,18 +453,28 @@ void Session::begin_message(std::vector<std::uint8_t>& out, std::size_t& start) 
     out.push_back(0);
 }
 
-void Session::end_message(std::vector<std::uint8_t>& out, std::size_t start, std::uint64_t carrier, TimePoint at) {
+void Session::end_message(std::vector<std::uint8_t>& out, std::size_t start, std::uint64_t carrier, TimePoint at,
+                          bool journal_only) {
     pad_message(out, start, 17, limits_.pad_bucket_max);
     up_acked_sent_ = last_up_seq_;
     up_unacked_bytes_ = 0;
     Sent sent;
     sent.seq = down_seq_;
-    sent.bytes.assign(out.begin() + static_cast<std::ptrdiff_t>(start), out.end());
+    if (journal_only) sent.bytes = std::move(out);
+    else sent.bytes.assign(out.begin() + static_cast<std::ptrdiff_t>(start), out.end());
     sent.carrier = carrier;
     sent.at = at;
     journal_bytes_ += sent.bytes.size();
     if (carrier != 0) track(carrier, sent.bytes.size(), true);
     journal_.push_back(std::move(sent));
+}
+
+void Session::journal_message() {
+    std::vector<std::uint8_t> wire;
+    std::size_t start = 0;
+    begin_message(wire, start);
+    build_batch_into(wire);
+    end_message(wire, start, 0, {}, true);
 }
 
 void Session::append_message(std::vector<std::uint8_t>& out) {
