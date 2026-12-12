@@ -14,7 +14,7 @@ jobs:
       - name: Dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends g++ cmake ninja-build pkg-config libssl-dev libcurl4-openssl-dev libevent-dev nlohmann-json3-dev libgtest-dev
+          sudo apt-get install -y --no-install-recommends g++ cmake ninja-build pkg-config libssl-dev libcurl4-openssl-dev libevent-dev libnghttp2-dev nlohmann-json3-dev libgtest-dev
       - name: Configure
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DMTDD_SANITIZE=${{ matrix.sanitizer }}
       - name: Build

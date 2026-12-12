@@ -40,6 +40,29 @@ void pad_message(std::vector<std::uint8_t>& out, std::size_t start, std::size_t 
 // A client may grant at most this much unspent credit; more is a broken peer.
 constexpr std::uint64_t kMaxSendCredit = 1ULL << 40;
 
+// Room for `more` uplink bytes behind the unwritten ones, up[offset..). A
+// backend that always leaves a tail never empties the queue, so the bytes it
+// took are dropped here, and only when the append would reallocate anyway:
+// storage follows the backlog, not what the stream ever carried. The tail
+// slides to the front when it is no longer than the dropped prefix (a byte
+// moves at most once per byte written), otherwise a new buffer takes just
+// the tail with room to grow.
+void make_room(std::vector<std::uint8_t>& up, std::size_t& offset, std::size_t more) {
+    if (offset == 0 || up.size() + more <= up.capacity()) return;
+    const std::size_t unread = up.size() - offset;
+    const auto tail = up.begin() + static_cast<std::ptrdiff_t>(offset);
+    if (unread <= offset && unread + more <= up.capacity()) {
+        std::copy(tail, up.end(), up.begin());
+        up.resize(unread);
+    } else {
+        std::vector<std::uint8_t> grown;
+        grown.reserve(unread + std::max(unread, more));
+        grown.assign(tail, up.end());
+        up.swap(grown);
+    }
+    offset = 0;
+}
+
 }  // namespace
 
 std::size_t padding_for(std::size_t length, std::size_t bucket_max) noexcept {
@@ -141,6 +164,7 @@ Session::Uplink Session::apply(std::span<const std::uint8_t> batch) {
                         rest = rest.subspan(sent);
                     }
                 }
+                make_room(stream.up, stream.up_offset, rest.size());
                 stream.up.insert(stream.up.end(), rest.begin(), rest.end());
                 uplink_pending_ += rest.size();
                 break;
@@ -220,30 +244,40 @@ std::size_t Session::downlink_room(std::uint32_t stream) const {
     const auto found = streams_.find(stream);
     if (found == streams_.end()) return 0;
     const std::size_t queued = downlink_pending_ + (unacked_ ? unacked_->size() : 0) + journal_bytes_;
-    if (queued >= limits_.downlink_bytes) return 0;
-    return static_cast<std::size_t>(std::min<std::uint64_t>(
-        {found->second.send_credit, limits_.downlink_bytes - queued, kMaxRelayData}));
+    // Bulk streams leave the end of the budget to interactive ones.
+    const std::size_t reserve = std::min(kInteractiveReserve, limits_.downlink_bytes / 4);
+    const std::size_t bulk_budget = limits_.downlink_bytes - reserve;
+    const bool interactive = found->second.down_queued < kInteractiveBytes;
+    const std::size_t budget = interactive ? limits_.downlink_bytes : bulk_budget;
+    if (queued >= budget) return 0;
+    std::uint64_t room = std::min<std::uint64_t>({found->second.send_credit, budget - queued, kMaxRelayData});
+    if (interactive && queued >= bulk_budget) {
+        room = std::min<std::uint64_t>(room, kInteractiveBytes - found->second.down_queued);
+    }
+    return static_cast<std::size_t>(room);
 }
 
 void Session::push_downlink(std::uint32_t stream, std::span<const std::uint8_t> data) {
     const auto found = streams_.find(stream);
     if (found == streams_.end() || data.empty()) return;
     found->second.send_credit -= std::min<std::uint64_t>(found->second.send_credit, data.size());
-    // Coalesce into the last queued DATA of the same stream up to the relay
-    // chunk size.
+    // Coalesce into the last queued DATA of the same stream up to the frame
+    // size.
+    const std::size_t frame_max = std::clamp<std::size_t>(limits_.data_frame, 1, kMaxRelayData);
     if (!down_.empty() && down_.back().type == FrameType::data && down_.back().stream == stream) {
         auto& last = down_.back().bytes;
         const std::size_t have = last.size() - kFrameHeaderBytes;
-        const std::size_t add = std::min(data.size(), kMaxRelayData - have);
+        const std::size_t add = std::min(data.size(), frame_max - std::min(have, frame_max));
         if (add != 0) {
             last.insert(last.end(), data.begin(), data.begin() + static_cast<std::ptrdiff_t>(add));
             put_frame_header(last, 0, FrameType::data, stream, static_cast<std::uint32_t>(have + add));
             downlink_pending_ += add;
+            found->second.down_queued += add;
             data = data.subspan(add);
         }
     }
     while (!data.empty()) {
-        const std::size_t take = std::min(data.size(), kMaxRelayData);
+        const std::size_t take = std::min(data.size(), frame_max);
         queue_frame(FrameType::data, stream, data.first(take));
         data = data.subspan(take);
     }
@@ -291,10 +325,87 @@ bool Session::release_acked(std::uint64_t ack) {
     if (ack <= down_acked_) return true;  // stale (a resent message's ack)
     down_acked_ = ack;
     while (!journal_.empty() && journal_.front().seq <= ack) {
-        journal_bytes_ -= journal_.front().bytes.size();
+        const auto& front = journal_.front();
+        if (front.orphaned) {
+            --orphans_;
+        } else if (front.carrier != 0) {
+            track(front.carrier, front.bytes.size(), false);
+        }
+        journal_bytes_ -= front.bytes.size();
         journal_.pop_front();
     }
     return true;
+}
+
+void Session::track(std::uint64_t carrier, std::size_t bytes, bool add) {
+    if (add) {
+        inflight_[carrier] += bytes;
+        return;
+    }
+    const auto found = inflight_.find(carrier);
+    if (found == inflight_.end()) return;
+    found->second -= std::min(found->second, bytes);
+    if (found->second == 0) inflight_.erase(found);
+}
+
+std::size_t Session::inflight(std::uint64_t carrier) const {
+    const auto found = inflight_.find(carrier);
+    return found == inflight_.end() ? 0 : found->second;
+}
+
+void Session::orphan(std::uint64_t carrier) {
+    if (carrier == 0 || inflight_.erase(carrier) == 0) return;
+    for (auto& sent : journal_) {
+        if (sent.carrier != carrier || sent.orphaned) continue;
+        sent.carrier = 0;
+        sent.orphaned = true;
+        ++orphans_;
+    }
+}
+
+std::size_t Session::next_orphan_bytes() const {
+    if (orphans_ == 0) return 0;
+    for (const auto& sent : journal_) {
+        if (sent.orphaned) return sent.bytes.size();
+    }
+    return 0;
+}
+
+void Session::resend_orphan(std::vector<std::uint8_t>& out, std::uint64_t carrier, TimePoint now) {
+    for (auto& sent : journal_) {
+        if (!sent.orphaned) continue;
+        out.insert(out.end(), sent.bytes.begin(), sent.bytes.end());
+        sent.orphaned = false;
+        sent.carrier = carrier;
+        sent.at = now;
+        --orphans_;
+        track(carrier, sent.bytes.size(), true);
+        return;
+    }
+}
+
+std::optional<Session::Head> Session::oldest_unacked() const {
+    if (journal_.empty()) return std::nullopt;
+    const auto& front = journal_.front();
+    return Head{front.orphaned ? 0 : front.carrier, front.at};
+}
+
+Session::Uplink Session::drain_early() {
+    while (!early_.empty() && early_.begin()->first <= last_up_seq_ + 1) {
+        auto first = early_.begin();
+        if (first->first <= last_up_seq_) {  // applied meanwhile (a resent copy came first)
+            early_bytes_ -= first->second.size();
+            early_.erase(first);
+            continue;
+        }
+        const auto result = apply(first->second);
+        if (result != Uplink::ok) return result;  // retry: kept for the next call
+        last_up_seq_ = first->first;
+        up_unacked_bytes_ += first->second.size() + kMessageBatchHeader;
+        early_bytes_ -= first->second.size();
+        early_.erase(first);
+    }
+    return Uplink::ok;
 }
 
 Session::Uplink Session::apply_message(std::span<const std::uint8_t> message) {
@@ -311,32 +422,64 @@ Session::Uplink Session::apply_message(std::span<const std::uint8_t> message) {
     const std::uint64_t seq = be64(message.subspan(1));
     if (!release_acked(be64(message.subspan(9)))) return Uplink::fail;
     if (seq <= last_up_seq_) return Uplink::ok;  // resent after a resume: applied already
-    if (seq != last_up_seq_ + 1) return Uplink::fail;
     const auto frames = message.subspan(kMessageBatchHeader, message.size() - kMessageBatchHeader - pad);
-    const auto result = apply(frames);
-    if (result == Uplink::ok) {
-        last_up_seq_ = seq;
-        up_unacked_bytes_ += message.size();
+    if (seq != last_up_seq_ + 1) {
+        if (limits_.reorder_bytes == 0) return Uplink::fail;
+        // Ahead of a batch still on its way over another socket: keep it if
+        // there is room; otherwise it stays unacknowledged and comes again.
+        constexpr std::uint64_t kMaxAhead = 1U << 16;
+        if (seq - last_up_seq_ <= kMaxAhead && !early_.count(seq) &&
+            early_bytes_ + frames.size() <= limits_.reorder_bytes) {
+            early_.emplace(seq, std::vector<std::uint8_t>(frames.begin(), frames.end()));
+            early_bytes_ += frames.size();
+        }
+        return Uplink::ok;
     }
-    return result;
+    const auto result = apply(frames);
+    if (result != Uplink::ok) return result;
+    last_up_seq_ = seq;
+    up_unacked_bytes_ += message.size();
+    // This one is in; kept batches it unblocked follow (one without room
+    // waits for drain_early(), which the gateway calls as backends drain).
+    return drain_early() == Uplink::fail ? Uplink::fail : Uplink::ok;
 }
 
-void Session::append_message(std::vector<std::uint8_t>& out) {
-    const std::size_t start = out.size();
+void Session::begin_message(std::vector<std::uint8_t>& out, std::size_t& start) {
+    start = out.size();
     out.push_back(kMessageBatch);
     put_be64(out, ++down_seq_);
     put_be64(out, last_up_seq_);
     out.push_back(0);
     out.push_back(0);
-    build_batch_into(out);
+}
+
+void Session::end_message(std::vector<std::uint8_t>& out, std::size_t start, std::uint64_t carrier, TimePoint at) {
     pad_message(out, start, 17, limits_.pad_bucket_max);
     up_acked_sent_ = last_up_seq_;
     up_unacked_bytes_ = 0;
     Sent sent;
     sent.seq = down_seq_;
     sent.bytes.assign(out.begin() + static_cast<std::ptrdiff_t>(start), out.end());
+    sent.carrier = carrier;
+    sent.at = at;
     journal_bytes_ += sent.bytes.size();
+    if (carrier != 0) track(carrier, sent.bytes.size(), true);
     journal_.push_back(std::move(sent));
+}
+
+void Session::append_message(std::vector<std::uint8_t>& out) {
+    std::size_t start = 0;
+    begin_message(out, start);
+    build_batch_into(out);
+    end_message(out, start, 0, {});
+}
+
+void Session::append_message(std::vector<std::uint8_t>& out, std::uint64_t carrier, TimePoint now,
+                             std::size_t max_bytes) {
+    std::size_t start = 0;
+    begin_message(out, start);
+    build_batch_into(out, std::max<std::size_t>(max_bytes, 1));
+    end_message(out, start, carrier, now);
 }
 
 bool Session::ack_due(std::size_t min_bytes) const {
@@ -387,6 +530,10 @@ void Session::queue_frame(FrameType type, std::uint32_t stream, std::span<const 
     item.bytes.reserve(kFrameHeaderBytes + payload.size());
     append_frame(item.bytes, type, stream, payload);
     downlink_pending_ += item.bytes.size();
+    if (type == FrameType::data) {
+        const auto found = streams_.find(stream);
+        if (found != streams_.end()) found->second.down_queued += item.bytes.size();
+    }
     down_.push_back(std::move(item));
 }
 
@@ -408,19 +555,55 @@ std::vector<std::uint8_t> Session::build_batch() {
     return batch;
 }
 
-void Session::build_batch_into(std::vector<std::uint8_t>& out) {
+void Session::build_batch_into(std::vector<std::uint8_t>& out, std::size_t max_bytes) {
     flush_windows();
+    const std::size_t limit = max_bytes == 0 ? limits_.batch_bytes : std::min(max_bytes, limits_.batch_bytes);
     const std::size_t start = out.size();
     std::size_t frames = 0;
-    while (!down_.empty() && frames < kMaxFramesPerBatch) {
-        const auto& next = down_.front().bytes;
+    bool full = false;
+    const auto take = [&](const Queued& item) {
         const std::size_t size = out.size() - start;
-        if (size != 0 && size + next.size() > limits_.batch_bytes) break;
-        out.insert(out.end(), next.begin(), next.end());
-        downlink_pending_ -= next.size();
-        down_.pop_front();
+        if (frames >= kMaxFramesPerBatch || (size != 0 && size + item.bytes.size() > limit)) {
+            full = true;
+            return false;
+        }
+        out.insert(out.end(), item.bytes.begin(), item.bytes.end());
+        downlink_pending_ -= item.bytes.size();
+        if (item.type == FrameType::data) {
+            const auto found = streams_.find(item.stream);
+            if (found != streams_.end()) {
+                found->second.down_queued -= std::min(found->second.down_queued, item.bytes.size());
+            }
+        }
         ++frames;
+        return true;
+    };
+    // First what must not wait behind bulk data: frames of stream 0, WINDOWs,
+    // and every frame of interactive streams (all of a stream's frames or
+    // none, so each stream keeps its order). Then the rest in order.
+    const auto urgent = [&](const Queued& item) {
+        if (item.stream == 0 || item.type == FrameType::window) return true;
+        const auto found = streams_.find(item.stream);
+        return found != streams_.end() && found->second.down_queued < kInteractiveBytes;
+    };
+    bool any_bulk = false;
+    for (const auto& item : down_) {
+        if (!urgent(item)) {
+            any_bulk = true;
+            break;
+        }
     }
+    if (any_bulk) {
+        std::vector<char> urgent_items(down_.size());
+        for (std::size_t i = 0; i < down_.size(); ++i) urgent_items[i] = urgent(down_[i]) ? 1 : 0;
+        std::deque<Queued> rest;
+        for (std::size_t i = 0; i < down_.size(); ++i) {
+            if (!full && urgent_items[i] && take(down_[i])) continue;
+            rest.push_back(std::move(down_[i]));
+        }
+        down_.swap(rest);
+    }
+    while (!full && !down_.empty() && take(down_.front())) down_.pop_front();
 }
 
 }  // namespace mtdd::web

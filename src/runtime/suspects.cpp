@@ -458,6 +458,7 @@ void Runtime::Impl::suspect_first_bytes(Client& client) {
 
 void Runtime::Impl::suspect_close(Client& client, Time now) {
     if (!config_.suspects) return;
+    if (client.paced_drop) return;  // closed by hello_pace_*, not by the client
     if (client.phase == Client::Phase::tls_hello && client.hello.empty() && client.read_eof) {
         // F: TCP connect and close with nothing sent.
         suspect(client, control::SuspectSignal::port_check);

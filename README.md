@@ -52,7 +52,8 @@ Telegram.
 - WEB-прокси: приложения Telegram с типом прокси WEB ходят через обычный
   сайт по HTTPS или WebSocket; TLS 1.3 сам mtdd с шифрованием в ядре (kTLS),
   посторонним виден только сайт. Подтверждения и возобновление сессии после
-  обрыва, ротация соединений, выравнивание размеров против DPI. Установщик
+  обрыва, быстрый уход с «замерзших» мобильными сетями соединений, ротация
+  соединений, выравнивание размеров против DPI. Установщик
   настраивает всё сам: Caddy, сертификат Let's Encrypt, сайт-приманку.
 - Независимые event-loop workers и ограничение числа подключений и памяти.
 - Динамический пул соединений с Middle-End для каждого подписанного DC.
@@ -303,6 +304,7 @@ TCP-трафик на внешний порт разрешается в сете
 | `--version X.Y.Z` | Конкретный релиз `main` вместо последнего (откат, фиксация версии) |
 | `--modes LIST` | Режимы сервера через запятую: `ee`, `dd`, `web` (по умолчанию `ee`); при обновлении меняет их |
 | `--domain HOST` | Домен FakeTLS (для `ee`) |
+| `--selfsteal` | Домен из `--domain` ваш (A-запись на сервер): его сайт отвечает сам mtdd (`own_tls`), Caddy только выпускает сертификат и отдаёт заглушку на loopback (для `ee`) |
 | `--web-domain HOST` | Свой домен WEB-прокси с A-записью на сервер (для `web`) |
 | `--acme-email EMAIL` | Почта для Let's Encrypt, необязательна (для `web`) |
 | `--secret HEX` | Секрет первого пользователя, 32 hex-символа, вместо случайного |
@@ -326,6 +328,9 @@ sudo bash install.sh --port 14443 --public-port 443 --public-host proxy.example.
 # FakeTLS и WEB-прокси без вопросов (A-запись web.example.com — на сервер)
 sudo bash install.sh --modes ee,web --domain ya.ru --web-domain web.example.com \
   --ad-tag 0123456789abcdef0123456789abcdef
+
+# Selfsteal: FakeTLS под свой домен, TLS этого сайта отвечает сам mtdd
+sudo bash install.sh --modes ee --domain proxy.example.com --selfsteal --ad-tag …
 
 # Только WEB-прокси: на 443 отвечает только ваш сайт
 sudo bash install.sh --modes web --web-domain web.example.com --ad-tag …
@@ -632,7 +637,7 @@ ClientHello (SNI, шаблон, JA4), проверка секрета, маск�
 | `install.sh users reset-quota ИМЯ` | Обнулить израсходованную квоту |
 | `install.sh users audit [N]` | Последние N изменений из журнала API (по умолчанию 20) |
 | `install.sh links [ИМЯ]` | Ссылки всех или одного пользователя: `ee`, `dd`, `WEB` — по доступным режимам |
-| `install.sh modes [LIST]` | Режимы сервера: показать или сменить (`ee,dd,web`); для `web` — `--web-domain ДОМЕН` (ставит Caddy и сертификат), для `ee` — `--domain ДОМЕН` |
+| `install.sh modes [LIST]` | Режимы сервера: показать или сменить (`ee,dd,web`); для `web` — `--web-domain ДОМЕН` (ставит Caddy и сертификат), для `ee` — `--domain ДОМЕН` (с `--selfsteal` — свой сайт на этом домене) |
 | `install.sh shaping` | Правила шейпинга медиа: откуда взяты (файл или API), лимиты, запас, DC и живая нагрузка |
 | `install.sh shaping set ПРАВИЛО ПОЛЕ ЗНАЧЕНИЕ` | Изменить поле правила без перезапуска: `media_download` или `media_upload`; `user_kbps`, `total_kbps`, `burst_kib`, `dcs` (`-2,-4` или `all`). Действует до перезапуска или `shaping reset` |
 | `install.sh shaping reset` | Вернуть правила шейпинга из файла конфигурации |

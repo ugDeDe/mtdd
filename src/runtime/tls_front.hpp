@@ -6,6 +6,12 @@
 // fed whole records; no session tickets are sent, and the reactor reads no
 // byte past the client's Finished, so both record sequences start at zero
 // when the traffic keys move into the kernel.
+//
+// OpenSSL writes the encrypted flight (EncryptedExtensions..Finished) as one
+// record per message; FakeTLS can only answer with one record. The front
+// decrypts that output with the server handshake key and packs the messages
+// into as few records as fit (one for any usual certificate chain), so the
+// own WEB host and FakeTLS answer an active check alike.
 
 #include <chrono>
 #include <cstdint>
@@ -25,10 +31,11 @@ namespace mtdd::detail {
 class TlsServerContext {
 public:
     // TLS 1.3 only, AES-GCM and ChaCha20 suites (all kTLS ciphers), ALPN
-    // http/1.1, no tickets. nullptr with `error` set on a bad file.
+    // h2 (when `h2`, the client's preference) or http/1.1, no tickets.
+    // nullptr with `error` set on a bad file.
     static std::shared_ptr<TlsServerContext> load(const std::filesystem::path& cert,
                                                   const std::filesystem::path& key,
-                                                  std::string& error);
+                                                  std::string& error, bool h2 = false);
     ~TlsServerContext();
     TlsServerContext(const TlsServerContext&) = delete;
     TlsServerContext& operator=(const TlsServerContext&) = delete;
@@ -45,7 +52,7 @@ private:
 // Certificate files reloaded when they change (renewal by the ACME client).
 class TlsContextHolder {
 public:
-    TlsContextHolder(std::filesystem::path cert, std::filesystem::path key);
+    TlsContextHolder(std::filesystem::path cert, std::filesystem::path key, bool h2 = false);
     // The current context; reloads first when the files changed. Never null
     // after a successful first load.
     std::shared_ptr<TlsServerContext> current();
@@ -55,6 +62,7 @@ public:
 private:
     std::filesystem::path cert_;
     std::filesystem::path key_;
+    bool h2_{false};
     std::mutex mutex_;
     std::shared_ptr<TlsServerContext> context_;
     std::string error_;
@@ -71,22 +79,36 @@ public:
     TlsFront& operator=(const TlsFront&) = delete;
 
     // Feeds whole TLS records; handshake output for the client is appended
-    // to `out`. `done` once the client's Finished verified.
+    // to `out`, the encrypted handshake messages packed into as few records
+    // as fit. `done` once the client's Finished verified.
     Status feed(std::span<const std::uint8_t> records, std::vector<std::uint8_t>& out);
     // After done: moves the traffic keys into the kernel (TCP_ULP "tls",
     // TLS_TX and TLS_RX). False when the kernel refuses; the socket must then
     // be closed.
     bool enable_ktls(int fd, std::string& error);
+    // After done: ALPN chose h2.
+    bool negotiated_h2() const;
 
     void keylog(const char* line);
 
 private:
+    // Appends OpenSSL's output to `out`, handshake-epoch records repacked.
+    bool repack(std::span<const std::uint8_t> records, std::vector<std::uint8_t>& out);
+
     std::shared_ptr<TlsServerContext> context_;
     SSL* ssl_{nullptr};
     BIO* in_{nullptr};
     BIO* out_{nullptr};
     std::vector<std::uint8_t> client_secret_;
     std::vector<std::uint8_t> server_secret_;
+    // Server handshake traffic secret and the two record sequences of that
+    // epoch: OpenSSL's (records it wrote) and the wire's (records sent).
+    // After the batch with the encrypted flight (or without a usable key)
+    // OpenSSL's records go out as written.
+    std::vector<std::uint8_t> server_handshake_secret_;
+    std::uint64_t written_seq_{0};
+    std::uint64_t wire_seq_{0};
+    bool passthrough_{false};
 };
 
 // Bytes to read next so that the buffer ends exactly at a record boundary:

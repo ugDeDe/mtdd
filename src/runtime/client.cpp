@@ -303,6 +303,11 @@ Runtime::Impl::Client* Runtime::Impl::make_client(io::UniqueFd fd, Time now,
     owned->out.emplace(config_.connection_queue_bytes);
     owned->last_activity = now;
     owned->handshake_pending = true;
+    // A socketless WEB stream has no TCP segments of its own to chop.
+    owned->chop_left = web_stream                                    ? 0
+                       : config_.server_hello_split != Config::ServerHelloSplit::off ? detail::kChopUndecided
+                       : config_.server_hello_chop_bytes != 0        ? config_.server_hello_chop_limit_bytes
+                                                                     : 0;
     if (!web_stream) owned->hello.reserve(512);
 
     std::uint64_t token = 0;
@@ -333,6 +338,10 @@ Runtime::Impl::Client* Runtime::Impl::make_client(io::UniqueFd fd, Time now,
             raw->deadline_kind = Client::DeadlineKind::hello_hold;
             deadlines_.set(token, now + hold);
         } else {
+            // A zero draw from a configured range still inherited the
+            // listener's minimal buffer: open the window now, without a pause
+            // (left as is, the whole connection would crawl at ~1 KB per RTT).
+            if (config_.hello_hold_max.count() > 0 && !config_.proxy_protocol) open_hello_window(*raw);
             arm_hello_deadlines(*raw, now);
         }
         reaccount(*raw);
@@ -367,8 +376,7 @@ std::chrono::milliseconds Runtime::Impl::hello_hold_delay() {
         low + static_cast<std::chrono::milliseconds::rep>(detail::random_u32(random_) % span));
 }
 
-void Runtime::Impl::release_hello_hold(Client& client, Time now) {
-    client.hello_hold = false;
+void Runtime::Impl::open_hello_window(Client& client) {
     // The listener's minimal receive buffer (and the window clamp it set at
     // the handshake) were inherited; lift both so the window opens. With
     // window scale 0 the advertised window cannot exceed 64 KiB anyway.
@@ -376,6 +384,11 @@ void Runtime::Impl::release_hello_hold(Client& client, Time now) {
     const int clamp = 65535;
     (void)::setsockopt(client.fd.get(), SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
     (void)::setsockopt(client.fd.get(), IPPROTO_TCP, TCP_WINDOW_CLAMP, &clamp, sizeof(clamp));
+}
+
+void Runtime::Impl::release_hello_hold(Client& client, Time now) {
+    client.hello_hold = false;
+    open_hello_window(client);
     if (client.watched) {
         watch_log(client, "hello_hold",
                   "held_ms=" + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1331,7 +1344,12 @@ void Runtime::Impl::begin_client_tls(Client& client, const control::UserRecord& 
     // server, server_hello_delay_auto) the flight is held (and the client not
     // read) until the per-client server_hello_delay deadline releases it.
     const auto choice = server_hello_delay(server_timing);
-    const auto delay = choice.delay;
+    auto delay = choice.delay;
+    if (!pace_server_hello(client, now, delay)) {
+        // Counted in mtdd_hello_paced_total only: no reject, no failed handshake.
+        close_client(client.token, false);
+        return;
+    }
     if (delay.count() > 0) {
         client.held_server_hello.assign(wire_buffer_.begin(), wire_buffer_.end());
     } else if (!push_client_wire(client, wire_buffer_)) {
@@ -1340,10 +1358,10 @@ void Runtime::Impl::begin_client_tls(Client& client, const control::UserRecord& 
                      control::HandshakeResult::failure);
         return;
     }
-    if (!admit_user_ip(client, user)) return;
+    if (!client.paced_drop && !admit_user_ip(client, user)) return;
     client.phase = Client::Phase::tls_handshake;
     // Counted once the hello is certain to go out (held or already queued).
-    if (choice.automatic) stats_.server_hello_auto_delay(delay);
+    if (choice.automatic && !client.paced_drop) stats_.server_hello_auto_delay(choice.delay);
     if (!client.held_server_hello.empty()) {
         client.deadline_kind = Client::DeadlineKind::server_hello_delay;
         deadlines_.set(client.token, now + delay);
@@ -1382,6 +1400,29 @@ detail::ServerHelloDelayChoice Runtime::Impl::server_hello_delay(
                 (static_cast<std::uint32_t>(draw[2]) << 8) | draw[3];
     }
     return detail::pick_server_hello_delay(config_, timing, value);
+}
+
+bool Runtime::Impl::pace_server_hello(Client& client, Time now, std::chrono::microseconds& delay) {
+    if (config_.hello_pace_burst == 0) return true;
+    const auto pace = shared_->hello_pacer.admit(detail::collapse_ip_key(detail::hello_ip_key(client.peer)), now,
+                                                 config_.hello_pace_burst, config_.hello_pace_refill,
+                                                 config_.hello_pace_wait_max);
+    if (pace.verdict == detail::HelloPacer::Verdict::drop) {
+        stats_.hello_paced(true);
+        if (client.watched) watch_log(client, "server_hello", "paced=drop");
+        if (config_.hello_pace_wait_max.count() == 0) return false;
+        client.paced_drop = true;
+        delay = std::chrono::duration_cast<std::chrono::microseconds>(config_.hello_pace_wait_max);
+    } else if (pace.verdict == detail::HelloPacer::Verdict::wait) {
+        stats_.hello_paced(false);
+        delay = std::max(delay, std::chrono::ceil<std::chrono::microseconds>(pace.wait));
+        if (client.watched) {
+            watch_log(client, "server_hello",
+                      "paced_ms=" + std::to_string(
+                          std::chrono::duration_cast<std::chrono::milliseconds>(pace.wait).count()));
+        }
+    }
+    return true;
 }
 
 void Runtime::Impl::release_server_hello(Client& client, Time now) {

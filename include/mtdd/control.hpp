@@ -11,6 +11,7 @@
 #include "mtdd/ip_history.hpp"
 #include "mtdd/modes.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -224,10 +225,10 @@ struct UserSnapshot {
   std::vector<UserRecord> users;  // sorted by name
 
   const UserRecord* find(std::string_view name) const noexcept {
-    for (const auto& user : users) {
-      if (user.name == name) return &user;
-    }
-    return nullptr;
+    const auto found = std::lower_bound(
+        users.begin(), users.end(), name,
+        [](const UserRecord& user, std::string_view key) { return user.name < key; });
+    return found != users.end() && found->name == name ? &*found : nullptr;
   }
 };
 
@@ -358,6 +359,13 @@ enum class BudgetRefusal : uint8_t {
 inline constexpr std::size_t kBudgetRefusalKinds = 3;
 
 enum class HandshakeResult { success, failure, timeout, replay };
+
+// How a TLS handshake of the native WEB front ended (not FakeTLS, so never
+// in mtdd_handshakes_total): `done` handed to the gateway under kernel TLS,
+// `tls_failed` the TLS handshake (or writing its flight) failed,
+// `ktls_failed` the kernel did not take the keys.
+enum class WebTlsResult { done, tls_failed, ktls_failed };
+inline constexpr std::size_t kWebTlsResults = 3;
 
 // ClientHellos whose HMAC matched a user's secret but whose timestamp was
 // outside the accepted window. Fixed labels: the client clock relative to the
@@ -622,6 +630,8 @@ struct StatisticsSnapshot {
   uint64_t connections_rejected_total{0};
   std::map<std::string, uint64_t> rejected_by_reason;
   std::map<std::string, uint64_t> handshakes_by_result;
+  std::map<std::string, uint64_t> web_tls_by_result;  // native WEB TLS front
+  std::map<std::string, uint64_t> own_tls_by_result;  // own TLS for tls_domain (own_tls)
   std::map<std::string, UserMetricsSnapshot> users;
   std::array<uint64_t, 3> buffer_bytes{};  // indexed by BufferState
   uint64_t buffer_budget_used{0};          // global relay-buffer budget in use
@@ -638,6 +648,8 @@ struct StatisticsSnapshot {
   // of the applied automatic delays in microseconds.
   std::map<std::string, uint64_t> server_hello_auto_delay_total;
   uint64_t server_hello_auto_delay_us_total{0};
+  uint64_t hello_paced_total{0};
+  uint64_t hello_paced_dropped_total{0};
   std::array<uint64_t, kRelayCloseReasons> relay_closes_total{};
   std::array<uint64_t, kSuspectSignals> suspect_events_total{};
   uint64_t suspect_shadow_bans_total{0};
@@ -895,6 +907,42 @@ class Statistics {
     uint64_t local_404{0};          // authentic credentials used the wrong way
     uint64_t ws_resumes{0};         // sessions continued on a new WebSocket
     uint64_t ws_rotations{0};       // WebSockets replaced as planned
+    uint64_t https_resumes{0};      // sessions continued over HTTPS after their WebSockets
+    uint64_t https_returns{0};      // sessions back on a WebSocket from HTTPS
+    uint64_t native_tls{0};         // connections of the native TLS front
+    uint64_t h2_connections{0};     // of them, HTTP/2 (ALPN)
+    uint64_t h2_live{0};            // HTTP/2 connections open now
+    uint64_t websockets_h1{0};      // WebSocket carriers over HTTP/1.1
+    uint64_t websockets_h2{0};      // over h2 (RFC 8441)
+    uint64_t websockets_h2_live{0}; // over h2, open now
+    uint64_t sessions_webrtc{0};    // live sessions carried by a WebRTC DataChannel
+    uint64_t rtc_offers{0};         // SDP offers accepted
+    uint64_t rtc_established{0};    // channels that became a session's carrier
+    uint64_t rtc_returns{0};        // ...in a session that had one before
+    uint64_t rtc_fallbacks{0};      // channels lost while the session went on over a WebSocket
+    uint64_t rtc_path_moves{0};     // channels whose UDP path moved
+    // (label, count): bridges by API ("available"/"absent"), why channels
+    // failed to start or ended, first selected path by UDP port.
+    std::vector<std::pair<std::string, uint64_t>> rtc_bridges, rtc_setup_failures, rtc_ends, rtc_paths;
+    // Bridge kind "api.embed" (as rtc_bridges): live sessions, and those on a channel now.
+    std::vector<std::pair<std::string, uint64_t>> rtc_bridges_live, rtc_channels_live;
+    // Channels the bridge left, "bridge.server" reasons (non-zero only).
+    std::vector<std::pair<std::string, uint64_t>> rtc_bridge_ends;
+    // Active channels by their own end reason: lifetime, downlink and the
+    // browser's silence at the end (mtdd_web_rtc_channel_*).
+    struct Histogram {
+        std::string name;    // metric name
+        std::string reason;  // label
+        double scale{1};     // divides bounds and sum (ms -> s)
+        std::vector<uint64_t> bounds;
+        std::vector<uint64_t> counts;  // bounds.size() + 1, not cumulative
+        uint64_t sum{0};
+    };
+    std::vector<Histogram> rtc_histograms;
+    uint64_t stalled{0};            // carrier sockets dropped as frozen
+    uint64_t stripe_sockets{0};     // WebSockets that joined a striped session
+    uint64_t stripe_retired{0};     // striped sockets closed at their volume limit
+    uint64_t stripe_frozen{0};      // striped sockets left with an unacked batch
     // (reason, count): why sessions ended and why a 404 was local.
     std::vector<std::pair<std::string, uint64_t>> session_ends;
     std::vector<std::pair<std::string, uint64_t>> local_404_reasons;
@@ -955,11 +1003,15 @@ class Statistics {
   void connection_closed() noexcept;
   void connection_rejected(RejectReason reason) noexcept;
   void handshake(HandshakeResult result) noexcept;
+  void web_tls(WebTlsResult result) noexcept;
+  void own_tls(WebTlsResult result) noexcept;
   // A valid-secret ClientHello outside the timestamp window. `skew_seconds` is
   // server clock - client timestamp: positive when the client clock is behind.
   void hello_clock_skew(int64_t skew_seconds) noexcept;
   // A ServerHello held for an automatic (measured) delay; 0 included.
   void server_hello_auto_delay(std::chrono::microseconds delay) noexcept;
+  // hello_pace_*: a ServerHello held for its turn, or (dropped) never sent.
+  void hello_paced(bool dropped) noexcept;
   // A ClientHello from a throttled address (see hello_throttled_total).
   void hello_throttled() noexcept;
   // `count` HMACs were computed to authenticate one ClientHello.

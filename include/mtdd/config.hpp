@@ -59,7 +59,23 @@ struct MediaShapingRule {
 // WEB proxy gateway (docs/web-proxy.md). A TLS front (Caddy) sends every
 // request of the WEB hosts as plain HTTP/1.1 to `listen`; authenticated bridge
 // and carrier requests are served here, everything else goes to `decoy`.
+struct WebRtcListen {
+    std::string host;
+    std::uint16_t port{0};
+    bool operator==(const WebRtcListen&) const = default;
+};
+
 struct WebConfig {
+    // WebRTC UDP sockets (one host candidate each, the first preferred).
+    std::vector<WebRtcListen> rtc_listen;
+    std::string rtc_public_ip;
+    // rtc_return: wait after a working channel ends before the next try.
+    std::chrono::seconds rtc_delay{5}, rtc_standby{30}, rtc_retry{300}, rtc_return{15};
+    std::chrono::milliseconds rtc_probe{3000};
+    std::size_t rtc_attempts{3}, max_rtc_associations{256}, max_rtc_associations_per_user{8};
+    // SCTP send and receive buffer of each association: what a channel can
+    // have in flight, so its speed limit is this over the RTT.
+    std::size_t rtc_buffer_kib{1024};
     bool enabled{false};
     std::string listen_host{"127.0.0.1"};
     std::uint16_t listen_port{18080};
@@ -68,9 +84,23 @@ struct WebConfig {
     // Public hostnames (lowercase); default: tls_domain.
     std::vector<std::string> hosts;
     std::string base_path;
-    // Carrier of new sessions: "websocket" (the bridge falls back to https
-    // when the socket does not open) or "https".
+    // Carrier of new sessions: "websocket" or "https" (the first of the two in
+    // `carriers`).
     std::string carrier{"websocket"};
+    // Carriers by priority (web.carriers): "websocket", "https", "webrtc".
+    // https after websocket: the bridge moves to it when no WebSocket opens.
+    // webrtc before websocket: a session moves to the DataChannel
+    // rtc_delay after it starts; after websocket: only once its WebSocket
+    // path froze or dropped (rtc_fallback). Without the key: "carrier", then
+    // https after a websocket, and webrtc first when rtc_listen is set.
+    std::vector<std::string> carriers{"websocket", "https"};
+    bool https_fallback{true};
+    bool rtc_fallback{false};
+    // HTTP/2 at the native TLS front (ALPN h2): Chromium (Android WebView,
+    // WebView2) then runs the bridge's WebSockets as streams of the page's
+    // connection (RFC 8441) instead of separate http/1.1 connections. Off by
+    // default; not with stripes (they would share one TCP connection).
+    bool http2{false};
     // Users allowed on WEB; empty = every enabled user.
     std::vector<std::string> users;
     std::string decoy_host{"127.0.0.1"};
@@ -111,6 +141,32 @@ struct WebConfig {
     // fewer, larger records. Adds that much latency to lone small messages.
     // 0 (the default) = off, at most 50.
     std::chrono::milliseconds coalesce{0};
+    // Frozen carrier detection. Some mobile networks freeze a TLS connection
+    // in place: packets vanish both ways, no RST, and TCP retransmits for
+    // minutes. When data has waited this long without an acknowledgment, the
+    // bridge drops its WebSocket and resumes on a new one, and the gateway
+    // drops a socket whose sent data the client has not acknowledged for as
+    // long (TCP_INFO), with TCP_USER_TIMEOUT as the backstop. 0 = off; else
+    // 3..120.
+    std::chrono::seconds stall{10};
+    // After a frozen carrier the bridge also replaces its WebSocket by age,
+    // drawn from [min, max] seconds, for the rest of the session: a network
+    // that froze one connection tends to freeze the next. max 0 = off; max
+    // defaults to min.
+    std::chrono::seconds stall_rotate_seconds_min{30};
+    std::chrono::seconds stall_rotate_seconds_max{90};
+    // Striping (carrier v2): the bridge keeps this many WebSockets of one
+    // session open at once and both ends spread batches over them, so no
+    // single connection carries much: each socket is closed and replaced
+    // once its volume (both directions) reaches a limit drawn from
+    // [stripe_kib_min, stripe_kib_max] KiB. A socket whose batch waits
+    // longer than stripe_resend (plus in-flight bytes at 32 KB/s) is taken
+    // for frozen: its batches go again on the others. 0 (the default) = off;
+    // else 2..8. Replaces web.rotate_* for sessions that stripe.
+    std::size_t stripes{0};
+    std::uint64_t stripe_kib_min{8};
+    std::uint64_t stripe_kib_max{12};
+    std::chrono::milliseconds stripe_resend{2000};
 };
 
 struct ShapingConfig {
@@ -169,6 +225,20 @@ struct Config {
     std::string metrics_token_env;
     std::vector<std::string> metrics_allow{"127.0.0.0/8", "::1"};
     std::string tls_domain;
+    // Own TLS for tls_domain ("own_tls"; self-steal without a front): a TLS
+    // client that FakeTLS did not authenticate gets mtdd's own TLS 1.3
+    // handshake with this certificate (any name but a user's personal
+    // tls_domain, like a server with one site), the session moves into kernel
+    // TLS and its plain HTTP is relayed to `site`. Needs "ee" and the kernel
+    // "tls" module. Files reloaded when they change.
+    struct OwnTls {
+        std::filesystem::path cert_path;
+        std::filesystem::path key_path;
+        std::string site_host{"127.0.0.1"};
+        std::uint16_t site_port{0};
+        bool enabled() const noexcept { return !cert_path.empty(); }
+    };
+    OwnTls own_tls;
     // Connection modes the server offers (kModeEe | kModeDd | kModeWeb, see
     // modes.hpp; config key "modes": ["ee", "dd", "web"]). Without the key:
     // ee, plus web when web.enabled. With it, web.enabled follows it.
@@ -256,6 +326,28 @@ struct Config {
     // encrypted frames with 0..15 bytes, which every client accepts; 3 restores
     // the historical 0..3. Direct routes relay the DC's own framing untouched.
     std::uint32_t s2c_padding_max_bytes{15};
+    // Chopped first answer: the first server_hello_chop_limit_bytes the proxy
+    // sends on each accepted connection (ServerHello, the rest of the TLS
+    // flight, a masked site's answer alike) leave in writes of at most
+    // server_hello_chop_bytes, each its own TCP segment (MSG_EOR keeps the
+    // kernel from merging them), so no packet carries a whole ServerHello
+    // record for a DPI that matches it in the first packet of the answer.
+    // 0 (the default) = off; else 16..1400. The limit is 1..65536 bytes.
+    std::uint32_t server_hello_chop_bytes{0};
+    std::uint32_t server_hello_chop_limit_bytes{8192};
+    // Split first answer: one cut, inside the first TLS record of the first
+    // answer on each accepted connection (FakeTLS flight, native WEB TLS
+    // flight, a masked site's TLS answer), at a point drawn from 1..min(256,
+    // record/2) bytes; the rest leaves with the usual flush. Two sends in all,
+    // so no first packet carries a whole ServerHello record, a DPI that does
+    // not reassemble the server's stream cannot match it, and nothing after
+    // the first record is touched. An answer that is not a TLS handshake
+    // record (an HTTP page) goes as usual. "after_record" cuts right after
+    // the whole record instead: the negative control of a field test (that
+    // first packet still carries the whole ServerHello). Exclusive with
+    // server_hello_chop_bytes.
+    enum class ServerHelloSplit { off, record, after_record };
+    ServerHelloSplit server_hello_split{ServerHelloSplit::off};
     // With masking on, a ClientHello still incomplete this long after accept
     // (nothing sent, or a partial record) is handed to the real site with the
     // bytes received so far, so the site's own timeouts and close decide what
@@ -277,6 +369,19 @@ struct Config {
     std::chrono::milliseconds hello_hold_min{0};
     std::chrono::milliseconds hello_hold_max{0};
     static constexpr std::chrono::milliseconds kMaxHelloHold{5000};
+    // ServerHello pacing per client address (IPv4; IPv6 by /64), shared by all
+    // workers and by FakeTLS and the native TLS front of WEB (one turn per
+    // address for both): `burst` handshakes (FakeTLS: authenticated) get their
+    // ServerHello at once, then one per `refill`. A handshake over that waits
+    // for its turn unanswered (the client not read, as with
+    // server_hello_delay_*); one whose turn is further than `wait_max` away
+    // is closed at wait_max without a ServerHello. A network that counts only
+    // answered handshakes then sees a browser's pace however fast the client
+    // reconnects. Addresses behind one CGNAT share the pace. burst 0 (the
+    // default) = off.
+    std::uint32_t hello_pace_burst{0};
+    std::chrono::milliseconds hello_pace_refill{6000};
+    std::chrono::milliseconds hello_pace_wait_max{10000};
     // Relay session lifetime. Each session draws its own lifetime uniformly
     // from [min, max] when it starts relaying; past it, the session is closed
     // as soon as it has been silent for relay_max_age_idle (no bytes either

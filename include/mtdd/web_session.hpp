@@ -8,6 +8,7 @@
 #include "mtdd/web.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -21,6 +22,13 @@
 
 namespace mtdd::web {
 
+// Streams with less than this queued for the client are interactive: a
+// handshake, a request's answer. Their frames go ahead of bulk transfers in a
+// batch, and the last kInteractiveReserve bytes of the downlink budget are
+// kept for them, so a new stream does not wait behind a large download.
+inline constexpr std::size_t kInteractiveBytes = 16U * 1024U;
+inline constexpr std::size_t kInteractiveReserve = 256U * 1024U;
+
 struct SessionLimits {
     std::size_t max_streams{64};
     // Client DATA accepted but not yet written to backends, all streams.
@@ -33,6 +41,13 @@ struct SessionLimits {
     std::size_t tombstones{4096};
     // v2 messages to the client are padded to buckets up to this (0 = off).
     std::size_t pad_bucket_max{0};
+    // Largest DATA payload of one downlink frame (striped sessions use small
+    // frames, so a message can stay below a socket's volume limit).
+    std::size_t data_frame{kMaxRelayData};
+    // v2 uplink batches that arrive ahead of the next one are kept up to this
+    // many bytes until the gap fills (striped sessions: batches travel over
+    // several sockets). 0 = strict order, a gap is a protocol error.
+    std::size_t reorder_bytes{0};
 };
 
 // Carrier protocol v2 message kinds (WebSocket, bridge <-> server only).
@@ -80,7 +95,9 @@ public:
     std::uint64_t last_up_seq() const { return last_up_seq_; }
 
     // --- backend side -----------------------------------------------------
-    // Client bytes waiting for the stream's backend.
+    // Client bytes waiting for the stream's backend. Valid until the next
+    // apply*(), drain_early() or end of the stream; uplink_written() keeps
+    // the unwritten rest in place.
     std::span<const std::uint8_t> uplink(std::uint32_t stream) const;
     // `n` of them reached the backend: the credit goes back to the client.
     void uplink_written(std::uint32_t stream, std::size_t n);
@@ -124,7 +141,10 @@ public:
     // batches, and the ones already applied are skipped here.
 
     // One client message. `retry`: nothing applied (hold it and call again);
-    // `fail`: the session must end.
+    // `fail`: the session must end. A batch past the next one is a protocol
+    // error unless limits.reorder_bytes keeps it (then it is applied once the
+    // gap fills; one that does not fit is dropped unacknowledged, and the
+    // client sends it again).
     Uplink apply_message(std::span<const std::uint8_t> message);
     // The next BATCH (journaled) appended to `out`; call when has_downlink().
     void append_message(std::vector<std::uint8_t>& out);
@@ -140,8 +160,36 @@ public:
     bool resume(std::uint64_t client_ack);
     std::size_t journal_size() const { return journal_.size(); }
     std::span<const std::uint8_t> journal(std::size_t i) const { return journal_[i].bytes; }
+    std::uint64_t journal_sequence(std::size_t i) const { return journal_[i].seq; }
     std::size_t journal_bytes() const { return journal_bytes_; }
     std::uint64_t last_down_seq() const { return down_seq_; }
+
+    // --- striped sessions (several WebSockets at once) ------------------------
+    // Every journaled batch remembers the carrier (a socket id, never 0) it
+    // last went out on and when. A carrier that goes away leaves its
+    // unacknowledged batches orphaned (carrier 0) until they go out again.
+    using TimePoint = std::chrono::steady_clock::time_point;
+    // The next BATCH, at most `max_bytes` of relay frames (one frame always
+    // goes), journaled as sent on `carrier` at `now`.
+    void append_message(std::vector<std::uint8_t>& out, std::uint64_t carrier, TimePoint now,
+                        std::size_t max_bytes);
+    // Unacknowledged bytes last sent on `carrier`.
+    std::size_t inflight(std::uint64_t carrier) const;
+    void orphan(std::uint64_t carrier);
+    bool has_orphans() const { return orphans_ != 0; }
+    // Size of the orphan resend_orphan() would send next (0: none).
+    std::size_t next_orphan_bytes() const;
+    // The oldest orphan sent again on `carrier` (call when has_orphans()).
+    void resend_orphan(std::vector<std::uint8_t>& out, std::uint64_t carrier, TimePoint now);
+    // The oldest unacknowledged batch: what the client waits for first.
+    struct Head {
+        std::uint64_t carrier{0};  // 0: orphaned
+        TimePoint at{};
+    };
+    std::optional<Head> oldest_unacked() const;
+    // Applies kept-ahead uplink batches that the gap no longer blocks.
+    Uplink drain_early();
+    std::size_t early_bytes() const { return early_bytes_; }
 
     // Ends every stream (hooks.closed for each).
     void close_all();
@@ -149,12 +197,15 @@ public:
     std::size_t downlink_pending() const { return downlink_pending_; }
 
 private:
+    friend struct SessionProbe;  // tests: uplink storage (web_cases_uplink.cpp)
+
     struct Stream {
         std::vector<std::uint8_t> up;     // client DATA not yet written
         std::size_t up_offset{0};
         std::uint64_t recv_credit{kInitialCredit};  // client may still send
         std::uint64_t send_credit{kInitialCredit};  // relay may still send
         std::uint32_t window_due{0};      // credit to return in WINDOW
+        std::size_t down_queued{0};       // its DATA bytes in down_
     };
     struct Queued {
         std::vector<std::uint8_t> bytes;
@@ -167,7 +218,10 @@ private:
     void queue_frame(FrameType type, std::uint32_t stream, std::span<const std::uint8_t> payload);
     void flush_windows();
     std::vector<std::uint8_t> build_batch();
-    void build_batch_into(std::vector<std::uint8_t>& out);
+    void build_batch_into(std::vector<std::uint8_t>& out, std::size_t max_bytes = 0);
+    void begin_message(std::vector<std::uint8_t>& out, std::size_t& start);
+    void end_message(std::vector<std::uint8_t>& out, std::size_t start, std::uint64_t carrier, TimePoint at);
+    void track(std::uint64_t carrier, std::size_t bytes, bool add);
 
     SessionLimits limits_;
     Hooks hooks_;
@@ -187,10 +241,18 @@ private:
     struct Sent {
         std::uint64_t seq{0};
         std::vector<std::uint8_t> bytes;  // the whole message
+        std::uint64_t carrier{0};         // striped: the socket it last went on (0: none)
+        TimePoint at{};
+        bool orphaned{false};             // its socket went away before the ack
     };
     bool release_acked(std::uint64_t ack);
     std::deque<Sent> journal_;
     std::size_t journal_bytes_{0};
+    std::unordered_map<std::uint64_t, std::size_t> inflight_;  // carrier -> unacked bytes
+    std::size_t orphans_{0};
+    // Uplink batches (their relay frames) received ahead of the next one.
+    std::map<std::uint64_t, std::vector<std::uint8_t>> early_;
+    std::size_t early_bytes_{0};
     std::uint64_t down_seq_{0};         // last BATCH sent
     std::uint64_t down_acked_{0};       // highest ack from the client
     std::uint64_t up_acked_sent_{0};    // last uplink seq we acknowledged

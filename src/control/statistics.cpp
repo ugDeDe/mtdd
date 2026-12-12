@@ -37,6 +37,7 @@ constexpr std::array<const char*, kBudgetRefusalKinds> kBudgetRefusalLabels = {
 
 constexpr std::array<const char*, kHandshakeResultCount> kHandshakeLabels = {
     "success", "failure", "timeout", "replay"};
+constexpr std::array<const char*, kWebTlsResults> kWebTlsLabels = {"done", "tls_failed", "ktls_failed"};
 
 // Index = side * kClockSkewBuckets + bucket.
 constexpr std::array<const char*, 2> kClockSkewSideLabels = {"behind", "ahead"};
@@ -599,6 +600,8 @@ struct Statistics::Impl {
   std::array<std::atomic<uint64_t>, 2 * kClockSkewBuckets> hello_clock_skew{};
   std::array<std::atomic<uint64_t>, kAutoDelayBuckets> auto_delay{};
   std::atomic<uint64_t> auto_delay_us{0};
+  std::atomic<uint64_t> hello_paced{0};
+  std::atomic<uint64_t> hello_paced_dropped{0};
   std::array<std::atomic<uint64_t>, kRelayCloseReasons> relay_closes{};
   std::atomic<uint64_t> media_throttled{0};
   std::atomic<uint64_t> media_upload_throttled{0};
@@ -612,6 +615,8 @@ struct Statistics::Impl {
   std::atomic<uint64_t> api_total{0};
   std::array<std::atomic<uint64_t>, kRejectReasonCount> rejected_by_reason;
   std::array<std::atomic<uint64_t>, kHandshakeResultCount> handshakes;
+  std::array<std::atomic<uint64_t>, kWebTlsResults> web_tls{};
+  std::array<std::atomic<uint64_t>, kWebTlsResults> own_tls{};
   std::unique_ptr<IpHistory> ip_history;
   PoolProfiles pool;
   std::atomic<uint64_t> ip_history_failures{0};
@@ -748,6 +753,15 @@ void Statistics::connection_rejected(RejectReason reason) noexcept {
 void Statistics::handshake(HandshakeResult result) noexcept {
   impl_->handshakes[handshake_index(result)].fetch_add(1,
                                                        std::memory_order_relaxed);
+}
+void Statistics::web_tls(WebTlsResult result) noexcept {
+  const auto index = static_cast<size_t>(result);
+  if (index < kWebTlsResults) impl_->web_tls[index].fetch_add(1, std::memory_order_relaxed);
+}
+
+void Statistics::own_tls(WebTlsResult result) noexcept {
+  const auto index = static_cast<size_t>(result);
+  if (index < kWebTlsResults) impl_->own_tls[index].fetch_add(1, std::memory_order_relaxed);
 }
 
 std::shared_ptr<UserMetrics> Statistics::user(std::string_view name) {
@@ -928,6 +942,9 @@ void Statistics::server_hello_auto_delay(std::chrono::microseconds delay) noexce
   }
   impl_->auto_delay[bucket].fetch_add(1, std::memory_order_relaxed);
   impl_->auto_delay_us.fetch_add(static_cast<uint64_t>(us), std::memory_order_relaxed);
+}
+void Statistics::hello_paced(bool dropped) noexcept {
+  (dropped ? impl_->hello_paced_dropped : impl_->hello_paced).fetch_add(1, std::memory_order_relaxed);
 }
 void Statistics::set_replay_cache_entries(uint64_t entries) noexcept {
   set_replay_cache_entries(0, entries);
@@ -1282,6 +1299,14 @@ StatisticsSnapshot Statistics::snapshot() const {
     const uint64_t value = impl_->handshakes[i].load(std::memory_order_relaxed);
     if (value != 0) out.handshakes_by_result[kHandshakeLabels[i]] = value;
   }
+  for (size_t i = 0; i < kWebTlsResults; ++i) {
+    const uint64_t value = impl_->web_tls[i].load(std::memory_order_relaxed);
+    if (value != 0) out.web_tls_by_result[kWebTlsLabels[i]] = value;
+  }
+  for (size_t i = 0; i < kWebTlsResults; ++i) {
+    const uint64_t value = impl_->own_tls[i].load(std::memory_order_relaxed);
+    if (value != 0) out.own_tls_by_result[kWebTlsLabels[i]] = value;
+  }
   // Every kind is present (zero included) so a dashboard can tell "never
   // refused" from "not reported by this build".
   for (size_t i = 0; i < kBudgetRefusalKinds; ++i) {
@@ -1301,6 +1326,8 @@ StatisticsSnapshot Statistics::snapshot() const {
         impl_->auto_delay[bucket].load(std::memory_order_relaxed);
   }
   out.server_hello_auto_delay_us_total = impl_->auto_delay_us.load(std::memory_order_relaxed);
+  out.hello_paced_total = impl_->hello_paced.load(std::memory_order_relaxed);
+  out.hello_paced_dropped_total = impl_->hello_paced_dropped.load(std::memory_order_relaxed);
   {
     std::lock_guard<std::mutex> lock(impl_->users_mutex);
     for (const auto& [name, metrics] : impl_->users) {
@@ -1622,6 +1649,14 @@ std::string Statistics::prometheus_text() const {
     append_metric(out, "mtdd_handshakes_total",
                   "result=\"" + escape_label(result) + "\"", value);
   }
+  for (const auto& [result, value] : snapshot.web_tls_by_result) {
+    append_metric(out, "mtdd_web_tls_handshakes_total",
+                  "result=\"" + escape_label(result) + "\"", value);
+  }
+  for (const auto& [result, value] : snapshot.own_tls_by_result) {
+    append_metric(out, "mtdd_own_tls_handshakes_total",
+                  "result=\"" + escape_label(result) + "\"", value);
+  }
   for (const auto& [side, buckets] : snapshot.hello_clock_skew_total) {
     for (const auto& [bucket, value] : buckets) {
       append_metric(out, "mtdd_handshake_clock_skew_total",
@@ -1636,6 +1671,8 @@ std::string Statistics::prometheus_text() const {
   }
   append_metric(out, "mtdd_server_hello_auto_delay_us_total", "",
                 snapshot.server_hello_auto_delay_us_total);
+  append_metric(out, "mtdd_hello_paced_total", "result=\"delayed\"", snapshot.hello_paced_total);
+  append_metric(out, "mtdd_hello_paced_total", "result=\"dropped\"", snapshot.hello_paced_dropped_total);
   for (const auto& entry : server_timings()) {
     const std::string domain = "domain=\"" + escape_label(entry.domain) + "\"";
     if (entry.flight_records != 0) {
@@ -1712,14 +1749,75 @@ std::string Statistics::prometheus_text() const {
     append_metric(out, "mtdd_web_bridge_pages_total", "", web->bridge_pages);
     append_metric(out, "mtdd_web_sessions_created_total", "", web->sessions_created);
     append_metric(out, "mtdd_web_sessions", "carrier=\"websocket\"", web->sessions_websocket);
+    append_metric(out, "mtdd_web_sessions", "carrier=\"webrtc\"", web->sessions_webrtc);
     append_metric(out, "mtdd_web_sessions", "carrier=\"https\"",
-                  web->sessions_live - std::min(web->sessions_live, web->sessions_websocket));
+                  web->sessions_live - std::min(web->sessions_live, web->sessions_websocket + web->sessions_webrtc));
     append_metric(out, "mtdd_web_streams", "", web->streams_live);
     append_metric(out, "mtdd_web_streams_refused_total", "", web->stream_refused);
     append_metric(out, "mtdd_web_decoy_requests_total", "", web->decoy_requests);
     append_metric(out, "mtdd_web_local_404_total", "", web->local_404);
     append_metric(out, "mtdd_web_ws_resumes_total", "", web->ws_resumes);
     append_metric(out, "mtdd_web_ws_rotations_total", "", web->ws_rotations);
+    append_metric(out, "mtdd_web_https_resumes_total", "", web->https_resumes);
+    append_metric(out, "mtdd_web_https_returns_total", "", web->https_returns);
+    append_metric(out, "mtdd_web_native_tls_total", "", web->native_tls);
+    append_metric(out, "mtdd_web_h2_connections_total", "", web->h2_connections);
+    append_metric(out, "mtdd_web_h2_connections", "", web->h2_live);
+    append_metric(out, "mtdd_web_websockets_total", "via=\"http1\"", web->websockets_h1);
+    append_metric(out, "mtdd_web_websockets_total", "via=\"h2\"", web->websockets_h2);
+    append_metric(out, "mtdd_web_websockets_h2", "", web->websockets_h2_live);
+    append_metric(out, "mtdd_web_rtc_offers_total", "", web->rtc_offers);
+    append_metric(out, "mtdd_web_rtc_established_total", "", web->rtc_established);
+    append_metric(out, "mtdd_web_rtc_fallbacks_total", "", web->rtc_fallbacks);
+    append_metric(out, "mtdd_web_rtc_returns_total", "", web->rtc_returns);
+    append_metric(out, "mtdd_web_rtc_path_moves_total", "", web->rtc_path_moves);
+    // Labelled WebRTC series only where it runs (rtc_paths lists its ports).
+    if (!web->rtc_paths.empty()) {
+      // "api.embed" -> api="...",embed="..."
+      const auto kind = [](const std::string& name) {
+        const auto dot = name.find('.');
+        return "api=\"" + name.substr(0, dot) + "\",embed=\"" + name.substr(dot + 1) + "\"";
+      };
+      for (const auto& [name, count] : web->rtc_bridges)
+        append_metric(out, "mtdd_web_rtc_bridges_total", kind(name), count);
+      for (const auto& [name, count] : web->rtc_bridges_live)
+        append_metric(out, "mtdd_web_rtc_bridge_sessions", kind(name), count);
+      for (const auto& [name, count] : web->rtc_channels_live)
+        append_metric(out, "mtdd_web_rtc_channel_sessions", kind(name), count);
+      for (const auto& [name, count] : web->rtc_bridge_ends) {
+        const auto dot = name.find('.');
+        append_metric(out, "mtdd_web_rtc_bridge_ends_total",
+                      "bridge=\"" + name.substr(0, dot) + "\",server=\"" + name.substr(dot + 1) + "\"", count);
+      }
+      for (const auto& [reason, count] : web->rtc_setup_failures)
+        append_metric(out, "mtdd_web_rtc_setup_failures_total", "reason=\"" + reason + "\"", count);
+      for (const auto& [reason, count] : web->rtc_ends)
+        append_metric(out, "mtdd_web_rtc_ends_total", "reason=\"" + reason + "\"", count);
+      for (const auto& [port, count] : web->rtc_paths)
+        append_metric(out, "mtdd_web_rtc_paths_total", "port=\"" + port + "\"", count);
+      std::string typed;
+      for (const auto& h : web->rtc_histograms) {
+        if (h.name != typed) {
+          out << "# TYPE " << h.name << " histogram\n";
+          typed = h.name;
+        }
+        const std::string reason = "reason=\"" + h.reason + "\"";
+        uint64_t total = 0;
+        for (std::size_t i = 0; i < h.counts.size(); ++i) {
+          total += h.counts[i];
+          std::ostringstream le;
+          if (i < h.bounds.size()) le << static_cast<double>(h.bounds[i]) / h.scale;
+          else le << "+Inf";
+          append_metric(out, h.name + "_bucket", reason + ",le=\"" + le.str() + "\"", total);
+        }
+        out << h.name << "_sum{" << reason << "} " << static_cast<double>(h.sum) / h.scale << '\n';
+        append_metric(out, h.name + "_count", reason, total);
+      }
+    }
+    append_metric(out, "mtdd_web_stalled_total", "", web->stalled);
+    append_metric(out, "mtdd_web_stripe_sockets_total", "", web->stripe_sockets);
+    append_metric(out, "mtdd_web_stripe_retired_total", "", web->stripe_retired);
+    append_metric(out, "mtdd_web_stripe_frozen_total", "", web->stripe_frozen);
     for (const auto& [reason, count] : web->session_ends) {
       append_metric(out, "mtdd_web_session_ends_total", "reason=\"" + reason + "\"", count);
     }

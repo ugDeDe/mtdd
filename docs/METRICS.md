@@ -83,6 +83,8 @@ rate(mtdd_connections_accepted_total[5m])`.
 | Метрика | Тип | Смысл |
 | --- | --- | --- |
 | `mtdd_handshakes_total{result}` | counter | Завершённые рукопожатия: `success`, `failure`, `timeout`, `replay` |
+| `mtdd_web_tls_handshakes_total{result}` | counter | TLS-рукопожатия собственного WEB-входа (не FakeTLS, в `mtdd_handshakes_total` не входят): `done` (сокет передан шлюзу под kTLS), `tls_failed` (ошибка TLS или записи полёта), `ktls_failed` (ядро не приняло ключи) |
+| `mtdd_own_tls_handshakes_total{result}` | counter | TLS-рукопожатия своего сайта `tls_domain` (`own_tls`, не FakeTLS, в `mtdd_handshakes_total` не входят): `done` (сессия под kTLS релеится на `own_tls.site`), `tls_failed`, `ktls_failed` — как у WEB-входа |
 | `mtdd_handshake_clock_skew_total{client_clock,skew}` | counter | ClientHello с отклонением часов клиента: `client_clock` — `behind`/`ahead`, `skew` — `le_300s`, `le_600s`, `le_1200s`, `gt_1200s`. Окно — `client_clock_skew_seconds` ([CONFIG.md](CONFIG.md)) |
 | `mtdd_handshake_throttled_total` | counter | ClientHello с адреса, превысившего порог неудачных проверок: ключи проверялись только по подсказкам |
 | `mtdd_handshake_hmac_attempts_total` | counter | Вычисления HMAC при проверке ClientHello (по одному на ключ-кандидат) |
@@ -90,6 +92,7 @@ rate(mtdd_connections_accepted_total[5m])`.
 | `mtdd_replay_cache_evicted_total` | counter | Живые записи, вытесненные из кеша повторов из-за нехватки места |
 | `mtdd_server_hello_auto_delay_total{delay}` | counter | ServerHello, задержанные автоматически (`server_hello_delay_auto`), по корзинам `le_1ms`, `le_5ms`, `le_10ms`, `le_25ms`, `le_50ms`, `le_100ms` |
 | `mtdd_server_hello_auto_delay_us_total` | counter | Сумма автоматических задержек, мкс |
+| `mtdd_hello_paced_total{result}` | counter | Рукопожатия FakeTLS и TLS-входа WEB сверх темпа `hello_pace_*`: `delayed` — ServerHello ждал очереди, `dropped` — очереди не было в пределах `hello_pace_wait_max_ms`, соединение закрыто без ответа. `dropped` не считается ни отказом (`mtdd_connections_rejected_total`), ни неудачным рукопожатием |
 | `mtdd_masking_server_processing_us{domain,quantile}` | gauge | Время обработки ClientHello настоящим сервером домена маскировки: `quantile` `0.25`, `0.5`, `0.75`, мкс; выводится, когда есть замеры |
 | `mtdd_masking_server_processing_samples{domain}` | gauge | Число замеров для квантилей выше (до 8) |
 | `mtdd_masking_server_flight_records{domain}` | gauge | Из скольких записей состоит зашифрованный полёт настоящего сервера домена. FakeTLS отвечает одной; больше 1 — расхождение заметно активной проверке, в журнал пишется предупреждение ([TECHNICAL.md](TECHNICAL.md#наблюдаемость)) |
@@ -185,12 +188,37 @@ IPv6 считаются по `/64`. «Видели» (`seen`) — адрес п�
 | --- | --- | --- |
 | `mtdd_web_bridge_pages_total` | counter | Выданные страницы моста (подлинный запрос) |
 | `mtdd_web_sessions_created_total` | counter | Созданные сессии |
-| `mtdd_web_sessions{carrier}` | gauge | Живые сессии: `websocket` или `https` |
+| `mtdd_web_sessions{carrier}` | gauge | Живые сессии: `websocket`, `https` или `webrtc` |
 | `mtdd_web_streams` | gauge | Живые логические потоки |
 | `mtdd_web_streams_refused_total` | counter | `OPEN`, отклонённые ядром или лимитом |
 | `mtdd_web_ws_resumes_total` | counter | Сессии v2, продолженные на новом WebSocket после обрыва |
-| `mtdd_web_ws_rotations_total` | counter | Плановые замены WebSocket (`web.rotate_*`) |
-| `mtdd_web_session_ends_total{reason}` | counter | Завершённые сессии: `ws_closed`, `ws_error`, `ws_ping_timeout`, `ws_protocol`, `deleted`, `https_idle`, `revoked`, `protocol_error`, `shutdown`; серии появляются после первого события |
+| `mtdd_web_rtc_bridges_total{api,embed}` | counter | Сессии, мост которых сообщил о WebRTC: `api` — есть ли в документе `RTCPeerConnection` (`available`/`absent`); `embed` — `app` (WebView клиента) или `loopback` (iframe в loopback-странице Desktop в системном браузере). Метки не идентифицируют платформу. Один раз на сессию; мост сообщает только при включённом WebRTC |
+| `mtdd_web_rtc_bridge_sessions{api,embed}` | gauge | Живые сессии по тем же видам моста: потолок доли WebRTC в снимке |
+| `mtdd_web_rtc_channel_sessions{api,embed}` | gauge | Из них сейчас на канале WebRTC |
+| `mtdd_web_rtc_bridge_ends_total{bridge,server}` | counter | Каналы, которые покинул мост, по его причине и по причине сервера. Мост сообщает причину на новом WebSocket (`tproxy-rtc-end.<причина>.<секунды>`) или в новом заходе HTTPS (`X-Rtc-End`). `silent` — сервер молчал `2 × poll + 10` с, `stall` — нет подтверждения uplink в пределах детектора `web.stall_seconds`, `dc_close`/`dc_error` — браузер закрыл канал или сообщил об ошибке, `ice_failed` — отказ ICE, `pc_closed` — закрыто peer-соединение, `send` — ошибка отправки. `server` — вид сервера (`closed`, `stalled`, `consent`, `resumed` — канал на сервере ещё был жив, `none`). Выводятся только ненулевые пары |
+| `mtdd_web_rtc_bridge_silence_seconds{reason}` | histogram | Сколько сервер молчал на канале по часам моста, когда мост его покинул. Границы как у `mtdd_web_rtc_channel_silence_seconds` |
+| `mtdd_web_rtc_offers_total`, `mtdd_web_rtc_established_total` | counter | Принятые SDP offer и каналы WebRTC, ставшие транспортом сессии |
+| `mtdd_web_rtc_returns_total` | counter | Каналы, установленные снова в сессии, у которой канал уже был |
+| `mtdd_web_rtc_setup_failures_total{reason}` | counter | Ассоциации, не ставшие транспортом: `no_udp` (ни одной проверки STUN не дошло — UDP не проходит), `ice` (проверки шли, пара не выбрана), `dtls`, `sctp`, `closed` (мост закрыл), `protocol` (неверная проверка канала), `timeout`, `resumed` (мост вернулся на WebSocket раньше), `session_end` |
+| `mtdd_web_rtc_ends_total{reason}` | counter | Завершения активного канала: те же причины плюс `consent` (выбранный путь перестал отвечать на проверки), `stalled` (`web.stall_seconds`). При продолжении по WebSocket или HTTPS v2 учитывается причина канала, при завершении всей сессии — `session_end` |
+| `mtdd_web_rtc_fallbacks_total` | counter | Активные каналы, после потери которых сессия продолжилась по WebSocket или HTTPS v2 |
+| `mtdd_web_rtc_paths_total{port}` | counter | Каналы по UDP-порту первого выбранного пути (`web.rtc_listen`) |
+| `mtdd_web_rtc_path_moves_total` | counter | Переходы канала на другой путь без разрыва: смена NAT-порта, сети или нашего порта |
+| `mtdd_web_rtc_channel_seconds{reason}` | histogram | Время жизни активного канала до конца, по собственной причине канала (до того, как отложенная причина станет `session_end`). Границы 3, 10, 30, 60, 300, 600, 1800, 3600 с |
+| `mtdd_web_rtc_channel_down_bytes{reason}` | histogram | Сколько байт ушло клиенту по каналу (отдано в SCTP). Границы 8, 16, 32, 64, 256 КиБ, 1, 4, 16 МиБ: заморозка на ~15 КБ видна в бакетах 16–32 КиБ |
+| `mtdd_web_rtc_channel_silence_seconds{reason}` | histogram | Сколько браузер молчал к концу канала: время с его последнего датаграммы (STUN или DTLS) по любому пути. Короткая тишина при `stalled` — браузер жив, а данные к нему не доходят (замерзание пути вниз); долгая — клиент пропал (фон, смена сети). Границы 1, 2, 5, 10, 15, 25, 35, 60 с |
+| `mtdd_web_https_resumes_total` | counter | Переходы сессии v2 с WebSocket на HTTPS. Мост использует этот путь, если новые WebSocket не дают прогресса и `https` разрешён в `web.carriers` |
+| `mtdd_web_https_returns_total` | counter | Сессии v2, вернувшиеся с HTTPS на новый WebSocket (фоновая проба моста) |
+| `mtdd_web_ws_rotations_total` | counter | Плановые замены WebSocket (`web.rotate_*` и ротация после замерзания); после замерзания мост переподключается как после обрыва, это считает `mtdd_web_ws_resumes_total` |
+| `mtdd_web_native_tls_total` | counter | Соединения собственного TLS-входа WEB |
+| `mtdd_web_h2_connections_total` / `mtdd_web_h2_connections` | counter / gauge | Из них выбравшие HTTP/2 (ALPN, `web.http2`): всего / открыто сейчас |
+| `mtdd_web_websockets_total{via}` | counter | Открытые WebSocket-носители: `http1` — отдельным соединением, `h2` — потоком внутри HTTP/2 (RFC 8441) |
+| `mtdd_web_websockets_h2` | gauge | WebSocket поверх h2, открытые сейчас; рядом с `mtdd_web_h2_connections` показывает, сколько сессий делят одно TCP |
+| `mtdd_web_stalled_total` | counter | Сокеты транспорта WEB (WebSocket, `/down`, HTTPS), закрытые сервером как замерзшие (`web.stall_seconds`: нет ACK при идущих ретрансмитах или пробах нулевого окна) |
+| `mtdd_web_stripe_sockets_total` | counter | WebSocket, присоединившиеся к сессии с расщеплением (`web.stripes`) |
+| `mtdd_web_stripe_retired_total` | counter | Сокеты расщеплённых сессий, выработавшие свой объём (`web.stripe_kib_*`); закрываются кодом 4001 |
+| `mtdd_web_stripe_frozen_total` | counter | Сокеты расщеплённых сессий, брошенные сервером: пакет, которого клиент ждал первым, не подтверждён за `web.stripe_resend_ms`; пакеты ушли по другим сокетам |
+| `mtdd_web_session_ends_total{reason}` | counter | Завершённые сессии: `ws_closed`, `ws_error`, `ws_ping_timeout`, `ws_protocol`, `deleted`, `https_idle`, `revoked`, `protocol_error`, `shutdown`, `ws_stalled` (последний WebSocket сессии закрыт как замерзший, и мост не вернулся); серии появляются после первого события |
 | `mtdd_web_decoy_requests_total` | counter | Запросы, переданные сайту-приманке |
 | `mtdd_web_local_404_total` | counter | Запросы с подлинными учётными данными, получившие локальный 404 |
 | `mtdd_web_local_404_reasons_total{reason}` | counter | Причины локального 404: `session_gone`, `bootstrap_spent`, `ws_taken`, `bad_request`, `leak` |

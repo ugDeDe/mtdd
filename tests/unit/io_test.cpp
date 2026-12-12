@@ -15,10 +15,13 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -228,6 +231,22 @@ TEST(ByteQueueTest, DrainToStopsWhereTheSinkStopsAndKeepsTheRest) {
     EXPECT_TRUE(queue.empty());
     EXPECT_EQ(taken, payload);
     EXPECT_EQ(queue.drain_to(sink, 100), 0U);  // nothing pending: the sink is not called
+}
+
+TEST(ByteQueueTest, PeekCopiesTheFrontAcrossBlocksWithoutConsuming) {
+    ByteQueue queue(256 * 1024);
+    std::array<std::uint8_t, 5> head{};
+    EXPECT_EQ(queue.peek(head), 0U);
+    const auto payload = pattern(2 * ByteQueue::kChunkBytes + 9, 3);
+    ASSERT_EQ(queue.append(payload), AppendStatus::ok);
+    // Consume all but 2 bytes of the first block: the next peek spans two.
+    const auto skip = [](std::span<const std::uint8_t> data) { return data.size(); };
+    ASSERT_EQ(queue.drain_to(skip, ByteQueue::kChunkBytes - 2), ByteQueue::kChunkBytes - 2);
+    EXPECT_EQ(queue.peek(head), head.size());
+    EXPECT_TRUE(std::equal(head.begin(), head.end(), payload.begin() + ByteQueue::kChunkBytes - 2));
+    EXPECT_EQ(queue.bytes(), payload.size() - ByteQueue::kChunkBytes + 2) << "peek consumes nothing";
+    std::vector<std::uint8_t> all(queue.bytes() + 10);
+    EXPECT_EQ(queue.peek(all), queue.bytes()) << "at most what is pending";
 }
 
 TEST(ByteQueueTest, RejectedAppendLeavesQueueUnchanged) {

@@ -1159,6 +1159,98 @@ struct WebTlsFront {
     Runtime::WebTlsSink sink;
 };
 
+// Own TLS for tls_domain (config own_tls): shared by every reactor, set
+// before run(). The plain HTTP of each session goes to config own_tls.site.
+struct OwnTlsFront {
+    std::unique_ptr<TlsContextHolder> contexts;
+};
+
+// server_hello_split: client.chop_left until the first flush decides.
+inline constexpr std::uint32_t kChopUndecided = 0xffffffffU;
+
+// How many bytes of a connection's first answer leave as a segment of their
+// own under server_hello_split (0: none, send as usual). `head` holds the
+// first queued bytes (up to 5), `queued` how many are queued, `draw` a random
+// value. "record": a cut inside the first TLS handshake record, at 1..min(256,
+// record/2) bytes; "after_record": the whole record (the field test's
+// negative control). An answer that is not a TLS handshake record goes as
+// usual, and so does an "after_record" one whose record is not all queued.
+inline std::size_t server_hello_first_piece(Config::ServerHelloSplit mode, std::span<const std::uint8_t> head,
+                                            std::size_t queued, std::uint32_t draw) {
+    if (mode == Config::ServerHelloSplit::off || queued == 0 || head.empty() || head[0] != 0x16) return 0;
+    if (head.size() > 1 && head[1] != 0x03) return 0;
+    if (head.size() < 5) {
+        // A record header still on its way (a masked site's answer cut short):
+        // whatever is here ends inside the record.
+        return mode == Config::ServerHelloSplit::record ? std::min(queued, head.size()) : 0;
+    }
+    const std::size_t record = 5 + ((static_cast<std::size_t>(head[3]) << 8) | head[4]);
+    if (mode == Config::ServerHelloSplit::after_record) return queued >= record ? record : 0;
+    const std::size_t cap = std::max<std::size_t>(1, std::min<std::size_t>(256, record / 2));
+    return std::min<std::size_t>(queued, 1 + draw % cap);
+}
+
+// ServerHello pacing per address (Config::hello_pace_*): GCRA, `burst`
+// answers at once, then one per `refill`. Shared by the reactors, so one
+// address is paced as a whole whichever reactor accepts it.
+class HelloPacer {
+public:
+    using Clock = std::chrono::steady_clock;
+    enum class Verdict { now, wait, drop };
+    struct Result {
+        Verdict verdict{Verdict::now};
+        Clock::duration wait{};
+    };
+    static constexpr std::size_t kMaxEntries = 65536;
+
+    // Takes the address's next turn: now, after `wait`, or none (drop: the
+    // turn is further than wait_max; nothing is reserved then).
+    Result admit(const IpKey& key, Clock::time_point now, std::uint32_t burst, Clock::duration refill,
+                 Clock::duration wait_max) {
+        const std::lock_guard lock{mutex_};
+        // Full of live addresses (a spread-out burst): sweep again no sooner
+        // than a second later. Until then strangers are answered unpaced, so
+        // no handshake pays for a walk over 64K entries under the shared lock.
+        if (now >= next_sweep_ || (tat_.size() >= kMaxEntries && now >= next_full_sweep_)) {
+            std::erase_if(tat_, [now](const auto& entry) { return entry.second <= now; });
+            next_sweep_ = now + std::chrono::seconds(60);
+            next_full_sweep_ = now + std::chrono::seconds(1);
+            ++sweeps_;
+        }
+        auto found = tat_.find(key);
+        if (found == tat_.end()) {
+            // Full of live addresses: answer rather than hold a stranger.
+            if (tat_.size() >= kMaxEntries) return {};
+            found = tat_.emplace(key, now).first;
+        }
+        const auto tat = std::max(found->second, now);
+        const auto tolerance = refill * static_cast<long>(burst == 0 ? 0 : burst - 1);
+        const auto turn = tat - tolerance;
+        const auto wait = turn > now ? turn - now : Clock::duration::zero();
+        if (wait > wait_max) {
+            if (found->second <= now) tat_.erase(found);
+            return {Verdict::drop, wait};
+        }
+        found->second = tat + refill;
+        return {wait > Clock::duration::zero() ? Verdict::wait : Verdict::now, wait};
+    }
+    std::size_t size() {
+        const std::lock_guard lock{mutex_};
+        return tat_.size();
+    }
+    std::size_t sweeps() {
+        const std::lock_guard lock{mutex_};
+        return sweeps_;
+    }
+
+private:
+    std::mutex mutex_;
+    std::unordered_map<IpKey, Clock::time_point, IpKeyHash> tat_;
+    Clock::time_point next_sweep_{};
+    Clock::time_point next_full_sweep_{};
+    std::size_t sweeps_{0};
+};
+
 struct SharedState {
     SharedState(std::size_t worker_count, std::size_t budget_per_worker)
         : workers(worker_count == 0 ? 1 : worker_count),
@@ -1167,8 +1259,11 @@ struct SharedState {
 
     std::atomic<bool> stop{false};
     MaxAgeGate max_age;
+    HelloPacer hello_pacer;
     // Non-null when the native TLS front is active.
     std::unique_ptr<WebTlsFront> web_tls;
+    // Non-null when own_tls is configured (kernel TLS is then required).
+    std::unique_ptr<OwnTlsFront> own_tls;
     // The WEB gateway's loops, run by the reactors: written once, then
     // web_driver_set (release); a reactor reads it only after seeing the flag.
     WebLoopDriver web_driver;
@@ -1481,6 +1576,10 @@ struct Runtime::Impl {
         // back. Non-empty only then; the client is not read meanwhile, so no
         // byte of its can be answered before this is sent.
         std::vector<std::uint8_t> held_server_hello;
+        // hello_pace_*: its turn was too far away; when the
+        // server_hello_delay deadline fires the connection is closed and
+        // held_server_hello never sent.
+        bool paced_drop{false};
         // ME answers for this client decoded during the current ME read,
         // coalesced into open TLS records and written once per read by
         // flush_s2c_batches(). Empty outside read_me().
@@ -1517,6 +1616,9 @@ struct Runtime::Impl {
         bool handshake_pending{false};
         // Unread on purpose until its hello_hold deadline (hello_hold_*_ms).
         bool hello_hold{false};
+        // Bytes of the first answer still to leave chopped
+        // (server_hello_chop_bytes); 0 = written normally.
+        std::uint32_t chop_left{0};
         bool draining{false};
         bool budget_paused{false};
         // Set when the budget paused this client's reads before its handshake
@@ -1666,6 +1768,9 @@ struct Runtime::Impl {
         bool web_stream{false};
         // Native TLS front handshake (Phase::tls_front).
         std::unique_ptr<detail::TlsFront> tls_front;
+        // The TLS front runs own_tls (plain HTTP to own_tls.site afterwards),
+        // not a WEB host (the socket goes to the gateway).
+        bool tls_front_own{false};
         // A WEB stream without a socket (open_web_stream): bytes come and go
         // through the gateway's port, fd stays invalid.
         std::unique_ptr<PipeStream> pipe;
@@ -1992,9 +2097,20 @@ struct Runtime::Impl {
     bool native_tls_target(std::span<const std::uint8_t> hello) const;
     // SNI of this (single-record) ClientHello is a WEB host.
     bool web_host_hello(std::span<const std::uint8_t> record) const;
-    bool start_tls_front(Client& client, std::span<const std::uint8_t> records, Time now);
+    // own_tls: this ClientHello gets mtdd's own TLS for tls_domain (any name
+    // but a user's personal tls_domain; not the ACME challenge).
+    bool own_tls_target(std::span<const std::uint8_t> hello);
+    bool start_tls_front(Client& client, std::span<const std::uint8_t> records, Time now,
+                         bool own = false);
+    // own_tls after kernel TLS: relays the plain session to own_tls.site.
+    void start_own_site(Client& client, Time now);
+    // The masking relay's connection to the first reachable target.
+    // `automatic`: the test endpoint override and hooks may replace it.
+    void connect_masking_backend(Client& client,
+                                 const std::vector<std::pair<std::string, std::uint16_t>>& targets,
+                                 Time now, bool automatic);
     void feed_tls_front(Client& client, Time now);
-    void finish_tls_front(Client& client);
+    void finish_tls_front(Client& client, Time now);
     void drain_inbox(Time now);
     void start_web_stream(WebStreamHandoff handoff, Time now);
     // Admission shared by FakeTLS and WEB streams after the user is known:
@@ -2050,6 +2166,10 @@ struct Runtime::Impl {
     void client_tls_ready(Client& client, Time now);
     // pick_server_hello_delay() with a fresh random draw (none when no delay
     // is possible).
+    // hello_pace_*: raises `delay` to the address's turn, or marks the client
+    // paced_drop (held until wait_max, then closed unanswered). False: no
+    // turn and wait_max 0, close now. Shared by FakeTLS and the TLS front.
+    bool pace_server_hello(Client& client, Time now, std::chrono::microseconds& delay);
     detail::ServerHelloDelayChoice server_hello_delay(
         const std::optional<detail::ServerTiming>& timing);
     // The server_hello_delay deadline: sends the held ServerHello and starts
@@ -2058,8 +2178,15 @@ struct Runtime::Impl {
     // hello_hold_*_ms: per-connection pause, and its end (window reopened).
     std::chrono::milliseconds hello_hold_delay();
     void release_hello_hold(Client& client, Time now);
+    // Lifts the listener's minimal receive buffer from an accepted socket.
+    void open_hello_window(Client& client);
+    // Gives the handshake slot back without counting a FakeTLS result.
+    void release_handshake_slot(Client& client);
     void arm_hello_deadlines(Client& client, Time now);
     void pump_client_out(Client& client);
+    // Writes client.out to the client socket: the first answer chopped
+    // (server_hello_chop_*), then batches as usual.
+    io::FlushResult flush_client_out(Client& client);
     bool push_client_wire(Client& client, std::span<const std::uint8_t> wire,
                           bool rearm_interest = true);
     bool client_wants_write(const Client& client) const noexcept;

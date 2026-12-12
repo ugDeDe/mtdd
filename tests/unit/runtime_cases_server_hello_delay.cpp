@@ -374,3 +374,130 @@ TEST(ServerHelloAutoDelay, AppliedDelaysAreCountedByBucket) {
               std::string::npos);
     stats.set_server_timing_lister({});
 }
+
+// ---------------------------------------------------------------------------
+// hello_pace_*: per address, `burst` ServerHellos at once, then one per
+// refill; a handshake whose turn is past wait_max is closed unanswered.
+// ---------------------------------------------------------------------------
+
+TEST(HelloPacer, BurstThenOnePerRefillAndNoTurnPastWaitMax) {
+    using mtdd::detail::HelloPacer;
+    HelloPacer pacer;
+    const auto t0 = Clock::now();
+    const mtdd::detail::IpKey a{1}, b{2};
+    const auto refill = std::chrono::milliseconds(6000);
+    const auto wait_max = std::chrono::milliseconds(10000);
+    for (int i = 0; i < 3; ++i) EXPECT_EQ(pacer.admit(a, t0, 3, refill, wait_max).verdict, HelloPacer::Verdict::now);
+    auto fourth = pacer.admit(a, t0, 3, refill, wait_max);
+    EXPECT_EQ(fourth.verdict, HelloPacer::Verdict::wait);
+    EXPECT_EQ(fourth.wait, refill);
+    // The fifth's turn (12 s) is past wait_max: dropped, and it takes no turn.
+    EXPECT_EQ(pacer.admit(a, t0, 3, refill, wait_max).verdict, HelloPacer::Verdict::drop);
+    EXPECT_EQ(pacer.admit(a, t0 + std::chrono::seconds(3), 3, refill, wait_max).wait, std::chrono::seconds(9));
+    // Another address has its own burst.
+    EXPECT_EQ(pacer.admit(b, t0, 3, refill, wait_max).verdict, HelloPacer::Verdict::now);
+    // After a quiet spell the burst is back.
+    const auto later = t0 + std::chrono::minutes(2);
+    for (int i = 0; i < 3; ++i) EXPECT_EQ(pacer.admit(a, later, 3, refill, wait_max).verdict, HelloPacer::Verdict::now);
+    // Expired addresses are swept.
+    (void)pacer.admit(b, t0 + std::chrono::minutes(10), 3, refill, wait_max);
+    EXPECT_EQ(pacer.size(), 1U);
+}
+
+// A table full of live addresses: strangers are answered at once, and the
+// sweep that could free room runs at most once a second, not per handshake.
+TEST(HelloPacer, AFullTableIsSweptAtMostOnceASecond) {
+    using mtdd::detail::HelloPacer;
+    HelloPacer pacer;
+    const auto t0 = Clock::now();
+    const auto refill = std::chrono::seconds(30);
+    const auto wait_max = std::chrono::seconds(10);
+    const auto key = [](std::uint32_t n) {
+        mtdd::detail::IpKey k{};
+        for (std::size_t i = 0; i < 4; ++i) k[k.size() - 1 - i] = static_cast<std::uint8_t>(n >> (8 * i));
+        return k;
+    };
+    for (std::uint32_t n = 0; n < HelloPacer::kMaxEntries; ++n) (void)pacer.admit(key(n), t0, 1, refill, wait_max);
+    ASSERT_EQ(pacer.size(), HelloPacer::kMaxEntries);
+    const auto before = pacer.sweeps();
+    for (std::uint32_t n = 0; n < 1000; ++n) {
+        const auto stranger = pacer.admit(key(HelloPacer::kMaxEntries + n), t0 + std::chrono::milliseconds(n), 1,
+                                          refill, wait_max);
+        EXPECT_EQ(stranger.verdict, HelloPacer::Verdict::now);
+    }
+    EXPECT_LE(pacer.sweeps() - before, 1U);
+    EXPECT_EQ(pacer.size(), HelloPacer::kMaxEntries);
+    // Known addresses keep their turns meanwhile.
+    EXPECT_EQ(pacer.admit(key(7), t0 + std::chrono::milliseconds(500), 1, refill, wait_max).verdict,
+              HelloPacer::Verdict::drop);
+    // Once the turns have run out the next sweep frees the room.
+    const auto later = t0 + refill + std::chrono::seconds(2);
+    EXPECT_EQ(pacer.admit(key(1U << 30), later, 1, refill, wait_max).verdict, HelloPacer::Verdict::now);
+    EXPECT_EQ(pacer.size(), 1U);
+}
+
+TEST(HelloPace, AHandshakeOverTheBurstWaitsForItsTurn) {
+    Daemon daemon(1, false, [](mtdd::Config& config) {
+        config.server_hello_delay_auto = false;
+        config.hello_pace_burst = 2;
+        config.hello_pace_refill = 400ms;
+        config.hello_pace_wait_max = 3000ms;
+    });
+    ASSERT_TRUE(daemon.services.add_user("alice", std::string(kSecretHex)));
+    std::vector<Clock::duration> delays;
+    for (std::uint8_t variant = 0; variant < 4; ++variant) {
+        const auto delay = hello_delay(daemon.port(), variant);
+        ASSERT_TRUE(delay.has_value()) << int(variant);
+        delays.push_back(*delay);
+    }
+    EXPECT_LT(delays[0], 200ms);
+    EXPECT_LT(delays[1], 200ms);
+    // hello_delay() waits for each answer, so the third came right after the
+    // second: its turn is ~400 ms later, the fourth's ~400 ms after that.
+    EXPECT_GE(delays[2], 250ms);
+    EXPECT_GE(delays[3], 250ms);
+    EXPECT_LT(delays[2], 1500ms);
+    const auto snapshot = daemon.services.stats.snapshot();
+    EXPECT_GE(snapshot.hello_paced_total, 2U);
+    EXPECT_EQ(snapshot.hello_paced_dropped_total, 0U);
+    EXPECT_NE(daemon.services.stats.prometheus_text().find("mtdd_hello_paced_total{result=\"delayed\"}"),
+              std::string::npos);
+}
+
+TEST(HelloPace, AHandshakeWithoutATurnIsClosedUnanswered) {
+    Daemon daemon(1, false, [](mtdd::Config& config) {
+        config.server_hello_delay_auto = false;
+        config.hello_pace_burst = 1;
+        config.hello_pace_refill = 5000ms;
+        config.hello_pace_wait_max = 300ms;
+    });
+    ASSERT_TRUE(daemon.services.add_user("alice", std::string(kSecretHex)));
+    ASSERT_TRUE(hello_delay(daemon.port(), 0).has_value());
+    // The probe above ends mid-handshake (a failure of its own): count from here.
+    const auto failures = [&] {
+        const auto snapshot = daemon.services.stats.snapshot();
+        const auto found = snapshot.handshakes_by_result.find("failure");
+        return found == snapshot.handshakes_by_result.end() ? std::uint64_t{0} : found->second;
+    };
+    ASSERT_TRUE(wait_for([&] { return daemon.services.stats.snapshot().connections_active == 0; }, 2s));
+    const auto failures_before = failures();
+    const int fd = connect_loopback(daemon.port());
+    ASSERT_GE(fd, 0);
+    const auto sent = Clock::now();
+    ASSERT_TRUE(send_all(fd, make_client_hello(secret_bytes(), now_unix(), kDomain, 1)));
+    pollfd poll_fd{fd, POLLIN, 0};
+    ASSERT_EQ(::poll(&poll_fd, 1, 3000), 1);
+    std::uint8_t byte = 0;
+    const auto got = ::recv(fd, &byte, 1, 0);
+    const auto waited = Clock::now() - sent;
+    EXPECT_LE(got, 0) << "no ServerHello byte, only the close";
+    EXPECT_GE(waited, 250ms);
+    EXPECT_LT(waited, 2s);
+    ::close(fd);
+    EXPECT_TRUE(wait_for([&] { return daemon.services.stats.snapshot().hello_paced_dropped_total == 1; }, 2s));
+    const auto snapshot = daemon.services.stats.snapshot();
+    EXPECT_EQ(snapshot.hello_paced_total, 0U);
+    // Pacing is the proxy's choice, not a client error.
+    EXPECT_EQ(snapshot.connections_rejected_total, 0U);
+    EXPECT_EQ(failures(), failures_before);
+}

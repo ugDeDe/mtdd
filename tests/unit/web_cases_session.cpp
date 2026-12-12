@@ -242,8 +242,9 @@ TEST(WebSession, BatchesRespectTheByteLimitAndCountUnackedRoom) {
         h.session.push_downlink(1, Bytes(room, 1));
         pushed += room;
     }
-    EXPECT_GE(pushed, 290U * 1024U);
-    EXPECT_LE(pushed, 300U * 1024U);
+    // A bulk stream leaves the last quarter (at most kInteractiveReserve) to interactive streams.
+    EXPECT_GE(pushed, 220U * 1024U);
+    EXPECT_LE(pushed, 300U * 1024U - 75U * 1024U + kMaxRelayData);
     auto down = h.session.poll_down(0);
     ASSERT_EQ(down.kind, Session::Down::Kind::batch);
     EXPECT_LE(down.body.size(), 100U * 1024U);
@@ -414,6 +415,170 @@ TEST(WebSession, V2PaddedMessagesBothWays) {
     Bytes big;
     h.session.append_message(big);
     EXPECT_EQ(big.size(), 19U + 8U + 5000U) << "above the cap: no padding";
+}
+
+TEST(WebSession, StripedUplinkKeepsBatchesAheadOfAGap) {
+    SessionLimits limits;
+    limits.reorder_bytes = 1000;
+    Harness h(limits);
+    ASSERT_EQ(h.session.apply_message(v2_batch(1, 0, frames({{FrameType::open, 1, {}}}))), Session::Uplink::ok);
+    // Batches 3 and 4 overtake batch 2 on faster sockets: kept, not applied.
+    ASSERT_EQ(h.session.apply_message(v2_batch(3, 0, frames({{FrameType::data, 1, Bytes(30, 3)}}))),
+              Session::Uplink::ok);
+    ASSERT_EQ(h.session.apply_message(v2_batch(4, 0, frames({{FrameType::data, 1, Bytes(40, 4)}}))),
+              Session::Uplink::ok);
+    EXPECT_EQ(h.session.last_up_seq(), 1U) << "the acknowledgment stops at the gap";
+    EXPECT_EQ(h.session.uplink_pending(), 0U);
+    EXPECT_GT(h.session.early_bytes(), 0U);
+    // A copy of a kept batch is not kept twice.
+    const std::size_t kept = h.session.early_bytes();
+    ASSERT_EQ(h.session.apply_message(v2_batch(3, 0, frames({{FrameType::data, 1, Bytes(30, 3)}}))),
+              Session::Uplink::ok);
+    EXPECT_EQ(h.session.early_bytes(), kept);
+    // Batch 2 fills the gap: 2, 3 and 4 apply in order.
+    ASSERT_EQ(h.session.apply_message(v2_batch(2, 0, frames({{FrameType::data, 1, Bytes(20, 2)}}))),
+              Session::Uplink::ok);
+    EXPECT_EQ(h.session.last_up_seq(), 4U);
+    EXPECT_EQ(h.session.early_bytes(), 0U);
+    const auto pending = h.session.uplink(1);
+    ASSERT_EQ(pending.size(), 90U);
+    EXPECT_EQ(pending[0], 2);
+    EXPECT_EQ(pending[20], 3);
+    EXPECT_EQ(pending[50], 4);
+}
+
+TEST(WebSession, StripedUplinkDropsWhatDoesNotFitAndWaitsForRoom) {
+    SessionLimits limits;
+    limits.reorder_bytes = 100;
+    limits.uplink_bytes = 60;
+    Harness h(limits);
+    ASSERT_EQ(h.session.apply_message(v2_batch(1, 0, frames({{FrameType::open, 1, {}}}))), Session::Uplink::ok);
+    ASSERT_EQ(h.session.apply_message(v2_batch(3, 0, frames({{FrameType::data, 1, Bytes(50, 3)}}))),
+              Session::Uplink::ok);
+    // No room to keep batch 4: dropped unacknowledged (the client resends).
+    ASSERT_EQ(h.session.apply_message(v2_batch(4, 0, frames({{FrameType::data, 1, Bytes(80, 4)}}))),
+              Session::Uplink::ok);
+    // Batch 2 applies, batch 3 waits for uplink room: the ack stops at 2.
+    ASSERT_EQ(h.session.apply_message(v2_batch(2, 0, frames({{FrameType::data, 1, Bytes(20, 2)}}))),
+              Session::Uplink::ok);
+    EXPECT_EQ(h.session.last_up_seq(), 2U);
+    EXPECT_EQ(h.session.drain_early(), Session::Uplink::retry);
+    h.session.uplink_written(1, 20);
+    EXPECT_EQ(h.session.drain_early(), Session::Uplink::ok);
+    EXPECT_EQ(h.session.last_up_seq(), 3U);
+    // Without reordering a gap is still fatal.
+    Harness strict;
+    ASSERT_EQ(strict.session.apply_message(v2_batch(1, 0, {})), Session::Uplink::ok);
+    EXPECT_EQ(strict.session.apply_message(v2_batch(3, 0, {})), Session::Uplink::fail);
+}
+
+TEST(WebSession, StripedDownlinkTracksCarriersAndOrphans) {
+    SessionLimits limits;
+    limits.data_frame = 1000;
+    Harness h(limits);
+    ASSERT_EQ(h.session.apply_message(v2_batch(1, 0, frames({{FrameType::open, 1, {}}}))), Session::Uplink::ok);
+    const auto t0 = std::chrono::steady_clock::now();
+    h.session.push_downlink(1, Bytes(3000, 0x44));
+    // Small frames, and a message stops at max_bytes.
+    Bytes a;
+    h.session.append_message(a, 101, t0, 2100);
+    const auto first = parse_all(std::span<const std::uint8_t>(a).subspan(kMessageBatchHeader));
+    ASSERT_EQ(first.size(), 2U);
+    EXPECT_EQ(first[0].payload.size(), 1000U);
+    Bytes b;
+    h.session.append_message(b, 202, t0 + std::chrono::milliseconds(5), 2100);
+    EXPECT_EQ(h.session.inflight(101), a.size());
+    EXPECT_EQ(h.session.inflight(202), b.size());
+    auto head = h.session.oldest_unacked();
+    ASSERT_TRUE(head.has_value());
+    EXPECT_EQ(head->carrier, 101U);
+    EXPECT_EQ(head->at, t0);
+
+    // Socket 101 goes: its batch is an orphan until it goes out again.
+    h.session.orphan(101);
+    EXPECT_TRUE(h.session.has_orphans());
+    EXPECT_EQ(h.session.inflight(101), 0U);
+    EXPECT_EQ(h.session.oldest_unacked()->carrier, 0U);
+    Bytes again;
+    h.session.resend_orphan(again, 202, t0 + std::chrono::seconds(1));
+    EXPECT_EQ(again, a) << "byte for byte, same seq";
+    EXPECT_FALSE(h.session.has_orphans());
+    EXPECT_EQ(h.session.inflight(202), a.size() + b.size());
+    EXPECT_EQ(h.session.oldest_unacked()->carrier, 202U);
+
+    // The acknowledgment releases both.
+    ASSERT_EQ(h.session.apply_message(v2_ack(2)), Session::Uplink::ok);
+    EXPECT_EQ(h.session.inflight(202), 0U);
+    EXPECT_FALSE(h.session.oldest_unacked().has_value());
+    // An orphan acknowledged before it went again is forgotten too.
+    h.session.push_downlink(1, Bytes(10, 1));
+    Bytes c;
+    h.session.append_message(c, 303, t0, 2100);
+    h.session.orphan(303);
+    ASSERT_EQ(h.session.apply_message(v2_ack(3)), Session::Uplink::ok);
+    EXPECT_FALSE(h.session.has_orphans());
+}
+
+TEST(WebSession, InteractiveStreamsGoAheadOfABulkDownload) {
+    SessionLimits limits;
+    limits.batch_bytes = 256 * 1024;
+    limits.downlink_bytes = 1024 * 1024;
+    Harness h(limits);
+    ASSERT_EQ(h.session.apply(frames({{FrameType::open, 1, {}}, {FrameType::open, 2, {}}})), Session::Uplink::ok);
+    // The download fills what bulk streams may use.
+    while (const std::size_t room = h.session.downlink_room(1)) h.session.push_downlink(1, Bytes(room, 1));
+    EXPECT_EQ(h.session.downlink_room(1), 0U);
+    // A new stream's handshake answer still has room, and goes in the next batch.
+    ASSERT_GE(h.session.downlink_room(2), 100U);
+    h.session.push_downlink(2, Bytes(100, 2));
+    ASSERT_EQ(h.session.apply(frames({{FrameType::data, 2, Bytes(10, 3)}})), Session::Uplink::ok);
+    h.session.uplink_written(2, 10);
+    const auto out = parse_all(h.session.take_batch());
+    ASSERT_GE(out.size(), 3U);
+    EXPECT_EQ(out[0].type, FrameType::window);
+    EXPECT_EQ(out[0].stream, 2U);
+    EXPECT_EQ(out[1].type, FrameType::data);
+    EXPECT_EQ(out[1].stream, 2U);
+    EXPECT_EQ(out[1].payload.size(), 100U);
+    for (std::size_t i = 2; i < out.size(); ++i) EXPECT_EQ(out[i].stream, 1U);
+    // Within the reserve an interactive stream gets its share only, not the whole reserve.
+    while (const std::size_t room = h.session.downlink_room(1)) h.session.push_downlink(1, Bytes(room, 1));
+    std::size_t interactive = 0;
+    while (const std::size_t room = h.session.downlink_room(2)) {
+        h.session.push_downlink(2, Bytes(room, 2));
+        interactive += room;
+        ASSERT_LE(interactive, kInteractiveBytes);
+    }
+}
+
+TEST(WebSession, AStreamKeepsItsOrderWhenItTurnsBulk) {
+    SessionLimits limits;
+    limits.batch_bytes = 8 * 1024;
+    Harness h(limits);
+    ASSERT_EQ(h.session.apply(frames({{FrameType::open, 1, {}}, {FrameType::open, 2, {}}})), Session::Uplink::ok);
+    h.session.push_downlink(1, Bytes(40 * 1024, 1));
+    for (std::uint8_t i = 0; i < 4; ++i) h.session.push_downlink(2, Bytes(6 * 1024, static_cast<std::uint8_t>(10 + i)));
+    h.session.backend_closed(2);
+    std::vector<std::uint8_t> seen;
+    bool closed = false;
+    std::size_t bytes_one = 0;
+    while (h.session.has_downlink()) {
+        for (const auto& frame : parse_all(h.session.take_batch())) {
+            if (frame.stream == 1) bytes_one += frame.payload.size();
+            if (frame.stream != 2) continue;
+            if (frame.type == FrameType::close) {
+                closed = true;
+                continue;
+            }
+            EXPECT_FALSE(closed);
+            for (const auto byte : frame.payload) {
+                if (seen.empty() || seen.back() != byte) seen.push_back(byte);
+            }
+        }
+    }
+    EXPECT_TRUE(closed);
+    EXPECT_EQ(seen, (std::vector<std::uint8_t>{10, 11, 12, 13}));
+    EXPECT_EQ(bytes_one, 40U * 1024U);
 }
 
 }  // namespace

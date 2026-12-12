@@ -1,0 +1,549 @@
+// Deterministic failure injection against the actual embedded bridge script.
+// No network, private bridge state, or wall-clock sleeps.
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
+import test from 'node:test';
+
+const source = fs.readFileSync(new URL('../../src/web/bridge.cpp', import.meta.url), 'utf8');
+const script = /R"JS\(([\s\S]*?)\)JS"/.exec(source)?.[1];
+assert.ok(script, 'embedded bridge script');
+
+// Every pending promise chain runs to its end (the fake carriers never use
+// real timers): a macrotask turn drains the whole microtask queue.
+const settle = async () => {
+  for (let i = 0; i < 2; ++i) await new Promise(resolve => setImmediate(resolve));
+};
+
+class Clock {
+  now = 100000;
+  next = 1;
+  timers = new Map();
+  add(fn, delay, interval = 0) {
+    const id = this.next++;
+    this.timers.set(id, { fn, at: this.now + delay, interval });
+    return id;
+  }
+  async advance(ms) {
+    const until = this.now + ms;
+    await settle();  // what the caller started runs before any timer
+    for (;;) {
+      const due = [...this.timers].filter(([, t]) => t.at <= until)
+        .sort((a, b) => a[1].at - b[1].at || a[0] - b[0])[0];
+      if (!due) break;
+      const [id, timer] = due;
+      this.now = timer.at;
+      if (timer.interval) timer.at += timer.interval;
+      else this.timers.delete(id);
+      timer.fn();
+      await settle();
+    }
+    this.now = until;
+    await settle();
+  }
+}
+
+const frame = (type, payload = []) => {
+  const b = new Uint8Array(8 + payload.length);
+  b[0] = type;
+  new DataView(b.buffer).setUint32(4, payload.length);
+  b.set(payload, 8);
+  return b.buffer;
+};
+const batch = (seq, ack = 0) => {
+  const data = frame(2, [1, 2, 3, 4]);
+  const b = new Uint8Array(19 + data.byteLength);
+  b[0] = 1;
+  const v = new DataView(b.buffer);
+  v.setBigUint64(1, BigInt(seq));
+  v.setBigUint64(9, BigInt(ack));
+  b.set(new Uint8Array(data), 19);
+  return b.buffer;
+};
+const ack = seq => {
+  const b = new ArrayBuffer(11), v = new DataView(b);
+  v.setUint8(0, 2);
+  v.setBigUint64(1, BigInt(seq));
+  return b;
+};
+const sequence = b => Number(new DataView(b).getBigUint64(1));
+const pendingBody = signal => new Promise((resolve, reject) => {
+  if (signal.aborted) reject(new Error('aborted'));
+  else signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+});
+const response = (headers = {}, body = new ArrayBuffer(0), status = 200) => ({
+  status, ok: status === 200,
+  headers: { get: key => headers[key] ?? null },
+  arrayBuffer: async () => body,
+});
+
+async function bridge(options = {}, fetchOverride) {
+  const clock = new Clock(), sockets = [], posted = [], requests = [], channels = [];
+  const app = { postMessage: value => posted.push(value) };
+  class Socket {
+    bufferedAmount = 0;
+    sent = [];
+    closed = false;
+    constructor(url, protocols) {
+      this.protocols = protocols;
+      this.born = clock.now;
+      sockets.push(this);
+    }
+    send(data) {
+      assert.equal(this.closed, false, 'sending on a closed carrier');
+      this.sent.push(data.slice(0));
+    }
+    open() { this.onopen?.(); }
+    receive(data) { this.onmessage?.({ data }); }
+    close() {
+      if (this.closed) return;
+      this.closed = true;
+      this.onclose?.({ code: 1006 });
+    }
+  }
+  class Peer {
+    localDescription = { sdp: 'test-offer' };
+    createDataChannel() {
+      const channel = new Socket('', []);
+      sockets.pop();
+      channels.push(channel);
+      return channel;
+    }
+    async createOffer() { return this.localDescription; }
+    async setLocalDescription() {}
+    async setRemoteDescription() {}
+    close() {}
+  }
+  const fetch = async (url, init) => {
+    requests.push({ url, init });
+    const result = fetchOverride?.(url, init, requests, clock);
+    if (result) return result;
+    if (url.endsWith('/session')) {
+      return response({ 'X-Session-Token': 'test-token', 'X-Carrier-Mode': 'websocket' }, frame(0x11));
+    }
+    if (url.endsWith('/rtc')) return { ok: true, status: 200, text: async () => 'test-answer' };
+    return new Promise(() => {});
+  };
+  const context = {
+    CFG: { bootstrap: 'test-bootstrap', base: '/', poll: 25, rot: [0, 0, 0, 0],
+      pad: 0, co: 0, st: 10, sr: [0, 0], ...options },
+    ArrayBuffer, Uint8Array, DataView, AbortController,
+    Date: { now: () => clock.now }, Math, fetch, WebSocket: Socket,
+    location: { hash: '#android=' + 'a'.repeat(43), pathname: '/', host: 'test.invalid' },
+    history: { replaceState() {} }, addEventListener() {},
+    setTimeout: (fn, ms) => clock.add(fn, ms),
+    clearTimeout: id => clock.timers.delete(id),
+    setInterval: (fn, ms) => clock.add(fn, ms, ms),
+    clearInterval: id => clock.timers.delete(id),
+    TelegramWebProxy: app, RTCPeerConnection: Peer,
+  };
+  context.window = context;
+  vm.runInNewContext(script, context);
+  const send = data => app.onmessage({ data });
+  send(frame(0x10, [1]));
+  await settle();
+  return { clock, sockets, posted, requests, channels, send };
+}
+
+test('a pending or failed rotation keeps sending over the current WebSocket', async () => {
+  const b = await bridge({ rot: [0, 0, 1, 1] });
+  const old = b.sockets[0];
+  old.open();
+  await b.clock.advance(1000);
+  assert.equal(b.sockets.length, 2);
+  const replacement = b.sockets[1];
+  b.send(frame(2, [10]));
+  assert.equal(old.sent.length, 1, 'old carrier still owns the queue during upgrade');
+  replacement.close();
+  b.send(frame(2, [20]));
+  assert.equal(old.sent.length, 2, 'failed replacement cannot steal the queue');
+  assert.equal(replacement.sent.length, 0);
+});
+
+test('successful rotation replays only unacknowledged uplink and takes ownership once', async () => {
+  const b = await bridge({ rot: [0, 0, 1, 1] });
+  const old = b.sockets[0];
+  old.open();
+  b.send(frame(2, [10]));
+  old.receive(ack(1));
+  b.send(frame(2, [20]));
+  await b.clock.advance(1000);
+  const replacement = b.sockets[1];
+  replacement.open();
+  b.send(frame(2, [30]));
+  assert.deepEqual(replacement.sent.map(sequence), [2, 3]);
+  assert.equal(old.sent.length, 2);
+});
+
+test('a frozen positive bufferedAmount is abandoned within the stall budget', async () => {
+  const b = await bridge();
+  const old = b.sockets[0];
+  old.open();
+  b.send(frame(2, [10]));
+  old.bufferedAmount = 4096;
+  await b.clock.advance(11000);
+  assert.equal(old.closed, true);
+  assert.equal(b.sockets.length, 2);
+  b.sockets[1].open();
+  assert.deepEqual(b.sockets[1].sent, old.sent, 'unacknowledged bytes replay exactly');
+});
+
+test('a draining browser buffer and progressing ACKs keep a slow carrier alive', async () => {
+  const b = await bridge();
+  const old = b.sockets[0];
+  old.open();
+  b.send(frame(2, [10]));
+  old.bufferedAmount = 10000;
+  for (let i = 0; i < 6; ++i) {
+    await b.clock.advance(2000);
+    old.bufferedAmount -= 1000;
+  }
+  await b.clock.advance(250);
+  assert.equal(old.closed, false);
+  old.receive(ack(1));
+  await b.clock.advance(11000);
+  assert.equal(old.closed, false);
+});
+
+test('a replay after a lost final ACK is acknowledged on the new WebSocket only', async () => {
+  const b = await bridge({ rot: [0, 0, 1, 1] });
+  const old = b.sockets[0];
+  old.open();
+  await b.clock.advance(1000);
+  const replacement = b.sockets[1];
+  assert.match(replacement.protocols[0], /\.0\.r$/);
+  old.receive(batch(1));
+  await b.clock.advance(100); // ACK handed to old socket but lost on the network
+  assert.equal(sequence(old.sent[0]), 1);
+  replacement.open();
+  replacement.receive(batch(1));
+  replacement.receive(batch(1));
+  await b.clock.advance(100);
+  assert.equal(replacement.sent.length, 1, 'duplicate ACKs are coalesced');
+  assert.equal(new DataView(replacement.sent[0]).getUint8(0), 2);
+  assert.equal(sequence(replacement.sent[0]), 1);
+  assert.equal(b.posted.filter(v => v instanceof ArrayBuffer).length, 2, 'WELCOME and one DATA only');
+  assert.equal(old.sent.length, 1);
+});
+
+test('a replay after WebRTC handoff is acknowledged without duplicate app delivery', async () => {
+  const b = await bridge({ rtc: [0, 1000, 30000, 3, 30000, 0] });
+  const old = b.sockets[0];
+  old.open();
+  old.receive(batch(1));
+  await b.clock.advance(250);
+  const channel = b.channels[0];
+  assert.ok(channel);
+  channel.open();
+  channel.receive(ack(0)); // handoff ready
+  channel.sent.length = 0; // the two position messages preceded this replay
+  channel.receive(batch(1));
+  await b.clock.advance(100);
+  assert.equal(channel.sent.length, 1);
+  assert.equal(sequence(channel.sent[0]), 1);
+  assert.equal(b.posted.filter(v => v instanceof ArrayBuffer).length, 2);
+});
+
+test('closing the app during rotation closes the candidate too', async () => {
+  const b = await bridge({ rot: [0, 0, 1, 1] });
+  b.sockets[0].open();
+  await b.clock.advance(1000);
+  b.send(JSON.stringify({ t: 'close' }));
+  assert.ok(b.sockets.every(s => s.closed));
+});
+
+test('session-body timeout retries the identical bootstrap and HELLO', async () => {
+  let attempts = 0;
+  const b = await bridge({}, (url, init) => {
+    if (!url.endsWith('/session')) return;
+    if (++attempts === 1) return {
+      ...response(), arrayBuffer: () => pendingBody(init.signal),
+    };
+  });
+  assert.equal(b.sockets.length, 0);
+  await b.clock.advance(15250);
+  assert.equal(attempts, 2);
+  assert.equal(b.sockets.length, 1);
+  const [first, second] = b.requests;
+  assert.deepEqual(first.init.body, second.init.body);
+  assert.deepEqual(first.init.headers, second.init.headers);
+  assert.equal(first.init.signal.aborted, true);
+});
+
+test('downlink-body timeout retries the same cursor before delivering once', async () => {
+  let down = 0;
+  const b = await bridge({ poll: 1 }, (url, init) => {
+    if (url.endsWith('/session')) {
+      return response({ 'X-Session-Token': 'test-token', 'X-Carrier-Mode': 'https',
+        'X-Down-Cursor': '7' }, frame(0x11));
+    }
+    if (!url.endsWith('/down')) return;
+    ++down;
+    if (down === 1) return {
+      ...response({ 'X-Down-Cursor': '8' }), arrayBuffer: () => pendingBody(init.signal),
+    };
+    if (down === 2) return response({ 'X-Down-Cursor': '8' }, frame(2, [42]));
+  });
+  await b.clock.advance(16250);
+  const polls = b.requests.filter(r => r.url.endsWith('/down'));
+  assert.deepEqual(polls.map(r => r.init.headers['X-Down-Cursor']), ['7', '7', '8']);
+  assert.equal(b.posted.filter(v => v instanceof ArrayBuffer).length, 2);
+});
+
+test('repeated body timeouts stay inside the overall request retry deadline', async () => {
+  const b = await bridge({}, (url, init) => {
+    if (url.endsWith('/session')) return {
+      ...response(), arrayBuffer: () => pendingBody(init.signal),
+    };
+  });
+  await b.clock.advance(90000);
+  assert.ok(b.posted.some(v => typeof v === 'string' && v.includes('"failed"')));
+  assert.equal(b.sockets.length, 0);
+});
+
+// Opens every new socket at once, lets the server's opening ACK through and
+// then drops it, `lifetime` ms later: a path that admits sockets but carries
+// nothing.
+async function churn(b, lifetime, until) {
+  const seen = new Set();
+  const start = b.clock.now;
+  while (b.clock.now - start < until) {
+    for (const socket of b.sockets) {
+      if (seen.has(socket)) continue;
+      seen.add(socket);
+      socket.open();
+      socket.receive(ack(0));
+      b.clock.add(() => socket.close(), lifetime);
+    }
+    await b.clock.advance(50);
+  }
+}
+const failed = b => b.posted.some(v => typeof v === 'string' && v.includes('"failed"'));
+
+test('sockets that open and die at once back off and end the session', async () => {
+  const b = await bridge({ st: 0 });
+  await churn(b, 0, 80000);
+  assert.ok(failed(b), 'the retry budget runs out');
+  // Doubling pauses up to 4 s inside 60 s: a couple of dozen sockets, not
+  // one every 250 ms (the opening ACK used to reset the budget).
+  assert.ok(b.sockets.length <= 40, `${b.sockets.length} sockets`);
+  const gaps = [];
+  for (let i = 2; i < b.sockets.length; ++i) gaps.push(b.sockets[i].born - b.sockets[i - 1].born);
+  assert.ok(gaps.at(-1) >= 2000, `pauses grow: ${gaps}`);
+});
+
+test('a lost socket that carried data comes back at once', async () => {
+  const b = await bridge();
+  const old = b.sockets[0];
+  old.open();
+  b.send(frame(2, [10]));
+  old.receive(ack(1));
+  await b.clock.advance(3000);
+  old.close();
+  await b.clock.advance(250);
+  assert.equal(b.sockets.length, 2);
+  // And again, much later, with progress in between: still no backoff.
+  b.sockets[1].open();
+  b.send(frame(2, [20]));
+  b.sockets[1].receive(ack(2));
+  await b.clock.advance(70000);
+  b.sockets[1].close();
+  await b.clock.advance(250);
+  assert.equal(b.sockets.length, 3);
+  assert.equal(failed(b), false);
+});
+
+test('an idle session survives carriers that each live past the stability time', async () => {
+  const b = await bridge({ st: 0 });
+  await churn(b, 12000, 200000);
+  assert.equal(failed(b), false);
+  assert.ok(b.sockets.length >= 10, `${b.sockets.length} sockets`);
+});
+
+test('striped sockets that open and die at once back off and end the session', async () => {
+  const b = await bridge({ sp: [2, 8, 12, 2000] });
+  assert.equal(b.sockets.length, 2);
+  await churn(b, 0, 80000);
+  assert.ok(failed(b), 'the retry budget runs out');
+  assert.ok(b.sockets.length <= 50, `${b.sockets.length} sockets`);
+});
+
+// v2 over HTTPS: messages behind their length (u32, big-endian).
+const framed = list => {
+  const out = new Uint8Array(list.reduce((n, b) => n + 4 + b.byteLength, 0));
+  const v = new DataView(out.buffer);
+  let o = 0;
+  for (const b of list) {
+    v.setUint32(o, b.byteLength);
+    out.set(new Uint8Array(b), o + 4);
+    o += 4 + b.byteLength;
+  }
+  return out.buffer;
+};
+const unframed = body => {
+  const bytes = body instanceof Uint8Array ? body : new Uint8Array(body);
+  const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength), out = [];
+  for (let p = 0; p < bytes.byteLength;) {
+    const n = v.getUint32(p);
+    out.push(bytes.slice(p + 4, p + 4 + n).buffer);
+    p += 4 + n;
+  }
+  return out;
+};
+// A server that acknowledges every /up and answers the first /down that
+// names batch 1; other polls end after 25 s with an ACK alone.
+const httpsServer = firstDown => (url, init, requests, clock) => {
+  if (url.endsWith('/up')) return response({}, framed([ack(sequence(unframed(init.body).at(-1)))]));
+  if (!url.endsWith('/down')) return;
+  if (init.headers['X-Down-Ack'] === '1' && firstDown) {
+    const reply = firstDown;
+    firstDown = null;
+    return response({}, framed(reply));
+  }
+  return new Promise(resolve => clock.add(() => resolve(response({}, framed([ack(0)]))), 25000));
+};
+
+test('WebSockets that keep failing hand the session to HTTPS where it stands', async () => {
+  const b = await bridge({ hv: 3 }, httpsServer([batch(1), batch(2, 1)]));
+  const first = b.sockets[0];
+  first.open();
+  b.send(frame(2, [10]));  // batch 1, never acknowledged on the socket
+  first.receive(batch(1));
+  await b.clock.advance(50);
+  first.close();
+  // The path takes no new socket: three tries, then HTTPS.
+  for (let i = 0; i < 3; ++i) {
+    const before = b.sockets.length;
+    await b.clock.advance(5000);
+    assert.equal(b.sockets.length, before + 1, `try ${i + 1}`);
+    b.sockets.at(-1).close();
+  }
+  await b.clock.advance(100);
+  b.send(frame(2, [20]));
+  await b.clock.advance(20000);
+  assert.equal(b.sockets.length, 4, 'no WebSocket for a while after the switch');
+  assert.equal(failed(b), false);
+  const ups = b.requests.filter(r => r.url.endsWith('/up'));
+  assert.ok(ups.every(r => r.init.headers['X-Carrier'] === 'v2.1'));
+  assert.deepEqual(ups.map(r => unframed(r.init.body).map(sequence)), [[1], [2]],
+    'the unacknowledged batch goes again first, then the new one');
+  const polls = b.requests.filter(r => r.url.endsWith('/down'));
+  assert.deepEqual(polls.map(r => r.init.headers['X-Down-Ack']), ['1', '2']);
+  assert.equal(b.posted.filter(v => v instanceof ArrayBuffer).length, 3,
+    'WELCOME, batch 1 once (its replay is skipped), batch 2');
+});
+
+test('sockets that open and die at once go on over HTTPS with CFG.hv', async () => {
+  const b = await bridge({ hv: 3, st: 0 }, httpsServer(null));
+  await churn(b, 0, 20000);
+  assert.equal(failed(b), false);
+  assert.equal(b.sockets.length, 4);
+  assert.ok(b.requests.some(r => r.url.endsWith('/down') && r.init.headers['X-Carrier'] === 'v2.1'));
+});
+
+// Takes the session to HTTPS: one socket that worked, then three that fail.
+async function onHttps(b) {
+  b.sockets[0].open();
+  b.sockets[0].close();
+  for (let i = 0; i < 3; ++i) {
+    await b.clock.advance(5000);
+    b.sockets.at(-1).close();
+  }
+  await b.clock.advance(10);
+  assert.ok(b.requests.some(r => r.url.endsWith('/down') && r.init.headers['X-Carrier'] === 'v2.1'));
+}
+
+test('a WebSocket tried from HTTPS takes the session back and ends the run', async () => {
+  const b = await bridge({ hv: 3 }, httpsServer(null));
+  await onHttps(b);
+  const count = b.sockets.length;
+  await b.clock.advance(30000);
+  assert.equal(b.sockets.length, count + 1, 'a socket is tried in the background');
+  const back = b.sockets.at(-1);
+  assert.doesNotMatch(back.protocols[0], /\.r$/);
+  b.send(frame(2, [30]));
+  await b.clock.advance(10);
+  const ups = b.requests.filter(r => r.url.endsWith('/up')).length;
+  const downs = b.requests.filter(r => r.url.endsWith('/down'));
+  assert.equal(downs.at(-1).init.signal.aborted, false, 'HTTPS carries until the socket opens');
+  back.open();
+  await b.clock.advance(10);
+  assert.equal(downs.at(-1).init.signal.aborted, true, 'the run ends: its poll is dropped');
+  b.send(frame(2, [40]));
+  await b.clock.advance(20000);
+  assert.equal(b.requests.filter(r => r.url.endsWith('/up')).length, ups, 'no HTTPS request after the return');
+  assert.equal(b.requests.filter(r => r.url.endsWith('/down')).length, downs.length);
+  assert.deepEqual(back.sent.filter(m => new DataView(m).getUint8(0) === 1).map(sequence).slice(-1), [2],
+    'new batches go over the socket');
+  assert.equal(failed(b), false);
+});
+
+test('tries from HTTPS that fail wait longer each time and HTTPS carries on', async () => {
+  const b = await bridge({ hv: 3 }, httpsServer(null));
+  await onHttps(b);
+  const tried = [];
+  let seen = b.sockets.length;
+  const start = b.clock.now;
+  while (b.clock.now - start < 400000) {
+    await b.clock.advance(1000);
+    for (; seen < b.sockets.length; ++seen) {
+      tried.push(b.clock.now);
+      b.sockets[seen].close();
+    }
+  }
+  assert.ok(tried.length >= 3 && tried.length <= 6, `${tried.length} tries`);
+  for (let i = 2; i < tried.length; ++i) {
+    assert.ok(tried[i] - tried[i - 1] > tried[i - 1] - tried[i - 2], `pauses grow: ${tried}`);
+  }
+  assert.equal(failed(b), false);
+  const run = b.requests.filter(r => r.url.endsWith('/down')).map(r => r.init.headers['X-Carrier']);
+  assert.ok(run.every(v => v === 'v2.1'), 'one HTTPS run all along');
+});
+
+test('a WebSocket back from HTTPS that dies soon makes the next try wait longer', async () => {
+  const b = await bridge({ hv: 3 }, httpsServer(null));
+  await onHttps(b);
+  await b.clock.advance(30000);
+  b.sockets.at(-1).open();
+  await b.clock.advance(5000);
+  b.sockets.at(-1).close();  // lived 5 s: the path does not hold
+  for (let i = 0; i < 3; ++i) {
+    await b.clock.advance(5000);
+    b.sockets.at(-1).close();
+  }
+  await b.clock.advance(10);
+  assert.ok(b.requests.some(r => r.init.headers?.['X-Carrier'] === 'v2.2'), 'a new HTTPS run');
+  const count = b.sockets.length;
+  await b.clock.advance(44000);
+  assert.equal(b.sockets.length, count, 'not tried again after 30 s');
+  await b.clock.advance(17000);
+  assert.equal(b.sockets.length, count + 1, 'tried within 60 s');
+});
+
+test('a session on HTTPS offers WebRTC: the channel ends the run, its loss starts a new one', async () => {
+  const b = await bridge({ hv: 3, rtc: [0, 1000, 30000, 3, 30000, 1] }, httpsServer(null));
+  await onHttps(b);
+  await b.clock.advance(1500);
+  const channel = b.channels[0];
+  assert.ok(channel, 'a channel is offered from HTTPS');
+  channel.open();
+  const downs = b.requests.filter(r => r.url.endsWith('/down'));
+  channel.receive(ack(0));  // the server's answer: the channel takes over
+  await b.clock.advance(10);
+  assert.equal(downs.at(-1).init.signal.aborted, true, 'the HTTPS run ends');
+  b.send(frame(2, [50]));
+  await b.clock.advance(10);
+  const batches = channel.sent.filter(m => new DataView(m).getUint8(0) === 1);
+  assert.equal(batches.length, 1, 'uplink goes over the channel');
+  channel.receive(ack(sequence(batches[0])));
+  await b.clock.advance(20000);
+  assert.equal(b.requests.filter(r => r.url.endsWith('/down')).length, downs.length,
+    'no HTTPS while the channel carries');
+  assert.equal(b.sockets.length, 4, 'no WebSocket tried meanwhile');
+  channel.close();
+  await b.clock.advance(10);
+  const run = b.requests.filter(r => r.init.headers?.['X-Carrier'] === 'v2.2');
+  assert.ok(run.length > 0, 'a new HTTPS run');
+  assert.match(run[0].init.headers['X-Rtc-End'], /^dc_close\.\d+$/);
+  assert.equal(failed(b), false);
+});

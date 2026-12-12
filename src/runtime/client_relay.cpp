@@ -1,4 +1,5 @@
 #include "internal.hpp"
+#include "random.hpp"
 
 #include <sys/socket.h>
 #include <unistd.h>
@@ -96,6 +97,72 @@ bool Runtime::Impl::push_client_wire(Client& client, std::span<const std::uint8_
     return true;
 }
 
+io::FlushResult Runtime::Impl::flush_client_out(Client& client) {
+    const int fd = client.fd.get();
+    const bool split = config_.server_hello_split != Config::ServerHelloSplit::off;
+    if (client.chop_left == 0 || (!split && config_.server_hello_chop_bytes == 0)) {
+        return client.out->flush_to(fd, detail::kWriteBatch);
+    }
+    if (split && client.chop_left == detail::kChopUndecided) {
+        // server_hello_split: the first bytes of the first answer decide
+        // where its one cut goes.
+        std::array<std::uint8_t, 5> head{};
+        const std::size_t seen = client.out->peek(head);
+        const std::size_t piece = detail::server_hello_first_piece(
+            config_.server_hello_split, std::span<const std::uint8_t>(head).first(seen), client.out->bytes(),
+            detail::random_u32(random_));
+        client.chop_left = static_cast<std::uint32_t>(piece);
+        if (client.watched) {
+            const std::size_t record =
+                seen == head.size() && head[0] == 0x16 ? 5 + ((std::size_t{head[3]} << 8) | head[4]) : 0;
+            watch_log(client, "split", "first=" + std::to_string(piece) + " record=" + std::to_string(record) +
+                                           " queued=" + std::to_string(client.out->bytes()));
+        }
+        if (piece == 0) return client.out->flush_to(fd, detail::kWriteBatch);
+    }
+    // One send() per piece with MSG_EOR: the kernel neither appends the next
+    // piece to this skb nor autocorks it, so each leaves as its own segment.
+    // server_hello_split sends its one piece the same way (a partial write
+    // keeps the rest of it in chop_left for the next flush).
+    io::FlushResult result;
+    bool stopped = false;
+    const std::size_t piece_max = split ? std::size_t{client.chop_left} : config_.server_hello_chop_bytes;
+    result.bytes_written = client.out->drain_to(
+        [&](std::span<const std::uint8_t> data) {
+            std::size_t done = 0;
+            while (done < data.size() && client.chop_left != 0) {
+                const std::size_t piece =
+                    std::min({piece_max, data.size() - done, static_cast<std::size_t>(client.chop_left)});
+                const ssize_t sent = ::send(fd, data.data() + done, piece, MSG_NOSIGNAL | MSG_DONTWAIT | MSG_EOR);
+                if (sent < 0) {
+                    if (errno == EINTR) continue;
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                        result.status = io::FlushStatus::would_block;
+                    } else {
+                        result.status = io::FlushStatus::error;
+                        result.error = errno;
+                    }
+                    stopped = true;
+                    break;
+                }
+                done += static_cast<std::size_t>(sent);
+                client.chop_left -= static_cast<std::uint32_t>(sent);
+                if (static_cast<std::size_t>(sent) < piece) {
+                    result.status = io::FlushStatus::would_block;
+                    stopped = true;
+                    break;
+                }
+            }
+            return done;
+        },
+        std::min<std::size_t>(client.out->bytes(), client.chop_left));
+    if (stopped || client.out->empty()) return result;
+    // The chopped prefix is out; the rest of the queue goes as usual.
+    auto rest = client.out->flush_to(fd, detail::kWriteBatch);
+    rest.bytes_written += result.bytes_written;
+    return rest;
+}
+
 void Runtime::Impl::pump_client_out(Client& client) {
     if (!client.out) return;
     while (client.s2c_offset < client.s2c_wire.size()) {
@@ -137,7 +204,7 @@ void Runtime::Impl::pump_client_out(Client& client) {
             client.out->bytes());
         if (moved > 0) touch(client, Clock::now());
     } else if (!client.out->empty()) {
-        const auto result = client.out->flush_to(client.fd.get(), detail::kWriteBatch);
+        const auto result = flush_client_out(client);
         if (result.status == io::FlushStatus::error) {
             close_client(client.token, result.error == ETIMEDOUT
                                            ? control::RelayCloseReason::client_timeout
@@ -181,7 +248,8 @@ bool Runtime::Impl::finish_s2c_batch(Client& client, bool write_now) {
                 pending = pending.subspan(take);
                 touch(client, Clock::now());
             }
-        } else if (write_now && client.out->empty() && client.s2c_offset >= client.s2c_wire.size()) {
+        } else if (write_now && client.out->empty() && client.s2c_offset >= client.s2c_wire.size() &&
+                   client.chop_left == 0) {
             // Nothing queued ahead: send straight from the batch instead of
             // copying every byte into the queue first. Only the unsent tail
             // (EAGAIN/partial write) is queued, and EPOLLOUT covers it.
@@ -401,6 +469,14 @@ void Runtime::Impl::schedule_client_deadline(Client& client, Time now) {
 void Runtime::Impl::on_client_deadline(Client& client, Time now) {
     const std::uint64_t token = client.token;
     if (client.deadline_kind == Client::DeadlineKind::server_hello_delay) {
+        if (client.paced_drop) {
+            // hello_pace_*: no turn within wait_max; never answered.
+            // Counted in mtdd_hello_paced_total only: not a reject and not a
+            // failed handshake (the client did nothing wrong).
+            client.held_server_hello.clear();
+            close_client(token, false);
+            return;
+        }
         release_server_hello(client, now);
         return;
     }
@@ -470,10 +546,15 @@ void Runtime::Impl::on_client_deadline(Client& client, Time now) {
 
 void Runtime::Impl::record_handshake(Client& client, control::HandshakeResult result) {
     if (!client.handshake_pending) return;
+    release_handshake_slot(client);
+    stats_.handshake(result);
+}
+
+void Runtime::Impl::release_handshake_slot(Client& client) {
+    if (!client.handshake_pending) return;
     client.handshake_pending = false;
     if (handshake_count_ > 0) --handshake_count_;
     shared_->release_handshake();
-    stats_.handshake(result);
 }
 
 void Runtime::Impl::reject_close(Client& client, control::RejectReason reason,
@@ -503,9 +584,7 @@ void Runtime::Impl::close_client(std::uint64_t token, bool record_pending_handsh
         if (record_pending_handshake) {
             record_handshake(client, control::HandshakeResult::failure);
         } else {
-            client.handshake_pending = false;
-            if (handshake_count_ > 0) --handshake_count_;
-            shared_->release_handshake();
+            release_handshake_slot(client);
         }
     }
 

@@ -26,6 +26,15 @@ std::string address_text(const protocol::Endpoint& peer) {
     return text;
 }
 
+// mtdd_web_tls_handshakes_total or mtdd_own_tls_handshakes_total.
+void count_tls_front(control::Statistics& stats, bool own, control::WebTlsResult result) {
+    if (own) {
+        stats.own_tls(result);
+    } else {
+        stats.web_tls(result);
+    }
+}
+
 }  // namespace
 
 bool Runtime::Impl::web_host_hello(std::span<const std::uint8_t> record) const {
@@ -70,20 +79,70 @@ bool Runtime::Impl::native_tls_target(std::span<const std::uint8_t> hello) const
     return !(fields->has_alpn && fields->alpn_first == "acme-tls/1");
 }
 
-bool Runtime::Impl::start_tls_front(Client& client, std::span<const std::uint8_t> records, Time now) {
-    auto context = shared_->web_tls->contexts->current();
+bool Runtime::Impl::own_tls_target(std::span<const std::uint8_t> hello) {
+    if (!shared_->own_tls) return false;
+    const auto scan = protocol::scan_client_hello(hello);
+    if (scan.status != protocol::HelloStatus::Ok) return false;
+    std::vector<std::uint8_t> reassembled;
+    std::span<const std::uint8_t> record = hello;
+    if (scan.records > 1) {
+        reassembled = protocol::reassemble_client_hello(hello);
+        record = reassembled;
+    }
+    const auto fields = protocol::parse_client_hello_fields(record);
+    if (!fields) return false;
+    // The ACME TLS-ALPN challenge belongs to the certificate issuer
+    // (fallback_port), never to this certificate.
+    if (fields->has_alpn && fields->alpn_first == "acme-tls/1") return false;
+    // A user's personal tls_domain still masks as that user's real site.
+    // tls_domain, its subdomains, any other name and no name at all get this
+    // server's own site, like a server with one site.
+    const auto sni = protocol::client_hello_sni(record);
+    if (!sni) return true;
+    const std::string domain = domain_for_sni(*sni);
+    return domain.empty() || domain == config_.tls_domain;
+}
+
+bool Runtime::Impl::start_tls_front(Client& client, std::span<const std::uint8_t> records, Time now,
+                                    bool own) {
+    auto context = own ? shared_->own_tls->contexts->current() : shared_->web_tls->contexts->current();
     if (!context) return false;
     const std::uint64_t token = client.token;
-    // Not a proxy session: the handshake slot is released like masking does.
-    record_handshake(client, control::HandshakeResult::failure);
-    if (client.watched) watch_log(client, "web_tls", "start");
+    // Not a proxy session: the handshake slot goes back as with masking, but
+    // the outcome is counted apart (mtdd_web_tls_handshakes_total), never as a
+    // failed FakeTLS handshake.
+    release_handshake_slot(client);
+    if (client.watched) watch_log(client, own ? "own_tls" : "web_tls", "start");
     client.tls_front = std::make_unique<detail::TlsFront>(std::move(context));
+    client.tls_front_own = own;
     client.phase = Client::Phase::tls_front;
     client.hello.clear();
     wire_buffer_.clear();
     const auto status = client.tls_front->feed(records, wire_buffer_);
-    if (status == detail::TlsFront::Status::failed ||
-        (!wire_buffer_.empty() && !push_client_wire(client, wire_buffer_))) {
+    if (status == detail::TlsFront::Status::failed) {
+        count_tls_front(stats_, client.tls_front_own, control::WebTlsResult::tls_failed);
+        close_client(token);
+        return true;
+    }
+    // hello_pace_*: the same per-address turn as FakeTLS. The flight waits
+    // (the client is not read) until the server_hello_delay deadline.
+    std::chrono::microseconds delay{0};
+    if (!wire_buffer_.empty() && status == detail::TlsFront::Status::more &&
+        !pace_server_hello(client, now, delay)) {
+        close_client(token, false);
+        return true;
+    }
+    if (delay.count() > 0) {
+        client.held_server_hello.assign(wire_buffer_.begin(), wire_buffer_.end());
+        client.deadline_kind = Client::DeadlineKind::server_hello_delay;
+        deadlines_.set(token, now + delay);
+        detail::trim_scratch(wire_buffer_);
+        update_client_interest(client);
+        reaccount(client);
+        return true;
+    }
+    if (!wire_buffer_.empty() && !push_client_wire(client, wire_buffer_)) {
+        count_tls_front(stats_, client.tls_front_own, control::WebTlsResult::tls_failed);
         close_client(token);
         return true;
     }
@@ -91,7 +150,7 @@ bool Runtime::Impl::start_tls_front(Client& client, std::span<const std::uint8_t
     deadlines_.set(token, now + config_.handshake_timeout);
     detail::trim_scratch(wire_buffer_);
     if (status == detail::TlsFront::Status::done) {
-        finish_tls_front(client);
+        finish_tls_front(client, now);
         return true;
     }
     update_client_interest(client);
@@ -100,7 +159,6 @@ bool Runtime::Impl::start_tls_front(Client& client, std::span<const std::uint8_t
 }
 
 void Runtime::Impl::feed_tls_front(Client& client, Time now) {
-    (void)now;
     const std::size_t complete = detail::tls_complete_records(client.hello);
     if (complete == 0) return;
     const std::uint64_t token = client.token;
@@ -110,14 +168,26 @@ void Runtime::Impl::feed_tls_front(Client& client, Time now) {
     client.hello.erase(client.hello.begin(), client.hello.begin() + static_cast<std::ptrdiff_t>(complete));
     if (status == detail::TlsFront::Status::failed ||
         (!wire_buffer_.empty() && !push_client_wire(client, wire_buffer_))) {
+        count_tls_front(stats_, client.tls_front_own, control::WebTlsResult::tls_failed);
         close_client(token);
         return;
     }
     detail::trim_scratch(wire_buffer_);
-    if (status == detail::TlsFront::Status::done) finish_tls_front(client);
+    if (status == detail::TlsFront::Status::done) finish_tls_front(client, now);
 }
 
-void Runtime::Impl::finish_tls_front(Client& client) {
+void Runtime::Impl::start_own_site(Client& client, Time now) {
+    // The socket now reads and writes plain HTTP through kernel TLS: the same
+    // byte relay as masking, to the fixed local site.
+    if (!client.c2b) client.c2b.emplace(config_.connection_queue_bytes);
+    client.phase = Client::Phase::fallback;
+    client.last_activity = now;
+    reaccount(client);
+    connect_masking_backend(client, {{config_.own_tls.site_host, config_.own_tls.site_port}}, now,
+                            false);
+}
+
+void Runtime::Impl::finish_tls_front(Client& client, Time now) {
     const std::uint64_t token = client.token;
     // The reactor read nothing past the Finished, and the server flight is
     // long delivered (the client answered it): nothing may be in flight in
@@ -125,20 +195,28 @@ void Runtime::Impl::finish_tls_front(Client& client) {
     const bool clean = client.hello.empty() && client.s2c_wire.empty() && (!client.out || client.out->empty());
     std::string error;
     if (!clean || !client.tls_front->enable_ktls(client.fd.get(), error)) {
-        if (client.watched) watch_log(client, "web_tls", "ktls_failed " + error);
+        if (client.watched) watch_log(client, client.tls_front_own ? "own_tls" : "web_tls", "ktls_failed " + error);
+        count_tls_front(stats_, client.tls_front_own, control::WebTlsResult::ktls_failed);
         close_client(token);
         return;
     }
-    if (client.watched) watch_log(client, "web_tls", "ktls");
+    if (client.watched) watch_log(client, client.tls_front_own ? "own_tls" : "web_tls", "ktls");
+    count_tls_front(stats_, client.tls_front_own, control::WebTlsResult::done);
+    if (client.tls_front_own) {
+        client.tls_front.reset();
+        start_own_site(client, now);
+        return;
+    }
     // Leave the reactor without closing the socket.
     (void)::epoll_ctl(epoll_.get(), EPOLL_CTL_DEL, client.fd.get(), nullptr);
     client.armed = 0;
     io::UniqueFd fd = std::move(client.fd);
     const io::Endpoint peer{address_text(client.peer), client.peer.port};
+    const bool h2 = client.tls_front->negotiated_h2();
     client.tls_front.reset();
     close_client(token);
     if (const auto* front = shared_->web_tls.get(); front != nullptr && front->sink) {
-        front->sink(std::move(fd), peer);
+        front->sink(std::move(fd), peer, h2);
     }
 }
 

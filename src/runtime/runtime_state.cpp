@@ -113,22 +113,6 @@ Runtime::RuntimeState::RuntimeState(const Config& config,
         protocol::crypto::secure_zero(warm);
     }
 
-    // FakeTLS answers with one encrypted record after the ServerHello (the
-    // Telegram apps verify exactly that); the real TLS server of a WEB host
-    // (mtdd's own OpenSSL front, or Caddy/Go) sends one record per handshake
-    // message. On a shared name an active check tells the two apart.
-    if (config.web.enabled && !config.tls_domain.empty()) {
-        std::string domain = config.tls_domain;
-        std::transform(domain.begin(), domain.end(), domain.begin(),
-                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        if (std::find(config.web.hosts.begin(), config.web.hosts.end(), domain) != config.web.hosts.end()) {
-            std::cerr << "mtdd: web: tls_domain " << domain
-                      << " is also a WEB host: FakeTLS (ee) links there answer with one encrypted "
-                         "record, the host's real TLS server with several, and an active check "
-                         "tells them apart. Give FakeTLS another tls_domain (a site whose server "
-                         "sends its flight in one record) and keep this host for WEB\n";
-        }
-    }
     // Native TLS front: certificate loaded and the kernel can take the keys.
     if (config.web.enabled && !config.web.tls_cert_path.empty()) {
         if (!detail::ktls_supported()) {
@@ -137,7 +121,8 @@ Runtime::RuntimeState::RuntimeState(const Config& config,
         } else {
             auto front = std::make_unique<detail::WebTlsFront>();
             front->contexts = std::make_unique<detail::TlsContextHolder>(config.web.tls_cert_path,
-                                                                         config.web.tls_key_path);
+                                                                         config.web.tls_key_path,
+                                                                         config.web.http2);
             if (!front->contexts->loaded()) {
                 throw std::invalid_argument(front->contexts->last_error());
             }
@@ -145,6 +130,41 @@ Runtime::RuntimeState::RuntimeState(const Config& config,
             shared->web_tls = std::move(front);
             std::cerr << "mtdd: web: native TLS with kernel TLS for " << config.web.hosts.size()
                       << " host(s)\n";
+        }
+    }
+    // own_tls: mtdd is the site of tls_domain. Without kernel TLS it cannot
+    // be, and masking would dial tls_domain, that is, this server: refuse.
+    if (config.own_tls.enabled()) {
+        if (!detail::ktls_supported()) {
+            throw std::invalid_argument(
+                "own_tls needs kernel TLS: load the \"tls\" module (modprobe tls)");
+        }
+        auto front = std::make_unique<detail::OwnTlsFront>();
+        front->contexts = std::make_unique<detail::TlsContextHolder>(config.own_tls.cert_path,
+                                                                     config.own_tls.key_path);
+        if (!front->contexts->loaded()) {
+            throw std::invalid_argument(front->contexts->last_error());
+        }
+        shared->own_tls = std::move(front);
+        std::cerr << "mtdd: own_tls: own TLS for " << config.tls_domain << ", site "
+                  << config.own_tls.site_host << ":" << config.own_tls.site_port << "\n";
+    }
+    // FakeTLS answers with one encrypted record after the ServerHello (the
+    // Telegram apps verify exactly that). mtdd's own TLS front packs its
+    // flight the same way, but an external front of a WEB host (Caddy/Go)
+    // sends one record per handshake message: on a shared name an active
+    // check tells the two apart.
+    if (config.web.enabled && !config.tls_domain.empty() && !shared->web_tls && !shared->own_tls) {
+        std::string domain = config.tls_domain;
+        std::transform(domain.begin(), domain.end(), domain.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (std::find(config.web.hosts.begin(), config.web.hosts.end(), domain) != config.web.hosts.end()) {
+            std::cerr << "mtdd: web: tls_domain " << domain
+                      << " is also a WEB host served by an external TLS front: FakeTLS (ee) links "
+                         "there answer with one encrypted record, the front with several, and an "
+                         "active check tells them apart. Serve the host with mtdd's own TLS "
+                         "(web.tls_cert_path, web.tls_key_path), or give FakeTLS another tls_domain "
+                         "(a site whose server sends its flight in one record)\n";
         }
     }
     masking_dns = std::make_unique<detail::MaskingResolver>(config, users);
@@ -165,7 +185,12 @@ Runtime::RuntimeState::RuntimeState(const Config& config,
     }
     // The native TLS front's hosts: FakeTLS mirrors the server this process
     // itself runs for them, measured on loopback.
-    if (shared->web_tls) masking_dns->set_self_probe(config.web.hosts, bound);
+    {
+        std::vector<std::string> self;
+        if (shared->web_tls) self = config.web.hosts;
+        if (shared->own_tls) self.push_back(config.tls_domain);
+        if (!self.empty()) masking_dns->set_self_probe(std::move(self), bound);
+    }
     // Only publish the worker layout once every reactor exists: a listener-bind
     // failure above must not leave Statistics/RevisionBarrier configured for
     // reactors that were never created (their ack would never arrive).

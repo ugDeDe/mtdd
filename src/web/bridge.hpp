@@ -1,8 +1,7 @@
 #pragma once
 
-// The bridge page: served for an authentic capability, it connects the
-// Telegram app's WebView boundary (TelegramWebProxy) to a carrier of this
-// gateway. Its own implementation of WEB proxy protocol v1, client side.
+// The bridge page connects TelegramWebProxy or the Desktop MessagePort to
+// a gateway carrier. It is served only for an authentic capability.
 
 #include <cstdint>
 #include <string>
@@ -23,6 +22,27 @@ struct BridgeOptions {
     std::uint64_t rotate_seconds_min{0}, rotate_seconds_max{0};
     std::uint64_t pad_bucket_max{0};  // 0 = no padding
     std::uint64_t coalesce_ms{0};     // 0 = send at once
+    std::uint64_t stall_seconds{0};   // 0 = only the silence watchdog
+    std::uint64_t stall_rotate_seconds_min{0}, stall_rotate_seconds_max{0};  // 0 = off
+    // Striping (0 = off): sockets kept open, per-socket volume range (KiB),
+    // how long a batch may wait for its ack before its socket counts as
+    // frozen (ms).
+    std::uint64_t stripes{0};
+    std::uint64_t stripe_kib_min{0}, stripe_kib_max{0};
+    std::uint64_t stripe_resend_ms{0};
+    bool rtc{false};
+    // rtc_return_ms: the first wait after a working channel ends.
+    std::int64_t rtc_delay_ms{0}, rtc_probe_ms{0}, rtc_retry_ms{0}, rtc_return_ms{0};
+    std::uint64_t rtc_attempts{0};
+    bool rtc_fallback{false};    // WebRTC only after the WebSocket path froze or dropped
+    bool https_fallback{true};   // HTTPS when no WebSocket opens
+    // With https_fallback: new WebSockets that failed in a row (no progress)
+    // before a v2 session goes on over HTTPS; 0: never.
+    std::uint32_t https_resume_tries{3};
+    // The first TCP carrier (web.carrier): "websocket" or "https". Also
+    // declared the way the reference tproxy-server page does, for
+    // third-party clients that read the page instead of running it.
+    std::string carrier{"websocket"};
 };
 
 // `bootstrap`: base64url bootstrap token; `base`: "/" or "/<base_path>/";

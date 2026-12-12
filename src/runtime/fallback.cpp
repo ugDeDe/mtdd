@@ -258,8 +258,8 @@ void MaskingResolver::run_probe(std::unique_lock<std::mutex>& lock, const std::s
         profile->timing = probe.timing.summary();
         probe.profile = profile;
         const bool self = std::find(self_hosts_.begin(), self_hosts_.end(), name) != self_hosts_.end();
-        // This process's own TLS front (OpenSSL writes the flight as one
-        // record per message) is a known gap, not a choice of domain.
+        // This process's own TLS front packs its flight into one record; a
+        // larger count there (a chain past 16 KiB) is not a choice of domain.
         if (!self && profile->flight_records > 1 && profile->flight_records != probe.warned_records) {
             probe.warned_records = profile->flight_records;
             // One write per line keeps it whole in the journal.
@@ -311,7 +311,15 @@ std::optional<MaskingResolver::Names> MaskingResolver::configured_names() {
         }
         // The test endpoint override replaces every automatic target, so
         // nothing needs resolving while it is installed.
-        if (!overridden) names.resolve = names.probe;
+        if (!overridden) {
+            // This process's own TLS hosts are probed on loopback and never
+            // dialled by masking: nothing to resolve.
+            for (const auto& name : names.probe) {
+                if (std::find(self_hosts_.begin(), self_hosts_.end(), name) == self_hosts_.end()) {
+                    names.resolve.push_back(name);
+                }
+            }
+        }
     }
     names_snapshot_ = std::move(snapshot);
     names_overridden_ = overridden;
@@ -475,6 +483,11 @@ bool Runtime::Impl::start_fallback(Client& client, std::span<const std::uint8_t>
         start_tls_front(client, prefetched, now)) {
         return true;
     }
+    // own_tls: mtdd is the site of tls_domain too.
+    if (client.phase == Client::Phase::tls_hello && own_tls_target(prefetched) &&
+        start_tls_front(client, prefetched, now, true)) {
+        return true;
+    }
 
     // Room for the largest ClientHello as received: the maximum body plus the
     // header of every fragment record.
@@ -520,7 +533,6 @@ bool Runtime::Impl::start_fallback(Client& client, std::span<const std::uint8_t>
     client.hello.shrink_to_fit();
     reaccount(client);
 
-    client.backend_token = add_target(Target{Kind::fallback_backend, nullptr, client.token});
     std::vector<std::pair<std::string, std::uint16_t>> targets;
     if (fallback_enabled()) {
         targets.emplace_back(config_.fallback_host, config_.fallback_port);
@@ -528,12 +540,12 @@ bool Runtime::Impl::start_fallback(Client& client, std::span<const std::uint8_t>
         const auto sni =
             protocol::client_hello_sni(client_hello.empty() ? prefetched : client_hello);
         const std::string ours = sni ? domain_for_sni(*sni) : std::string{};
-        if (!ours.empty()) {
+        if (!ours.empty() && (!shared_->own_tls || ours != config_.tls_domain)) {
             // The configured name, also for a subdomain SNI: a name chosen by
             // the client is never resolved, so a probe cannot make the proxy
             // look up arbitrary names.
             targets.emplace_back(ours, 443U);
-        } else {
+        } else if (!shared_->own_tls) {
             // A foreign or missing SNI, or bytes that are not TLS at all: the
             // real site of tls_domain answers, as it would if the probe had
             // reached it directly. Closing instead (an RST for the unread
@@ -541,21 +553,33 @@ bool Runtime::Impl::start_fallback(Client& client, std::span<const std::uint8_t>
             // this never relays to an address chosen by the client.
             targets.emplace_back(config_.tls_domain, 443U);
         }
+        // With own_tls this server is the site of tls_domain: what reaches
+        // here (not TLS, the ACME challenge, a cut ClientHello) has no other
+        // site to go to. Dialling tls_domain:443 would reach this listener
+        // again, so it is closed (fallback_port can take it instead).
     }
     if (targets.empty()) {
         if (client.watched) watch_log(client, "masking", "target=none");
         close_client(client.token);
         return true;
     }
+    connect_masking_backend(client, targets, now, !fallback_enabled());
+    return true;
+}
+
+void Runtime::Impl::connect_masking_backend(
+    Client& client, const std::vector<std::pair<std::string, std::uint16_t>>& targets, Time now,
+    bool automatic) {
+    client.backend_token = add_target(Target{Kind::fallback_backend, nullptr, client.token});
     auto connected = io::FdResult{};
     std::unique_ptr<protocol::Socks5Client> socks;
     bool dialled = false;
-    const auto override_target = fallback_enabled() ? std::nullopt : masking_override();
+    const auto override_target = automatic ? masking_override() : std::nullopt;
     for (const auto& [host, target_port] : targets) {
         const std::string address =
             override_target ? override_target->host : fallback_address(host);
         std::uint16_t port = override_target ? override_target->port : target_port;
-        if (!override_target && !fallback_enabled()) {
+        if (automatic && !override_target) {
             if (const auto hooks = masking_hooks(); hooks && hooks->port != 0) port = hooks->port;
         }
         if (address.empty()) continue;
@@ -578,7 +602,7 @@ bool Runtime::Impl::start_fallback(Client& client, std::span<const std::uint8_t>
     }
     if (!dialled) {
         close_client(client.token);
-        return true;
+        return;
     }
     client.backend = std::move(connected.fd);
     client.backend_socks = std::move(socks);
@@ -591,7 +615,6 @@ bool Runtime::Impl::start_fallback(Client& client, std::span<const std::uint8_t>
     update_fallback_client_interest(client);
     update_fallback_backend_interest(client);
     if (!connected.in_progress) on_fallback_connected(client, now);
-    return true;
 }
 
 void Runtime::Impl::update_fallback_client_interest(Client& client) {
@@ -786,7 +809,7 @@ void Runtime::Impl::pump_fallback_b2c(Client& client) {
     const std::uint64_t token = client.token;
     if (client.out && client.fd.valid()) {
         while (!client.out->empty()) {
-            const auto result = client.out->flush_to(client.fd.get(), detail::kWriteBatch);
+            const auto result = flush_client_out(client);
             if (result.status == io::FlushStatus::error) {
                 close_client(token);
                 return;

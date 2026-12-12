@@ -263,6 +263,9 @@ TEST(PrometheusTest, RendersNativeMetricsAndEscapesLabels) {
   stats.me_connected(2, true);
   stats.me_request(2, MeResult::success);
   stats.me_pending_buffer_bytes(77);
+  stats.web_tls(WebTlsResult::done);
+  stats.web_tls(WebTlsResult::done);
+  stats.web_tls(WebTlsResult::ktls_failed);
 
   const std::string text = stats.prometheus_text();
 
@@ -272,6 +275,11 @@ TEST(PrometheusTest, RendersNativeMetricsAndEscapesLabels) {
             std::string::npos);
   EXPECT_NE(text.find("mtdd_handshakes_total{result=\"success\"} 1\n"),
             std::string::npos);
+  // The native WEB TLS front is counted apart from FakeTLS handshakes.
+  EXPECT_NE(text.find("mtdd_web_tls_handshakes_total{result=\"done\"} 2\n"), std::string::npos);
+  EXPECT_NE(text.find("mtdd_web_tls_handshakes_total{result=\"ktls_failed\"} 1\n"), std::string::npos);
+  EXPECT_EQ(text.find("mtdd_web_tls_handshakes_total{result=\"tls_failed\"}"), std::string::npos);
+  EXPECT_EQ(text.find("mtdd_handshakes_total{result=\"failure\"}"), std::string::npos);
   EXPECT_NE(text.find("mtdd_user_connections_active{user=\"alice\"} 1\n"),
             std::string::npos);
   EXPECT_NE(text.find(

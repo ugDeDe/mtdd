@@ -637,7 +637,7 @@ Prometheus; полный справочник — [METRICS.md](METRICS.md), по
 | `mtdd_me_family_fallbacks_total` | Переключения новых подключений DC на другое семейство адресов (`me_ipv6`) |
 | `mtdd_server_hello_auto_delay_total{delay}` | ServerHello, задержанные автоматически (`server_hello_delay_auto`), по корзинам `le_1ms`…`le_100ms`; `mtdd_server_hello_auto_delay_us_total` — сумма задержек в мкс |
 | `mtdd_masking_server_processing_us{domain,quantile}` | Измеренное время обработки ClientHello настоящим сервером маскируемого домена: p25, медиана, p75 в мкс; `mtdd_masking_server_processing_samples` — число замеров (до 8) |
-| `mtdd_masking_server_flight_records{domain}` | Из скольких записей ApplicationData состоит зашифрованный полёт (EncryptedExtensions..Finished) настоящего сервера домена. FakeTLS всегда отвечает одной: все клиенты читают ровно одну. Больше 1 — расхождение видно активной проверкой, в журнал пишется предупреждение; одной записью отвечают серверы на BoringSSL (google.com, ya.ru, cloudflare.com), OpenSSL и Go — четырьмя |
+| `mtdd_masking_server_flight_records{domain}` | Из скольких записей ApplicationData состоит зашифрованный полёт (EncryptedExtensions..Finished) настоящего сервера домена. FakeTLS всегда отвечает одной: все клиенты читают ровно одну. Больше 1 — расхождение видно активной проверкой, в журнал пишется предупреждение; одной записью отвечают серверы на BoringSSL (google.com, ya.ru, cloudflare.com) и собственный TLS-вход mtdd, OpenSSL и Go — четырьмя |
 | `mtdd_me_ping_rtt_us` | RTT keepalive до ME |
 | `mtdd_me_pings_total` | Отправленные keepalive по исходу |
 

@@ -201,7 +201,8 @@ public:
     /// goes once its TLS session runs in the kernel — a plain-text socket and
     /// the client address. Set before run(). Returns whether native TLS is
     /// active (certificate loaded and kernel TLS available).
-    using WebTlsSink = std::function<void(io::UniqueFd, io::Endpoint)>;
+    // `h2`: ALPN chose HTTP/2 (offered only with web.http2).
+    using WebTlsSink = std::function<void(io::UniqueFd, io::Endpoint, bool h2)>;
     bool set_web_tls_sink(WebTlsSink sink);
 
     /// Runs the WEB gateway's event loops on the reactors (loop i on reactor

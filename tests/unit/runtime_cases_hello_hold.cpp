@@ -3,6 +3,11 @@
 #include <linux/sockios.h>
 #include <sys/ioctl.h>
 
+namespace mtdd_test {
+// runtime_cases_server_hello_chop_tcp.cpp
+int accepted_fd(int client_fd, std::uint16_t daemon_port);
+}  // namespace mtdd_test
+
 // ---------------------------------------------------------------------------
 // hello_hold_min_ms / hello_hold_max_ms: the listener offers the smallest
 // receive window, so a long ClientHello stops after its first bytes (zero
@@ -50,7 +55,35 @@ int unsent(int fd) {
     return value;
 }
 
+// SO_RCVBUF of the daemon's accepted socket for `client_fd`, or -1.
+int accepted_rcvbuf(int client_fd, std::uint16_t daemon_port) {
+    const int fd = mtdd_test::accepted_fd(client_fd, daemon_port);
+    int value = -1;
+    socklen_t length = sizeof(value);
+    if (fd < 0 || ::getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &value, &length) != 0) return -1;
+    return value;
+}
+
 }  // namespace
+
+// A range that starts at 0 draws no pause for some connections. Those still
+// inherited the listener's minimal buffer and must get the full one at once:
+// a draw of 0 or 1 ms each, so a dozen connections all but surely see both.
+TEST(HelloHold, AZeroDrawStillOpensTheWindow) {
+    Daemon daemon(1, false, [](mtdd::Config& config) { hold_ms(config, 0, 1); });
+    ASSERT_TRUE(daemon.services.add_user("alice", std::string(kSecretHex)));
+    for (std::uint8_t i = 0; i < 12; ++i) {
+        SCOPED_TRACE(static_cast<int>(i));
+        const int fd = connect_loopback(daemon.port());
+        ASSERT_GE(fd, 0);
+        // A distinct hello each time: a repeated one is a replay.
+        ASSERT_TRUE(send_all(fd, make_client_hello(secret_bytes(), now_unix(), kDomain, i)));
+        ASSERT_TRUE(read_server_flight(fd, Clock::now()).has_value());
+        // The kernel doubles the 128 KiB asked for; the listener's is ~2 KiB.
+        EXPECT_GE(accepted_rcvbuf(fd, daemon.port()), 128 * 1024);
+        ::close(fd);
+    }
+}
 
 TEST(HelloHold, LongHelloStallsOnAZeroWindowThenTheSessionWorks) {
     FakeMe me{me_secret()};

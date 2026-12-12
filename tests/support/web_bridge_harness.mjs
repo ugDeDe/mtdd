@@ -10,6 +10,21 @@
 // stream must then come back over the bridge's next WebSocket. `rotate`
 // (server rotates every second) waits past a rotation, then does the same.
 // `shape` (padding to 1024, 10 ms coalescing) checks the bridge's sizes.
+// `freeze` (server stall 3 s, stall rotation 1 s) freezes the bridge's
+// WebSocket like a mobile network does: nothing passes either way and no
+// close arrives. The bridge must notice, resume on a new socket, and then
+// rotate by age.
+// `stripes` (3 sockets, 8..12 KiB each) checks that every socket is a
+// striped one and none carried much more than its limit, and that sockets
+// were replaced along the way. `stripes-freeze` (resend after 500 ms)
+// freezes every open socket mid-session: the next message must come back
+// over new sockets.
+// `https-after-ws` loses the WebSocket after the first echo on a path that
+// takes no new one: after its tries the bridge must go on over HTTPS in the
+// same session, and the next message must come back that way.
+// `https-after-ws-noclose` does the same with a WebSocket that reports a
+// connection that never opened by an error alone, without a close event, as
+// some implementations do.
 import crypto from 'node:crypto';
 
 const [port, capability, secretHex, payloadSize, boundary = 'webview', scenario = ''] = process.argv.slice(2);
@@ -44,22 +59,61 @@ globalThis.location = { hash: boundary === 'webview' ? '#android=' + nonce : '',
 globalThis.history = { replaceState() {} };
 globalThis.addEventListener = (type, fn) => { listeners[type] = fn; };
 const realFetch = globalThis.fetch;
-globalThis.fetch = (url, init) => realFetch(origin + url, init);
+let v2Requests = 0;
+globalThis.fetch = (url, init) => {
+  if (/^v2\.\d+$/.test(init?.headers?.['X-Carrier'] ?? '')) v2Requests++;
+  return realFetch(origin + url, init);
+};
 const RealWebSocket = globalThis.WebSocket;
 let carrier = 'https';
+let blockWs = false;  // new sockets go to a closed port
 const sockets = [];
 const sentSizes = [];
 globalThis.WebSocket = class extends RealWebSocket {
   constructor(url, protocols) {
-    super(url.replace('wss://', 'ws://'), protocols);
+    super(blockWs ? 'ws://127.0.0.1:9/' : url.replace('wss://', 'ws://'), protocols);
+    this.asked = Array.isArray(protocols) ? protocols[0] : protocols;
     sockets.push(this);
+    this.frozen = false;
+    this.handler = null;
+    this.carried = 0;  // message bytes both ways
+    this.received = 0;  // from the server
     this.addEventListener('open', () => { carrier = 'websocket'; });
+    this.addEventListener('message', (event) => {
+      if (this.frozen || !this.handler) return;
+      this.carried += event.data.byteLength;
+      this.received += event.data.byteLength;
+      this.handler(event);
+    });
   }
+  get onclose() { return this.closer; }
+  set onclose(fn) {
+    this.closer = fn;
+    if (scenario !== 'https-after-ws-noclose') { super.onclose = fn; return; }
+    super.onclose = (event) => { if (this.wasOpen) fn(event); };
+    this.addEventListener('open', () => { this.wasOpen = true; });
+  }
+  get onmessage() { return this.handler; }
+  set onmessage(fn) { this.handler = fn; }
   send(data) {
+    if (this.frozen) return;  // swallowed by the network, no error
     sentSizes.push(data.byteLength);
+    this.carried += data.byteLength;
     super.send(data);
   }
 };
+// `rtc-preferred`, `rtc-fallback`, `rtc-fallback-freeze`: a document with an
+// RTCPeerConnection that never connects; offers are only counted. Preferred
+// WebRTC is offered right away (rtc_delay 0); as a fallback it is not offered
+// while the WebSocket works, and is offered once a frozen one was left.
+let offers = 0;
+if (scenario.startsWith('rtc-') && scenario !== 'rtc-unavailable') {
+  globalThis.RTCPeerConnection = class {
+    createDataChannel() { return {}; }
+    createOffer() { offers++; return Promise.reject(new Error('test: no WebRTC')); }
+    close() {}
+  };
+}
 (0, eval)(match[1]);
 
 let send;
@@ -164,6 +218,94 @@ if (scenario === 'resume') {
   send(buffer(frame(0x02, 1, c2s.update(next))));
   await echo(again);
   if (sockets.length < 2) fail('the bridge did not reconnect');
+}
+if (scenario.startsWith('https-after-ws')) {
+  if (carrier !== 'websocket' || sockets.length !== 1) fail('no WebSocket to lose');
+  blockWs = true;
+  sockets[0].close();
+  const again = crypto.randomBytes(4096);
+  const next = Buffer.alloc(4 + again.length);
+  next.writeUInt32LE(again.length, 0);
+  again.copy(next, 4);
+  send(buffer(frame(0x02, 1, c2s.update(next))));
+  await echo(again);
+  if (!v2Requests) fail('the echo came back without HTTPS v2 requests');
+  if (sockets.length !== 4) fail(sockets.length + ' sockets: three tries are expected');
+}
+if (scenario === 'freeze') {
+  if (carrier !== 'websocket' || sockets.length !== 1) fail('no WebSocket to freeze');
+  sockets[0].frozen = true;
+  const again = crypto.randomBytes(4096);
+  const next = Buffer.alloc(4 + again.length);
+  next.writeUInt32LE(again.length, 0);
+  again.copy(next, 4);
+  const started = Date.now();
+  send(buffer(frame(0x02, 1, c2s.update(next))));
+  await echo(again);
+  const took = Date.now() - started;
+  if (sockets.length < 2) fail('the bridge did not leave the frozen socket');
+  if (sockets[1].protocol.endsWith('.r')) fail('the first replacement must be a resume, not a rotation');
+  if (took > 8000) fail('a frozen path took ' + took + ' ms to notice');
+  // Frozen once: the session now rotates by age (1 s here).
+  const count = sockets.length;
+  await new Promise((resolve) => setTimeout(resolve, 2500));
+  if (sockets.length <= count || !sockets.slice(count).some((s) => s.protocol.endsWith('.r')))
+    fail('no age rotation after the stall');
+}
+if (scenario === 'rtc-preferred' || scenario === 'rtc-fallback') {
+  await new Promise((resolve) => setTimeout(resolve, 1500));
+  if (scenario === 'rtc-preferred' && offers === 0) fail('preferred WebRTC was never offered');
+  if (scenario === 'rtc-fallback' && offers !== 0) fail('fallback WebRTC offered on a working WebSocket');
+}
+if (scenario === 'rtc-fallback-freeze') {
+  if (carrier !== 'websocket' || sockets.length !== 1) fail('no WebSocket to freeze');
+  await new Promise((resolve) => setTimeout(resolve, 1000));
+  if (offers !== 0) fail('fallback WebRTC offered before the freeze');
+  sockets[0].frozen = true;
+  const again = crypto.randomBytes(4096);
+  const next = Buffer.alloc(4 + again.length);
+  next.writeUInt32LE(again.length, 0);
+  again.copy(next, 4);
+  send(buffer(frame(0x02, 1, c2s.update(next))));
+  await echo(again);
+  if (sockets.length < 2) fail('the bridge did not leave the frozen socket');
+  await new Promise((resolve) => setTimeout(resolve, 1000));
+  if (offers === 0) fail('fallback WebRTC was not offered after the freeze');
+}
+const roundTrip = async (size) => {
+  const again = crypto.randomBytes(size);
+  const next = Buffer.alloc(4 + again.length);
+  next.writeUInt32LE(again.length, 0);
+  again.copy(next, 4);
+  send(buffer(frame(0x02, 1, c2s.update(next))));
+  await echo(again);
+};
+if (scenario === 'stripes' || scenario === 'stripes-freeze') {
+  if (carrier !== 'websocket') fail('no WebSocket');
+  if (!sockets.every((s) => s.asked.endsWith('.s'))) fail('a socket without .s');
+  if (scenario === 'stripes-freeze') {
+    const live = sockets.filter((s) => s.readyState === 1);
+    if (!live.length) fail('no open socket to freeze');
+    const before = sockets.length;
+    for (const s of live) s.frozen = true;
+    const started = Date.now();
+    await roundTrip(20000);
+    const took = Date.now() - started;
+    if (sockets.length <= before) fail('no new socket after the freeze');
+    if (took > 8000) fail('frozen sockets took ' + took + ' ms to route around');
+  } else {
+    await roundTrip(30000);
+  }
+  // 8..12 KiB per socket. The server bounds what it sends (a message may
+  // start just below the limit: one more 4 KiB frame). Both ends write at
+  // once, each counting both ways, so the total can run past the limit
+  // during that race, but not far.
+  const counted = sockets.filter((s) => !s.frozen);
+  const down = Math.max(...counted.map((s) => s.received));
+  if (down > 18 * 1024) fail('a socket received ' + down + ' bytes');
+  const both = Math.max(...counted.map((s) => s.carried));
+  if (both > 36 * 1024) fail('a socket carried ' + both + ' bytes');
+  if (sockets.length < 6) fail('only ' + sockets.length + ' sockets for this much traffic');
 }
 if (scenario === 'rotate') {
   await new Promise((resolve) => setTimeout(resolve, 2500));
