@@ -81,16 +81,14 @@ bool Runtime::Impl::push_me_bytes(MeConn& me, std::span<const std::uint8_t> byte
 bool Runtime::Impl::push_me_frame(MeConn& me, std::vector<std::uint8_t>&& frame) {
     if (frame.empty()) return true;
     if (me.frame_bytes + frame.size() > me_frame_capacity()) return false;
-    const std::size_t size = frame.size();
     // Stage first, then charge: a bad_alloc from the deque must surface as an
     // admission failure of this ME connection (the caller defers a failure or
     // fails the session), never as an exception escaping into run().
     try {
-        me.frames.push_back(StagedFrame{std::move(frame), 0});
+        me.stage_frame(std::move(frame));
     } catch (const std::bad_alloc&) {
         return false;
     }
-    me.frame_bytes += size;
     reaccount(me);
     pump_me_out(me);
     return true;
@@ -113,6 +111,7 @@ void Runtime::Impl::pump_me_out(MeConn& me) {
         frame.offset += take;
         if (frame.offset == frame.bytes.size()) {
             me.frame_bytes -= frame.bytes.size();
+            me.frame_capacity -= frame.bytes.capacity();
             me.frames.pop_front();
         } else {
             break;
@@ -147,8 +146,7 @@ bool Runtime::Impl::stage_me_bytes(MeConn& me, std::span<const std::uint8_t> byt
     // stops pump_c2s/pump_me_ready_queue until EPOLLOUT drains it.
     try {
         const auto rest = bytes.subspan(moved);
-        me.frames.push_back(StagedFrame{std::vector<std::uint8_t>(rest.begin(), rest.end()), 0});
-        me.frame_bytes += rest.size();
+        me.stage_frame(std::vector<std::uint8_t>(rest.begin(), rest.end()));
     } catch (const std::bad_alloc&) {
         return false;
     }

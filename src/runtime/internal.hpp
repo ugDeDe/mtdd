@@ -1835,6 +1835,20 @@ struct Runtime::Impl {
         std::unique_ptr<protocol::MiddleEndSession> session;
         std::deque<StagedFrame> frames;
         std::size_t frame_bytes{0};
+        std::size_t frame_capacity{0};
+
+        void stage_frame(std::vector<std::uint8_t>&& bytes) {
+            frames.push_back(StagedFrame{std::move(bytes), 0});
+            frame_bytes += frames.back().bytes.size();
+            frame_capacity += frames.back().bytes.capacity();
+        }
+
+        void clear_frames() noexcept {
+            frames.clear();
+            frame_bytes = 0;
+            frame_capacity = 0;
+        }
+
         std::optional<io::ByteQueue> out;
         std::deque<std::uint64_t> ready_clients;
         // Unique live clients currently present in ready_clients. depth minus

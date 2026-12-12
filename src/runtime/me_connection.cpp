@@ -38,8 +38,7 @@ void Runtime::Impl::connect_me(MeConn& me, Time now) {
         me.armed = 0;
     }
     me.session.reset();
-    me.frames.clear();
-    me.frame_bytes = 0;
+    me.clear_frames();
     if (me.out) me.out->clear();
     me.remote_close.clear();
 
@@ -244,8 +243,7 @@ void Runtime::Impl::fail_me(MeConn& me, Time now) {
     }
     me.armed = 0;
     me.session.reset();
-    me.frames.clear();
-    me.frame_bytes = 0;
+    me.clear_frames();
     if (me.out) me.out->clear();
     me.remote_close.clear();
     publish_me_pool(me.dc);
@@ -287,8 +285,7 @@ void Runtime::Impl::shutdown_me(MeConn& me) {
     }
     me.armed = 0;
     me.session.reset();
-    me.frames.clear();
-    me.frame_bytes = 0;
+    me.clear_frames();
     if (me.out) me.out->clear();
     me.remote_close.clear();
     me.ready_clients.clear();

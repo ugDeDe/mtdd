@@ -497,6 +497,28 @@ TEST(MeAudit, ResumingHeldMediaRequestPreservesItsNextPauseDeadline) {
     EXPECT_TRUE(reactor.rate_clients_.empty());
 }
 
+TEST(MeAudit, StagedFrameCapacityStaysChargedUntilTheLastByteMoves) {
+    AuditReactor test("frame-capacity");
+    auto& reactor = *test.reactor;
+    mtdd::Runtime::Impl::MeConn me;
+    me.out.emplace(4096);
+    Bytes payload(5000, 0x11);
+    payload.reserve(12000);
+    const auto reserved = payload.capacity();
+    ASSERT_TRUE(reactor.push_me_frame(me, std::move(payload)));
+    ASSERT_EQ(me.frames.size(), 1U);
+    EXPECT_EQ(me.frames.front().offset, 4096U);
+    EXPECT_EQ(me.accounted, reserved + me.out->capacity_bytes());
+    ASSERT_TRUE(reactor.stage_me_bytes(me, Bytes(32, 0x22)));
+    reactor.reaccount(me);
+    EXPECT_EQ(me.accounted, reserved + me.frames.back().bytes.capacity() + me.out->capacity_bytes());
+    me.out->clear();
+    reactor.pump_me_out(me);
+    EXPECT_TRUE(me.frames.empty());
+    EXPECT_EQ(me.accounted, me.out->capacity_bytes());
+    EXPECT_EQ(me.frame_bytes, 0U);
+}
+
 TEST(MeAudit, IncompleteMeFrameMustRespectGlobalBufferBudget) {
     AuditReactor test("budget");
     auto ready = make_ready();

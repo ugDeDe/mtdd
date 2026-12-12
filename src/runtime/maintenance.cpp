@@ -306,7 +306,7 @@ void Runtime::Impl::reaccount(MeConn& me) {
     std::size_t next = 0;
     if (me.session) next += me.session->retained_bytes();
     if (me.out) next += me.out->capacity_bytes();
-    for (const auto& frame : me.frames) next += frame.bytes.capacity();
+    next += me.frame_capacity;
     if (next >= me.accounted) {
         budget_used_ += next - me.accounted;
     } else {
