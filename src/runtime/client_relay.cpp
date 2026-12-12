@@ -674,6 +674,7 @@ void Runtime::Impl::close_client(std::uint64_t token, bool record_pending_handsh
 }
 
 void Runtime::Impl::trim_idle_client(Client& client) {
+    client.c2s.release_idle();
     if (client.out) client.out->release_idle();
     // The Direct upstream queue holds one retained 16 KiB block after its first
     // append (the 64-byte obfuscated2 header). Without this it would stay

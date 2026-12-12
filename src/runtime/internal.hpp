@@ -1540,6 +1540,41 @@ struct Runtime::Impl {
 
     struct MeConn;
 
+    // libstdc++ allocates a map and a block even for an empty deque. Most
+    // requests drain immediately; allocate a deque only for a backlog.
+    class RequestQueue {
+        using Message = protocol::TransportDecoder::Message;
+        std::optional<Message> first_;
+        std::unique_ptr<std::deque<Message>> overflow_;
+
+    public:
+        bool empty() const noexcept { return !first_; }
+        bool has_overflow_storage() const noexcept { return overflow_ != nullptr; }
+        const Message& front() const noexcept { return *first_; }
+
+        void push_back(Message&& message) {
+            if (!first_) {
+                first_.emplace(std::move(message));
+                return;
+            }
+            if (!overflow_) overflow_ = std::make_unique<std::deque<Message>>();
+            overflow_->push_back(std::move(message));
+        }
+
+        void pop_front() noexcept {
+            if (!overflow_ || overflow_->empty()) {
+                first_.reset();
+                return;
+            }
+            first_.emplace(std::move(overflow_->front()));
+            overflow_->pop_front();
+        }
+
+        void release_idle() noexcept {
+            if (empty()) overflow_.reset();
+        }
+    };
+
     struct Client {
         // proxy_header: Config::proxy_protocol is on and the PROXY header has
         // not been read yet; `peer` is still the front's socket address.
@@ -1594,7 +1629,7 @@ struct Runtime::Impl {
         // client, so a late or dropped one costs nothing.
         std::optional<std::array<std::uint8_t, 4>> pending_quick_ack;
         std::size_t s2c_offset{0};
-        std::deque<protocol::TransportDecoder::Message> c2s;
+        RequestQueue c2s;
         std::size_t c2s_capacity{0}; // allocated bytes of c2s message vectors
         std::string user_name;
         // JA4 of the ClientHello (empty: not computed or unparseable). Filled

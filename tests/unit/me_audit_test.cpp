@@ -483,7 +483,7 @@ TEST(MeAudit, ResumingHeldMediaRequestPreservesItsNextPauseDeadline) {
     client.media[1] = true;
     client.rate_down = 65536;
     reactor.shared_->media[1].total_rate = client.rate_down;
-    client.c2s.emplace_back().data.assign(16, 1);
+    client.c2s.push_back({Bytes(16, 1), false});
     client.c2s_capacity = client.c2s.front().data.capacity();
     const auto now = Impl::Clock::now();
     reactor.pause_rate(client, false, 0, false);
@@ -578,6 +578,29 @@ TEST(MeAudit, LiveQuotaReloadAndCloseAffectOnlyTheMatchingUsersRemainingSessions
     reactor.sweep_user_policy(now);
     ASSERT_EQ(reactor.clients_.size(), 1U);
     EXPECT_TRUE(reactor.clients_.contains(4));
+}
+
+TEST(MeAudit, IdleTrimPreservesPendingRequestOrderAndReleasesDrainedOverflow) {
+    using Impl = mtdd::Runtime::Impl;
+    AuditReactor test("request-queue");
+    Impl::Client client;
+    auto& queue = client.c2s;
+    for (unsigned round = 0; round < 2; ++round) {
+        for (unsigned i = 0; i < 80; ++i) {
+            queue.push_back({{static_cast<std::uint8_t>(i), 0, 0, 0}, i % 2 != 0});
+            if (i == 0) EXPECT_FALSE(queue.has_overflow_storage());
+        }
+        test.reactor->trim_idle_client(client);
+        for (unsigned i = 0; i < 80; ++i) {
+            ASSERT_FALSE(queue.empty());
+            EXPECT_EQ(queue.front().data.at(0), i);
+            EXPECT_EQ(queue.front().quick_ack, i % 2 != 0);
+            queue.pop_front();
+        }
+        ASSERT_TRUE(queue.empty());
+        test.reactor->trim_idle_client(client);
+        EXPECT_FALSE(queue.has_overflow_storage());
+    }
 }
 
 TEST(MeAudit, IncompleteMeFrameMustRespectGlobalBufferBudget) {
