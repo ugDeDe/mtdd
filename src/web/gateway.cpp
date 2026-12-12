@@ -303,6 +303,7 @@ struct Shared {
     }
     // One more session for `user` if the limits allow it.
     bool reserve_session(const std::string& user) {
+        if (queue_pressure()) return false;
         const std::lock_guard lock{sessions_mutex};
         auto& mine = user_sessions[user];
         if ((web.max_sessions != 0 && total_sessions >= web.max_sessions) ||
@@ -336,6 +337,11 @@ struct Shared {
     std::mutex sessions_mutex;
     std::unordered_map<std::string, std::size_t> user_sessions;
     std::size_t total_sessions{0};
+    std::atomic<std::uint64_t> queue_bytes{0};
+    bool queue_pressure() const {
+        return web.queue_high_water_bytes != 0 &&
+               queue_bytes.load(std::memory_order_relaxed) >= web.queue_high_water_bytes;
+    }
 #ifdef MTDD_WEBRTC
     std::unique_ptr<rtc::Context> rtc_context;
     std::vector<std::unique_ptr<rtc::Udp>> rtc_udp;  // one per web.rtc_listen entry
@@ -678,6 +684,7 @@ struct Loop {
         }
         dead.clear();
         conns.clear();
+        publish_queue_bytes(0);
         live_sessions.store(0, std::memory_order_relaxed);
         live_websocket.store(0, std::memory_order_relaxed);
     }
@@ -1977,6 +1984,14 @@ struct Loop {
             respond(conn, std::move(response), true);
             return;
         }
+        // A temporary backlog must not spend an RTC attempt on either side.
+        if (shared.queue_pressure()) {
+            HttpResponse busy;
+            busy.status = 429;
+            busy.headers.emplace_back("Retry-After", "1");
+            respond(conn, std::move(busy), true);
+            return;
+        }
         ++session->rtc_attempts;
         session->rtc_retry = now + web.rtc_retry;
         const auto body = std::string_view(reinterpret_cast<const char*>(conn.body_bytes.data()),
@@ -3171,6 +3186,13 @@ struct Loop {
         }
     }
 
+    // Sample on the existing sweeps, never on a packet or stream callback.
+    void publish_queue_bytes(std::uint64_t bytes) {
+        if (bytes > sampled_bytes) shared.queue_bytes.fetch_add(bytes - sampled_bytes, std::memory_order_relaxed);
+        if (bytes < sampled_bytes) shared.queue_bytes.fetch_sub(sampled_bytes - bytes, std::memory_order_relaxed);
+        sampled_bytes = bytes;
+    }
+
     void housekeeping(Clock::time_point now) {
         refresh_users();
         drop_stalled(now);
@@ -3190,6 +3212,7 @@ struct Loop {
             }
         }
         for (const auto& token : striped) stripe_housekeeping(token, now);
+        std::uint64_t queued = 0;
         for (const auto& token : expired) {
             const auto found = sessions.find(token);
             if (found == sessions.end()) continue;
@@ -3198,6 +3221,10 @@ struct Loop {
         for (auto& [id, conn_ptr] : conns) {
             Conn& conn = *conn_ptr;
             if (conn.state == Conn::State::closing) continue;
+            if (conn.state == Conn::State::websocket && conn.session) {
+                queued += conn.out.size() - conn.out_offset + conn.ws_pending.size() + conn.in.size();
+                if (conn.ws) queued += conn.ws->buffered_bytes();
+            }
             if (conn.state == Conn::State::parked && now >= conn.deadline) {
                 SessionEntry* session = conn.session;
                 if (session != nullptr && session->parked == &conn) {
@@ -3260,11 +3287,14 @@ struct Loop {
         live_sessions.store(sessions.size(), std::memory_order_relaxed);
         std::uint64_t websocket = 0;
         for (const auto& [token, session] : sessions) {
+            queued += session->logic->queue_bytes();
 #ifdef MTDD_WEBRTC
+            if (session->rtc_state) queued += session->rtc_state->incoming.size() + session->rtc_state->ack.size();
             if (session->rtc_state && session->rtc_state->active) continue;
 #endif
             websocket += session->ws != nullptr || !session->stripes.empty();
         }
+        publish_queue_bytes(queued);
         live_websocket.store(websocket, std::memory_order_relaxed);
     }
 
@@ -3329,6 +3359,7 @@ struct Loop {
     Clock::time_point next_stall_check{};
     bool shut{false};  // guarded by adopt_mutex for post()
     std::atomic<std::uint64_t> live_sessions{0};
+    std::uint64_t sampled_bytes{0};
     std::atomic<std::uint64_t> live_websocket{0};
     std::uint64_t next_id{16};
     std::unordered_map<std::uint64_t, std::unique_ptr<Conn>> conns;
@@ -3412,6 +3443,7 @@ GatewayCounters Gateway::counters() const {
     GatewayCounters out;
     out.bridge_pages = c.bridge_pages.load(std::memory_order_relaxed);
     out.sessions_created = c.sessions_created.load(std::memory_order_relaxed);
+    out.queue_bytes = impl_->shared.queue_bytes.load(std::memory_order_relaxed);
     for (const auto& loop : impl_->shared.loops) {
         out.sessions_live += loop->live_sessions.load(std::memory_order_relaxed);
         out.sessions_websocket += loop->live_websocket.load(std::memory_order_relaxed);

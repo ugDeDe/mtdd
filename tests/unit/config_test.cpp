@@ -525,6 +525,11 @@ TEST(Config, WebIsOffByDefaultAndValidatedWhenEnabled) {
     EXPECT_EQ(parsed.web.decoy_port, 18081);
     EXPECT_EQ(parsed.web.carrier, "websocket");
     EXPECT_EQ(parsed.web.max_sessions, 0U) << "no global session limit by default";
+    EXPECT_EQ(parsed.web.queue_high_water_bytes, 0U);
+    value["web"]["queue_high_water_bytes"] = 1048576;
+    EXPECT_EQ(mtdd::Config::parse(value, "/work").public_view()["web"]["queue_high_water_bytes"], 1048576);
+    value["web"]["queue_high_water_bytes"] = -1;
+    EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
     EXPECT_EQ(parsed.web.max_sessions_per_user, 0U) << "one shared secret may serve thousands";
     EXPECT_EQ(parsed.public_view().at("web").at("decoy"), "127.0.0.1:18081");
 

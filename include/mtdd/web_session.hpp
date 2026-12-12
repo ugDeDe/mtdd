@@ -197,6 +197,10 @@ public:
     void close_all();
     std::size_t uplink_pending() const { return uplink_pending_; }
     std::size_t downlink_pending() const { return downlink_pending_; }
+    std::size_t queue_bytes() const {
+        return uplink_pending_ + downlink_pending_ + early_bytes_ + journal_bytes_ +
+               (unacked_ ? unacked_->size() : 0);
+    }
 
 private:
     friend struct SessionProbe;  // tests: uplink storage (web_cases_uplink.cpp)

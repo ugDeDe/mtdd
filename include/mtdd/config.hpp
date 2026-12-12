@@ -119,6 +119,7 @@ struct WebConfig {
     // 0 = no limit (the default: one shared secret may serve tens of
     // thousands of people; memory and max_connections bound the rest).
     std::size_t max_sessions{0};
+    std::uint64_t queue_high_water_bytes{0};  // soft admission threshold across all WEB loops
     std::size_t max_sessions_per_user{0};
     std::size_t max_streams_per_session{64};
     // WebSocket rotation (carrier v2): the bridge replaces its WebSocket with

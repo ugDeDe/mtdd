@@ -900,6 +900,7 @@ class Statistics {
     uint64_t bridge_pages{0};       // bridge pages served (authentic capability)
     uint64_t sessions_created{0};
     uint64_t sessions_live{0};
+    uint64_t queue_bytes{0};
     uint64_t sessions_websocket{0}; // live sessions carried by a WebSocket
     uint64_t streams_live{0};
     uint64_t stream_refused{0};     // OPENs the core or a limit refused

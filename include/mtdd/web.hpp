@@ -224,6 +224,7 @@ public:
     enum class Status { ok, need_more, invalid, too_big };
     // Consumes from `input` until one message is complete (ok) or input ends.
     Status feed(std::span<const std::uint8_t> input, WsMessage& out, std::size_t& consumed);
+    std::size_t buffered_bytes() const { return header_.size() + message_.size() + control_.size(); }
 
 private:
     std::size_t max_message_;

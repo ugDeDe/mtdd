@@ -188,6 +188,7 @@ IPv6 считаются по `/64`. «Видели» (`seen`) — адрес п�
 | --- | --- | --- |
 | `mtdd_web_bridge_pages_total` | counter | Выданные страницы моста (подлинный запрос) |
 | `mtdd_web_sessions_created_total` | counter | Созданные сессии |
+| `mtdd_web_queue_bytes` | gauge | Сумма данных в прикладных очередях WEB и RTC по всем реакторам. Сравнивается с `web.queue_high_water_bytes`; не включает буферы ядра и SCTP |
 | `mtdd_web_sessions{carrier}` | gauge | Живые сессии: `websocket`, `https` или `webrtc` |
 | `mtdd_web_streams` | gauge | Живые логические потоки |
 | `mtdd_web_streams_refused_total` | counter | `OPEN`, отклонённые ядром или лимитом |

@@ -117,6 +117,7 @@ TEST(HttpWebTest, ReportsGatewayStateWhenItRuns) {
   EXPECT_FALSE(off["enabled"]);
   mtdd::control::Statistics::WebStats stats;
   stats.sessions_live = 3;
+  stats.queue_bytes = 12345;
   stats.sessions_websocket = 2;
   stats.decoy_requests = 7;
   h.stats().set_web_lister([stats] { return stats; });
@@ -124,9 +125,11 @@ TEST(HttpWebTest, ReportsGatewayStateWhenItRuns) {
   EXPECT_TRUE(on["enabled"]);
   EXPECT_EQ(on["hosts"][0], "proxy.example.org");
   EXPECT_EQ(on["stats"]["sessions_live"], 3);
+  EXPECT_EQ(on["stats"]["queue_bytes"], 12345);
   EXPECT_EQ(h.req("POST", "/v1/web").status, 405);
   const auto metrics = h.stats().prometheus_text();
   EXPECT_NE(metrics.find("mtdd_web_sessions{carrier=\"websocket\"} 2"), std::string::npos);
+  EXPECT_NE(metrics.find("mtdd_web_queue_bytes 12345\n"), std::string::npos);
   EXPECT_NE(metrics.find("mtdd_web_sessions{carrier=\"https\"} 1"), std::string::npos);
   EXPECT_NE(metrics.find("mtdd_web_decoy_requests_total 7"), std::string::npos);
   h.stats().set_web_lister(nullptr);

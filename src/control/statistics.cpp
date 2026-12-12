@@ -1748,6 +1748,7 @@ std::string Statistics::prometheus_text() const {
   if (const auto web = web_stats()) {
     append_metric(out, "mtdd_web_bridge_pages_total", "", web->bridge_pages);
     append_metric(out, "mtdd_web_sessions_created_total", "", web->sessions_created);
+    append_metric(out, "mtdd_web_queue_bytes", "", web->queue_bytes);
     append_metric(out, "mtdd_web_sessions", "carrier=\"websocket\"", web->sessions_websocket);
     append_metric(out, "mtdd_web_sessions", "carrier=\"webrtc\"", web->sessions_webrtc);
     append_metric(out, "mtdd_web_sessions", "carrier=\"https\"",

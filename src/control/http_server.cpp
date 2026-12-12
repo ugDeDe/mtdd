@@ -532,6 +532,7 @@ struct ControlServer::Impl {
       data["stats"] = {{"bridge_pages", web->bridge_pages},
                        {"sessions_created", web->sessions_created},
                        {"sessions_live", web->sessions_live},
+                       {"queue_bytes", web->queue_bytes},
                        {"sessions_websocket", web->sessions_websocket},
                        {"streams_live", web->streams_live},
                        {"stream_refused", web->stream_refused},

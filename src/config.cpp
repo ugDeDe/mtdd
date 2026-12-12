@@ -442,7 +442,7 @@ void parse_web(const nlohmann::json& value, Config& config, const std::filesyste
     const std::set<std::string> allowed{
         "enabled", "listen", "trusted_proxies", "hosts", "base_path", "carrier", "carriers", "http2", "users", "decoy",
         "token_key_path", "tls_cert_path", "tls_key_path", "long_poll_seconds", "reconnect_grace_seconds", "batch_bytes",
-        "max_sessions", "max_sessions_per_user", "max_streams_per_session", "rotate_kib_min", "rotate_kib_max",
+        "max_sessions", "queue_high_water_bytes", "max_sessions_per_user", "max_streams_per_session", "rotate_kib_min", "rotate_kib_max",
         "rotate_seconds_min", "rotate_seconds_max", "pad_bucket_max_bytes", "coalesce_ms", "stall_seconds",
         "stall_rotate_seconds_min", "stall_rotate_seconds_max", "stripes", "stripe_kib_min", "stripe_kib_max",
         "stripe_resend_ms", "rtc_listen", "rtc_public_ip", "rtc_delay_seconds", "rtc_probe_ms",
@@ -524,6 +524,7 @@ void parse_web(const nlohmann::json& value, Config& config, const std::filesyste
     web.reconnect_grace = std::chrono::seconds(number(value, "reconnect_grace_seconds", 120, 10, 3600));
     web.batch_bytes = number(value, "batch_bytes", 2U << 20, 64U * 1024U, 2U << 20);
     web.max_sessions = number(value, "max_sessions", 0, 0, 1000000);
+    web.queue_high_water_bytes = number(value, "queue_high_water_bytes", 0, 0, kMaxGlobalBufferBytes);
     web.max_sessions_per_user = number(value, "max_sessions_per_user", 0, 0, 1000000);
     web.max_streams_per_session = number(value, "max_streams_per_session", 64, 1, 1024);
     // A range whose max defaults to its min; 0 is off, otherwise at least `floor`.
@@ -1151,6 +1152,7 @@ nlohmann::json Config::public_view() const {
           {"reconnect_grace_seconds", web.reconnect_grace.count()},
           {"batch_bytes", web.batch_bytes},
           {"max_sessions", web.max_sessions},
+          {"queue_high_water_bytes", web.queue_high_water_bytes},
           {"max_sessions_per_user", web.max_sessions_per_user},
           {"max_streams_per_session", web.max_streams_per_session},
           {"rotate_kib_min", web.rotate_kib_min},

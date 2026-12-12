@@ -1781,6 +1781,32 @@ TEST(WebGateway, FallbackWebRtcIsOfferedAfterAFrozenWebSocket) {
     run_bridge_under_node("websocket", "webview", "rtc-fallback-freeze");
 }
 
+TEST(WebGateway, FragmentedWebSocketPayloadDefersRtcAdmission) {
+    Harness h([](mtdd::WebConfig& web) {
+        web.rtc_listen = {{"127.0.0.1", 0}};
+        web.rtc_public_ip = "127.0.0.1";
+        web.queue_high_water_bytes = 512;
+    });
+    Front front(h.gateway->port());
+    Response created;
+    const auto token = h.create(front, h.bridge(front), created);
+    ASSERT_FALSE(token.empty());
+    Bytes carry;
+    mtdd::io::UniqueFd ws(open_v2(h.gateway->port(), token, 0, carry));
+    ASSERT_TRUE(ws);
+    auto fragment = ws_client_frame(0x2, Bytes(512, 0x11));
+    fragment.front() = 0x02;  // FIN clear: WsReader owns the incomplete message.
+    ASSERT_TRUE(send_all(ws.get(), fragment));
+    ASSERT_TRUE(wait_for([&] { return h.gateway->counters().queue_bytes >= 512; }, 3s));
+    Response busy;
+    ASSERT_TRUE(front.request("POST", "/api/v1/rtc", {{"Authorization", "Bearer " + token},
+                              {"Content-Type", "application/sdp"}}, text_of("offer"), busy));
+    EXPECT_EQ(busy.status, 429);
+    EXPECT_EQ(busy.headers["retry-after"], "1");
+    ws.close();
+    EXPECT_TRUE(wait_for([&] { return h.gateway->counters().queue_bytes == 0; }, 3s));
+}
+
 TEST(WebGateway, WebRtcOfferRequiresAV2WebSocketAndRateLimitsRetries) {
     Harness h([](mtdd::WebConfig& web) {
         web.rtc_listen = {{"127.0.0.1", 0}};
@@ -2055,6 +2081,39 @@ TEST(WebGateway, StallNeedsBackoffWithoutAcksForTheWholePeriod) {
 
 TEST(WebGateway, BridgeScriptServesTheLoopbackParentBoundary) {
     run_bridge_under_node("websocket", "port");
+}
+
+TEST(WebGateway, QueuePressureRejectsNewSessionsUntilTheBacklogDrains) {
+    Harness h([](mtdd::WebConfig& web) {
+        web.carrier = "https";
+        web.queue_high_water_bytes = 128;
+    }, 2);
+    Front front(h.gateway->port());
+    const auto bootstrap = h.bridge(front);
+    Response created;
+    const auto token = h.create(front, bootstrap, created);
+    ASSERT_FALSE(token.empty());
+    StreamCrypto stream(1);
+    Bytes up = frame_bytes(FrameType::open, 1);
+    append(up, frame_bytes(FrameType::data, 1, stream.first_bytes(Bytes(512, 0x5a))));
+    Response ack;
+    ASSERT_TRUE(front.request("POST", "/api/v1/up", {{"Authorization", "Bearer " + token},
+                              {"X-Up-Seq", "1"}}, up, ack));
+    ASSERT_EQ(ack.status, 204);
+    ASSERT_TRUE(wait_for([&] { return h.gateway->counters().queue_bytes >= 128; }, 3s));
+    Response retry;
+    EXPECT_EQ(h.create(front, bootstrap, retry), token);
+    Front other(h.gateway->port());
+    const auto next = h.bridge(other);
+    Response refused;
+    EXPECT_TRUE(h.create(other, next, refused).empty());
+    EXPECT_EQ(refused.status, 503);
+    EXPECT_EQ(refused.headers["retry-after"], "1");
+    Response gone;
+    ASSERT_TRUE(front.request("DELETE", "/api/v1/session", {{"Authorization", "Bearer " + token}}, {}, gone));
+    ASSERT_TRUE(wait_for([&] { return h.gateway->counters().queue_bytes == 0; }, 3s));
+    Response accepted;
+    EXPECT_FALSE(h.create(other, next, accepted).empty());
 }
 
 TEST(WebGateway, SessionLimitsApplyOnlyWhenConfigured) {

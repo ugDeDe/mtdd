@@ -270,6 +270,7 @@ int serve(const mtdd::Config& config, const std::filesystem::path& config_path) 
             out.bridge_pages = c.bridge_pages;
             out.sessions_created = c.sessions_created;
             out.sessions_live = c.sessions_live;
+            out.queue_bytes = c.queue_bytes;
             out.sessions_websocket = c.sessions_websocket;
             out.streams_live = c.streams_live;
             out.stream_refused = c.stream_refused;
