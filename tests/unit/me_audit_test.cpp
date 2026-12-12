@@ -540,6 +540,46 @@ TEST(MeAudit, DrainingAnIdleQueueMakesItEligibleForAnotherTrim) {
     EXPECT_TRUE(client.idle_trimmed);
 }
 
+TEST(MeAudit, LiveQuotaReloadAndCloseAffectOnlyTheMatchingUsersRemainingSessions) {
+    using Impl = mtdd::Runtime::Impl;
+    AuditReactor test("quota-reload");
+    auto& reactor = *test.reactor;
+    const auto now = Impl::Clock::now();
+    auto users = std::make_shared<mtdd::control::UserSnapshot>();
+    users->users.resize(2);
+    users->users[0].name = "alice";
+    users->users[1].name = "bob";
+    for (auto& user : users->users) user.enabled = true;
+    reactor.users_snapshot_ = users;
+    for (std::uint64_t token = 1; token <= 4; ++token) {
+        const auto& user = users->users[token == 4 ? 1 : 0];
+        auto& client = *(reactor.clients_[token] = std::make_unique<Impl::Client>());
+        client.token = token;
+        client.user_name = user.name;
+        ASSERT_TRUE(reactor.admit_user(client, user, now));
+    }
+    const auto reload = [&](std::optional<std::uint64_t> quota) {
+        auto next = std::make_shared<mtdd::control::UserSnapshot>(*reactor.users_snapshot_);
+        next->users[0].policy.data_quota_bytes = quota;
+        ++next->revision;
+        reactor.users_snapshot_ = next;
+        reactor.apply_user_snapshot(false);
+    };
+    reload(1000);
+    reactor.close_client(2);
+    reload(std::nullopt);
+    test.stats.user("alice")->set_quota_used_bytes(1000);
+    reactor.sweep_user_policy(now);
+    ASSERT_EQ(reactor.clients_.size(), 3U);
+    reload(1001);
+    reactor.sweep_user_policy(now);
+    ASSERT_EQ(reactor.clients_.size(), 3U);
+    reload(1000);
+    reactor.sweep_user_policy(now);
+    ASSERT_EQ(reactor.clients_.size(), 1U);
+    EXPECT_TRUE(reactor.clients_.contains(4));
+}
+
 TEST(MeAudit, IncompleteMeFrameMustRespectGlobalBufferBudget) {
     AuditReactor test("budget");
     auto ready = make_ready();

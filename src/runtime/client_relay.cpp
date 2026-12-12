@@ -656,6 +656,7 @@ void Runtime::Impl::close_client(std::uint64_t token, bool record_pending_handsh
     // payload is added to the user's totals now, and zeroed, so it is neither
     // lost nor counted twice.
     flush_payload(client);
+    if (client.policy_tracked) untrack_policy(client);
     if (client.metrics_counted && client.metrics) client.metrics->connection_closed();
     if (client.connection_counted) {
         stats_.connection_closed();

@@ -1612,6 +1612,7 @@ struct Runtime::Impl {
         std::uint32_t armed{0};
         std::size_t accounted{0};
         bool idle_trimmed{false};
+        bool policy_tracked{false};
         bool connection_counted{false};
         bool metrics_counted{false};
         bool handshake_pending{false};
@@ -2053,7 +2054,8 @@ struct Runtime::Impl {
     void poll_metadata(Time now);
     void apply_user_snapshot(bool initial);
     // Per-user policy runtime (src/runtime/policy.cpp).
-    void load_client_rates(Client& client, const control::UserRecord& user);
+    void load_client_policy(Client& client, const control::UserRecord& user);
+    void untrack_policy(Client& client) noexcept;
     // Client::ad_tag from UserPolicy::ad_tag (live: called again on reload).
     void load_client_ad_tag(Client& client, const control::UserRecord& user) noexcept;
     void load_client_own_ad_tag(Client& client, const control::UserRecord& user) noexcept;
@@ -2547,10 +2549,15 @@ struct Runtime::Impl {
     Time next_device_prune_{};
     std::vector<detail::WatchNet> watch_;
     std::vector<detail::WatchNet> proxy_allow_;  // Config::proxy_protocol_allow
-    // sweep_user_policy(): users with an expiry or quota, by name, valid for
-    // policy_index_snapshot_ (held so the record pointers stay valid).
-    std::shared_ptr<const control::UserSnapshot> policy_index_snapshot_;
-    std::unordered_map<std::string, const control::UserRecord*> policy_index_;
+    // One check per active limited user. A recreated user can have the same
+    // name but a different quota counter, so use the counter's identity.
+    struct LivePolicy {
+        std::optional<std::int64_t> expires_at;
+        std::optional<std::uint64_t> quota;
+        std::size_t connections{0};
+        bool due{false};
+    };
+    std::unordered_map<std::shared_ptr<control::UserMetrics>, LivePolicy> live_policies_;
     std::vector<std::uint64_t> policy_doomed_;
     std::uint64_t tunables_seen_{0};
     std::uint64_t ad_tag_seen_{0};

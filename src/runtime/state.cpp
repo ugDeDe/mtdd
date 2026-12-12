@@ -56,8 +56,8 @@ void Runtime::Impl::apply_user_snapshot(bool initial) {
                 obsolete.push_back(token);
                 continue;
             }
-            // A live PATCH of the rate limits applies to open sessions too.
-            load_client_rates(*client, *user);
+            // Live PATCH updates rate, expiry and quota on open sessions too.
+            load_client_policy(*client, *user);
             if (client->rate_pause_c2s || client->rate_pause_s2c) {
                 next_rate_resume_ = Clock::now();  // re-evaluate against the new rate
             }

@@ -937,7 +937,7 @@ bool Runtime::Impl::admit_user(Client& client, const control::UserRecord& user, 
         client.metrics->connection_opened();
     }
     client.metrics_counted = true;
-    load_client_rates(client, user);
+    load_client_policy(client, user);
     return true;
 }
 
