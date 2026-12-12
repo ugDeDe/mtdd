@@ -428,7 +428,7 @@ void Runtime::Impl::refund_precharge(Client& client) noexcept {
     }
     client.precharge_down = 0;
     // The budgets moved back: connections waiting on them look again at once.
-    if (count != 0) next_rate_resume_ = Time{};
+    if (count != 0 && !rate_clients_.empty()) next_rate_resume_ = Time{};
 }
 
 void Runtime::Impl::charge_rate(Client& client, control::Direction direction,
@@ -528,13 +528,12 @@ void Runtime::Impl::publish_shaping_state() noexcept {
 void Runtime::Impl::process_rate_resumes(Time now) {
     if (now < next_rate_resume_) return;
     const std::int64_t now_ns = steady_ns(now);
-    Time next = Time::max();
-    rate_remaining_.clear();
-    // Iterate a copy: resuming may pump held ME requests, which never closes
-    // a client synchronously, but keep the list stable regardless.
-    std::vector<std::uint64_t> tokens;
-    tokens.swap(rate_clients_);
-    for (const std::uint64_t token : tokens) {
+    // Pumping held requests can immediately pause a client again. Build the
+    // next list and deadline in place so pause_rate's updates survive the pass.
+    next_rate_resume_ = Time::max();
+    rate_batch_.clear();
+    rate_batch_.swap(rate_clients_);
+    for (const std::uint64_t token : rate_batch_) {
         const auto found = clients_.find(token);
         if (found == clients_.end()) continue;
         Client& client = *found->second;
@@ -554,8 +553,8 @@ void Runtime::Impl::process_rate_resumes(Time now) {
                 // Shared budgets also move by refunds and by other reactors:
                 // look again soon instead of sleeping to a resume time that
                 // a refund may already have brought forward.
-                next = std::min({next, Time(std::chrono::nanoseconds(resume)),
-                                 now + kRateRecheck});
+                next_rate_resume_ = std::min({next_rate_resume_, Time(std::chrono::nanoseconds(resume)),
+                                              now + kRateRecheck});
             }
         };
         check(client.rate_pause_c2s, client.rate_tat_up, client.rate_up, client.burst_up, false);
@@ -574,13 +573,12 @@ void Runtime::Impl::process_rate_resumes(Time now) {
         }
         if (clients_.find(token) == clients_.end()) continue;
         if (client.rate_pause_c2s || client.rate_pause_s2c) {
-            rate_remaining_.push_back(token);
+            rate_clients_.push_back(token);
         } else {
             client.rate_listed = false;
         }
     }
-    rate_clients_.swap(rate_remaining_);
-    next_rate_resume_ = next;
+    if (rate_clients_.empty()) next_rate_resume_ = Time::max();
 }
 
 void Runtime::Impl::sweep_user_policy(Time now) {

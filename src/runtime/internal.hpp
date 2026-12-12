@@ -2611,7 +2611,7 @@ struct Runtime::Impl {
     std::vector<std::uint64_t> deferred_me_failures_;
     std::vector<std::uint64_t> paused_clients_;
     std::vector<std::uint64_t> rate_clients_;  // tokens with a rate pause flag set
-    std::vector<std::uint64_t> rate_remaining_;
+    std::vector<std::uint64_t> rate_batch_;
     Time next_rate_resume_{Time::max()};
     std::vector<std::uint64_t> eof_clients_;
     // Scratch storage for the sweep's survivor list: swapped with eof_clients_

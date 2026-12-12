@@ -450,6 +450,53 @@ TEST(MeAudit, FutureSubmillisecondDeadlineMustNotBusyPoll) {
         << "positive delay became epoll_wait(..., 0)";
 }
 
+TEST(MeAudit, RefundingUnusedMediaCreditWithoutWaitersDoesNotBusyPoll) {
+    using Impl = mtdd::Runtime::Impl;
+    AuditReactor test("refund");
+    auto& reactor = *test.reactor;
+    const auto now = Impl::Clock::now();
+    reactor.next_poll_ = reactor.next_gauge_ = now + std::chrono::seconds(1);
+    Impl::Client client;
+    client.media[1] = true;
+    client.rate_down = 1024 * 1024;
+    reactor.shared_->media[1].total_rate = client.rate_down;
+    ASSERT_FALSE(reactor.precharge_media_request(client, now));
+    ASSERT_GT(client.precharge_down, 0u);
+    reactor.refund_precharge(client);
+    ASSERT_TRUE(reactor.rate_clients_.empty());
+    EXPECT_GT(reactor.wait_timeout_ms(now), 0);
+}
+
+TEST(MeAudit, ResumingHeldMediaRequestPreservesItsNextPauseDeadline) {
+    using Impl = mtdd::Runtime::Impl;
+    Impl::MeConn me;
+    AuditReactor test("resume");
+    auto& reactor = *test.reactor;
+    me.state = Impl::MeConn::State::ready;
+    me.session = make_ready().session;
+    me.out.emplace(test.config.connection_queue_bytes);
+    auto& client = *(reactor.clients_[12345] = std::make_unique<Impl::Client>());
+    client.token = 12345;
+    client.me = &me;
+    client.phase = Impl::Client::Phase::relay;
+    client.tls.emplace(mtdd::test::ready_fake_tls());
+    client.media[1] = true;
+    client.rate_down = 65536;
+    reactor.shared_->media[1].total_rate = client.rate_down;
+    client.c2s.emplace_back().data.assign(16, 1);
+    client.c2s_capacity = client.c2s.front().data.capacity();
+    const auto now = Impl::Clock::now();
+    reactor.pause_rate(client, false, 0, false);
+    reactor.process_rate_resumes(now);
+    ASSERT_TRUE(reactor.clients_.contains(12345));
+    ASSERT_TRUE(client.c2s.empty());
+    ASSERT_TRUE(client.rate_pause_s2c);
+    EXPECT_LT(reactor.next_rate_resume_, Impl::Time::max());
+    reactor.process_rate_resumes(now + std::chrono::seconds(3));
+    EXPECT_FALSE(client.rate_pause_s2c);
+    EXPECT_TRUE(reactor.rate_clients_.empty());
+}
+
 TEST(MeAudit, IncompleteMeFrameMustRespectGlobalBufferBudget) {
     AuditReactor test("budget");
     auto ready = make_ready();
