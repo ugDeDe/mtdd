@@ -14,6 +14,7 @@
 
 #include "bridge.hpp"
 #include "h2.hpp"
+#include "send_buffer.hpp"
 #include "mtdd/control.hpp"
 #include "mtdd/protocol.hpp"
 #include "mtdd/web_session.hpp"
@@ -102,6 +103,7 @@ constexpr std::uint16_t kStripeRetiredCode = 4001;
 constexpr std::size_t kMaxBootstraps = 65536;
 constexpr auto kHeadTimeout = std::chrono::seconds(30);
 constexpr auto kDecoyIdle = std::chrono::seconds(300);
+constexpr auto kDecoyUploadGrace = std::chrono::seconds(30);
 constexpr auto kBootstrapTtl = std::chrono::seconds(120);
 constexpr auto kTick = std::chrono::milliseconds(250);
 
@@ -764,7 +766,7 @@ struct Loop {
             conn->last_io = now;
             conn->in = std::move(item.prefix);
             conn->via_h2 = item.via_h2;
-            arm_user_timeout(conn->fd.get());
+            if (!conn->via_h2) arm_user_timeout(conn->fd.get());
             add(conn->fd.get(), tag(kConnKind, conn->id), EPOLLIN | EPOLLRDHUP);
             conn->armed = EPOLLIN | EPOLLRDHUP;
             if (item.native) counters.native_tls.fetch_add(1, std::memory_order_relaxed);
@@ -2883,8 +2885,14 @@ struct Loop {
 
     void on_decoy(Conn& conn, std::uint32_t events, Clock::time_point now) {
         conn.last_io = now;
+        // A reset cannot accept the rest of the upload. Leaving the failed
+        // socket registered would keep reporting ERR/HUP throughout the grace.
+        if ((events & EPOLLERR) != 0) {
+            drop(conn);
+            return;
+        }
         if (conn.decoy_connecting) {
-            if ((events & (EPOLLOUT | EPOLLERR | EPOLLHUP)) == 0) return;
+            if ((events & (EPOLLOUT | EPOLLHUP)) == 0) return;
             int error = 0;
             socklen_t length = sizeof(error);
             if (::getsockopt(conn.decoy.get(), SOL_SOCKET, SO_ERROR, &error, &length) != 0 || error != 0) {
@@ -2906,7 +2914,8 @@ struct Loop {
                 } else if (errno == EINTR) {
                     continue;
                 } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
-                    conn.decoy_eof = true;
+                    drop(conn);
+                    return;
                 }
                 break;
             }
@@ -2959,13 +2968,10 @@ struct Loop {
                     return;
                 }
             }
-            if (conn.to_decoy_offset == conn.to_decoy.size()) {
-                conn.to_decoy.clear();
-                conn.to_decoy_offset = 0;
-                if (conn.read_eof && !conn.decoy_write_shut) {
-                    (void)::shutdown(conn.decoy.get(), SHUT_WR);
-                    conn.decoy_write_shut = true;
-                }
+            detail::compact_sent(conn.to_decoy, conn.to_decoy_offset);
+            if (conn.to_decoy.empty() && conn.read_eof && !conn.decoy_write_shut) {
+                (void)::shutdown(conn.decoy.get(), SHUT_WR);
+                conn.decoy_write_shut = true;
             }
         }
         // Site -> client.
@@ -2983,25 +2989,23 @@ struct Loop {
                 return;
             }
         }
-        if (conn.out_offset == conn.out.size()) {
-            conn.out.clear();
-            conn.out_offset = 0;
-            if (conn.decoy_eof && !conn.client_write_shut) {
-                (void)::shutdown(conn.fd.get(), SHUT_WR);
-                conn.client_write_shut = true;
-            }
+        detail::compact_sent(conn.out, conn.out_offset);
+        if (conn.out.empty() && conn.decoy_eof && !conn.client_write_shut) {
+            (void)::shutdown(conn.fd.get(), SHUT_WR);
+            conn.client_write_shut = true;
+            // A response FIN doesn't acknowledge the upload. Bound the
+            // remaining drain even if the client keeps sending.
+            conn.deadline = Clock::now() + kDecoyUploadGrace;
         }
-        if (conn.client_write_shut && (conn.read_eof || conn.decoy_write_shut)) {
-            drop(conn);
-            return;
-        }
-        if (conn.decoy_eof && conn.client_write_shut) {
+        if (conn.client_write_shut && conn.decoy_write_shut) {
             drop(conn);
             return;
         }
         std::uint32_t client = 0;
         if (!conn.read_eof && conn.to_decoy.size() - conn.to_decoy_offset < kSpliceBuffer) client |= EPOLLIN | EPOLLRDHUP;
         if (conn.out_offset < conn.out.size()) client |= EPOLLOUT;
+        // A fully shut socket reports level-triggered HUP even with no interests.
+        if (client == 0) client = EPOLLET;
         set(conn.fd.get(), tag(kConnKind, conn.id), conn.armed, client);
         std::uint32_t site = 0;
         if (conn.decoy_connecting) {
@@ -3010,6 +3014,7 @@ struct Loop {
             if (!conn.decoy_eof && conn.out.size() - conn.out_offset < kSpliceBuffer) site |= EPOLLIN | EPOLLRDHUP;
             if (conn.to_decoy_offset < conn.to_decoy.size()) site |= EPOLLOUT;
         }
+        if (site == 0) site = EPOLLET;
         set(conn.decoy.get(), tag(kDecoyKind, conn.id), conn.decoy_armed, site);
     }
 
@@ -3029,9 +3034,8 @@ struct Loop {
             drop(conn);
             return;
         }
-        if (conn.out_offset == conn.out.size()) {
-            conn.out.clear();
-            conn.out_offset = 0;
+        detail::compact_sent(conn.out, conn.out_offset);
+        if (conn.out.empty()) {
             if (conn.close_after_write) {
                 drop(conn);
                 return;
@@ -3143,6 +3147,7 @@ struct Loop {
     // way, silently and in both directions; a v2 bridge resumes on a new
     // socket, which reaches us while this one would still look alive.
     bool stalled(Conn& conn, Clock::time_point now) const {
+        if (conn.via_h2) return false;
         tcp_info info{};
         socklen_t length = sizeof(info);
         if (::getsockopt(conn.fd.get(), IPPROTO_TCP, TCP_INFO, &info, &length) != 0) return false;
@@ -3209,7 +3214,8 @@ struct Loop {
                 drop(conn);
                 continue;
             }
-            if (conn.state == Conn::State::decoy && now - conn.last_io > kDecoyIdle) {
+            if (conn.state == Conn::State::decoy &&
+                (now - conn.last_io > kDecoyIdle || (conn.client_write_shut && now >= conn.deadline))) {
                 drop(conn);
                 continue;
             }

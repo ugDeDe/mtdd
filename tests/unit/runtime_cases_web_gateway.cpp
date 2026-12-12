@@ -1,5 +1,6 @@
 #include "../support/runtime_fixture.hpp"
 #include "../support/h2_client.hpp"
+#include "../../src/web/send_buffer.hpp"
 
 #include "mtdd/web.hpp"
 #include "mtdd/web_gateway.hpp"
@@ -289,6 +290,54 @@ TEST(WebGateway, BridgePageForAnAuthenticCapabilityOnly) {
     EXPECT_NE(html.find("TelegramWebProxy"), std::string::npos);
     EXPECT_EQ(h.site.accepted(), 0U);
     EXPECT_EQ(h.gateway->counters().bridge_pages, 1U);
+}
+
+TEST(WebGateway, PartialWritesKeepOnlyABoundedSentPrefix) {
+    Bytes bytes(4096, 0);
+    std::size_t offset = 0;
+    for (unsigned i = 1; i <= 256; ++i) {
+        bytes.insert(bytes.end(), 128, static_cast<std::uint8_t>(i));
+        offset += 128;
+        mtdd::web::detail::compact_sent(bytes, offset);
+        ASSERT_EQ(bytes.size() - offset, 4096U);
+        EXPECT_LT(offset, 4096U);
+        EXPECT_EQ(bytes[offset], static_cast<std::uint8_t>(i > 31 ? i - 31 : 0));
+        if (i == 1) {
+            EXPECT_EQ(offset, 128U);
+        }
+    }
+}
+
+TEST(WebGateway, DecoyResponseFinStillAllowsUploadUntilClientFin) {
+    auto listener = mtdd::io::listen_tcp("127.0.0.1", 0);
+    ASSERT_TRUE(listener.ok());
+    const auto local = mtdd::io::local_endpoint(listener.fd.get());
+    ASSERT_TRUE(local);
+    Harness h([&](mtdd::WebConfig& web) { web.decoy_port = local->port; });
+    mtdd::io::UniqueFd client(connect_loopback(h.gateway->port()));
+    ASSERT_TRUE(client.valid());
+    ASSERT_TRUE(send_all(client.get(), text_of("POST / HTTP/1.1\r\nHost: proxy.example.com\r\nContent-Length: 4\r\n\r\n")));
+    pollfd ready{listener.fd.get(), POLLIN, 0};
+    ASSERT_EQ(::poll(&ready, 1, 3000), 1);
+    mtdd::io::UniqueFd site(::accept(listener.fd.get(), nullptr, nullptr));
+    ASSERT_TRUE(site.valid());
+    const auto head = text_of("POST / HTTP/1.1\r\nHost: proxy.example.com\r\nContent-Length: 4\r\nConnection: close\r\n\r\n");
+    Bytes received(head.size());
+    ASSERT_TRUE(recv_exact(site.get(), received.data(), received.size(), 3000));
+    ASSERT_EQ(received, head);
+    ASSERT_EQ(::shutdown(site.get(), SHUT_WR), 0);
+    const auto eof = [](int fd) {
+        pollfd pfd{fd, POLLIN, 0};
+        char byte{};
+        return ::poll(&pfd, 1, 3000) == 1 && ::recv(fd, &byte, 1, 0) == 0;
+    };
+    ASSERT_TRUE(eof(client.get()));
+    ASSERT_TRUE(send_all(client.get(), text_of("tail")));
+    ASSERT_EQ(::shutdown(client.get(), SHUT_WR), 0);
+    received.resize(4);
+    ASSERT_TRUE(recv_exact(site.get(), received.data(), received.size(), 3000));
+    EXPECT_EQ(received, text_of("tail"));
+    EXPECT_TRUE(eof(site.get()));
 }
 
 TEST(WebGateway, EverythingElseGoesToTheSiteVerbatim) {
