@@ -519,6 +519,53 @@ TEST(MeAudit, StagedFrameCapacityStaysChargedUntilTheLastByteMoves) {
     EXPECT_EQ(me.frame_bytes, 0U);
 }
 
+TEST(MeAudit, DirectSendQueuesOnlyUnwrittenBytesAndPreservesOrder) {
+    AuditReactor test("direct-send");
+    auto& reactor = *test.reactor;
+    mtdd::Runtime::Impl::Client client;
+    if (!reactor.epoll_.valid()) reactor.epoll_.reset(::epoll_create1(EPOLL_CLOEXEC));
+    ASSERT_TRUE(reactor.epoll_.valid());
+    client.direct_token = reactor.add_target({mtdd::Runtime::Impl::Kind::direct_backend, nullptr, 1});
+    int sockets[2];
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets), 0);
+    client.direct_fd.reset(sockets[0]);
+    mtdd::io::UniqueFd peer(sockets[1]);
+    client.direct_out.emplace(128 * 1024);
+    const int small = 4096;
+    ASSERT_EQ(::setsockopt(sockets[0], SOL_SOCKET, SO_SNDBUF, &small, sizeof(small)), 0);
+    const Bytes first(32, 1), bulk(65536, 2), last(256, 3);
+    ASSERT_TRUE(reactor.send_direct_bytes(client, first));
+    EXPECT_EQ(client.direct_out->capacity_bytes(), 0U);
+    ASSERT_TRUE(reactor.send_direct_bytes(client, bulk));
+    const auto pending = client.direct_out->bytes();
+    ASSERT_GT(pending, 0U);
+    ASSERT_LT(pending, bulk.size());
+    EXPECT_NE(client.direct_armed & EPOLLOUT, 0U);
+    EXPECT_FALSE(client.direct_flush.pending());
+    ASSERT_TRUE(reactor.send_direct_bytes(client, last));
+    EXPECT_FALSE(client.direct_flush.pending());
+    EXPECT_EQ(client.direct_out->bytes(), pending + last.size());
+    Bytes expected = first;
+    expected.insert(expected.end(), bulk.begin(), bulk.end());
+    expected.insert(expected.end(), last.begin(), last.end());
+    Bytes received(expected.size());
+    for (std::size_t offset = 0; offset < received.size();) {
+        const auto n = ::recv(peer.get(), received.data() + offset, received.size() - offset, 0);
+        ASSERT_GT(n, 0);
+        offset += static_cast<std::size_t>(n);
+        reactor.flush_direct(client);
+    }
+    EXPECT_EQ(received, expected);
+    EXPECT_EQ(reactor.direct_tx_bytes_[client.route_dc], expected.size());
+    EXPECT_TRUE(client.direct_out->empty());
+    EXPECT_EQ(client.direct_armed & EPOLLOUT, 0U);
+
+    client.direct_connecting = true;
+    ASSERT_TRUE(reactor.send_direct_bytes(client, first));
+    EXPECT_EQ(client.direct_out->bytes(), first.size());
+    EXPECT_EQ(reactor.direct_tx_bytes_[client.route_dc], expected.size());
+}
+
 TEST(MeAudit, DrainingAnIdleQueueMakesItEligibleForAnotherTrim) {
     AuditReactor test("idle-trim");
     auto& reactor = *test.reactor;
@@ -588,7 +635,9 @@ TEST(MeAudit, IdleTrimPreservesPendingRequestOrderAndReleasesDrainedOverflow) {
     for (unsigned round = 0; round < 2; ++round) {
         for (unsigned i = 0; i < 80; ++i) {
             queue.push_back({{static_cast<std::uint8_t>(i), 0, 0, 0}, i % 2 != 0});
-            if (i == 0) EXPECT_FALSE(queue.has_overflow_storage());
+            if (i == 0) {
+                EXPECT_FALSE(queue.has_overflow_storage());
+            }
         }
         test.reactor->trim_idle_client(client);
         for (unsigned i = 0; i < 80; ++i) {

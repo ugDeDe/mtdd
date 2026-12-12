@@ -595,7 +595,7 @@ struct DirectDrainTelemetry {
 };
 DirectDrainTelemetry& direct_drain_telemetry() noexcept;
 
-// Single-consumer coalescing gate for Direct client->DC writes. Marking is
+// Single-consumer coalescing gate for queued Direct client->DC writes. Marking is
 // idempotent: all records read in one reactor event become one pending flush.
 // Clearing before the flush means a would-block retry is driven by EPOLLOUT,
 // not an immediate spin or a second flush in the same event.
@@ -2249,6 +2249,7 @@ struct Runtime::Impl {
     bool start_direct(Client& client, std::int16_t dc, Time now);
     void on_direct_connected(Client& client, Time now);
     void pump_direct_c2s(Client& client);
+    bool send_direct_bytes(Client& client, std::span<const std::uint8_t> wire);
     void flush_direct(Client& client);
     void read_direct_backend(Client& client, Time now);
     void handle_direct_backend(Client& client, std::uint32_t events, Time now);

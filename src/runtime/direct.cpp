@@ -186,9 +186,8 @@ bool Runtime::Impl::start_direct(Client& client, std::int16_t dc, Time now) {
 
     std::array<std::uint8_t, 64> encrypted = header;
     client.direct_encrypt->apply(encrypted);
-    std::vector<std::uint8_t> wire(header.begin(), header.begin() + 56);
-    wire.insert(wire.end(), encrypted.begin() + 56, encrypted.end());
-    if (client.direct_out->append(wire) != io::AppendStatus::ok) {
+    std::copy(encrypted.begin() + 56, encrypted.end(), header.begin() + 56);
+    if (client.direct_out->append(header) != io::AppendStatus::ok) {
         ++direct_connect_fail_[dc];
         close_client(client.token);
         return false;
@@ -276,6 +275,44 @@ void Runtime::Impl::on_direct_connected(Client& client, Time now) {
     // while the connect was in progress. One flush path only; the old code
     // flushed and then immediately pumped the same queue again.
     pump_direct_c2s(client);
+}
+
+bool Runtime::Impl::send_direct_bytes(Client& client, std::span<const std::uint8_t> wire) {
+    const auto token = client.token;
+    auto& out = *client.direct_out;
+    // Never overtake the obfuscated header, a SOCKS handshake or queued data.
+    // Keep the queue bound even when the kernel could accept a larger write.
+    const bool immediate =
+        !client.direct_connecting && out.empty() && wire.size() <= out.max_bytes();
+    if (immediate) {
+        const auto sent = ::send(client.direct_fd.get(), wire.data(), wire.size(),
+                                 MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (sent > 0) {
+            const auto written = static_cast<std::size_t>(sent);
+            direct_tx_bytes_[client.route_dc] += written;
+            wire = wire.subspan(written);
+            if (wire.empty()) return true;
+        } else if (sent < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+            close_client(token);
+            return false;
+        }
+    }
+    auto status = out.append(wire);
+    if (!immediate && status != io::AppendStatus::ok) {
+        flush_direct(client);
+        if (!clients_.contains(token)) return false;
+        status = out.append(wire);
+    }
+    if (status != io::AppendStatus::ok) {
+        stats_.add_backpressure(control::Direction::client_to_server);
+        close_client(token);
+        return false;
+    }
+    // A short write already tried the socket. Wait for writability rather
+    // than issuing another send at the end of the same read event.
+    if (immediate) update_direct_interest(client);
+    if ((client.direct_armed & EPOLLOUT) == 0) client.direct_flush.mark();
+    return true;
 }
 
 void Runtime::Impl::flush_direct(Client& client) {

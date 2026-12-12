@@ -1484,19 +1484,7 @@ void Runtime::Impl::feed_client_tls(Client& client, std::span<const std::uint8_t
             close_client(token);
             return;
         }
-        auto append_status = client.direct_out->append(plain_buffer_);
-        if (append_status != io::AppendStatus::ok) {
-            flush_direct(client);
-            if (clients_.find(token) == clients_.end()) return;
-            append_status = client.direct_out->append(plain_buffer_);
-        }
-        if (append_status != io::AppendStatus::ok) {
-            // Backstop only: update_c2s_backpressure() stops reading before
-            // one more read event could overflow direct_out.
-            stats_.add_backpressure(control::Direction::client_to_server);
-            close_client(token);
-            return;
-        }
+        if (!send_direct_bytes(client, plain_buffer_)) return;
         if (client.metrics) {
             add_payload(client, control::Direction::client_to_server, plain_buffer_.size());
             note_ip_payload(client, plain_buffer_.size());
@@ -1510,11 +1498,6 @@ void Runtime::Impl::feed_client_tls(Client& client, std::span<const std::uint8_t
         client.last_forward_at = now;
         reaccount(client);
         update_c2s_backpressure(client);
-        // Coalesce all records read in this reactor event into one upstream
-        // flush. handle_client() flushes after read_client() returns, so a
-        // successful immediate write does not add/remove EPOLLOUT first.
-        // flush_direct() arms EPOLLOUT only if the socket would block.
-        client.direct_flush.mark();
         detail::trim_scratch(plain_buffer_);
         return;
     }
