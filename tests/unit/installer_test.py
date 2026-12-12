@@ -20,6 +20,47 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 INSTALLER = ROOT / "install.sh"
 
 
+class KernelTuningTest(unittest.TestCase):
+    def generate(self, page_size, files):
+        body = INSTALLER.read_text().split("tune_kernel() {", 1)[1]
+        script = body.split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            for name, value in {
+                "proc/meminfo": "MemTotal: 1048576 kB",
+                "proc/sys/net/ipv4/tcp_mem": "1 2 3",
+                "proc/sys/net/ipv4/tcp_max_orphans": "100",
+                "proc/sys/net/core/somaxconn": "20000",
+                **files,
+            }.items():
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(value)
+            script = script.replace("/proc/", "proc/").replace("/sys/fs/", "sys/fs/")
+            subprocess.run(["python3", "-", "conf"], cwd=root, check=True,
+                           input=f"import os; os.sysconf = lambda key: {page_size}\n" + script,
+                           text=True)
+            return (root / "conf").read_text()
+
+    def test_tcp_mem_uses_kernel_pages(self):
+        for size, expected in [(4096, "16384 32768 65536"), (65536, "1024 2048 4096")]:
+            with self.subTest(size=size):
+                conf = self.generate(size, {"sys/fs/cgroup/memory.max": "max"})
+                self.assertIn("net.ipv4.tcp_mem = " + expected + "\n", conf)
+
+    def test_restricted_memory_skips_host_memory_limits(self):
+        for files in [
+            {"sys/fs/cgroup/memory.max": "268435456"},
+            {"sys/fs/cgroup/memory/memory.limit_in_bytes": "268435456"},
+            {"proc/self/cgroup": "0::/tenant/job\n", "sys/fs/cgroup/tenant/memory.max": "268435456"},
+        ]:
+            with self.subTest(files=files):
+                conf = self.generate(4096, files)
+                self.assertNotIn("tcp_mem", conf)
+                self.assertNotIn("tcp_max_orphans", conf)
+                self.assertIn("net.core.somaxconn = 20000", conf)
+
+
 class QuietHandler(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *_args):
         pass

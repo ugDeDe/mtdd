@@ -3777,7 +3777,8 @@ PY
 # Ядро по умолчанию рассчитано на сотни соединений: очередь приёма, число
 # orphan-сокетов и лимит памяти TCP быстро упираются в потолок при тысячах
 # клиентов (ListenOverflows, «too many orphaned sockets», обрывы рукопожатий).
-# Значения только повышаются: если оператор уже задал больше, оно сохраняется.
+# Лимиты только повышаем, таймаут и число повторов ограничиваем сверху,
+# tcp_tw_reuse включаем только при нулевом значении.
 tune_kernel() {
     local conf=/etc/sysctl.d/99-mtdd-load.conf
     step 'Настраиваю параметры ядра для большого числа клиентов…'
@@ -3792,22 +3793,52 @@ def read(key):
     except OSError:
         return None
 
+def memory_restricted(ram):
+    # Host-wide limits cannot be sized from a container's memory budget.
+    root = Path('/sys/fs/cgroup')
+    paths = {root: '', root / 'memory': ''}
+    try:
+        groups = Path('/proc/self/cgroup').read_text().splitlines()
+    except FileNotFoundError:
+        groups = []
+    for line in groups:
+        _, names, path = line.split(':', 2)
+        if not names or 'memory' in names.split(','):
+            if '..' in Path(path).parts:
+                return True
+            paths[root / 'memory' if names else root] = path.lstrip('/')
+    for base, relative in paths.items():
+        filename = 'memory.max' if base == root else 'memory.limit_in_bytes'
+        directory = base / relative
+        while True:
+            try:
+                limit = (directory / filename).read_text().strip()
+                if limit != 'max' and int(limit) <= ram:
+                    return True
+            except FileNotFoundError:
+                pass
+            if directory == base:
+                break
+            directory = directory.parent
+    return False
+
 try:
-    pages = next(int(l.split()[1]) // 4 for l in open('/proc/meminfo') if l.startswith('MemTotal:'))
-except (OSError, StopIteration, ValueError):
+    ram = next(int(l.split()[1]) * 1024 for l in open('/proc/meminfo') if l.startswith('MemTotal:'))
+    page_size = os.sysconf('SC_PAGE_SIZE')
+    pages = ram // page_size if ram > 0 and page_size > 0 and not memory_restricted(ram) else 0
+except (OSError, StopIteration, ValueError, IndexError):
     pages = 0
-orphans = max(65536, min(pages // 2, 262144)) if pages else 65536
 wanted = {
     'net.core.somaxconn': ('max', [16384]),
     'net.ipv4.tcp_max_syn_backlog': ('max', [16384]),
     'net.core.netdev_max_backlog': ('max', [16384]),
-    'net.ipv4.tcp_max_orphans': ('max', [orphans]),
     # FIN, не подтверждённый ушедшим клиентом, не должен висеть минутами.
     'net.ipv4.tcp_orphan_retries': ('low', [3]),
     'net.ipv4.tcp_fin_timeout': ('low', [15]),
     'net.ipv4.tcp_tw_reuse': ('set', [2]),
 }
 if pages:
+    wanted['net.ipv4.tcp_max_orphans'] = ('max', [max(65536, min(pages // 2, 262144))])
     wanted['net.ipv4.tcp_mem'] = ('max', [pages // 16, pages // 8, pages // 4])
 lines = []
 for key, (mode, target) in wanted.items():
@@ -3831,7 +3862,7 @@ for key, (mode, target) in wanted.items():
         value = target if current[0] == 0 else current
     lines.append('%s = %s' % (key, ' '.join(str(v) for v in value)))
 Path(sys.argv[1]).write_text(
-    '# Managed by the mtdd installer; values are only ever raised.\n' + '\n'.join(lines) + '\n')
+    '# Managed by the mtdd installer; capacity limits are floors, FIN timeout and retries are capped.\n' + '\n'.join(lines) + '\n')
 PY
     then
         warn 'Не удалось подготовить параметры ядра; продолжаю без них'
