@@ -127,6 +127,10 @@ std::array<std::uint8_t, 20> sha1(std::span<const std::uint8_t> data);
 std::array<std::uint8_t, 16> md5(std::span<const std::uint8_t> data);
 std::array<std::uint8_t, 32> hmac_sha256(std::span<const std::uint8_t> key,
                                         std::span<const std::uint8_t> data);
+// HMAC-SHA256 over prefix || data without concatenating them.
+std::array<std::uint8_t, 32> hmac_sha256(std::span<const std::uint8_t> key,
+                                        std::span<const std::uint8_t> prefix,
+                                        std::span<const std::uint8_t> data);
 std::uint32_t crc32(std::span<const std::uint8_t> data);
 
 // HMAC-SHA256 with a fixed 16-byte key whose inner/outer pad blocks are

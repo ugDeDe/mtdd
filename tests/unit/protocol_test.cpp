@@ -19,6 +19,32 @@ TEST(Crypto, HmacRfc4231) {
   EXPECT_EQ(out, arr<32>(from_hex("b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7")));
 }
 
+TEST(Crypto, HmacRfc4231KeysLongerThanTheBlockAreHashedFirst) {
+  // RFC 4231 test case 6: a 131-byte key.
+  const Bytes key(131, 0xaa);
+  const std::string data = "Test Using Larger Than Block-Size Key - Hash Key First";
+  const auto bytes =
+      std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(data.data()), data.size());
+  EXPECT_EQ(crypto::hmac_sha256(key, bytes),
+            arr<32>(from_hex("60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54")));
+  // An empty key is padded like any short one.
+  EXPECT_EQ(crypto::hmac_sha256({}, bytes),
+            arr<32>(from_hex("79e2a6536cb16b4a1e9c2af81759764afd026173526f79f7816e9a3bc5fbaba8")));
+}
+
+TEST(Crypto, HmacOverAPrefixEqualsHmacOverTheConcatenation) {
+  const Bytes key(16, 0x42);
+  Bytes prefix(32);
+  Bytes data(3000);
+  for (std::size_t i = 0; i < prefix.size(); ++i) prefix[i] = static_cast<std::uint8_t>(i * 7);
+  for (std::size_t i = 0; i < data.size(); ++i) data[i] = static_cast<std::uint8_t>(i * 13 + 1);
+  Bytes joined = prefix;
+  joined.insert(joined.end(), data.begin(), data.end());
+  EXPECT_EQ(crypto::hmac_sha256(key, prefix, data), crypto::hmac_sha256(key, joined));
+  EXPECT_EQ(crypto::hmac_sha256(key, {}, joined), crypto::hmac_sha256(key, joined));
+  EXPECT_EQ(crypto::hmac_sha256(key, joined, {}), crypto::hmac_sha256(key, joined));
+}
+
 TEST(Crypto, AesCtrNistSp80038a) {
   auto key = arr<32>(from_hex("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4"));
   auto iv = arr<16>(from_hex("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff"));

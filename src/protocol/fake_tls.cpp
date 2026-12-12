@@ -496,13 +496,8 @@ std::vector<std::uint8_t> build_server_hello(const ClientHelloInfo& info, const 
   std::span<std::uint8_t> cert(out.data() + ad + 5, flight);
   random(cert);
 
-  Bytes hmac_input;
-  hmac_input.reserve(32 + out.size());
-  hmac_input.insert(hmac_input.end(), info.digest.begin(), info.digest.end());
-  append(hmac_input, out);
-  const auto digest = crypto::hmac_sha256(info.secret, hmac_input);
+  const auto digest = crypto::hmac_sha256(info.secret, info.digest, out);
   std::copy(digest.begin(), digest.end(), out.begin() + 11);
-  crypto::secure_zero(hmac_input);
   return out;
 }
 
