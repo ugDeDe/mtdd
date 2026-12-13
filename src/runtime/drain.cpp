@@ -101,7 +101,7 @@ void Runtime::Impl::finish_eof_clients(Time now, bool force) {
             // metadata (retained_bytes) for every retained EOF client.
             if (client_wants_write(*client)) {
                 telemetry.output_pumps.fetch_add(1, std::memory_order_relaxed);
-                pump_client_out(*client);
+                pump_client_out(*client, now);
                 found = clients_.find(token);
                 telemetry.map_lookups.fetch_add(1, std::memory_order_relaxed);
                 if (found == clients_.end()) continue;

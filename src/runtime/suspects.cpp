@@ -176,7 +176,8 @@ bool SuspectTable::recently_real(const protocol::Endpoint& peer, Clock::time_poi
     if (slot == 0 || (slot >> 32) != ((hash >> 32) | 1U)) return false;
     const auto minute = static_cast<std::uint32_t>(slot);
     const auto now_minute = static_cast<std::uint32_t>(steady_minutes(now));
-    return static_cast<std::uint32_t>(now_minute - minute) <= kRealMinutes;
+    const auto elapsed = static_cast<std::int32_t>(now_minute - minute);
+    return elapsed <= kRealMinutes;
 }
 
 bool SuspectTable::watch_budget(Clock::time_point now) noexcept {
@@ -400,6 +401,7 @@ void Runtime::Impl::suspect(Client& client, control::SuspectSignal signal, std::
     context.peer = &client.peer;
     context.syn = &client.syn;
     context.platform = client.platform;
+    context.tls = client.tls_template;
     context.user = client.user_name;
     context.sni = sni;
     context.ja4 = client.ja4;

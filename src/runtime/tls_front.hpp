@@ -13,11 +13,13 @@
 // into as few records as fit (one for any usual certificate chain), so the
 // own WEB host and FakeTLS answer an active check alike.
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <span>
 #include <string>
 #include <vector>
@@ -63,10 +65,11 @@ private:
     std::filesystem::path cert_;
     std::filesystem::path key_;
     bool h2_{false};
-    std::mutex mutex_;
+    mutable std::shared_mutex mutex_;
     std::shared_ptr<TlsServerContext> context_;
     std::string error_;
-    std::chrono::steady_clock::time_point checked_{};
+    std::atomic<std::int64_t> next_check_ns_{0};
+    std::mutex reload_mutex_;
 };
 
 class TlsFront {
@@ -111,8 +114,12 @@ private:
     bool passthrough_{false};
 };
 
+// RFC maximum TLS record ciphertext length (2^14 + 2048).
+inline constexpr std::size_t kMaxTlsRecordBody = 18432;
+
 // Bytes to read next so that the buffer ends exactly at a record boundary:
-// the rest of a 5-byte header, then the rest of the body. 0 never.
+// the rest of a 5-byte header, then the rest of the body. Returns 0 when a
+// record header claims a body larger than kMaxTlsRecordBody.
 std::size_t tls_record_want(std::span<const std::uint8_t> pending);
 // Length of the complete records at the front of `pending`.
 std::size_t tls_complete_records(std::span<const std::uint8_t> pending);

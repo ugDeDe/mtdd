@@ -279,37 +279,71 @@ TlsServerContext::~TlsServerContext() {
 TlsContextHolder::TlsContextHolder(std::filesystem::path cert, std::filesystem::path key, bool h2)
     : cert_(std::move(cert)), key_(std::move(key)), h2_(h2) {
     context_ = TlsServerContext::load(cert_, key_, error_, h2_);
-    checked_ = std::chrono::steady_clock::now();
+    const auto now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
+    next_check_ns_.store(
+        now_ns +
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::seconds(30)).count(),
+        std::memory_order_relaxed);
 }
 
 std::shared_ptr<TlsServerContext> TlsContextHolder::current() {
-    const std::lock_guard lock{mutex_};
-    const auto now = std::chrono::steady_clock::now();
-    if (now - checked_ >= std::chrono::seconds(30)) {
-        checked_ = now;
-        std::error_code code;
-        const auto cert_time = std::filesystem::last_write_time(cert_, code);
-        const auto key_time = std::filesystem::last_write_time(key_, code);
-        if (!context_ || cert_time != context_->cert_time || key_time != context_->key_time) {
-            std::string error;
-            if (auto fresh = TlsServerContext::load(cert_, key_, error, h2_)) {
-                context_ = std::move(fresh);
-                error_.clear();
-            } else {
-                error_ = error;  // keep serving the last good certificate
-            }
+    const auto now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
+    if (now_ns < next_check_ns_.load(std::memory_order_relaxed)) {
+        const std::shared_lock lock{mutex_};
+        if (context_) return context_;
+    }
+    std::unique_lock reload_lock{reload_mutex_, std::try_to_lock};
+    if (!reload_lock.owns_lock()) {
+        const std::shared_lock lock{mutex_};
+        if (context_) return context_;
+    }
+    if (!reload_lock.owns_lock()) reload_lock.lock();
+    const auto check_now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
+    if (check_now_ns < next_check_ns_.load(std::memory_order_relaxed)) {
+        const std::shared_lock lock{mutex_};
+        if (context_) return context_;
+    }
+    next_check_ns_.store(
+        check_now_ns +
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::seconds(30)).count(),
+        std::memory_order_relaxed);
+    bool has_context = false;
+    std::filesystem::file_time_type prev_cert{};
+    std::filesystem::file_time_type prev_key{};
+    {
+        const std::shared_lock lock{mutex_};
+        if (context_) {
+            has_context = true;
+            prev_cert = context_->cert_time;
+            prev_key = context_->key_time;
         }
     }
+    std::error_code code;
+    const auto cert_time = std::filesystem::last_write_time(cert_, code);
+    const auto key_time = std::filesystem::last_write_time(key_, code);
+    if (!has_context || cert_time != prev_cert || key_time != prev_key) {
+        std::string error;
+        if (auto fresh = TlsServerContext::load(cert_, key_, error, h2_)) {
+            const std::unique_lock lock{mutex_};
+            context_ = std::move(fresh);
+            error_.clear();
+            return context_;
+        }
+        const std::unique_lock lock{mutex_};
+        error_ = std::move(error);  // keep serving the last good certificate
+        return context_;
+    }
+    const std::shared_lock lock{mutex_};
     return context_;
 }
 
 bool TlsContextHolder::loaded() {
-    const std::lock_guard lock{mutex_};
+    const std::shared_lock lock{mutex_};
     return context_ != nullptr;
 }
 
 std::string TlsContextHolder::last_error() {
-    const std::lock_guard lock{mutex_};
+    const std::shared_lock lock{mutex_};
     return error_;
 }
 
@@ -318,8 +352,10 @@ TlsFront::TlsFront(std::shared_ptr<TlsServerContext> context) : context_(std::mo
     in_ = BIO_new(BIO_s_mem());
     out_ = BIO_new(BIO_s_mem());
     if (ssl_ == nullptr || in_ == nullptr || out_ == nullptr) {
+        if (ssl_) SSL_free(ssl_);
         if (in_) BIO_free(in_);
         if (out_) BIO_free(out_);
+        ssl_ = nullptr;
         in_ = out_ = nullptr;
         return;
     }
@@ -512,6 +548,7 @@ std::size_t tls_record_want(std::span<const std::uint8_t> pending) {
         const std::size_t left = pending.size() - pos;
         if (left < 5) return 5 - left;
         const std::size_t body = (static_cast<std::size_t>(pending[pos + 3]) << 8) | pending[pos + 4];
+        if (body > kMaxTlsRecordBody) return 0;
         if (left < 5 + body) return 5 + body - left;
         pos += 5 + body;
         if (pos == pending.size()) return 5;
@@ -522,6 +559,7 @@ std::size_t tls_complete_records(std::span<const std::uint8_t> pending) {
     std::size_t pos = 0;
     while (pending.size() - pos >= 5) {
         const std::size_t body = (static_cast<std::size_t>(pending[pos + 3]) << 8) | pending[pos + 4];
+        if (body > kMaxTlsRecordBody) break;
         if (pending.size() - pos < 5 + body) break;
         pos += 5 + body;
     }

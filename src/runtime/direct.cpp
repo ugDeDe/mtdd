@@ -205,8 +205,11 @@ bool Runtime::Impl::start_direct(Client& client, std::int16_t dc, Time now) {
     client.direct().fd = std::move(connected.fd);
     client.direct().socks = std::move(dialed.socks);
     // Small MTProto records: Nagle adds avoidable latency on the opt-in Direct
-    // route too. Advisory only (errors are ignored, documented Linux target).
+    // route too. Keepalive and TCP_USER_TIMEOUT match ME sockets so dead
+    // upstream links are detected promptly. Advisory only.
     (void)io::set_tcp_nodelay(client.direct().fd.get());
+    (void)io::set_tcp_keepalive(client.direct().fd.get(), 30, 10, 3);
+    (void)io::set_tcp_user_timeout(client.direct().fd.get(), detail::kMeUserTimeoutMs);
     // A SOCKS5 handshake keeps the socket "connecting" after the TCP connect.
     client.direct().connecting = connected.in_progress || client.direct().socks != nullptr;
     client.last_activity = now;
@@ -323,13 +326,13 @@ void Runtime::Impl::flush_direct(Client& client) {
     // flushed by on_direct_connected(), and a byte written into a SOCKS5
     // handshake would corrupt it.
     if (client.direct().connecting) return;
+    bool drained_any = false;
     while (!client.direct().out->empty()) {
         const auto result = client.direct().out->flush_to(client.direct().fd.get(),
                                                         detail::kWriteBatch);
         if (result.bytes_written > 0) {
             direct_tx_bytes_[client.route_dc] += result.bytes_written;
-            // An EPOLLOUT-only drain can free a queue skipped by the last trim.
-            if (client.idle_trimmed) reaccount(client);
+            drained_any = true;
         }
         if (result.status == io::FlushStatus::error) {
             close_client(client.token);
@@ -337,6 +340,7 @@ void Runtime::Impl::flush_direct(Client& client) {
         }
         if (result.status == io::FlushStatus::would_block) break;
     }
+    if (drained_any) reaccount(client);
     // The upstream drain path resumes client reads paused on direct_out.
     if (client.c2s_backpressured) update_c2s_backpressure(client);
     update_direct_interest(client);
@@ -427,7 +431,7 @@ void Runtime::Impl::read_direct_backend(Client& client, Time now) {
     // One direct send for everything read in this event; EPOLLOUT is armed by
     // pump_client_out() only if the client socket would block.
     if (!client.s2c_batch.empty()) {
-        if (!finish_s2c_batch(client)) return;
+        if (!finish_s2c_batch(client, true, now)) return;
         if (clients_.find(token) == clients_.end()) return;
     } else {
         client.s2c_open_record = protocol::FakeTlsConnection::kNoOpenRecord;

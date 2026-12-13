@@ -33,7 +33,13 @@ WebStream* Runtime::Impl::open_pipe_stream(WebStreamPort& port, const io::Endpoi
                                                           const std::string& user, WebSecretMode mode) {
     Client* client = adopt_web_client(io::UniqueFd{}, peer, user, mode, Clock::now());
     if (client == nullptr) return nullptr;
-    client->pipe = std::make_unique<PipeStream>(*this, client->token, port);
+    const std::uint64_t token = client->token;
+    try {
+        client->pipe = std::make_unique<PipeStream>(*this, token, port);
+    } catch (...) {
+        close_client(token, false);
+        return nullptr;
+    }
     return client->pipe.get();
 }
 
@@ -68,15 +74,16 @@ void Runtime::Impl::pipe_output(std::uint64_t token) {
     const auto found = clients_.find(token);
     if (found == clients_.end()) return;
     Client& client = *found->second;
+    const Time now = Clock::now();
     // As an EPOLLOUT on a socket: queued output moves, then whatever waited
     // for room in it.
-    pump_client_out(client);
+    pump_client_out(client, now);
     if (clients_.find(token) == clients_.end()) return;
     // Room in `out` again: a Direct route reads its DC again.
     if (client.route == Client::Route::direct && client.direct_view().token != 0) {
         update_direct_interest(client);
     }
-    pump_c2s(client, Clock::now());
+    pump_c2s(client, now);
     if (clients_.find(token) == clients_.end()) return;
     enqueue_ready(client);
 }
@@ -89,37 +96,39 @@ void Runtime::Impl::pipe_close(std::uint64_t token) {
 void Runtime::Impl::deliver_web_events() {
     if (web_loop_token_ == 0) return;
     const auto& driver = shared_->web_driver;
-    // Output that waited for the end of the iteration.
-    if (!pipe_outputs_.empty()) {
-        std::vector<std::uint64_t> tokens;
-        tokens.swap(pipe_outputs_);
-        for (const auto token : tokens) {
-            const auto found = clients_.find(token);
-            if (found == clients_.end() || !found->second->pipe) continue;
-            found->second->pipe->output_queued = false;
-            pipe_output(token);
-        }
-    }
-    // Streams that take input again: their sessions write what waited.
-    if (!pipe_wakeups_.empty()) {
-        std::vector<std::uint64_t> tokens;
-        tokens.swap(pipe_wakeups_);
-        for (const auto token : tokens) {
-            const auto found = clients_.find(token);
-            if (found != clients_.end() && found->second->pipe) found->second->pipe->port->want_input();
-        }
-    }
-    // Streams the core ended: the gateway forgets them (no calls back).
-    // A flush can end more (a session closing, the core refusing input), so
-    // a few rounds; anything left goes with the next iteration.
+    // Output, wakeups, dead streams and gateway flush can feed each other
+    // within one iteration; drain all of them together in a bounded loop, and
+    // anything left goes immediately on the next iteration (wait_timeout_ms==0).
     for (int round = 0; round < 4; ++round) {
-        std::vector<std::unique_ptr<PipeStream>> dead;
-        dead.swap(dead_pipes_);
-        for (auto& pipe : dead) {
-            if (!pipe->closed_by_gateway) pipe->port->closed();
+        if (!pipe_outputs_.empty()) {
+            std::vector<std::uint64_t> tokens;
+            tokens.swap(pipe_outputs_);
+            for (const auto token : tokens) {
+                const auto found = clients_.find(token);
+                if (found == clients_.end() || !found->second->pipe) continue;
+                found->second->pipe->output_queued = false;
+                pipe_output(token);
+            }
+        }
+        if (!pipe_wakeups_.empty()) {
+            std::vector<std::uint64_t> tokens;
+            tokens.swap(pipe_wakeups_);
+            for (const auto token : tokens) {
+                const auto found = clients_.find(token);
+                if (found != clients_.end() && found->second->pipe) {
+                    found->second->pipe->port->want_input();
+                }
+            }
+        }
+        if (!dead_pipes_.empty()) {
+            std::vector<std::unique_ptr<PipeStream>> dead;
+            dead.swap(dead_pipes_);
+            for (auto& pipe : dead) {
+                if (!pipe->closed_by_gateway) pipe->port->closed();
+            }
         }
         if (driver.flush) driver.flush(worker_index_);
-        if (dead_pipes_.empty()) break;
+        if (pipe_outputs_.empty() && pipe_wakeups_.empty() && dead_pipes_.empty()) break;
     }
 }
 

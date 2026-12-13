@@ -354,6 +354,15 @@ TEST(WebTls, HandshakeHelpersStopAtRecordBoundaries) {
     two.insert(two.end(), {0x17, 0x03, 0x03, 0x00});
     EXPECT_EQ(mtdd::detail::tls_complete_records(two), one.size());
     EXPECT_EQ(mtdd::detail::tls_record_want(two), 1U);
+
+    // RFC max TLS record body is 18432; larger lengths are rejected (return 0).
+    const Bytes max_ok{0x17, 0x03, 0x03, 0x48, 0x00};  // 18432
+    EXPECT_EQ(mtdd::detail::tls_record_want(max_ok), 18432U);
+    const Bytes too_big{0x17, 0x03, 0x03, 0x48, 0x01};  // 18433
+    EXPECT_EQ(mtdd::detail::tls_record_want(too_big), 0U);
+    EXPECT_EQ(mtdd::detail::tls_complete_records(too_big), 0U);
+    const Bytes huge{0x17, 0x03, 0x03, 0xff, 0xff};  // 65535
+    EXPECT_EQ(mtdd::detail::tls_record_want(huge), 0U);
 }
 
 TEST(WebTls, NegotiatesHttp2AndAdvertisesExtendedConnectThroughKernelTls) {

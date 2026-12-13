@@ -182,8 +182,12 @@ void Runtime::Impl::advance_warming(Time now) {
 }
 
 void Runtime::Impl::recompute_ready() {
-    const bool meta_ok = metadata_snapshot_ && !metadata_snapshot_->endpoints.empty() &&
-                         !metadata_snapshot_->secret.empty();
+    const bool has_endpoints =
+        metadata_snapshot_ &&
+        (!metadata_snapshot_->endpoints.empty() ||
+         (config_.me_ipv6 != Config::MeIpv6::off &&
+          !metadata_snapshot_->endpoints_v6.empty()));
+    const bool meta_ok = has_endpoints && !metadata_snapshot_->secret.empty();
     bool any_ready = false;
     for (const auto& [dc, pool] : me_pool_) {
         (void)dc;

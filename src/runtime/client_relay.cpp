@@ -126,16 +126,34 @@ io::FlushResult Runtime::Impl::flush_client_out(Client& client) {
     // keeps the rest of it in chop_left for the next flush).
     io::FlushResult result;
     bool stopped = false;
+    int eintr_retries = 0;
+    std::size_t segments = 0;
+    constexpr int kMaxEintrRetries = 8;
+    constexpr std::size_t kMaxChopSegments = 32;
     const std::size_t piece_max = split ? std::size_t{client.chop_left} : config_.server_hello_chop_bytes;
+    const std::size_t budget = std::min<std::size_t>(
+        {client.out->bytes(), static_cast<std::size_t>(client.chop_left), detail::kWriteBatch});
     result.bytes_written = client.out->drain_to(
         [&](std::span<const std::uint8_t> data) {
             std::size_t done = 0;
             while (done < data.size() && client.chop_left != 0) {
+                if (segments >= kMaxChopSegments) {
+                    result.status = io::FlushStatus::budget_exhausted;
+                    stopped = true;
+                    break;
+                }
                 const std::size_t piece =
                     std::min({piece_max, data.size() - done, static_cast<std::size_t>(client.chop_left)});
                 const ssize_t sent = ::send(fd, data.data() + done, piece, MSG_NOSIGNAL | MSG_DONTWAIT | MSG_EOR);
                 if (sent < 0) {
-                    if (errno == EINTR) continue;
+                    if (errno == EINTR) {
+                        if (++eintr_retries > kMaxEintrRetries) {
+                            result.status = io::FlushStatus::would_block;
+                            stopped = true;
+                            break;
+                        }
+                        continue;
+                    }
                     if (errno == EAGAIN || errno == EWOULDBLOCK) {
                         result.status = io::FlushStatus::would_block;
                     } else {
@@ -145,6 +163,12 @@ io::FlushResult Runtime::Impl::flush_client_out(Client& client) {
                     stopped = true;
                     break;
                 }
+                if (sent == 0) {
+                    result.status = io::FlushStatus::would_block;
+                    stopped = true;
+                    break;
+                }
+                ++segments;
                 done += static_cast<std::size_t>(sent);
                 client.chop_left -= static_cast<std::uint32_t>(sent);
                 if (static_cast<std::size_t>(sent) < piece) {
@@ -155,7 +179,7 @@ io::FlushResult Runtime::Impl::flush_client_out(Client& client) {
             }
             return done;
         },
-        std::min<std::size_t>(client.out->bytes(), client.chop_left));
+        budget);
     if (stopped || client.out->empty()) return result;
     // The chopped prefix is out; the rest of the queue goes as usual.
     auto rest = client.out->flush_to(fd, detail::kWriteBatch);
@@ -163,7 +187,7 @@ io::FlushResult Runtime::Impl::flush_client_out(Client& client) {
     return rest;
 }
 
-void Runtime::Impl::pump_client_out(Client& client) {
+void Runtime::Impl::pump_client_out(Client& client, Time now) {
     if (!client.out) return;
     while (client.s2c_offset < client.s2c_wire.size()) {
         const std::size_t space = client.out->max_bytes() - client.out->bytes();
@@ -202,7 +226,7 @@ void Runtime::Impl::pump_client_out(Client& client) {
                 return take;
             },
             client.out->bytes());
-        if (moved > 0) touch(client, Clock::now());
+        if (moved > 0) touch(client, now != Time{} ? now : Clock::now());
     } else if (!client.out->empty()) {
         const auto result = flush_client_out(client);
         if (result.status == io::FlushStatus::error) {
@@ -211,18 +235,20 @@ void Runtime::Impl::pump_client_out(Client& client) {
                                            : control::RelayCloseReason::client_error);
             return;
         }
-        if (result.bytes_written > 0) touch(client, Clock::now());
+        if (result.bytes_written > 0) touch(client, now != Time{} ? now : Clock::now());
     }
     reaccount(client);
     update_client_interest(client);
 }
 
-bool Runtime::Impl::finish_s2c_batch(Client& client, bool write_now) {
+bool Runtime::Impl::finish_s2c_batch(Client& client, bool write_now, Time now) {
     // A mid-read hand-off keeps the client listed so the end-of-read flush
     // still writes what was queued here.
     if (write_now) client.in_s2c_batch = false;
     client.s2c_open_record = protocol::FakeTlsConnection::kNoOpenRecord;
     const std::uint64_t token = client.token;
+    const Time stamp = now != Time{} ? now : Clock::now();
+    bool fast_path_blocked = false;
     if (!client.s2c_batch.empty()) {
         const auto release = [&client] {
             // Small batches keep their block for the next read; a large media
@@ -246,8 +272,9 @@ bool Runtime::Impl::finish_s2c_batch(Client& client, bool write_now) {
             if (take != 0) {
                 port.push(pending.first(take));
                 pending = pending.subspan(take);
-                touch(client, Clock::now());
+                touch(client, stamp);
             }
+            if (!pending.empty()) fast_path_blocked = true;
         } else if (write_now && client.out->empty() && client.s2c_offset >= client.s2c_wire.size() &&
                    client.chop_left == 0) {
             // Nothing queued ahead: send straight from the batch instead of
@@ -257,9 +284,11 @@ bool Runtime::Impl::finish_s2c_batch(Client& client, bool write_now) {
                                         MSG_NOSIGNAL | MSG_DONTWAIT);
             if (sent > 0) {
                 pending = pending.subspan(static_cast<std::size_t>(sent));
-                touch(client, Clock::now());
-            } else if (sent < 0 && errno != EAGAIN && errno != EWOULDBLOCK &&
-                       errno != EINTR) {
+                touch(client, stamp);
+                if (!pending.empty()) fast_path_blocked = true;
+            } else if (sent == 0 || errno == EAGAIN || errno == EWOULDBLOCK) {
+                fast_path_blocked = true;
+            } else if (errno != EINTR) {
                 const int error = errno;
                 release();
                 close_client(token, error == ETIMEDOUT
@@ -282,16 +311,22 @@ bool Runtime::Impl::finish_s2c_batch(Client& client, bool write_now) {
         reaccount(client);
         return !client.close_requested;
     }
+    if (fast_path_blocked) {
+        reaccount(client);
+        update_client_interest(client);
+        return true;
+    }
     // Write now instead of arming EPOLLOUT and waiting for the next epoll
     // round: the socket is normally writable, so this saves two epoll_ctl
     // transitions and a wakeup per answered client. EPOLLOUT is armed by
     // pump_client_out() only when the kernel buffer is full.
-    pump_client_out(client);
+    pump_client_out(client, stamp);
     return clients_.find(token) != clients_.end();
 }
 
-void Runtime::Impl::flush_s2c_batches() {
+void Runtime::Impl::flush_s2c_batches(Time now) {
     if (s2c_batch_tokens_.empty()) return;
+    const Time stamp = now != Time{} ? now : Clock::now();
     // Swap out first: a flush can close clients but never appends answers, so
     // the list cannot grow while it is being processed.
     std::vector<std::uint64_t> tokens;
@@ -299,7 +334,7 @@ void Runtime::Impl::flush_s2c_batches() {
     for (const std::uint64_t token : tokens) {
         const auto found = clients_.find(token);
         if (found == clients_.end()) continue;
-        (void)finish_s2c_batch(*found->second);
+        (void)finish_s2c_batch(*found->second, true, stamp);
     }
     tokens.clear();
     if (s2c_batch_tokens_.empty()) s2c_batch_tokens_.swap(tokens);
@@ -510,7 +545,14 @@ void Runtime::Impl::on_client_deadline(Client& client, Time now) {
         return;
     }
     if (client.deadline_kind == Client::DeadlineKind::handshake) {
-        if (client.phase != Client::Phase::relay) {
+        if (client.phase == Client::Phase::tls_front) {
+            if (client.tls_front_own) {
+                stats_.own_tls(control::WebTlsResult::tls_failed);
+            } else {
+                stats_.web_tls(control::WebTlsResult::tls_failed);
+            }
+            close_client(token, false);
+        } else if (client.phase != Client::Phase::relay) {
             if (client.handshake_budget_stalled) ++budget_handshake_stalls_;
             reject_close(client,
                          client.handshake_budget_stalled
@@ -581,7 +623,7 @@ void Runtime::Impl::close_client(std::uint64_t token, bool record_pending_handsh
     if (client.phase == Client::Phase::relay) stats_.relay_closed(client.close_reason);
 
     if (client.handshake_pending) {
-        if (record_pending_handshake) {
+        if (record_pending_handshake && client.phase != Client::Phase::tls_front) {
             record_handshake(client, control::HandshakeResult::failure);
         } else {
             release_handshake_slot(client);
@@ -590,7 +632,7 @@ void Runtime::Impl::close_client(std::uint64_t token, bool record_pending_handsh
 
     MeConn* const bound_me = client.me;
     if (bound_me != nullptr && bound_me->session &&
-        bound_me->state == MeConn::State::ready) {
+        bound_me->state == MeConn::State::ready && !bound_me->failure_deferred) {
         // Best-effort per-logical close. It must not close the shared transport;
         // it is written together with the other frames of this iteration.
         if (stage_me_close(*bound_me, client.conn_id) == MeCloseStage::failed) {
@@ -673,6 +715,7 @@ void Runtime::Impl::close_client(std::uint64_t token, bool record_pending_handsh
     std::unique_ptr<Client> retired = std::move(found->second);
     clients_.erase(found);
     recycle_client(std::move(retired));
+    accept_fd_paused_until_ = Time{};
     update_listener_interest();
 }
 
@@ -696,6 +739,9 @@ void Runtime::Impl::trim_idle_client(Client& client) {
             std::vector<std::uint8_t>().swap(client.s2c_wire);
         }
         client.s2c_offset = 0;
+    }
+    if (client.s2c_batch.empty() && client.s2c_batch.capacity() != 0) {
+        std::vector<std::uint8_t>().swap(client.s2c_batch);
     }
     reaccount(client);
     client.idle_trimmed = true;

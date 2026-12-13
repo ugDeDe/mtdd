@@ -45,6 +45,9 @@ void Runtime::Impl::apply_shared_tunables() {
         }
         if (active.size() <= cap) continue;
         std::sort(active.begin(), active.end(), [](const MeConn* left, const MeConn* right) {
+            const bool left_ready = left->state == MeConn::State::ready;
+            const bool right_ready = right->state == MeConn::State::ready;
+            if (left_ready != right_ready) return !left_ready;
             return left->clients < right->clients;
         });
         for (std::size_t index = 0; index < active.size() - cap; ++index) {
@@ -444,7 +447,7 @@ void Runtime::Impl::begin_shutdown(Time now) {
         }
         client.draining = true;
         update_client_interest(client);
-        pump_client_out(client);
+        pump_client_out(client, now);
         const auto again = clients_.find(token);
         if (again == clients_.end()) continue;
         pump_c2s(*again->second, now);
@@ -476,10 +479,10 @@ void Runtime::Impl::shutdown_pump(Time now) {
         if (found == clients_.end() || !found->second->draining) continue;
         Client& client = *found->second;
         if (client.phase == Client::Phase::fallback) {
-            pump_fallback_c2b(client);
+            pump_fallback_c2b(client, now);
             const auto again = clients_.find(token);
             if (again == clients_.end()) continue;
-            pump_fallback_b2c(*again->second);
+            pump_fallback_b2c(*again->second, now);
             const auto current = clients_.find(token);
             if (current == clients_.end()) continue;
             const bool drained = (!current->second->out || current->second->out->empty()) &&
@@ -489,7 +492,7 @@ void Runtime::Impl::shutdown_pump(Time now) {
             }
             continue;
         }
-        pump_client_out(client);
+        pump_client_out(client, now);
         const auto again = clients_.find(token);
         if (again == clients_.end()) continue;
         pump_c2s(*again->second, now);

@@ -268,4 +268,34 @@ TEST(Deadlines, DefaultFairnessCapLeavesRemainingWork) {
     EXPECT_EQ(first.front(), 0U);
     EXPECT_EQ(first.back(), 255U);
 }
+
+TEST(Deadlines, BinaryHeapMaintainsExactOrderAcrossReschedulesAndMiddleErases) {
+    mtdd::Deadlines timers;
+    const mtdd::Deadlines::Time epoch{};
+    // Insert descending times, then reschedule some earlier and some later.
+    for (std::uint64_t i = 1; i <= 50; ++i) {
+        timers.set(i, epoch + std::chrono::seconds(100 - i));
+    }
+    EXPECT_EQ(timers.size(), 50U);
+    // Reschedule token 1 (was +99s) to +5s, and token 50 (was +50s) to +120s.
+    timers.set(1, epoch + 5s);
+    timers.set(50, epoch + 120s);
+    // Insert tie at +5s after token 1: token 1 must come before token 2.
+    timers.set(2, epoch + 5s);
+    // Erase interior elements.
+    timers.erase(25);
+    timers.erase(10);
+    timers.erase(999);
+    EXPECT_EQ(timers.size(), 48U);
+    ASSERT_TRUE(timers.next().has_value());
+    EXPECT_EQ(*timers.next(), epoch + 5s);
+
+    const auto early = timers.due(epoch + 5s);
+    EXPECT_EQ(early, (std::vector<std::uint64_t>{1, 2}));
+    const auto rest = timers.due(epoch + 200s);
+    ASSERT_EQ(rest.size(), 46U);
+    EXPECT_EQ(rest.back(), 50U);
+    EXPECT_EQ(timers.size(), 0U);
+    EXPECT_FALSE(timers.next().has_value());
+}
 } // namespace

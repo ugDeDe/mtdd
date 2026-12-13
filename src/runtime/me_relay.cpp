@@ -206,6 +206,7 @@ void Runtime::Impl::flush_pending_me(Time now) {
             MeConn& me = *found->second;
             if (!me.flush_pending) continue;
             me.flush_pending = false;
+            if (me.failure_deferred) continue;
             try {
                 pump_me_out(me);
                 if (round < kRounds && me.state == MeConn::State::ready && !me.failure_deferred &&
@@ -261,7 +262,10 @@ void Runtime::Impl::publish_me_queue(MeConn& me) {
 void Runtime::Impl::pump_me_ready_queue(MeConn& me, Time now) {
     if (me.state != MeConn::State::ready || !me.session) return;
     std::size_t processed = 0;
-    while (!me.ready_clients.empty() && processed < detail::kMeReadyBatch) {
+    std::size_t scanned = 0;
+    constexpr std::size_t kMaxScan = detail::kMeReadyBatch * 8;
+    while (!me.ready_clients.empty() && processed < detail::kMeReadyBatch && scanned < kMaxScan) {
+        ++scanned;
         const std::uint64_t token = me.ready_clients.front();
         me.ready_clients.pop_front();
         const auto found = clients_.find(token);
@@ -404,19 +408,14 @@ void Runtime::Impl::send_me_ping(MeConn& me, Time now) {
 
 void Runtime::Impl::handle_me_pong(MeConn& me, std::int64_t ping_id, Time now) {
     if (me.pending_pings.empty()) return;
+    const auto found = std::find_if(me.pending_pings.begin(), me.pending_pings.end(),
+                                    [ping_id](const auto& item) { return item.first == ping_id; });
+    if (found == me.pending_pings.end()) return;
+    const double sample_us =
+        std::chrono::duration<double, std::micro>(now - found->second).count();
     // Ping ids are monotonically increasing. A PONG for id N also proves that
     // the peer processed every earlier ping, so drop the whole prefix.
-    bool matched = false;
-    double sample_us = 0.0;
-    while (!me.pending_pings.empty() && me.pending_pings.front().first <= ping_id) {
-        const auto [id, sent] = me.pending_pings.front();
-        me.pending_pings.pop_front();
-        if (id == ping_id) {
-            matched = true;
-            sample_us = std::chrono::duration<double, std::micro>(now - sent).count();
-        }
-    }
-    if (!matched) return;
+    me.pending_pings.erase(me.pending_pings.begin(), std::next(found));
     me.unanswered_pings = 0;
     me.rtt_last_us = static_cast<std::uint64_t>(sample_us < 0.0 ? 0.0 : sample_us);
     if (!me.rtt_valid) {
@@ -451,14 +450,14 @@ void Runtime::Impl::deliver_payload(MeConn& me, const detail::ConnId& id,
         // The conn id is unknown to this proxy, so the remote mapping is
         // orphaned: release it with a bounded RPC_CLOSE_CONN (queued, flushed
         // after the decoder callback returns).
-        queue_remote_close(me, id);
+        queue_remote_close(me, id, now);
         return;
     }
     const auto client_found = clients_.find(found->second);
     if (client_found == clients_.end()) {
         ++me.ans_dropped_unknown;
         stats_.me_answer(worker_index_, me.dc, control::MeAnswerResult::dropped_unknown);
-        queue_remote_close(me, id);
+        queue_remote_close(me, id, now);
         return;
     }
     Client& client = *client_found->second;
@@ -511,7 +510,7 @@ void Runtime::Impl::deliver_payload(MeConn& me, const detail::ConnId& id,
             s2c_batch_tokens_.push_back(client.token);
         }
         if (client.s2c_batch.size() >= detail::kS2cBatchFlushBytes &&
-            !finish_s2c_batch(client, false)) {
+            !finish_s2c_batch(client, false, now)) {
             return;
         }
     } catch (const std::bad_alloc&) {
@@ -557,16 +556,15 @@ void Runtime::Impl::deliver_payload(MeConn& me, const detail::ConnId& id,
 void Runtime::Impl::deliver_quick_ack(MeConn& me, const detail::ConnId& id,
                                       std::array<std::uint8_t, 4> confirm, Time now) {
     me.unanswered_since = Time{};
-    (void)now;
     if (!me.session || !me.session->ready()) return;
     const auto found = clients_by_conn_.find(id);
     if (found == clients_by_conn_.end()) {
-        queue_remote_close(me, id);
+        queue_remote_close(me, id, now);
         return;
     }
     const auto client_found = clients_.find(found->second);
     if (client_found == clients_.end()) {
-        queue_remote_close(me, id);
+        queue_remote_close(me, id, now);
         return;
     }
     Client& client = *client_found->second;
@@ -583,7 +581,8 @@ void Runtime::Impl::deliver_quick_ack(MeConn& me, const detail::ConnId& id,
 void Runtime::Impl::MeSink::on_proxy_payload(const detail::ConnId& id,
                                              std::span<const std::uint8_t> payload) {
     try {
-        impl->deliver_payload(*me, id, payload, Clock::now());
+        const Time now = impl->me_read_now_ != Time{} ? impl->me_read_now_ : Clock::now();
+        impl->deliver_payload(*me, id, payload, now);
     } catch (const std::bad_alloc&) {
         impl->defer_close_conn(id);
     } catch (...) {
@@ -594,7 +593,8 @@ void Runtime::Impl::MeSink::on_proxy_payload(const detail::ConnId& id,
 void Runtime::Impl::MeSink::on_quick_ack(const detail::ConnId& id,
                                          std::array<std::uint8_t, 4> confirm) {
     try {
-        impl->deliver_quick_ack(*me, id, confirm, Clock::now());
+        const Time now = impl->me_read_now_ != Time{} ? impl->me_read_now_ : Clock::now();
+        impl->deliver_quick_ack(*me, id, confirm, now);
     } catch (const std::bad_alloc&) {
         impl->defer_close_conn(id);
     } catch (...) {
@@ -618,7 +618,8 @@ void Runtime::Impl::MeSink::on_remote_close(const detail::ConnId& id) {
 void Runtime::Impl::MeSink::on_pong(std::int64_t ping_id) {
     // Pure bookkeeping (deque + atomics); no allocation and no re-entry into the
     // shared session. A failure here cannot invalidate the transport.
-    impl->handle_me_pong(*me, ping_id, Clock::now());
+    const Time now = impl->me_read_now_ != Time{} ? impl->me_read_now_ : Clock::now();
+    impl->handle_me_pong(*me, ping_id, now);
 }
 
 } // namespace mtdd

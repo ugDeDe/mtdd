@@ -70,9 +70,15 @@ void ByteQueue::pop_front_chunk() noexcept {
 
 ByteQueue::Chunk& ByteQueue::tail_chunk() {
     if (no_chunks() || chunks_.back().data.size() >= kChunkBytes) {
+        if (head_ > 0 && chunks_.size() == chunks_.capacity()) {
+            // Reclaim drained front slots before growing chunks_ on the heap.
+            chunks_.erase(chunks_.begin(), chunks_.begin() + static_cast<std::ptrdiff_t>(head_));
+            head_ = 0;
+        }
         Chunk chunk;
-        if (no_chunks() && spare_.capacity() >= kChunkBytes) {
+        if (spare_.capacity() >= kChunkBytes) {
             chunk.data = std::move(spare_);
+            chunk.data.clear();
         } else {
             // Reserve the fixed block once so appends never reallocate it.
             chunk.data.reserve(kChunkBytes);
@@ -247,12 +253,16 @@ FlushResult ByteQueue::flush_to(int fd, std::size_t byte_budget) {
             return result;
         }
 
-        msghdr msg{};
-        msg.msg_iov = iov;
-        msg.msg_iovlen = static_cast<decltype(msg.msg_iovlen)>(iov_count);
-
         // MSG_NOSIGNAL turns a closed peer into EPIPE instead of SIGPIPE.
-        const ssize_t written = ::sendmsg(fd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
+        ssize_t written = 0;
+        if (iov_count == 1) {
+            written = ::send(fd, iov[0].iov_base, iov[0].iov_len, MSG_NOSIGNAL | MSG_DONTWAIT);
+        } else {
+            msghdr msg{};
+            msg.msg_iov = iov;
+            msg.msg_iovlen = static_cast<decltype(msg.msg_iovlen)>(iov_count);
+            written = ::sendmsg(fd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
+        }
         if (written < 0) {
             const int error = errno;
             if (error == EINTR) {

@@ -880,7 +880,12 @@ void Runtime::Impl::scale_me_pool(std::int16_t dc, Time now) {
     for (auto& connection : pool.conns) {
         if (!connection || connection->draining ||
             connection->generation != pool.desired_generation) continue;
-        if (!victim || connection->clients < victim->clients) victim = connection.get();
+        const bool ready = connection->state == MeConn::State::ready;
+        const bool victim_ready = victim && victim->state == MeConn::State::ready;
+        if (!victim || (!ready && victim_ready) ||
+            (ready == victim_ready && connection->clients < victim->clients)) {
+            victim = connection.get();
+        }
     }
     if (!victim || active <= 1) return;
     --pool.scale_target;

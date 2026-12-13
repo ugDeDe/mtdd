@@ -130,7 +130,7 @@ const char* tls_name(detail::TlsTemplate tls) {
 const char* phase_name(std::uint8_t phase) {
     // Indexed by Runtime::Impl::Client::Phase.
     static constexpr const char* kNames[] = {"proxy_header", "tls_hello", "tls_handshake", "relay",
-                                             "fallback"};
+                                             "fallback",     "tls_front"};
     return phase < std::size(kNames) ? kNames[phase] : "?";
 }
 

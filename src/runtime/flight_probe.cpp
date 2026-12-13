@@ -325,12 +325,14 @@ void ServerHelloCapture::observe(std::span<const std::uint8_t> message) {
 std::optional<ServerProbe> probe_server(const std::string& address, std::uint16_t port,
                                         const std::string& server_name,
                                         std::chrono::milliseconds timeout,
-                                        const std::function<bool()>& cancelled, bool offer_pq) {
+                                        const std::function<bool()>& cancelled, bool offer_pq,
+                                        const io::ConnectOptions& connect_options) {
     if (cancelled && cancelled()) return std::nullopt;
     const auto started = Clock::now();
     const auto deadline = started + timeout;
-    auto connection = io::connect_tcp(address, port);
+    auto connection = io::connect_tcp(address, port, connect_options);
     if (!connection.ok()) return std::nullopt;
+    (void)io::set_tcp_nodelay(connection.fd.get());
     std::optional<ServerProbe> result;
     if (!connection.in_progress ||
         Probe(connection.fd.get(), deadline, cancelled).connected()) {

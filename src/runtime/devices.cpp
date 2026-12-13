@@ -19,8 +19,51 @@ void DeviceTable::erase_key(UserKeys& user, Keys::iterator it) {
         if (dc.count.connected > 0) --dc.count.connected;
     } else {
         dc.idle.erase(it->second.idle);
+        global_idle_.erase(it->second.global_idle);
     }
     user.keys.erase(it);
+    if (total_keys_ > 0) --total_keys_;
+}
+
+bool DeviceTable::evict_one_user_idle(UserKeys& user, PerDc& preferred_dc) {
+    const auto evict_from = [&](PerDc& dc) {
+        while (!dc.idle.empty()) {
+            const Key victim = dc.idle.front();
+            const auto it = user.keys.find(victim);
+            if (it == user.keys.end()) {
+                dc.idle.pop_front();
+                continue;
+            }
+            erase_key(user, it);
+            return true;
+        }
+        return false;
+    };
+    if (evict_from(preferred_dc)) return true;
+    for (auto& [dc_id, entry] : user.per_dc) {
+        (void)dc_id;
+        if (&entry != &preferred_dc && evict_from(entry)) return true;
+    }
+    return false;
+}
+
+bool DeviceTable::evict_one_global_idle() {
+    while (!global_idle_.empty()) {
+        const GlobalIdle victim = global_idle_.front();
+        const auto user_it = users_.find(victim.user);
+        if (user_it == users_.end()) {
+            global_idle_.pop_front();
+            continue;
+        }
+        const auto key_it = user_it->second.keys.find(victim.key);
+        if (key_it == user_it->second.keys.end()) {
+            global_idle_.pop_front();
+            continue;
+        }
+        erase_key(user_it->second, key_it);
+        return true;
+    }
+    return false;
 }
 
 void DeviceTable::expire(UserKeys& user, PerDc& dc, Clock::time_point now,
@@ -74,6 +117,7 @@ DeviceTable::Admit DeviceTable::admit(const std::string& user_name, std::int16_t
     if (const auto found = user.keys.find(id); found != user.keys.end()) {
         if (found->second.open++ == 0) {
             on_dc.idle.erase(found->second.idle);
+            global_idle_.erase(found->second.global_idle);
             ++on_dc.count.connected;
         }
         found->second.last = now;
@@ -86,7 +130,7 @@ DeviceTable::Admit DeviceTable::admit(const std::string& user_name, std::int16_t
         // The limit counts keys of this DC within the window: expired idle
         // keys are dropped first, so they never hold a slot.
         expire(user, on_dc, now, window);
-        if (on_dc.count.recent >= max_devices) {
+        while (on_dc.count.recent >= max_devices) {
             // Only devices with an open connection hold a slot: the least
             // recently seen idle key gives way (a switched device, or the
             // previous temporary key of the same one).
@@ -94,10 +138,30 @@ DeviceTable::Admit DeviceTable::admit(const std::string& user_name, std::int16_t
                 devices = total(user);
                 return Admit::limit;
             }
-            erase_key(user, user.keys.find(on_dc.idle.front()));
+            const auto it = user.keys.find(on_dc.idle.front());
+            if (it == user.keys.end()) {
+                on_dc.idle.pop_front();
+                continue;
+            }
+            erase_key(user, it);
+        }
+    } else if (user.keys.size() >= per_user_cap_) {
+        expire(user, on_dc, now, window);
+        while (user.keys.size() >= per_user_cap_) {
+            if (!evict_one_user_idle(user, on_dc)) {
+                devices = total(user);
+                return Admit::ok;
+            }
         }
     }
-    user.keys.emplace(id, Entry{1, now, peer, platform, {}});
+    while (total_keys_ >= global_cap_) {
+        if (!evict_one_global_idle()) {
+            devices = total(user);
+            return max_devices == 0 ? Admit::ok : Admit::limit;
+        }
+    }
+    user.keys.emplace(id, Entry{1, now, peer, platform, {}, {}});
+    ++total_keys_;
     ++on_dc.count.recent;
     ++on_dc.count.connected;
     devices = total(user);
@@ -122,10 +186,13 @@ void DeviceTable::release(const std::string& user_name, std::int16_t dc, std::ui
             if (--entry.open == 0) {
                 if (on_dc.count.connected > 0) --on_dc.count.connected;
                 entry.idle = on_dc.idle.insert(on_dc.idle.end(), found->first);
+                entry.global_idle =
+                    global_idle_.insert(global_idle_.end(), GlobalIdle{user_name, found->first});
             }
         } else {
             // Already idle: seen again now, so it moves to the young end.
             on_dc.idle.splice(on_dc.idle.end(), on_dc.idle, entry.idle);
+            global_idle_.splice(global_idle_.end(), global_idle_, entry.global_idle);
         }
         entry.last = now;
     }
@@ -166,7 +233,8 @@ std::vector<control::Statistics::DeviceInfo> DeviceTable::list(const std::string
         info.idle_seconds =
             row.open != 0
                 ? 0
-                : std::chrono::duration_cast<std::chrono::seconds>(now - row.last).count();
+                : std::max<std::int64_t>(
+                      0, std::chrono::duration_cast<std::chrono::seconds>(now - row.last).count());
         char text[INET6_ADDRSTRLEN] = {};
         if (row.peer.ipv6) {
             ::inet_ntop(AF_INET6, row.peer.address.data(), text, sizeof(text));
@@ -244,48 +312,69 @@ bool Runtime::Impl::scan_direct_auth_key(Client& client, std::span<const std::ui
     // The first 8 payload bytes are the auth_key_id (0 = unencrypted key
     // exchange, keep scanning). Only the first frames of a connection are
     // inspected; the relayed bytes are never modified.
+    auto& direct = client.direct();
     std::size_t offset = 0;
     while (client.device_scan_left != 0 && offset < plain.size()) {
-        if (client.direct().scan_skip != 0) {
+        if (direct.scan_skip != 0) {
             const std::size_t take =
-                std::min<std::size_t>(client.direct().scan_skip, plain.size() - offset);
-            client.direct().scan_skip -= static_cast<std::uint32_t>(take);
+                std::min<std::size_t>(direct.scan_skip, plain.size() - offset);
+            direct.scan_skip -= static_cast<std::uint32_t>(take);
             offset += take;
             continue;
         }
-        const std::size_t want = client.direct().scan_head.size() - client.direct().scan_have;
-        const std::size_t take = std::min(want, plain.size() - offset);
-        std::memcpy(client.direct().scan_head.data() + client.direct().scan_have,
-                    plain.data() + offset, take);
-        client.direct().scan_have = static_cast<std::uint8_t>(client.direct().scan_have + take);
-        offset += take;
-        if (client.direct().scan_have < client.direct().scan_head.size()) break;
+        if (direct.scan_have < 4) {
+            const std::size_t want = 4U - direct.scan_have;
+            const std::size_t take = std::min(want, plain.size() - offset);
+            std::memcpy(direct.scan_head.data() + direct.scan_have, plain.data() + offset, take);
+            direct.scan_have = static_cast<std::uint8_t>(direct.scan_have + take);
+            offset += take;
+            if (direct.scan_have < 4) break;
+        }
         std::uint32_t length = 0;
-        std::uint64_t key = 0;
-        for (int i = 3; i >= 0; --i) length = (length << 8) | client.direct().scan_head[i];
-        for (int i = 11; i >= 4; --i) key = (key << 8) | client.direct().scan_head[i];
+        for (int i = 3; i >= 0; --i) {
+            length = (length << 8) | direct.scan_head[static_cast<std::size_t>(i)];
+        }
         length &= 0x7fffffffU;
+        const std::size_t payload_want = std::min<std::size_t>(length, 24U);
+        const std::size_t head_want = 4U + payload_want;
+        if (direct.scan_have < head_want) {
+            const std::size_t want = head_want - direct.scan_have;
+            const std::size_t take = std::min(want, plain.size() - offset);
+            std::memcpy(direct.scan_head.data() + direct.scan_have, plain.data() + offset, take);
+            direct.scan_have = static_cast<std::uint8_t>(direct.scan_have + take);
+            offset += take;
+            if (direct.scan_have < head_want) break;
+        }
         if (client.watched) {
-            watch_frame(client, std::span<const std::uint8_t>(client.direct().scan_head).subspan(4),
+            watch_frame(client,
+                        std::span<const std::uint8_t>(direct.scan_head.data() + 4, payload_want),
                         length);
         }
-        client.direct().scan_have = 0;
+        direct.scan_have = 0;
         --client.device_scan_left;
-        if (key != 0) return register_device(client, key, now);
-        if (client.zero_key_frames != 255) ++client.zero_key_frames;
-        // Unencrypted key exchange: the TL constructor follows the 24-byte
-        // header. req_DH_params / set_client_DH_params prove a key is being
-        // created from this address (see the ME path in client.cpp).
-        std::uint32_t constructor = 0;
-        for (int i = 27; i >= 24; --i) {
-            constructor = (constructor << 8) | client.direct().scan_head[i];
+        if (payload_want >= 8) {
+            std::uint64_t key = 0;
+            for (int i = 11; i >= 4; --i) {
+                key = (key << 8) | direct.scan_head[static_cast<std::size_t>(i)];
+            }
+            if (key != 0) return register_device(client, key, now);
+            if (client.zero_key_frames != 255) ++client.zero_key_frames;
+            if (payload_want >= 24) {
+                // Unencrypted key exchange: the TL constructor follows the 20-byte
+                // unencrypted header (auth_key_id(8) + msg_id(8) + msg_len(4)).
+                std::uint32_t constructor = 0;
+                for (int i = 27; i >= 24; --i) {
+                    constructor =
+                        (constructor << 8) | direct.scan_head[static_cast<std::size_t>(i)];
+                }
+                if (constructor == 0xd712e4beU || constructor == 0xf5045f1fU) {
+                    client.saw_req_dh = true;
+                    if (config_.suspects) shared_->suspects.mark_real(client.peer, now);
+                }
+            }
         }
-        if (constructor == 0xd712e4beU || constructor == 0xf5045f1fU) {
-            client.saw_req_dh = true;
-            shared_->suspects.mark_real(client.peer, now);
-        }
-        // Skip the rest of this frame (we already consumed 24 payload bytes).
-        client.direct().scan_skip = length > 24 ? length - 24 : 0;
+        // Skip the rest of this frame (we already consumed payload_want bytes).
+        direct.scan_skip = length > 24U ? length - 24U : 0U;
     }
     return true;
 }

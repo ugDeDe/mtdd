@@ -464,7 +464,8 @@ std::optional<ServerProbe> probe_server(const std::string& address, std::uint16_
                                         const std::string& server_name,
                                         std::chrono::milliseconds timeout,
                                         const std::function<bool()>& cancelled = {},
-                                        bool offer_pq = true);
+                                        bool offer_pq = true,
+                                        const io::ConnectOptions& connect_options = {});
 // probe_server(...)->flight.
 std::optional<std::size_t> measure_server_flight(const std::string& address, std::uint16_t port,
                                                  const std::string& server_name,
@@ -500,6 +501,9 @@ public:
     // Cached address of `host`, or empty (then the thread is woken to pick up
     // a newly configured name). Never blocks on DNS.
     std::string address(std::string_view host);
+    // Advances to the next cached address for `host` after a connect failure
+    // against `failed_address`, when multiple addresses were resolved.
+    void note_connect_failure(std::string_view host, std::string_view failed_address);
 
     // The last successful probe of `domain`, or nullopt while unmeasured: the
     // inclusive range of the real server's encrypted first-flight size over
@@ -527,7 +531,8 @@ public:
 private:
     using Clock = std::chrono::steady_clock;
     struct Entry {
-        std::string address;  // last good answer; empty until the first one
+        std::vector<std::string> addresses;  // last good answers; empty until the first one
+        std::size_t next_index{0};
         Clock::time_point next_attempt;
         std::chrono::milliseconds backoff;
     };
@@ -551,7 +556,8 @@ private:
     // `processing` receives the processing time of each handshake.
     std::optional<ServerProfile> probe_profile(const std::string& address, std::uint16_t port,
                                                const std::string& name,
-                                               std::vector<std::chrono::microseconds>& processing);
+                                               std::vector<std::chrono::microseconds>& processing,
+                                               const io::ConnectOptions& connect_options);
     // Thread only, `lock` held on entry and on return (released while the
     // due probe of `name` runs); reschedules it.
     void run_probe(std::unique_lock<std::mutex>& lock, const std::string& name);
@@ -561,7 +567,8 @@ private:
     const std::string fallback_host_;
     const std::uint16_t fallback_port_;
     const bool masking_;
-    std::function<std::optional<std::string>(const std::string&)> resolve_;
+    io::ConnectOptions probe_connect_options_;
+    std::function<std::vector<std::string>(const std::string&)> resolve_;
     std::chrono::milliseconds refresh_{kFallbackResolveTtl};
     std::chrono::milliseconds retry_min_{kMaskingResolveRetryMin};
     std::optional<std::chrono::milliseconds> probe_delay_;
@@ -877,9 +884,12 @@ private:
 
     std::uint32_t tick(std::chrono::steady_clock::time_point now) const noexcept;
     std::size_t bucket_of(const std::array<std::uint8_t, 32>& key) const noexcept;
-    Shard& shard_of(std::size_t bucket) const noexcept { return shards_[bucket % shard_count_]; }
+    Shard& shard_of(std::size_t bucket) const noexcept {
+        return shards_[bucket / buckets_per_shard_];
+    }
 
     std::size_t buckets_;
+    std::size_t buckets_per_shard_;
     std::size_t shard_count_;
     std::uint64_t seed_;
     std::chrono::steady_clock::time_point base_;
@@ -1058,12 +1068,19 @@ inline constexpr std::uint8_t kDeviceScanFrames = 16;
 class DeviceTable {
 public:
     using Clock = std::chrono::steady_clock;
+    static constexpr std::size_t kHardCapPerUser = 65536;
+    static constexpr std::size_t kHardCapGlobal = 131072;
     enum class Admit : std::uint8_t { ok, limit };
     // Max over DCs of the listed keys, and of the keys with an open connection.
     struct Count {
         std::uint64_t recent{0};
         std::uint64_t connected{0};
     };
+
+    explicit DeviceTable(std::size_t per_user_cap = kHardCapPerUser,
+                         std::size_t global_cap = kHardCapGlobal) noexcept
+        : per_user_cap_(std::max<std::size_t>(per_user_cap, 1)),
+          global_cap_(std::max<std::size_t>(global_cap, 1)) {}
 
     Admit admit(const std::string& user, std::int16_t dc, std::uint64_t key,
                 const protocol::Endpoint& peer, Platform platform, std::uint32_t max_devices,
@@ -1097,12 +1114,18 @@ private:
     // seen first: a key is appended when its last connection closes, so the
     // list is ordered by Entry::last up to the clock skew between reactors.
     using IdleList = std::list<Key>;
+    struct GlobalIdle {
+        std::string user;
+        Key key;
+    };
+    using GlobalIdleList = std::list<GlobalIdle>;
     struct Entry {
         std::uint32_t open{0};
         Clock::time_point last{};
         protocol::Endpoint peer{};
         Platform platform{Platform::undefined};
-        IdleList::iterator idle{};  // valid only while open == 0
+        IdleList::iterator idle{};             // valid only while open == 0
+        GlobalIdleList::iterator global_idle{};  // valid only while open == 0
     };
     using Keys = std::unordered_map<Key, Entry, KeyHash>;
     struct PerDc {
@@ -1120,14 +1143,20 @@ private:
         Keys keys;
         std::unordered_map<std::int16_t, PerDc> per_dc;
     };
-    static void erase_key(UserKeys& user, Keys::iterator it);
-    static void expire(UserKeys& user, PerDc& dc, Clock::time_point now,
-                       std::chrono::seconds window);
+    void erase_key(UserKeys& user, Keys::iterator it);
+    void expire(UserKeys& user, PerDc& dc, Clock::time_point now,
+                std::chrono::seconds window);
     static Count total(const UserKeys& user);
-    static Count prune_locked(UserKeys& user, Clock::time_point now, std::chrono::seconds window);
+    Count prune_locked(UserKeys& user, Clock::time_point now, std::chrono::seconds window);
+    bool evict_one_user_idle(UserKeys& user, PerDc& preferred_dc);
+    bool evict_one_global_idle();
 
+    std::size_t per_user_cap_{kHardCapPerUser};
+    std::size_t global_cap_{kHardCapGlobal};
     std::mutex mutex_;
     std::unordered_map<std::string, UserKeys> users_;
+    GlobalIdleList global_idle_;
+    std::size_t total_keys_{0};
 };
 
 // State shared by all reactors. Hot-path relay traffic never touches this
@@ -1141,14 +1170,23 @@ inline constexpr std::chrono::seconds kMaxAgeSpacingMax{90};
 class MaxAgeGate {
 public:
     using Clock = std::chrono::steady_clock;
+    static constexpr std::size_t kMaxEntries = 65536;
     // True when `ip` may retire a session now; it is then held until `until`.
     bool try_take(const IpKey& ip, Clock::time_point now, Clock::time_point until) {
         const std::lock_guard lock{mutex_};
-        auto [it, inserted] = next_.try_emplace(ip, until);
-        if (!inserted) {
-            if (now < it->second) return false;
-            it->second = until;
+        const auto found = next_.find(ip);
+        if (found != next_.end()) {
+            if (now < found->second) return false;
+            found->second = until;
+            return true;
         }
+        if (next_.size() >= kMaxEntries) {
+            for (auto it = next_.begin(); it != next_.end();) {
+                it = now >= it->second ? next_.erase(it) : std::next(it);
+            }
+            if (next_.size() >= kMaxEntries) return true;
+        }
+        next_.emplace(ip, until);
         return true;
     }
     void prune(Clock::time_point now) {
@@ -1165,6 +1203,20 @@ public:
 private:
     mutable std::mutex mutex_;
     std::unordered_map<IpKey, Clock::time_point, IpKeyHash> next_;
+};
+
+struct TransparentStringHash {
+    using is_transparent = void;
+    std::size_t operator()(std::string_view value) const noexcept {
+        return std::hash<std::string_view>{}(value);
+    }
+};
+
+struct TransparentStringEqual {
+    using is_transparent = void;
+    bool operator()(std::string_view left, std::string_view right) const noexcept {
+        return left == right;
+    }
 };
 
 // Native TLS front (stage 4): shared by every reactor, set before run().
@@ -1360,7 +1412,9 @@ struct SharedState {
     void set_shaping(const ShapingConfig& shaping) noexcept {
         const auto apply = [](MediaShaping& target, const MediaShapingRule& rule) {
             std::uint32_t mask = 0;
-            for (const auto dc : rule.dcs) mask |= 1U << static_cast<unsigned>(-dc - 1);
+            for (const auto dc : rule.dcs) {
+                if (dc <= -1 && dc >= -5) mask |= 1U << static_cast<unsigned>(-dc - 1);
+            }
             // kbit/s -> bytes/s, KiB -> bytes.
             target.user_rate.store(rule.user_kbps * 125U, std::memory_order_relaxed);
             target.total_rate.store(rule.total_kbps * 125U, std::memory_order_relaxed);
@@ -1757,6 +1811,9 @@ struct Runtime::Impl {
             // SOCKS5 upstream handshake of the masking socket; the socket
             // counts as connecting until it is Done.
             std::unique_ptr<protocol::Socks5Client> backend_socks;
+            // Target hostname and resolved address for rotating on connect failure.
+            std::string target_host;
+            std::string target_address;
         };
         std::unique_ptr<FallbackLink> fallback_link;
         FallbackLink& fb() {
@@ -1869,6 +1926,9 @@ struct Runtime::Impl {
         // The TLS front runs own_tls (plain HTTP to own_tls.site afterwards),
         // not a WEB host (the socket goes to the gateway).
         bool tls_front_own{false};
+        // OpenSSL handshake verified; waiting for client.out to drain before
+        // moving traffic keys into kernel TLS.
+        bool tls_front_done{false};
         // A WEB stream without a socket (open_web_stream): bytes come and go
         // through the gateway's port, fd stays invalid.
         std::unique_ptr<PipeStream> pipe;
@@ -1892,6 +1952,7 @@ struct Runtime::Impl {
         std::uint8_t watch_frames{0};
         Time watch_start{};
         detail::Platform platform{detail::Platform::undefined};
+        detail::TlsTemplate tls_template{detail::TlsTemplate::other};
         std::int16_t device_dc{0};      // signed DC
         std::uint32_t max_devices{0};   // user's policy, 0 = unlimited
         std::uint8_t device_scan_left{0};  // messages still inspected for a key
@@ -2289,7 +2350,7 @@ struct Runtime::Impl {
     // Gives the handshake slot back without counting a FakeTLS result.
     void release_handshake_slot(Client& client);
     void arm_hello_deadlines(Client& client, Time now);
-    void pump_client_out(Client& client);
+    void pump_client_out(Client& client, Time now = Time{});
     // Writes client.out to the client socket: the first answer chopped
     // (server_hello_chop_*), then batches as usual.
     io::FlushResult flush_client_out(Client& client);
@@ -2403,10 +2464,10 @@ struct Runtime::Impl {
     void close_client(std::uint64_t token, bool record_pending_handshake = true);
     // Appends the current ME read's coalesced answers to every touched client
     // and writes them with one direct flush each (EPOLLOUT only on EAGAIN).
-    void flush_s2c_batches();
+    void flush_s2c_batches(Time now = Time{});
     // write_now=false only queues (safe inside an ME decoder callback, where a
     // socket error must not close the client and re-enter the ME session).
-    bool finish_s2c_batch(Client& client, bool write_now = true);
+    bool finish_s2c_batch(Client& client, bool write_now = true, Time now = Time{});
     static void note_close(Client& client, control::RelayCloseReason reason) noexcept {
         if (client.close_reason_set) return;
         client.close_reason_set = true;
@@ -2442,8 +2503,8 @@ struct Runtime::Impl {
     void read_fallback_client(Client& client, Time now);
     void read_fallback_backend(Client& client, Time now);
     void on_fallback_connected(Client& client, Time now);
-    void pump_fallback_c2b(Client& client);
-    void pump_fallback_b2c(Client& client);
+    void pump_fallback_c2b(Client& client, Time now = Time{});
+    void pump_fallback_b2c(Client& client, Time now = Time{});
     void finish_fallback_pairs(Time now);
     void on_fallback_deadline(Client& client, Time now);
     bool append_fallback_bytes(Client& client, io::ByteQueue& queue,
@@ -2539,7 +2600,7 @@ struct Runtime::Impl {
                          std::span<const std::uint8_t> payload, Time now);
     void deliver_quick_ack(MeConn& me, const detail::ConnId& id,
                            std::array<std::uint8_t, 4> confirm, Time now);
-    void queue_remote_close(MeConn& me, const detail::ConnId& id);
+    void queue_remote_close(MeConn& me, const detail::ConnId& id, Time now = Time{});
     void flush_remote_closes(MeConn& me);
     void close_me_clients(MeConn& me);
     void shutdown_me(MeConn& me);
@@ -2678,8 +2739,10 @@ struct Runtime::Impl {
     struct RawKey {
         std::array<std::uint8_t, 16> secret{};
         const control::UserRecord* user{nullptr};
+        std::uint64_t name_hash{0};
     };
     std::vector<RawKey> raw_keys_;
+    std::unordered_map<std::uint64_t, std::size_t> raw_key_by_name_;
     // Candidates of the hello being authenticated (reused, no allocation).
     std::vector<const protocol::crypto::HmacSha256Key*> hello_candidates_;
     std::vector<std::uint32_t> hello_candidate_index_;
@@ -2696,7 +2759,10 @@ struct Runtime::Impl {
     // personal FakeTLS domain). Rebuilt on snapshot change; masking and the
     // suspect "ours" test accept any configured domain, not only the global.
     std::shared_ptr<const control::UserSnapshot> domains_snapshot_;
-    std::vector<std::string> personal_domains_;
+    std::unordered_map<std::string, std::string, detail::TransparentStringHash,
+                       detail::TransparentStringEqual>
+        personal_domains_;
+    std::string tls_domain_lower_;
     std::shared_ptr<const MeMetadata> metadata_snapshot_;
     std::size_t enabled_users_{0};
     bool warming_{false};
@@ -2753,6 +2819,8 @@ struct Runtime::Impl {
     std::uint64_t budget_handshake_stalls_logged_{0};
     Time next_budget_log_{};
     bool accept_budget_paused_{false};
+    Time accept_fd_paused_until_{};
+    Time me_read_now_{};
     // Housekeeping lateness vs. the scheduled next_poll_ deadline. Sampled on
     // the existing 150 ms tick; published with the 1 Hz worker diagnostics.
     std::uint64_t housekeeping_lateness_ms_{0};

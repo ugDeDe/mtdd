@@ -32,6 +32,13 @@ void Runtime::Impl::connect_me(MeConn& me, Time now) {
     me.unanswered_pings = 0;
     me.rtt_valid = false;
     me.rtt_ema_us = 0;
+    me.rtt_last_us = 0;
+    me.budget_paused = false;
+    me.budget_paused_at = Time{};
+    me.slow_since = Time{};
+    me.unanswered_since = Time{};
+    me.answer_seen = false;
+    me.last_answer_at = Time{};
     if (me.fd.valid()) {
         if (me.armed != 0) set_interest(me.token, me.fd.get(), me.armed, 0);
         me.fd.close();
@@ -361,15 +368,20 @@ void Runtime::Impl::read_me(MeConn& me, Time now) {
     if (!me.session || !me.fd.valid()) return;
     // Answers decoded below are coalesced per client; write them on every exit
     // path, including a failure of this ME connection.
+    const Time saved_now = me_read_now_;
+    me_read_now_ = now;
     struct S2cFlush {
         Impl& impl;
+        Time event_now;
+        Time previous_now;
         ~S2cFlush() {
             try {
-                impl.flush_s2c_batches();
+                impl.flush_s2c_batches(event_now);
             } catch (...) {
             }
+            impl.me_read_now_ = previous_now;
         }
-    } s2c_flush{*this};
+    } s2c_flush{*this, now, saved_now};
     std::size_t total = 0;
     bool became_ready = false;
     const std::size_t batch = std::min(detail::kMeReadBatch, read_buffer_.size());
@@ -466,11 +478,11 @@ void Runtime::Impl::read_me(MeConn& me, Time now) {
     update_me_interest(me);
 }
 
-void Runtime::Impl::queue_remote_close(MeConn& me, const detail::ConnId& id) {
+void Runtime::Impl::queue_remote_close(MeConn& me, const detail::ConnId& id, Time now) {
     if (me.state != MeConn::State::ready || !me.session || !me.session->ready()) return;
     // Pure bookkeeping: safe to call from a decoder callback. Ownership was
     // already validated by the caller (no live client for this id on this ME).
-    me.remote_close.request(id, Clock::now());
+    me.remote_close.request(id, now != Time{} ? now : Clock::now());
 }
 
 void Runtime::Impl::flush_remote_closes(MeConn& me) {

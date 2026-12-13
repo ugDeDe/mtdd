@@ -240,6 +240,10 @@ struct ConnectOptions {
 /// Returns true when @p address is a literal IPv4/IPv6 address (no DNS).
 [[nodiscard]] bool is_numeric_address(std::string_view address) noexcept;
 
+/// Resolves @p host to all numeric IPv4/IPv6 address strings returned by DNS.
+/// Literal addresses pass through without consulting DNS. Returns empty on failure.
+[[nodiscard]] std::vector<std::string> resolve_numeric_hosts(std::string_view host);
+
 /// Resolves @p host to a numeric IPv4/IPv6 address string. Literal addresses
 /// pass through without consulting DNS. Returns nullopt on resolution failure.
 [[nodiscard]] std::optional<std::string> resolve_numeric_host(std::string_view host);
@@ -255,6 +259,10 @@ struct ConnectOptions {
 /// kernel default (retransmission/orphan retry limits). Returns false when the
 /// option could not be applied.
 [[nodiscard]] bool set_tcp_user_timeout(int fd, unsigned timeout_ms) noexcept;
+
+/// Sets TCP_NOTSENT_LOWAT to bound unsent bytes queued in the kernel send
+/// buffer for low-latency streaming. Returns false when unsupported or failed.
+[[nodiscard]] bool set_tcp_notsent_lowat(int fd, unsigned bytes) noexcept;
 
 /// Disables Nagle's algorithm. MTProto/FakeTLS records are small and
 /// latency-sensitive, so coalescing them adds avoidable round-trip delay.

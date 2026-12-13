@@ -288,6 +288,32 @@ TEST(ByteQueueTest, LongBacklogDrainedWhileGrowingKeepsOrder) {
     EXPECT_EQ(got, expected);
 }
 
+TEST(ByteQueueTest, SpareChunkReusedWhileQueueIsNonEmpty) {
+    ByteQueue queue(128 * 1024);
+    const auto first = pattern(kChunk, 31);
+    const auto second = pattern(kChunk, 32);
+    const auto third = pattern(kChunk, 33);
+    ASSERT_EQ(queue.append(first), AppendStatus::ok);
+    ASSERT_EQ(queue.append(second), AppendStatus::ok);
+    // Drain the first chunk into spare_ while the second chunk remains pending.
+    std::vector<std::uint8_t> drained;
+    const auto sink = [&](std::span<const std::uint8_t> data) {
+        drained.insert(drained.end(), data.begin(), data.end());
+        return data.size();
+    };
+    ASSERT_EQ(queue.drain_to(sink, kChunk), kChunk);
+    EXPECT_EQ(drained, first);
+    EXPECT_EQ(queue.bytes(), kChunk);
+    // Appending another full chunk must reuse spare_ without allocating.
+    const std::size_t allocs = count_allocations([&] {
+        ASSERT_EQ(queue.append(third), AppendStatus::ok);
+    });
+    EXPECT_EQ(allocs, 0U);
+    drained.clear();
+    ASSERT_EQ(queue.drain_to(sink, queue.bytes()), 2 * kChunk);
+    EXPECT_EQ(drained, concat(second, third));
+}
+
 TEST(ByteQueueTest, EmptyAppendIsAccepted) {
     ByteQueue queue(16);
     EXPECT_EQ(queue.append({}), AppendStatus::ok);
@@ -899,6 +925,23 @@ TEST(SocketTest, NumericAddressHelpersStayOffline) {
     const auto v6 = io::resolve_numeric_host("::1");
     ASSERT_TRUE(v6.has_value());
     EXPECT_EQ(*v6, "::1");
+
+    const auto hosts_v4 = io::resolve_numeric_hosts("127.0.0.1");
+    ASSERT_EQ(hosts_v4.size(), 1U);
+    EXPECT_EQ(hosts_v4[0], "127.0.0.1");
+    const auto hosts_v6 = io::resolve_numeric_hosts("::1");
+    ASSERT_EQ(hosts_v6.size(), 1U);
+    EXPECT_EQ(hosts_v6[0], "::1");
+    EXPECT_TRUE(io::resolve_numeric_hosts("").empty());
+}
+
+TEST(SocketOptionsTest, TcpNotsentLowatAcceptsValidTcpSocketAndRejectsInvalidFd) {
+    mtdd::io::UniqueFd fd(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
+    ASSERT_TRUE(fd.valid());
+    EXPECT_FALSE(mtdd::io::set_tcp_notsent_lowat(-1, 32768U));
+#ifdef TCP_NOTSENT_LOWAT
+    EXPECT_TRUE(mtdd::io::set_tcp_notsent_lowat(fd.get(), 32768U));
+#endif
 }
 
 TEST(SocketOptionsTest, UserTimeoutAndKeepaliveAreApplied) {
