@@ -1,8 +1,8 @@
 #include "mtdd/protocol.hpp"
 
 #include <openssl/crypto.h>
+#include <openssl/err.h>
 #include <openssl/evp.h>
-#include <openssl/hmac.h>
 #include <openssl/rand.h>
 
 #include <algorithm>
@@ -10,12 +10,42 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 
 #if defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
 #endif
 
 namespace mtdd::protocol {
+namespace {
+
+[[noreturn]] void throw_openssl_error(const char* what) {
+  std::string msg = std::string("openssl: ") + what;
+  const unsigned long err = ERR_get_error();
+  if (err != 0) {
+    char buf[256]{};
+    ERR_error_string_n(err, buf, sizeof(buf));
+    msg += ": ";
+    msg += buf;
+  }
+  ERR_clear_error();
+  throw std::runtime_error(std::move(msg));
+}
+
+bool rand_bytes_chunked(std::span<std::uint8_t> out) {
+  constexpr std::size_t kMaxChunk = std::size_t{1} << 30;
+  std::size_t off = 0;
+  while (off < out.size()) {
+    const std::size_t chunk = std::min(out.size() - off, kMaxChunk);
+    if (RAND_bytes(out.data() + off, static_cast<int>(chunk)) != 1) {
+      return false;
+    }
+    off += chunk;
+  }
+  return true;
+}
+
+}  // namespace
 
 RandomFn buffered_random() {
   struct Pool {
@@ -27,14 +57,16 @@ RandomFn buffered_random() {
   return [pool](std::span<std::uint8_t> out) {
     if (out.empty()) return;
     if (out.size() > 4096) {
-      if (RAND_bytes(out.data(), static_cast<int>(out.size())) != 1) {
-        throw std::runtime_error("openssl: RAND_bytes failed");
+      if (!rand_bytes_chunked(out)) {
+        throw_openssl_error("RAND_bytes failed");
       }
       return;
     }
     if (pool->bytes.size() - pool->used < out.size()) {
-      if (RAND_bytes(pool->bytes.data(), static_cast<int>(pool->bytes.size())) != 1) {
-        throw std::runtime_error("openssl: RAND_bytes failed");
+      if (!rand_bytes_chunked(pool->bytes)) {
+        OPENSSL_cleanse(pool->bytes.data(), pool->bytes.size());
+        pool->used = pool->bytes.size();
+        throw_openssl_error("RAND_bytes failed");
       }
       pool->used = 0;
     }
@@ -48,8 +80,8 @@ RandomFn buffered_random() {
 RandomFn system_random() {
   return [](std::span<std::uint8_t> out) {
     if (out.empty()) return;
-    if (RAND_bytes(out.data(), static_cast<int>(out.size())) != 1) {
-      throw std::runtime_error("openssl: RAND_bytes failed");
+    if (!rand_bytes_chunked(out)) {
+      throw_openssl_error("RAND_bytes failed");
     }
   };
 }
@@ -57,7 +89,7 @@ RandomFn system_random() {
 namespace crypto {
 namespace {
 
-[[noreturn]] void fail(const char* what) { throw std::runtime_error(std::string("openssl: ") + what); }
+[[noreturn]] void fail(const char* what) { throw_openssl_error(what); }
 
 int update_size(std::size_t size, std::size_t headroom = 0) {
   if (size > static_cast<std::size_t>(std::numeric_limits<int>::max()) - headroom)
@@ -67,12 +99,35 @@ int update_size(std::size_t size, std::size_t headroom = 0) {
 
 // Explicitly fetched algorithms. The legacy EVP_sha256()/EVP_aes_256_ctr()
 // handles make OpenSSL 3 look the implementation up again on every init,
-// which costs as much as hashing a short message. A failed fetch falls back
-// to the legacy handle, so behavior never depends on the provider setup.
+// which costs as much as hashing a short message. A failed fetch clears the
+// error queue and falls back to the legacy handle, so behavior never depends
+// on the provider setup.
 const EVP_MD* sha256_md() {
   static const EVP_MD* const md = [] {
     const EVP_MD* fetched = EVP_MD_fetch(nullptr, "SHA256", nullptr);
-    return fetched != nullptr ? fetched : EVP_sha256();
+    if (fetched != nullptr) return fetched;
+    ERR_clear_error();
+    return EVP_sha256();
+  }();
+  return md;
+}
+
+const EVP_MD* sha1_md() {
+  static const EVP_MD* const md = [] {
+    const EVP_MD* fetched = EVP_MD_fetch(nullptr, "SHA1", nullptr);
+    if (fetched != nullptr) return fetched;
+    ERR_clear_error();
+    return EVP_sha1();
+  }();
+  return md;
+}
+
+const EVP_MD* md5_md() {
+  static const EVP_MD* const md = [] {
+    const EVP_MD* fetched = EVP_MD_fetch(nullptr, "MD5", nullptr);
+    if (fetched != nullptr) return fetched;
+    ERR_clear_error();
+    return EVP_md5();
   }();
   return md;
 }
@@ -80,13 +135,25 @@ const EVP_MD* sha256_md() {
 const EVP_CIPHER* aes_256_ctr_cipher() {
   static const EVP_CIPHER* const cipher = [] {
     const EVP_CIPHER* fetched = EVP_CIPHER_fetch(nullptr, "AES-256-CTR", nullptr);
-    return fetched != nullptr ? fetched : EVP_aes_256_ctr();
+    if (fetched != nullptr) return fetched;
+    ERR_clear_error();
+    return EVP_aes_256_ctr();
   }();
   return cipher;
 }
 
-// One digest context per thread, reset by every EVP_DigestInit_ex or
-// EVP_MD_CTX_copy_ex, so a MAC needs no allocation.
+const EVP_CIPHER* aes_256_cbc_cipher() {
+  static const EVP_CIPHER* const cipher = [] {
+    const EVP_CIPHER* fetched = EVP_CIPHER_fetch(nullptr, "AES-256-CBC", nullptr);
+    if (fetched != nullptr) return fetched;
+    ERR_clear_error();
+    return EVP_aes_256_cbc();
+  }();
+  return cipher;
+}
+
+// One digest context per thread, reused by sha256/sha1/md5/HMAC so hot-path
+// hashing and MAC verification perform zero heap allocations.
 EVP_MD_CTX* scratch_md_ctx() {
   struct Holder {
     EVP_MD_CTX* ctx{EVP_MD_CTX_new()};
@@ -97,51 +164,44 @@ EVP_MD_CTX* scratch_md_ctx() {
   return holder.ctx;
 }
 
-std::array<std::uint8_t, 32> digest(const EVP_MD* md, std::span<const std::uint8_t> data) {
-  std::array<std::uint8_t, 32> out{};
+template <std::size_t N>
+std::array<std::uint8_t, N> digest_fixed(const EVP_MD* md, std::span<const std::uint8_t> data,
+                                         const char* what) {
+  EVP_MD_CTX* ctx = scratch_md_ctx();
+  std::array<std::uint8_t, N> out{};
   unsigned int len = 0;
-  if (EVP_Digest(data.data(), data.size(), out.data(), &len, md, nullptr) != 1) fail("digest");
+  const bool ok = EVP_DigestInit_ex(ctx, md, nullptr) == 1 &&
+                  (data.empty() || EVP_DigestUpdate(ctx, data.data(), data.size()) == 1) &&
+                  EVP_DigestFinal_ex(ctx, out.data(), &len) == 1 && len == out.size();
+  if (!ok) {
+    EVP_MD_CTX_reset(ctx);
+    fail(what);
+  }
   return out;
 }
-
-struct CipherCtx {
-  EVP_CIPHER_CTX* ctx{EVP_CIPHER_CTX_new()};
-  CipherCtx() {
-    if (!ctx) fail("EVP_CIPHER_CTX_new");
-  }
-  ~CipherCtx() { EVP_CIPHER_CTX_free(ctx); }
-  CipherCtx(const CipherCtx&) = delete;
-  CipherCtx& operator=(const CipherCtx&) = delete;
-};
 
 }  // namespace
 
 std::array<std::uint8_t, 32> sha256(std::span<const std::uint8_t> data) {
-  return digest(sha256_md(), data);
+  return digest_fixed<32>(sha256_md(), data, "sha256");
 }
 
 std::array<std::uint8_t, 20> sha1(std::span<const std::uint8_t> data) {
-  std::array<std::uint8_t, 20> out{};
-  unsigned int len = 0;
-  if (EVP_Digest(data.data(), data.size(), out.data(), &len, EVP_sha1(), nullptr) != 1) fail("sha1");
-  return out;
+  return digest_fixed<20>(sha1_md(), data, "sha1");
 }
 
 std::array<std::uint8_t, 16> md5(std::span<const std::uint8_t> data) {
-  std::array<std::uint8_t, 16> out{};
-  unsigned int len = 0;
-  if (EVP_Digest(data.data(), data.size(), out.data(), &len, EVP_md5(), nullptr) != 1) fail("md5");
-  return out;
+  return digest_fixed<16>(md5_md(), data, "md5");
 }
 
 std::array<std::uint8_t, 32> hmac_sha256(std::span<const std::uint8_t> key,
-                                        std::span<const std::uint8_t> data) {
+                                         std::span<const std::uint8_t> data) {
   return hmac_sha256(key, {}, data);
 }
 
 std::array<std::uint8_t, 32> hmac_sha256(std::span<const std::uint8_t> key,
-                                        std::span<const std::uint8_t> prefix,
-                                        std::span<const std::uint8_t> data) {
+                                         std::span<const std::uint8_t> prefix,
+                                         std::span<const std::uint8_t> data) {
   // RFC 2104 over prefix || data: a key longer than the block is hashed first.
   std::array<std::uint8_t, 32> hashed_key{};
   if (key.size() > 64) {
@@ -157,15 +217,16 @@ std::array<std::uint8_t, 32> hmac_sha256(std::span<const std::uint8_t> key,
     opad[i] = static_cast<std::uint8_t>(opad[i] ^ key[i]);
   }
   EVP_MD_CTX* ctx = scratch_md_ctx();
+  const EVP_MD* md = sha256_md();
   std::array<std::uint8_t, 32> inner{};
   std::array<std::uint8_t, 32> out{};
   unsigned int len = 0;
-  const bool ok = EVP_DigestInit_ex(ctx, sha256_md(), nullptr) == 1 &&
+  const bool ok = EVP_DigestInit_ex(ctx, md, nullptr) == 1 &&
                   EVP_DigestUpdate(ctx, ipad.data(), ipad.size()) == 1 &&
-                  EVP_DigestUpdate(ctx, prefix.data(), prefix.size()) == 1 &&
-                  EVP_DigestUpdate(ctx, data.data(), data.size()) == 1 &&
+                  (prefix.empty() || EVP_DigestUpdate(ctx, prefix.data(), prefix.size()) == 1) &&
+                  (data.empty() || EVP_DigestUpdate(ctx, data.data(), data.size()) == 1) &&
                   EVP_DigestFinal_ex(ctx, inner.data(), &len) == 1 && len == inner.size() &&
-                  EVP_DigestInit_ex(ctx, sha256_md(), nullptr) == 1 &&
+                  EVP_DigestInit_ex(ctx, md, nullptr) == 1 &&
                   EVP_DigestUpdate(ctx, opad.data(), opad.size()) == 1 &&
                   EVP_DigestUpdate(ctx, inner.data(), inner.size()) == 1 &&
                   EVP_DigestFinal_ex(ctx, out.data(), &len) == 1 && len == out.size();
@@ -173,64 +234,80 @@ std::array<std::uint8_t, 32> hmac_sha256(std::span<const std::uint8_t> key,
   secure_zero(ipad);
   secure_zero(opad);
   secure_zero(inner);
-  if (!ok) fail("hmac");
+  if (!ok) {
+    EVP_MD_CTX_reset(ctx);
+    fail("hmac");
+  }
   return out;
 }
 
-struct HmacSha256Key::Impl {
-  EVP_MD_CTX* inner{nullptr};
-  EVP_MD_CTX* outer{nullptr};
-  ~Impl() {
-    EVP_MD_CTX_free(inner);
-    EVP_MD_CTX_free(outer);
-  }
-};
-
-HmacSha256Key::HmacSha256Key(std::span<const std::uint8_t, 16> key) : impl_(std::make_unique<Impl>()) {
+HmacSha256Key::HmacSha256Key(std::span<const std::uint8_t, 16> key) : valid_(true) {
   std::copy(key.begin(), key.end(), key_.begin());
-  std::array<std::uint8_t, 64> ipad{};
-  std::array<std::uint8_t, 64> opad{};
-  ipad.fill(0x36);
-  opad.fill(0x5c);
+  ipad_.fill(0x36);
+  opad_.fill(0x5c);
   for (std::size_t i = 0; i < key.size(); ++i) {
-    ipad[i] = static_cast<std::uint8_t>(ipad[i] ^ key[i]);
-    opad[i] = static_cast<std::uint8_t>(opad[i] ^ key[i]);
-  }
-  impl_->inner = EVP_MD_CTX_new();
-  impl_->outer = EVP_MD_CTX_new();
-  const bool ok = impl_->inner != nullptr && impl_->outer != nullptr &&
-                  EVP_DigestInit_ex(impl_->inner, sha256_md(), nullptr) == 1 &&
-                  EVP_DigestUpdate(impl_->inner, ipad.data(), ipad.size()) == 1 &&
-                  EVP_DigestInit_ex(impl_->outer, sha256_md(), nullptr) == 1 &&
-                  EVP_DigestUpdate(impl_->outer, opad.data(), opad.size()) == 1;
-  secure_zero(ipad);
-  secure_zero(opad);
-  if (!ok) {
-    secure_zero(key_);
-    fail("hmac key");
+    ipad_[i] = static_cast<std::uint8_t>(ipad_[i] ^ key[i]);
+    opad_[i] = static_cast<std::uint8_t>(opad_[i] ^ key[i]);
   }
 }
 
-HmacSha256Key::~HmacSha256Key() { secure_zero(key_); }
-HmacSha256Key::HmacSha256Key(HmacSha256Key&&) noexcept = default;
-HmacSha256Key& HmacSha256Key::operator=(HmacSha256Key&&) noexcept = default;
+HmacSha256Key::~HmacSha256Key() {
+  secure_zero(ipad_);
+  secure_zero(opad_);
+  secure_zero(key_);
+  valid_ = false;
+}
+
+HmacSha256Key::HmacSha256Key(HmacSha256Key&& other) noexcept
+    : ipad_(other.ipad_), opad_(other.opad_), key_(other.key_), valid_(other.valid_) {
+  secure_zero(other.ipad_);
+  secure_zero(other.opad_);
+  secure_zero(other.key_);
+  other.valid_ = false;
+}
+
+HmacSha256Key& HmacSha256Key::operator=(HmacSha256Key&& other) noexcept {
+  if (this != &other) {
+    ipad_ = other.ipad_;
+    opad_ = other.opad_;
+    key_ = other.key_;
+    valid_ = other.valid_;
+    secure_zero(other.ipad_);
+    secure_zero(other.opad_);
+    secure_zero(other.key_);
+    other.valid_ = false;
+  }
+  return *this;
+}
 
 std::array<std::uint8_t, 32> HmacSha256Key::mac(std::span<const std::uint8_t> data) const {
-  if (!impl_) fail("hmac key moved-from");
+  return mac(data, {}, {});
+}
+
+std::array<std::uint8_t, 32> HmacSha256Key::mac(std::span<const std::uint8_t> a,
+                                                std::span<const std::uint8_t> b,
+                                                std::span<const std::uint8_t> c) const {
+  if (!valid_) fail("hmac key moved-from");
   EVP_MD_CTX* ctx = scratch_md_ctx();
+  const EVP_MD* md = sha256_md();
   std::array<std::uint8_t, 32> inner{};
   std::array<std::uint8_t, 32> out{};
   unsigned int len = 0;
-  if (EVP_MD_CTX_copy_ex(ctx, impl_->inner) != 1 ||
-      EVP_DigestUpdate(ctx, data.data(), data.size()) != 1 ||
-      EVP_DigestFinal_ex(ctx, inner.data(), &len) != 1 || len != inner.size() ||
-      EVP_MD_CTX_copy_ex(ctx, impl_->outer) != 1 ||
-      EVP_DigestUpdate(ctx, inner.data(), inner.size()) != 1 ||
-      EVP_DigestFinal_ex(ctx, out.data(), &len) != 1 || len != out.size()) {
-    secure_zero(inner);
+  const bool ok = EVP_DigestInit_ex(ctx, md, nullptr) == 1 &&
+                  EVP_DigestUpdate(ctx, ipad_.data(), ipad_.size()) == 1 &&
+                  (a.empty() || EVP_DigestUpdate(ctx, a.data(), a.size()) == 1) &&
+                  (b.empty() || EVP_DigestUpdate(ctx, b.data(), b.size()) == 1) &&
+                  (c.empty() || EVP_DigestUpdate(ctx, c.data(), c.size()) == 1) &&
+                  EVP_DigestFinal_ex(ctx, inner.data(), &len) == 1 && len == inner.size() &&
+                  EVP_DigestInit_ex(ctx, md, nullptr) == 1 &&
+                  EVP_DigestUpdate(ctx, opad_.data(), opad_.size()) == 1 &&
+                  EVP_DigestUpdate(ctx, inner.data(), inner.size()) == 1 &&
+                  EVP_DigestFinal_ex(ctx, out.data(), &len) == 1 && len == out.size();
+  secure_zero(inner);
+  if (!ok) {
+    EVP_MD_CTX_reset(ctx);
     fail("hmac");
   }
-  secure_zero(inner);
   return out;
 }
 
@@ -290,7 +367,7 @@ std::array<std::uint8_t, 32> x25519_public_key(std::span<const std::uint8_t, 32>
   std::size_t length = out.size();
   if (!key || EVP_PKEY_get_raw_public_key(key.get(), out.data(), &length) != 1 ||
       length != out.size()) {
-    throw std::runtime_error("openssl: X25519 public key derivation failed");
+    fail("X25519 public key derivation failed");
   }
   return out;
 }
@@ -515,29 +592,35 @@ std::uint32_t crc32c(std::span<const std::uint8_t> data) {
   return crc32c_portable_impl(data);
 }
 
-struct AesCtr::Impl {
-  CipherCtx ctx;
-  Impl(std::span<const std::uint8_t, 32> key, std::span<const std::uint8_t, 16> iv) {
-    if (EVP_EncryptInit_ex(ctx.ctx, aes_256_ctr_cipher(), nullptr, key.data(), iv.data()) != 1) {
-      fail("aes-256-ctr init");
-    }
-  }
-};
-
 AesCtr::AesCtr(std::span<const std::uint8_t, 32> key, std::span<const std::uint8_t, 16> iv)
-    : impl_(std::make_unique<Impl>(key, iv)) {}
+    : ctx_(EVP_CIPHER_CTX_new()) {
+  if (!ctx_) fail("EVP_CIPHER_CTX_new");
+  if (EVP_EncryptInit_ex(ctx_, aes_256_ctr_cipher(), nullptr, key.data(), iv.data()) != 1) {
+    EVP_CIPHER_CTX_free(ctx_);
+    ctx_ = nullptr;
+    fail("aes-256-ctr init");
+  }
+}
 
-AesCtr::~AesCtr() = default;
-AesCtr::AesCtr(AesCtr&&) noexcept = default;
-AesCtr& AesCtr::operator=(AesCtr&&) noexcept = default;
+AesCtr::~AesCtr() { EVP_CIPHER_CTX_free(ctx_); }
+
+AesCtr::AesCtr(AesCtr&& other) noexcept : ctx_(std::exchange(other.ctx_, nullptr)) {}
+
+AesCtr& AesCtr::operator=(AesCtr&& other) noexcept {
+  if (this != &other) {
+    EVP_CIPHER_CTX_free(ctx_);
+    ctx_ = std::exchange(other.ctx_, nullptr);
+  }
+  return *this;
+}
 
 void AesCtr::apply(std::span<std::uint8_t> data) {
   if (data.empty()) return;
+  if (!ctx_) fail("aes-256-ctr moved-from");
   const int size = update_size(data.size());
   int out_len = 0;
   // CTR has no buffered partial output; EVP permits exact input/output aliasing.
-  if (EVP_EncryptUpdate(impl_->ctx.ctx, data.data(), &out_len, data.data(), size) != 1 ||
-      out_len != size) {
+  if (EVP_EncryptUpdate(ctx_, data.data(), &out_len, data.data(), size) != 1 || out_len != size) {
     fail("aes-256-ctr update");
   }
 }
@@ -545,10 +628,10 @@ void AesCtr::apply(std::span<std::uint8_t> data) {
 void AesCtr::apply(std::span<const std::uint8_t> in, std::span<std::uint8_t> out) {
   if (in.size() != out.size()) throw std::invalid_argument("aes-256-ctr: in/out size mismatch");
   if (in.empty()) return;
+  if (!ctx_) fail("aes-256-ctr moved-from");
   const int size = update_size(in.size());
   int out_len = 0;
-  if (EVP_EncryptUpdate(impl_->ctx.ctx, out.data(), &out_len, in.data(), size) != 1 ||
-      out_len != size) {
+  if (EVP_EncryptUpdate(ctx_, out.data(), &out_len, in.data(), size) != 1 || out_len != size) {
     fail("aes-256-ctr update");
   }
 }
@@ -564,52 +647,72 @@ void AesCtr::skip(std::size_t bytes) {
 }
 
 void AesCtr::wipe() {
-  if (impl_) {
-    EVP_CIPHER_CTX_reset(impl_->ctx.ctx);
+  if (ctx_) {
+    EVP_CIPHER_CTX_reset(ctx_);
   }
 }
 
-struct AesCbc::Impl {
-  std::array<std::uint8_t, 32> key{};
-  std::array<std::uint8_t, 16> iv{};
-  CipherCtx ctx;
-  int mode{0};  // 0 = uninitialised, 1 = encrypt, 2 = decrypt
-
-  Impl(std::span<const std::uint8_t, 32> k, std::span<const std::uint8_t, 16> i) {
-    std::copy(k.begin(), k.end(), key.begin());
-    std::copy(i.begin(), i.end(), iv.begin());
-  }
-  ~Impl() { secure_zero(key); secure_zero(iv); }
-
-  void ensure(int requested) {
-    if (mode == requested) return;
-    if (mode != 0) throw std::logic_error("AES-CBC stream reused in both directions");
-    if (EVP_CipherInit_ex(ctx.ctx, EVP_aes_256_cbc(), nullptr, key.data(), iv.data(),
-                          requested == 1 ? 1 : 0) != 1) {
-      fail("aes-256-cbc init");
-    }
-    if (EVP_CIPHER_CTX_set_padding(ctx.ctx, 0) != 1) fail("aes-256-cbc padding");
-    mode = requested;
-  }
-};
-
 AesCbc::AesCbc(std::span<const std::uint8_t, 32> key, std::span<const std::uint8_t, 16> iv)
-    : impl_(std::make_unique<Impl>(key, iv)) {}
+    : ctx_(EVP_CIPHER_CTX_new()) {
+  if (!ctx_) fail("EVP_CIPHER_CTX_new");
+  std::copy(key.begin(), key.end(), key_.begin());
+  std::copy(iv.begin(), iv.end(), iv_.begin());
+}
 
-AesCbc::~AesCbc() = default;
-AesCbc::AesCbc(AesCbc&&) noexcept = default;
-AesCbc& AesCbc::operator=(AesCbc&&) noexcept = default;
+AesCbc::~AesCbc() {
+  EVP_CIPHER_CTX_free(ctx_);
+  secure_zero(key_);
+  secure_zero(iv_);
+}
+
+AesCbc::AesCbc(AesCbc&& other) noexcept
+    : ctx_(std::exchange(other.ctx_, nullptr)),
+      key_(other.key_),
+      iv_(other.iv_),
+      mode_(std::exchange(other.mode_, 0)) {
+  secure_zero(other.key_);
+  secure_zero(other.iv_);
+}
+
+AesCbc& AesCbc::operator=(AesCbc&& other) noexcept {
+  if (this != &other) {
+    EVP_CIPHER_CTX_free(ctx_);
+    ctx_ = std::exchange(other.ctx_, nullptr);
+    key_ = other.key_;
+    iv_ = other.iv_;
+    mode_ = std::exchange(other.mode_, 0);
+    secure_zero(other.key_);
+    secure_zero(other.iv_);
+  }
+  return *this;
+}
+
+void AesCbc::ensure(int requested) {
+  if (!ctx_) fail("aes-256-cbc moved-from");
+  if (mode_ == requested) return;
+  if (mode_ != 0) throw std::logic_error("AES-CBC stream reused in both directions");
+  if (EVP_CipherInit_ex(ctx_, aes_256_cbc_cipher(), nullptr, key_.data(), iv_.data(),
+                        requested == 1 ? 1 : 0) != 1) {
+    fail("aes-256-cbc init");
+  }
+  secure_zero(key_);
+  secure_zero(iv_);
+  if (EVP_CIPHER_CTX_set_padding(ctx_, 0) != 1) {
+    EVP_CIPHER_CTX_reset(ctx_);
+    fail("aes-256-cbc padding");
+  }
+  mode_ = requested;
+}
 
 void AesCbc::encrypt(std::span<std::uint8_t> data) {
   if (data.empty()) return;
   if (data.size() % 16 != 0) throw std::invalid_argument("AES-CBC input must be 16-byte aligned");
   // Leave one block of headroom for EVP's internal signed-int length arithmetic.
   const int size = update_size(data.size(), 16);
-  impl_->ensure(1);
+  ensure(1);
   int out_len = 0;
   // No padding and exclusively full-block calls mean EVP has no buffered tail.
-  if (EVP_EncryptUpdate(impl_->ctx.ctx, data.data(), &out_len, data.data(), size) != 1 ||
-      out_len != size) {
+  if (EVP_EncryptUpdate(ctx_, data.data(), &out_len, data.data(), size) != 1 || out_len != size) {
     fail("aes-256-cbc encrypt");
   }
 }
@@ -618,10 +721,9 @@ void AesCbc::decrypt(std::span<std::uint8_t> data) {
   if (data.empty()) return;
   if (data.size() % 16 != 0) throw std::invalid_argument("AES-CBC input must be 16-byte aligned");
   const int size = update_size(data.size(), 16);
-  impl_->ensure(2);
+  ensure(2);
   int out_len = 0;
-  if (EVP_DecryptUpdate(impl_->ctx.ctx, data.data(), &out_len, data.data(), size) != 1 ||
-      out_len != size) {
+  if (EVP_DecryptUpdate(ctx_, data.data(), &out_len, data.data(), size) != 1 || out_len != size) {
     fail("aes-256-cbc decrypt");
   }
 }
@@ -631,21 +733,20 @@ void AesCbc::decrypt(std::span<const std::uint8_t> src, std::span<std::uint8_t> 
   if (src.empty()) return;
   if (src.size() % 16 != 0) throw std::invalid_argument("AES-CBC input must be 16-byte aligned");
   const int size = update_size(src.size(), 16);
-  impl_->ensure(2);
+  ensure(2);
   int out_len = 0;
-  if (EVP_DecryptUpdate(impl_->ctx.ctx, dst.data(), &out_len, src.data(), size) != 1 ||
-      out_len != size) {
+  if (EVP_DecryptUpdate(ctx_, dst.data(), &out_len, src.data(), size) != 1 || out_len != size) {
     fail("aes-256-cbc decrypt");
   }
 }
 
 void AesCbc::wipe() {
-  if (impl_) {
-    EVP_CIPHER_CTX_reset(impl_->ctx.ctx);
-    secure_zero(impl_->key);
-    secure_zero(impl_->iv);
-    impl_->mode = 0;
+  if (ctx_) {
+    EVP_CIPHER_CTX_reset(ctx_);
   }
+  secure_zero(key_);
+  secure_zero(iv_);
+  mode_ = 0;
 }
 
 }  // namespace crypto

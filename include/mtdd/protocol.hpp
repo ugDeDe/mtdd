@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -25,6 +26,8 @@
 #include <string>
 #include <string_view>
 #include <vector>
+
+struct evp_cipher_ctx_st;
 
 namespace mtdd::protocol {
 
@@ -134,9 +137,8 @@ std::array<std::uint8_t, 32> hmac_sha256(std::span<const std::uint8_t> key,
 std::uint32_t crc32(std::span<const std::uint8_t> data);
 
 // HMAC-SHA256 with a fixed 16-byte key whose inner/outer pad blocks are
-// absorbed once. mac() only copies the two digest states, so checking one
-// ClientHello against many user secrets costs two short hashes per secret
-// instead of a full keyed HMAC setup. Byte-identical to hmac_sha256().
+// pre-XORed once and stored inline. mac() hashes through a thread-local digest
+// context with zero heap allocations. Byte-identical to hmac_sha256().
 class HmacSha256Key {
  public:
   explicit HmacSha256Key(std::span<const std::uint8_t, 16> key);
@@ -147,12 +149,17 @@ class HmacSha256Key {
   HmacSha256Key& operator=(const HmacSha256Key&) = delete;
 
   std::array<std::uint8_t, 32> mac(std::span<const std::uint8_t> data) const;
+  // HMAC-SHA256 over a || b || c without concatenating them.
+  std::array<std::uint8_t, 32> mac(std::span<const std::uint8_t> a,
+                                   std::span<const std::uint8_t> b,
+                                   std::span<const std::uint8_t> c) const;
   std::span<const std::uint8_t, 16> key() const noexcept { return key_; }
 
  private:
-  struct Impl;
-  std::unique_ptr<Impl> impl_;
+  std::array<std::uint8_t, 64> ipad_{};
+  std::array<std::uint8_t, 64> opad_{};
   std::array<std::uint8_t, 16> key_{};
+  bool valid_{false};
 };
 
 // Castagnoli CRC-32C (reflected polynomial 0x82F63B78), as negotiated by the ME
@@ -191,8 +198,7 @@ class AesCtr {
   void wipe();
 
  private:
-  struct Impl;
-  std::unique_ptr<Impl> impl_;
+  ::evp_cipher_ctx_st* ctx_{nullptr};
 };
 
 // AES-256-CBC without padding. The IV is carried across calls, so a single
@@ -215,8 +221,12 @@ class AesCbc {
   void wipe();
 
  private:
-  struct Impl;
-  std::unique_ptr<Impl> impl_;
+  void ensure(int requested);
+
+  ::evp_cipher_ctx_st* ctx_{nullptr};
+  std::array<std::uint8_t, 32> key_{};
+  std::array<std::uint8_t, 16> iv_{};
+  int mode_{0};  // 0 = uninitialised, 1 = encrypt, 2 = decrypt
 };
 
 }  // namespace crypto
@@ -440,6 +450,11 @@ class Socks5Client {
   // Empty username and password: no authentication (method 0); otherwise
   // only username/password (method 2) is offered. Each is at most 255 bytes.
   Socks5Client(Endpoint target, std::string username = {}, std::string password = {});
+  ~Socks5Client();
+  Socks5Client(Socks5Client&&) noexcept;
+  Socks5Client& operator=(Socks5Client&&) noexcept;
+  Socks5Client(const Socks5Client&) = delete;
+  Socks5Client& operator=(const Socks5Client&) = delete;
 
   // The greeting; call once, right after the TCP connect completed.
   [[nodiscard]] Bytes start();
@@ -456,12 +471,14 @@ class Socks5Client {
 
  private:
   enum class Stage { Method, Auth, Head, Address, Finished };
+  void wipe_credentials() noexcept;
   Status fail(std::string message);
   void advance(Bytes& out);
 
   Endpoint target_;
   std::string username_;
   std::string password_;
+  bool use_auth_{false};
   Stage stage_{Stage::Method};
   Status status_{Status::NeedMore};
   bool started_{false};
@@ -490,8 +507,10 @@ struct ServerHelloOptions {
   // fallback range. Clamped into [kServerFlightMin, kServerFlightMax].
   std::size_t app_data_min{0};
   std::size_t app_data_max{0};
-  // A pre-generated X25519 public key. When absent, a private key is drawn
-  // from the random source and its public key derived in place.
+  // A pre-generated single-use X25519 public key. When absent, a private key is
+  // drawn from the random source and its public key derived in place.
+  // WARNING: never reuse the same x25519_public across handshakes; repeating a
+  // ServerHello key share across connections is trivially fingerprintable.
   std::optional<std::array<std::uint8_t, 32>> x25519_public;
   // What the real server of the domain answers in its own ServerHello (the
   // masking probe measures it); the defaults are the unmeasured answer.
@@ -610,10 +629,12 @@ class FakeTlsConnection {
   // residue is bounded by Config limits. Returns ProtocolError on failure.
   //
   // Replay order: after the feed that first produces a ServerHello (state becomes
-  // Obfuscation), check client_hello().canonical_hmac (or digest) against the
-  // replay cache BEFORE sending to_client or forwarding any plaintext_out. If it
-  // is a replay, discard both and close. Do not use replay_key() before Ready:
-  // it is all-zero until the obfuscation handshake has been parsed.
+  // Obfuscation), check client_hello().canonical_hmac against the replay cache
+  // BEFORE sending to_client or forwarding any plaintext_out. If it is a replay,
+  // discard both and close. NEVER key the replay cache on client_hello().digest:
+  // digest[28..31] is XORed with the client timestamp and is malleable within
+  // the skew window. Do not use replay_key() before Ready: it is all-zero until
+  // the obfuscation handshake has been parsed.
   Status feed(std::span<const std::uint8_t> wire, std::vector<std::uint8_t>& to_client,
               std::vector<std::uint8_t>& plaintext_out);
 
@@ -683,16 +704,104 @@ class TransportDecoder {
   explicit TransportDecoder(Config config);  // throws for Abridged
   // Appends complete messages to out; unconsumed bytes stay buffered.
   Status feed(std::span<const std::uint8_t> wire, std::vector<Message>& out);
+  // Zero-copy incremental decode: invokes on_message(payload, quick_ack) for
+  // each complete frame without allocating a Message vector. Once ProtocolError
+  // is returned, the decoder is terminal and later calls return ProtocolError.
+  template <typename Callback>
+  Status feed_each(std::span<const std::uint8_t> wire, Callback&& on_message);
   std::size_t buffered() const;
   std::size_t retained_bytes() const;  // allocated capacity, not length
   // Releases an empty reassembly buffer; a partially buffered frame is kept.
   void release_idle();
 
  private:
+  static std::uint32_t read_u32_le(std::span<const std::uint8_t> src, std::size_t off) noexcept {
+    return static_cast<std::uint32_t>(src[off]) |
+           (static_cast<std::uint32_t>(src[off + 1]) << 8) |
+           (static_cast<std::uint32_t>(src[off + 2]) << 16) |
+           (static_cast<std::uint32_t>(src[off + 3]) << 24);
+  }
+  bool payload_keep_length(std::size_t len, std::size_t& keep) const noexcept {
+    keep = len;
+    if (tag_ == ProtoTag::Secure) {
+      keep -= len % 4;  // padded intermediate: receiver truncates padding
+      return keep != 0;
+    }
+    return len % 4 == 0;
+  }
+
   ProtoTag tag_;
   std::size_t max_message_;
   Bytes buffer_;
+  bool failed_{false};
 };
+
+template <typename Callback>
+Status TransportDecoder::feed_each(std::span<const std::uint8_t> wire, Callback&& on_message) {
+  if (failed_) return Status::ProtocolError;
+  bool emitted = false;
+
+  if (!buffer_.empty() && !wire.empty()) {
+    if (buffer_.size() < 4) {
+      const std::size_t take = std::min(4u - buffer_.size(), wire.size());
+      buffer_.insert(buffer_.end(), wire.begin(), wire.begin() + static_cast<std::ptrdiff_t>(take));
+      wire = wire.subspan(take);
+      if (buffer_.size() < 4) return Status::NeedMoreData;
+    }
+    const std::uint32_t word = read_u32_le(buffer_, 0);
+    const std::size_t len = word & 0x7fffffffu;
+    if (len == 0 || len > max_message_) {
+      failed_ = true;
+      return Status::ProtocolError;
+    }
+    const std::size_t need = 4u + len - buffer_.size();
+    const std::size_t take = std::min(need, wire.size());
+    buffer_.insert(buffer_.end(), wire.begin(), wire.begin() + static_cast<std::ptrdiff_t>(take));
+    wire = wire.subspan(take);
+    if (buffer_.size() < 4u + len) return Status::NeedMoreData;
+
+    std::size_t keep = 0;
+    if (!payload_keep_length(len, keep)) {
+      failed_ = true;
+      return Status::ProtocolError;
+    }
+    const bool quick_ack = (word & 0x80000000u) != 0;
+    on_message(std::span<const std::uint8_t>(buffer_).subspan(4, keep), quick_ack);
+    emitted = true;
+    buffer_.clear();
+    if (buffer_.capacity() > 64u * 1024u) Bytes().swap(buffer_);
+  }
+
+  if (buffer_.empty()) {
+    std::size_t pos = 0;
+    while (wire.size() - pos >= 4) {
+      const std::uint32_t word = read_u32_le(wire, pos);
+      const std::size_t len = word & 0x7fffffffu;
+      if (len == 0 || len > max_message_) {
+        failed_ = true;
+        buffer_.assign(wire.begin() + static_cast<std::ptrdiff_t>(pos), wire.end());
+        return Status::ProtocolError;
+      }
+      if (wire.size() - pos - 4 < len) break;
+
+      std::size_t keep = 0;
+      if (!payload_keep_length(len, keep)) {
+        failed_ = true;
+        buffer_.assign(wire.begin() + static_cast<std::ptrdiff_t>(pos), wire.end());
+        return Status::ProtocolError;
+      }
+      const bool quick_ack = (word & 0x80000000u) != 0;
+      on_message(wire.subspan(pos + 4, keep), quick_ack);
+      emitted = true;
+      pos += 4u + len;
+    }
+    if (pos < wire.size()) {
+      buffer_.assign(wire.begin() + static_cast<std::ptrdiff_t>(pos), wire.end());
+    }
+  }
+
+  return emitted ? Status::Ok : Status::NeedMoreData;
+}
 
 // Appends one framed server->client message. For Secure, 0..kSecureMaxPadding
 // random padding bytes are added when `random` is non-null (zero otherwise).

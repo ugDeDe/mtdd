@@ -13,7 +13,6 @@
 #include "mtdd/protocol.hpp"
 
 #include <algorithm>
-#include <cctype>
 
 namespace mtdd::protocol {
 namespace {
@@ -36,27 +35,40 @@ void append_hex16(std::string& out, std::uint16_t value) {
   out.push_back(kHex[value & 15]);
 }
 
-std::string join(const std::vector<std::uint16_t>& values) {
-  std::string out;
-  out.reserve(values.size() * 5);
-  for (const auto value : values) {
-    if (!out.empty()) out.push_back(',');
-    append_hex16(out, value);
+void append_joined(std::string& out, const std::vector<std::uint16_t>& values) {
+  for (std::size_t i = 0; i < values.size(); ++i) {
+    if (i != 0) out.push_back(',');
+    append_hex16(out, values[i]);
   }
-  return out;
 }
 
-std::string hash12(const std::string& text) {
-  if (text.empty()) return "000000000000";
+void append_hash12(std::string& out, std::string_view text) {
+  if (text.empty()) {
+    out.append("000000000000", 12);
+    return;
+  }
   const auto digest = crypto::sha256(
-      std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(text.data()), text.size()));
-  std::string out;
-  out.reserve(12);
+      std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(text.data()),
+                                    text.size()));
   for (std::size_t i = 0; i < 6; ++i) {
     out.push_back(kHex[digest[i] >> 4]);
     out.push_back(kHex[digest[i] & 15]);
   }
-  return out;
+}
+
+int version_rank(std::uint16_t version) noexcept {
+  switch (version) {
+    case 0x0304: return 9;  // TLS 1.3
+    case 0x0303: return 8;  // TLS 1.2
+    case 0x0302: return 7;  // TLS 1.1
+    case 0x0301: return 6;  // TLS 1.0
+    case 0x0300: return 5;  // SSL 3.0
+    case 0x0200: return 4;  // SSL 2.0
+    case 0xfefc: return 3;  // DTLS 1.3
+    case 0xfefd: return 2;  // DTLS 1.2
+    case 0xfeff: return 1;  // DTLS 1.0
+    default: return 0;
+  }
 }
 
 const char* version_text(std::uint16_t version) noexcept {
@@ -80,7 +92,10 @@ void append_count(std::string& out, std::size_t count) {
   out.push_back(static_cast<char>('0' + count % 10));
 }
 
-bool alnum(char c) noexcept { return std::isalnum(static_cast<unsigned char>(c)) != 0; }
+bool alnum(char c) noexcept {
+  const auto uc = static_cast<unsigned char>(c);
+  return (uc >= '0' && uc <= '9') || (uc >= 'A' && uc <= 'Z') || (uc >= 'a' && uc <= 'z');
+}
 
 }  // namespace
 
@@ -93,7 +108,7 @@ std::optional<ClientHelloFields> parse_client_hello_fields(std::span<const std::
   if (record.size() != 5 + rec_len) return std::nullopt;
   const std::size_t hs_len = (static_cast<std::size_t>(record[6]) << 16) |
                              (static_cast<std::size_t>(record[7]) << 8) | record[8];
-  if (9 + hs_len > record.size()) return std::nullopt;
+  if (9 + hs_len != record.size()) return std::nullopt;
   const std::size_t end = 9 + hs_len;
 
   ClientHelloFields out;
@@ -116,7 +131,7 @@ std::optional<ClientHelloFields> parse_client_hello_fields(std::span<const std::
   if (pos + 2 > end) return std::nullopt;
   const std::size_t ext_len = rd16(record, pos);
   pos += 2;
-  if (pos + ext_len > end) return std::nullopt;
+  if (pos + ext_len != end) return std::nullopt;
   const std::size_t ext_end = pos + ext_len;
   while (pos + 4 <= ext_end) {
     const std::uint16_t type = rd16(record, pos);
@@ -157,10 +172,16 @@ std::optional<ClientHelloFields> parse_client_hello_fields(std::span<const std::
 
 std::string ja4(const ClientHelloFields& hello) {
   std::uint16_t version = 0;
+  int best_rank = 0;
   for (const auto value : hello.supported_versions) {
-    if (!grease(value)) version = std::max(version, value);
+    if (grease(value)) continue;
+    const int rank = version_rank(value);
+    if (rank > best_rank) {
+      best_rank = rank;
+      version = value;
+    }
   }
-  if (version == 0) version = hello.legacy_version;
+  if (best_rank == 0) version = hello.legacy_version;
 
   std::vector<std::uint16_t> ciphers;
   ciphers.reserve(hello.ciphers.size());
@@ -206,15 +227,21 @@ std::string ja4(const ClientHelloFields& hello) {
 
   std::sort(ciphers.begin(), ciphers.end());
   std::sort(extensions.begin(), extensions.end());
+
+  std::string scratch;
+  scratch.reserve(std::max(ciphers.size(), extensions.size() + signatures.size() + 1) * 5);
+  append_joined(scratch, ciphers);
   out.push_back('_');
-  out += hash12(join(ciphers));
-  out.push_back('_');
-  std::string c = join(extensions);
+  append_hash12(out, scratch);
+
+  scratch.clear();
+  append_joined(scratch, extensions);
   if (!signatures.empty()) {
-    c.push_back('_');
-    c += join(signatures);
+    scratch.push_back('_');
+    append_joined(scratch, signatures);
   }
-  out += hash12(c);
+  out.push_back('_');
+  append_hash12(out, scratch);
   return out;
 }
 

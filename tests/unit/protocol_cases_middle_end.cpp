@@ -1185,6 +1185,48 @@ TEST(MiddleEnd, ConfigValidation) {
   cfg = me_config();
   cfg.advertised.port = 0;
   EXPECT_THROW(MiddleEndSession(cfg, std::make_unique<TestSink>()), std::invalid_argument);
+  cfg = me_config();
+  cfg.max_frame = 0x7fffff01u;
+  EXPECT_THROW(MiddleEndSession(cfg, std::make_unique<TestSink>()), std::invalid_argument);
+}
+
+TEST(MiddleEnd, EmptyProxyAnsIsSkippedWithoutFailingSession) {
+  auto r = make_ready();
+  auto* sink = dynamic_cast<TestSink*>(r.session->sink());
+  ASSERT_NE(sink, nullptr);
+  Bytes empty_ans = cat({from_hex("0dda0344"), le32(0), Bytes(kConnId.begin(), kConnId.end())});
+  Bytes real_ans = cat({from_hex("0dda0344"), le32(0), Bytes(kConnId.begin(), kConnId.end()),
+                        from_hex("11223344")});
+  std::vector<std::uint8_t> to_me;
+  ASSERT_EQ(r.session->feed(cat({me_encrypted_frame(*r.read_enc, 0, empty_ans),
+                                 me_encrypted_frame(*r.read_enc, 1, real_ans)}),
+                            to_me),
+            Status::Ok);
+  EXPECT_EQ(r.session->state(), MiddleEndSession::State::Ready);
+  ASSERT_EQ(sink->data.size(), 1u);
+  EXPECT_EQ(sink->data[0].payload, from_hex("11223344"));
+}
+
+TEST(MiddleEnd, EncodeClientMessageClearsPriorLocalErrorAndGrowsGeometrically) {
+  auto r = make_ready();
+  Bytes out;
+  EXPECT_EQ(r.session->encode_client_message(from_hex("010203"), kPeer, ProtoTag::Secure, false, out),
+            Status::ProtocolError);
+  EXPECT_FALSE(r.session->error().empty());
+
+  const Bytes payload(256, 0x5a);
+  std::size_t reallocations = 0;
+  for (int i = 0; i < 256; ++i) {
+    const std::size_t cap_before = out.capacity();
+    ASSERT_EQ(r.session->encode_client_message(payload, kPeer, ProtoTag::Secure, false, out),
+              Status::Ok);
+    if (i == 0) {
+      EXPECT_TRUE(r.session->error().empty());
+    }
+    if (out.capacity() != cap_before) ++reallocations;
+  }
+  EXPECT_LE(reallocations, 16u);
+  EXPECT_EQ(r.session->state(), MiddleEndSession::State::Ready);
 }
 
 }  // namespace mtdd::protocol

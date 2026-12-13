@@ -309,22 +309,26 @@ TEST(TransportFastPath, IntermediateRejectsMisalignedLength) {
 
 // ---------------------- error after a successfully read frame --------------
 
-TEST(TransportFastPath, ProtocolErrorAfterGoodFrameKeepsBaselineBufferedBytes) {
+TEST(TransportFastPath, ProtocolErrorAfterGoodFrameDoesNotCopyEmittedFrames) {
   TransportDecoder dec({ProtoTag::Intermediate, 64});
   Messages msgs;
   const Bytes good = intermediate_frame(from_hex("01020304"));
-  const Bytes wire = cat({good, le32(0)});
+  const Bytes bad = le32(0);
+  const Bytes wire = cat({good, bad});
 
   EXPECT_EQ(dec.feed(wire, msgs), Status::ProtocolError);
   ASSERT_EQ(msgs.size(), 1u) << "already decoded frames stay delivered";
   EXPECT_EQ(msgs[0].data, from_hex("01020304"));
-  // Baseline behaviour: an error returns before the prefix erase, so the whole
-  // appended stream remains observable through buffered().
-  EXPECT_EQ(dec.buffered(), wire.size());
-  EXPECT_GE(dec.retained_bytes(), wire.size());
+  // Only the unconsumed failing suffix is retained; already-emitted frames are
+  // never copied into buffer_.
+  EXPECT_EQ(dec.buffered(), bad.size());
+  EXPECT_GE(dec.retained_bytes(), bad.size());
+  // Terminal: further feeds return ProtocolError without re-emitting frames.
+  EXPECT_EQ(dec.feed(good, msgs), Status::ProtocolError);
+  EXPECT_EQ(msgs.size(), 1u);
 }
 
-TEST(TransportFastPath, PaddingErrorAfterGoodFrameKeepsBaselineBufferedBytes) {
+TEST(TransportFastPath, PaddingErrorAfterGoodFrameDoesNotCopyEmittedFrames) {
   TransportDecoder dec({ProtoTag::Secure, 64});
   Messages msgs;
   const Bytes good = secure_frame(from_hex("11223344"), 2);
@@ -335,7 +339,7 @@ TEST(TransportFastPath, PaddingErrorAfterGoodFrameKeepsBaselineBufferedBytes) {
   EXPECT_EQ(dec.feed(wire, msgs), Status::ProtocolError);
   ASSERT_EQ(msgs.size(), 1u);
   EXPECT_EQ(msgs[0].data, from_hex("11223344"));
-  EXPECT_EQ(dec.buffered(), wire.size());
+  EXPECT_EQ(dec.buffered(), bad.size());
 }
 
 TEST(TransportFastPath, ErrorWithExistingTailKeepsBaselineBufferedBytes) {
@@ -668,10 +672,10 @@ std::vector<BranchCase> branch_cases() {
                    {Status::NeedMoreData, 7, {}, {}}, 0});
   cases.push_back({"good_then_zero_length", ProtoTag::Intermediate, kMax,
                    cat({intermediate_frame(p4), le32(0)}),
-                   {Status::ProtocolError, 12, {p4}, {false}}, 8});
+                   {Status::ProtocolError, 4, {p4}, {false}}, 8});
   cases.push_back({"good_then_complete_misaligned", ProtoTag::Intermediate, kMax,
                    cat({intermediate_frame(p4), le32(6), pattern(6, 0x5a)}),
-                   {Status::ProtocolError, 18, {p4}, {false}}, 8});
+                   {Status::ProtocolError, 10, {p4}, {false}}, 8});
   cases.push_back({"misaligned_header_only", ProtoTag::Intermediate, kMax, le32(6),
                    {Status::NeedMoreData, 4, {}, {}}, 0});
   cases.push_back({"good_then_incomplete_misaligned", ProtoTag::Intermediate, kMax,
@@ -707,8 +711,7 @@ TEST(TransportBranches, FastAndBufferedPathsAgreeOnEverySplit) {
             << test.name << " prefix=" << prefix;
       }
       if (buffered.status == Status::ProtocolError) {
-        const std::size_t erased = prefix - buffered.first_feed_buffered;
-        EXPECT_EQ(buffered.buffered, test.stream.size() - erased)
+        EXPECT_EQ(buffered.buffered, test.stream.size() - test.error_offset)
             << test.name << " prefix=" << prefix;
       } else {
         EXPECT_EQ(buffered.buffered, fast.buffered) << test.name << " prefix=" << prefix;
@@ -761,6 +764,49 @@ TEST(TransportBranches, BufferedPathOwnsPayloadAndRetainedTail) {
   ASSERT_EQ(messages.size(), 1u);
   EXPECT_EQ(messages[0].data, pattern(24, 0x60));
   EXPECT_EQ(decoder.buffered(), 0u);
+}
+
+TEST(TransportBranches, BufferedTailOnlyCompletesSingleFrameBeforeDirectDecode) {
+  TransportDecoder decoder({ProtoTag::Intermediate, 1u << 20});
+  const Bytes first = intermediate_frame(pattern(8, 0x11));
+  Bytes rest;
+  for (int i = 0; i < 32; ++i) {
+    rest = cat({rest, intermediate_frame(pattern(256, static_cast<std::uint8_t>(i)))});
+  }
+  Messages msgs;
+  ASSERT_EQ(decoder.feed(std::span<const std::uint8_t>(first).first(3), msgs),
+            Status::NeedMoreData);
+  const Bytes second_feed = cat({std::span<const std::uint8_t>(first).subspan(3), rest});
+  ASSERT_EQ(decoder.feed(second_feed, msgs), Status::Ok);
+  ASSERT_EQ(msgs.size(), 33u);
+  EXPECT_EQ(msgs[0].data, pattern(8, 0x11));
+  EXPECT_EQ(msgs[32].data, pattern(256, 31));
+  EXPECT_EQ(decoder.buffered(), 0u);
+  // Only the 12-byte first frame touched buffer_; the 32 following 260-byte
+  // frames were decoded directly from `second_feed` without growing buffer_.
+  EXPECT_LT(decoder.retained_bytes(), 128u);
+}
+
+TEST(TransportBranches, FeedEachDecodesZeroCopyAndBecomesTerminalOnError) {
+  TransportDecoder decoder({ProtoTag::Secure, 64});
+  const Bytes p1 = pattern(8, 0x20);
+  const Bytes p2 = pattern(12, 0x40);
+  const Bytes wire = cat({secure_frame(p1, 2, false), secure_frame(p2, 1, true), le32(0)});
+  std::vector<Bytes> seen;
+  std::vector<bool> acks;
+  const Status st = decoder.feed_each(wire, [&](std::span<const std::uint8_t> payload, bool qa) {
+    seen.emplace_back(payload.begin(), payload.end());
+    acks.push_back(qa);
+  });
+  EXPECT_EQ(st, Status::ProtocolError);
+  ASSERT_EQ(seen.size(), 2u);
+  EXPECT_EQ(seen[0], p1);
+  EXPECT_EQ(seen[1], p2);
+  EXPECT_EQ(acks, (std::vector<bool>{false, true}));
+  EXPECT_EQ(decoder.buffered(), 4u);
+  EXPECT_EQ(decoder.feed_each(secure_frame(p1, 0), [&](std::span<const std::uint8_t>, bool) {
+    ADD_FAILURE() << "callback must not run after terminal error";
+  }), Status::ProtocolError);
 }
 
 }  // namespace mtdd::protocol

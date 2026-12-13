@@ -244,4 +244,31 @@ TEST(ProxyHeader, EncodedV2RoundTripsThroughTheScanner) {
   EXPECT_EQ(scan.source->port, 40001);
 }
 
+TEST(ProxyHeader, V2RejectsUnknownFamProtoAndShortBodyAtPrefix) {
+  // All 7 valid spec fam_proto values are accepted (0x32 included).
+  EXPECT_EQ(scan_proxy_header(v2(0x21, 0x32, Bytes(216, 0))).status, Scan::Ok);
+
+  // Unknown fam_proto bytes are rejected as soon as byte 13 arrives.
+  for (const std::uint8_t bad_fam : {std::uint8_t{0x01}, std::uint8_t{0x13},
+                                     std::uint8_t{0x23}, std::uint8_t{0x33},
+                                     std::uint8_t{0x41}, std::uint8_t{0xff}}) {
+    Bytes prefix = kV2Signature;
+    prefix.push_back(0x21);
+    prefix.push_back(bad_fam);
+    EXPECT_EQ(scan_proxy_header(prefix).status, Scan::Invalid) << int(bad_fam);
+  }
+
+  // Short declared body length is rejected on the 16-byte prefix before any body arrives.
+  for (const auto [fam, short_len] : std::vector<std::pair<std::uint8_t, std::uint16_t>>{
+           {0x11, 11}, {0x12, 11}, {0x21, 35}, {0x22, 35}, {0x31, 215}, {0x32, 215}}) {
+    Bytes prefix = kV2Signature;
+    prefix.push_back(0x21);
+    prefix.push_back(fam);
+    prefix.push_back(static_cast<std::uint8_t>(short_len >> 8));
+    prefix.push_back(static_cast<std::uint8_t>(short_len));
+    ASSERT_EQ(prefix.size(), 16u);
+    EXPECT_EQ(scan_proxy_header(prefix).status, Scan::Invalid) << int(fam);
+  }
+}
+
 }  // namespace mtdd::protocol

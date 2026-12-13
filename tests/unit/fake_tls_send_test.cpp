@@ -1,10 +1,12 @@
 #include <gtest/gtest.h>
+#include <sys/mman.h>
 
 #include "../support/fake_tls_fixture.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
+#include <memory>
 #include <new>
 
 namespace {
@@ -350,6 +352,29 @@ TEST(FakeTlsSend, AliasedInputSurvivesOutputReallocation) {
         offset += 5 + length;
     }
     EXPECT_EQ(decoded, expected);
+}
+
+TEST(FakeTlsSend, SendTransportMessageRejectsOver31BitLength) {
+    auto connection = ready_fake_tls();
+    const std::size_t oversize = 0x80000000u;
+    void* mapping = mmap(nullptr, oversize, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    ASSERT_NE(mapping, MAP_FAILED);
+    const auto unmap = [oversize](std::uint8_t* ptr) { (void)munmap(ptr, oversize); };
+    const std::unique_ptr<std::uint8_t, decltype(unmap)> memory(
+        static_cast<std::uint8_t*>(mapping), unmap);
+    Bytes output{0xaa};
+    std::size_t open = protocol::FakeTlsConnection::kNoOpenRecord;
+    const protocol::RandomFn zero_rng([](std::span<std::uint8_t> out) {
+        std::fill(out.begin(), out.end(), 0);
+    });
+    EXPECT_THROW(
+        (void)connection.send_transport_message(
+            protocol::ProtoTag::Intermediate,
+            std::span<const std::uint8_t>(memory.get(), oversize), output, zero_rng, &open),
+        std::length_error);
+    EXPECT_EQ(output, Bytes{0xaa});
+    EXPECT_EQ(open, protocol::FakeTlsConnection::kNoOpenRecord);
 }
 
 } // namespace

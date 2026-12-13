@@ -7,22 +7,6 @@
 namespace mtdd::protocol {
 namespace {
 
-void put(Bytes& out, std::span<const std::uint8_t> data) {
-  out.insert(out.end(), data.begin(), data.end());
-}
-
-void put16(Bytes& out, std::uint16_t v) {
-  out.push_back(static_cast<std::uint8_t>(v));
-  out.push_back(static_cast<std::uint8_t>(v >> 8));
-}
-
-void put32(Bytes& out, std::uint32_t v) {
-  out.push_back(static_cast<std::uint8_t>(v));
-  out.push_back(static_cast<std::uint8_t>(v >> 8));
-  out.push_back(static_cast<std::uint8_t>(v >> 16));
-  out.push_back(static_cast<std::uint8_t>(v >> 24));
-}
-
 // KDF uses the IPv4 address in reversed (little-endian) octet order.
 std::array<std::uint8_t, 4> kdf_ipv4(const Endpoint& e) {
   return {e.address[3], e.address[2], e.address[1], e.address[0]};
@@ -108,63 +92,88 @@ MiddleProxyKeys derive_middle_proxy_keys(const MiddleProxyKdfInput& input) {
   // str := nonce_server.nonce_client.client_timestamp.server_ip.client_port.
   //        ("SERVER"/"CLIENT").client_ip.server_port.secret.nonce_server.
   //        [client_ipv6.server_ipv6].nonce_client
+  // Max length: 16+16+4+4+2+6+4+2+392+16+32+16 = 510 <= 512 bytes.
   // key := MD5(str+1)[0..12] || SHA1(str)
   // iv  := MD5(str+2)
-  Bytes s;
-  s.reserve(16 + 16 + 4 + 4 + 2 + 6 + 4 + 2 + input.secret.size() + 16 + 32 + 16);
-  put(s, input.nonce_server);
-  put(s, input.nonce_client);
-  put32(s, input.client_timestamp);
+  std::array<std::uint8_t, 512> buf{};
+  std::array<std::uint8_t, 16> md5_tmp{};
+  std::array<std::uint8_t, 20> sha1_tmp{};
+  struct Wipe {
+    std::array<std::uint8_t, 512>& buf;
+    std::array<std::uint8_t, 16>& md5_tmp;
+    std::array<std::uint8_t, 20>& sha1_tmp;
+    ~Wipe() {
+      crypto::secure_zero(buf);
+      crypto::secure_zero(md5_tmp);
+      crypto::secure_zero(sha1_tmp);
+    }
+  } wipe{buf, md5_tmp, sha1_tmp};
+
+  std::size_t pos = 0;
+  const auto write_bytes = [&](std::span<const std::uint8_t> data) {
+    std::memcpy(buf.data() + pos, data.data(), data.size());
+    pos += data.size();
+  };
+  const auto write16 = [&](std::uint16_t v) {
+    buf[pos++] = static_cast<std::uint8_t>(v);
+    buf[pos++] = static_cast<std::uint8_t>(v >> 8);
+  };
+  const auto write32 = [&](std::uint32_t v) {
+    buf[pos++] = static_cast<std::uint8_t>(v);
+    buf[pos++] = static_cast<std::uint8_t>(v >> 8);
+    buf[pos++] = static_cast<std::uint8_t>(v >> 16);
+    buf[pos++] = static_cast<std::uint8_t>(v >> 24);
+  };
+
+  constexpr std::array<std::uint8_t, 4> kZero4{};
+  constexpr std::array<std::uint8_t, 6> kClientPurpose{'C', 'L', 'I', 'E', 'N', 'T'};
+  constexpr std::array<std::uint8_t, 6> kServerPurpose{'S', 'E', 'R', 'V', 'E', 'R'};
+
+  write_bytes(input.nonce_server);
+  write_bytes(input.nonce_client);
+  write32(input.client_timestamp);
   if (input.server.ipv6) {
-    put(s, std::array<std::uint8_t, 4>{});
+    write_bytes(kZero4);
   } else {
-    auto ip = kdf_ipv4(input.server);
-    put(s, ip);
+    const auto ip = kdf_ipv4(input.server);
+    write_bytes(ip);
   }
-  put16(s, input.local.port);
-  const std::uint8_t purpose[6] = {'C', 'L', 'I', 'E', 'N', 'T'};
-  put(s, purpose);
+  write16(input.local.port);
+  const std::size_t purpose_offset = pos;
+  write_bytes(kClientPurpose);
   if (input.local.ipv6) {
-    put(s, std::array<std::uint8_t, 4>{});
+    write_bytes(kZero4);
   } else {
-    auto ip = kdf_ipv4(input.local);
-    put(s, ip);
+    const auto ip = kdf_ipv4(input.local);
+    write_bytes(ip);
   }
-  put16(s, input.server.port);
-  put(s, input.secret);
-  put(s, input.nonce_server);
+  write16(input.server.port);
+  write_bytes(input.secret);
+  write_bytes(input.nonce_server);
   if (input.server.ipv6) {
-    put(s, input.local.address);
-    put(s, input.server.address);
+    write_bytes(input.local.address);
+    write_bytes(input.server.address);
   }
-  put(s, input.nonce_client);
+  write_bytes(input.nonce_client);
 
-  auto md5_all = crypto::md5(std::span<const std::uint8_t>(s).subspan(1));
-  auto sha1_all = crypto::sha1(s);
-
+  const auto kdf_span = std::span<const std::uint8_t>(buf).first(pos);
   MiddleProxyKeys keys;
-  std::copy_n(md5_all.begin(), 12, keys.write_key.begin());
-  std::copy(sha1_all.begin(), sha1_all.end(), keys.write_key.begin() + 12);
-  keys.write_iv = crypto::md5(std::span<const std::uint8_t>(s).subspan(2));
-  crypto::secure_zero(md5_all);
-  crypto::secure_zero(sha1_all);
 
-  // Recompute the read direction with the purpose flipped to SERVER. MTProxy
-  // flips the six purpose bytes in place and re-hashes the same buffer.
-  Bytes s_server = s;
-  std::copy_n(purpose, 6, s_server.begin() + 42);
-  const std::uint8_t server_purpose[6] = {'S', 'E', 'R', 'V', 'E', 'R'};
-  std::copy_n(server_purpose, 6, s_server.begin() + 42);
-  auto md5_srv = crypto::md5(std::span<const std::uint8_t>(s_server).subspan(1));
-  auto sha1_srv = crypto::sha1(s_server);
-  std::copy_n(md5_srv.begin(), 12, keys.read_key.begin());
-  std::copy(sha1_srv.begin(), sha1_srv.end(), keys.read_key.begin() + 12);
-  keys.read_iv = crypto::md5(std::span<const std::uint8_t>(s_server).subspan(2));
-  crypto::secure_zero(md5_srv);
-  crypto::secure_zero(sha1_srv);
+  md5_tmp = crypto::md5(kdf_span.subspan(1));
+  sha1_tmp = crypto::sha1(kdf_span);
+  std::copy_n(md5_tmp.begin(), 12, keys.write_key.begin());
+  std::copy(sha1_tmp.begin(), sha1_tmp.end(), keys.write_key.begin() + 12);
+  keys.write_iv = crypto::md5(kdf_span.subspan(2));
 
-  crypto::secure_zero(s);
-  crypto::secure_zero(s_server);
+  // Flip the six purpose bytes in place from CLIENT to SERVER and re-hash.
+  std::copy(kServerPurpose.begin(), kServerPurpose.end(),
+            buf.begin() + static_cast<std::ptrdiff_t>(purpose_offset));
+  md5_tmp = crypto::md5(kdf_span.subspan(1));
+  sha1_tmp = crypto::sha1(kdf_span);
+  std::copy_n(md5_tmp.begin(), 12, keys.read_key.begin());
+  std::copy(sha1_tmp.begin(), sha1_tmp.end(), keys.read_key.begin() + 12);
+  keys.read_iv = crypto::md5(kdf_span.subspan(2));
+
   return keys;
 }
 

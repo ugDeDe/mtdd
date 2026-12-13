@@ -958,7 +958,8 @@ TEST(FakeTls, ReadyRecordsAnySplitDecryptInPlaceOfCopy) {
     c.skip(64);
     c.apply(stream);
   }
-  // Records of uneven sizes with a ChangeCipherSpec in the middle.
+  // Records of uneven sizes; CCS is sent during Obfuscation before the
+  // obfuscation handshake (CCS in Ready is a protocol error per RFC 8446).
   Bytes records;
   const std::size_t sizes[] = {1, 300, 16384, 7, 9000, 2};
   std::size_t off = 0;
@@ -966,7 +967,6 @@ TEST(FakeTls, ReadyRecordsAnySplitDecryptInPlaceOfCopy) {
     const std::size_t n = std::min(sizes[i % 6], stream.size() - off);
     records = cat({records, tls_wrap(0x17, std::span<const std::uint8_t>(stream).subspan(off, n))});
     off += n;
-    if (i == 3) records = cat({records, tls_wrap(0x14, from_hex("01"))});
   }
   for (const std::size_t chunk : {std::size_t{1}, std::size_t{3}, std::size_t{7}, std::size_t{4096},
                                   records.size()}) {
@@ -978,7 +978,9 @@ TEST(FakeTls, ReadyRecordsAnySplitDecryptInPlaceOfCopy) {
     FakeTlsConnection conn(cfg);
     std::vector<std::uint8_t> to_client, plain;
     ASSERT_EQ(conn.feed(hello, to_client, plain), Status::Ok);
-    ASSERT_NE(conn.feed(tls_wrap(0x17, obf.wire), to_client, plain), Status::ProtocolError);
+    ASSERT_NE(conn.feed(cat({tls_wrap(0x14, from_hex("01")), tls_wrap(0x17, obf.wire)}),
+                        to_client, plain),
+              Status::ProtocolError);
     ASSERT_EQ(conn.state(), FakeTlsConnection::State::Ready);
     Bytes got;
     for (std::size_t pos = 0; pos < records.size(); pos += chunk) {
@@ -1294,6 +1296,221 @@ TEST(RawObfuscation, PlaintextLimitAndNoSendBeforeReady) {
   std::vector<std::uint8_t> to_client, plain;
   const Bytes wire = cat({obf.wire, Bytes(65, 0)});
   EXPECT_EQ(conn.feed(wire, to_client, plain), Status::ProtocolError);
+}
+
+TEST(Crypto, HmacSha256KeyThreeSegmentAndMovedFrom) {
+  A16 key{};
+  for (std::size_t i = 0; i < key.size(); ++i) key[i] = static_cast<std::uint8_t>(i * 11 + 3);
+  crypto::HmacSha256Key keyed(key);
+  const Bytes a = from_hex("0102030405060708090a0b");
+  const Bytes b(32, 0x00);
+  const Bytes c = from_hex("a1a2a3a4a5a6a7a8a9aaabacadaeaf");
+  const Bytes joined = cat({a, b, c});
+  EXPECT_EQ(keyed.mac(a, b, c), crypto::hmac_sha256(key, joined));
+  EXPECT_EQ(keyed.mac({}, b, c), crypto::hmac_sha256(key, cat({b, c})));
+  EXPECT_EQ(keyed.mac(a, {}, {}), crypto::hmac_sha256(key, a));
+  crypto::HmacSha256Key moved(std::move(keyed));
+  EXPECT_EQ(moved.mac(a, b, c), crypto::hmac_sha256(key, joined));
+  EXPECT_THROW((void)keyed.mac(a), std::runtime_error);
+}
+
+TEST(FakeTls, ClientHelloWipeResetsCipherAndPq) {
+  auto rec = make_client_hello(kSecret, static_cast<std::uint32_t>(kNow), 0x11ec, 1216);
+  // Change first cipher suite from 1301 to 1303 and reseal.
+  rec[78] = 0x13;
+  rec[79] = 0x03;
+  reseal_client_hello(rec, kSecret, static_cast<std::uint32_t>(kNow));
+  ClientHelloInfo info;
+  ASSERT_EQ(validate_client_hello(rec, kSecret, kNow, 120, info), HelloStatus::Ok);
+  ASSERT_EQ(info.cipher, 0x1303);
+  ASSERT_TRUE(info.offers_pq);
+  info.wipe();
+  EXPECT_EQ(info.cipher, 0x1301);
+  EXPECT_FALSE(info.offers_pq);
+  EXPECT_FALSE(info.offers_x25519);
+  EXPECT_EQ(info.tls13_suites, 0u);
+  EXPECT_EQ(info.secret, A16{});
+}
+
+TEST(FakeTls, ClientHelloRejectsTrailingBytesAndEmptyCompression) {
+  // Trailing bytes after extensions block.
+  Bytes trailing = from_hex(kClientHelloHex);
+  trailing.push_back(0x00);
+  const std::size_t rec_len = trailing.size() - 5;
+  trailing[3] = static_cast<std::uint8_t>(rec_len >> 8);
+  trailing[4] = static_cast<std::uint8_t>(rec_len);
+  const std::size_t hs_len = rec_len - 4;
+  trailing[6] = static_cast<std::uint8_t>(hs_len >> 16);
+  trailing[7] = static_cast<std::uint8_t>(hs_len >> 8);
+  trailing[8] = static_cast<std::uint8_t>(hs_len);
+  reseal_client_hello(trailing, kSecret, static_cast<std::uint32_t>(kNow));
+  ClientHelloInfo info;
+  EXPECT_EQ(validate_client_hello(trailing, kSecret, kNow, 120, info), HelloStatus::Invalid);
+
+  // Zero-length compression_methods (offset 82 in kClientHelloHex: 01 00 -> 00).
+  Bytes zero_comp = from_hex(kClientHelloHex);
+  ASSERT_EQ(zero_comp[82], 0x01);
+  ASSERT_EQ(zero_comp[83], 0x00);
+  zero_comp[82] = 0x00;
+  zero_comp.erase(zero_comp.begin() + 83);
+  const std::size_t r2 = zero_comp.size() - 5;
+  zero_comp[3] = static_cast<std::uint8_t>(r2 >> 8);
+  zero_comp[4] = static_cast<std::uint8_t>(r2);
+  const std::size_t h2 = r2 - 4;
+  zero_comp[6] = static_cast<std::uint8_t>(h2 >> 16);
+  zero_comp[7] = static_cast<std::uint8_t>(h2 >> 8);
+  zero_comp[8] = static_cast<std::uint8_t>(h2);
+  reseal_client_hello(zero_comp, kSecret, static_cast<std::uint32_t>(kNow));
+  EXPECT_EQ(validate_client_hello(zero_comp, kSecret, kNow, 120, info), HelloStatus::Invalid);
+}
+
+TEST(FakeTls, ClientHelloSniRejectsBadListLength) {
+  Bytes hello = make_client_hello(kSecret, static_cast<std::uint32_t>(kNow), 0x001d, 32, 0x1301,
+                                  "Example.COM");
+  EXPECT_EQ(client_hello_sni(hello), std::optional<std::string>("example.com"));
+  // Corrupt the 2-byte server_name_list length (sni is the last extension in make_client_hello).
+  const std::size_t sni_name_len = std::string_view("Example.COM").size();
+  const std::size_t list_len_pos = hello.size() - sni_name_len - 3 - 2;
+  hello[list_len_pos + 1] = static_cast<std::uint8_t>(hello[list_len_pos + 1] - 1);
+  EXPECT_FALSE(client_hello_sni(hello).has_value());
+}
+
+TEST(FakeTls, OversizeClientHelloRejectedOnFiveByteHeader) {
+  FakeTlsConnection::Config cfg;
+  cfg.secret = kSecret;
+  CountingRng rng;
+  cfg.random = rng.fn();
+  cfg.clock = [] { return kNow; };
+  cfg.max_client_hello = 512;
+  FakeTlsConnection conn(cfg);
+  std::vector<std::uint8_t> to_client, plain;
+  // Only 5 header bytes declaring 513 bytes (no body sent yet): must fail immediately.
+  const Bytes header{0x16, 0x03, 0x01, 0x02, 0x01};
+  EXPECT_EQ(conn.feed(header, to_client, plain), Status::ProtocolError);
+  EXPECT_EQ(conn.state(), FakeTlsConnection::State::Failed);
+}
+
+TEST(FakeTls, ChangeCipherSpecValidationAndStateEnforcement) {
+  const Bytes hello = from_hex(kClientHelloHex);
+  const auto obf = make_client_obfuscation(kSecret, 0xdddddddd, 2);
+  const auto make_conn = [] {
+    FakeTlsConnection::Config cfg;
+    cfg.secret = kSecret;
+    cfg.random = [](std::span<std::uint8_t> out) { std::fill(out.begin(), out.end(), 0x42); };
+    cfg.clock = [] { return kNow; };
+    return FakeTlsConnection(cfg);
+  };
+  // Invalid CCS body value.
+  {
+    auto conn = make_conn();
+    Bytes to_client, plain;
+    ASSERT_EQ(conn.feed(hello, to_client, plain), Status::Ok);
+    EXPECT_EQ(conn.feed(tls_wrap(0x14, from_hex("02")), to_client, plain), Status::ProtocolError);
+  }
+  // Invalid CCS body length (2 bytes).
+  {
+    auto conn = make_conn();
+    Bytes to_client, plain;
+    ASSERT_EQ(conn.feed(hello, to_client, plain), Status::Ok);
+    EXPECT_EQ(conn.feed(tls_wrap(0x14, from_hex("0101")), to_client, plain), Status::ProtocolError);
+  }
+  // Duplicate CCS in Obfuscation.
+  {
+    auto conn = make_conn();
+    Bytes to_client, plain;
+    ASSERT_EQ(conn.feed(hello, to_client, plain), Status::Ok);
+    const Bytes two_ccs = cat({tls_wrap(0x14, from_hex("01")), tls_wrap(0x14, from_hex("01"))});
+    EXPECT_EQ(conn.feed(two_ccs, to_client, plain), Status::ProtocolError);
+  }
+  // CCS in Ready (separate feed).
+  {
+    auto conn = make_conn();
+    Bytes to_client, plain;
+    ASSERT_EQ(conn.feed(cat({hello, tls_wrap(0x17, obf.wire)}), to_client, plain), Status::Ok);
+    ASSERT_EQ(conn.state(), FakeTlsConnection::State::Ready);
+    EXPECT_EQ(conn.feed(tls_wrap(0x14, from_hex("01")), to_client, plain), Status::ProtocolError);
+  }
+  // CCS pipelined immediately after obfuscation in same feed.
+  {
+    auto conn = make_conn();
+    Bytes to_client, plain;
+    const Bytes wire = cat({hello, tls_wrap(0x17, obf.wire), tls_wrap(0x14, from_hex("01"))});
+    EXPECT_EQ(conn.feed(wire, to_client, plain), Status::ProtocolError);
+  }
+}
+
+TEST(FakeTls, AlertFlushesPipelinedObfuscationAndPayload) {
+  const Bytes hello = from_hex(kClientHelloHex);
+  const auto obf = make_client_obfuscation(kSecret, 0xdddddddd, 2);
+  const Bytes payload = from_hex("0102030405060708cafebabe");
+  Bytes encrypted = payload;
+  {
+    crypto::AesCtr c(obf.dec_key, obf.dec_iv);
+    c.skip(64);
+    c.apply(encrypted);
+  }
+  FakeTlsConnection::Config cfg;
+  cfg.secret = kSecret;
+  CountingRng rng;
+  cfg.random = rng.fn();
+  cfg.clock = [] { return kNow; };
+  FakeTlsConnection conn(cfg);
+  Bytes to_client, plain;
+  const Bytes wire = cat({hello, tls_wrap(0x14, from_hex("01")),
+                          tls_wrap(0x17, cat({obf.wire, encrypted})),
+                          tls_wrap(0x15, from_hex("0100"))});
+  EXPECT_EQ(conn.feed(wire, to_client, plain), Status::Closed);
+  EXPECT_EQ(conn.state(), FakeTlsConnection::State::Closed);
+  EXPECT_EQ(plain, payload);
+  EXPECT_FALSE(to_client.empty());
+}
+
+TEST(FakeTls, SecretsWipedOnReadyAndReservedOptiRejected) {
+  const auto obf = make_client_obfuscation(kSecret, 0xdddddddd, 2);
+  Bytes opti = obf.wire;
+  opti[0] = 'O';
+  opti[1] = 'P';
+  opti[2] = 'T';
+  opti[3] = 'I';
+  ObfuscationParams p;
+  EXPECT_EQ(parse_obfuscation_handshake(opti, kSecret, p), ObfuscationStatus::ReservedNonce);
+
+  FakeTlsConnection::Config cfg;
+  cfg.secret = kSecret;
+  CountingRng rng;
+  cfg.random = rng.fn();
+  cfg.clock = [] { return kNow; };
+  FakeTlsConnection conn(cfg);
+  Bytes to_client, plain;
+  ASSERT_EQ(conn.feed(from_hex(kClientHelloHex), to_client, plain), Status::Ok);
+  EXPECT_EQ(conn.client_hello().secret, kSecret);
+  ASSERT_EQ(conn.feed(tls_wrap(0x17, obf.wire), to_client, plain), Status::Ok);
+  ASSERT_EQ(conn.state(), FakeTlsConnection::State::Ready);
+  EXPECT_EQ(conn.client_hello().secret, A16{});
+}
+
+TEST(Transport, EncodeAliasedAndOversizeGuard) {
+  Bytes out(64, 0x3c);
+  out.shrink_to_fit();
+  const Bytes expected_payload = out;
+  encode_transport_message(ProtoTag::Intermediate, out, out);
+  ASSERT_EQ(out.size(), 64u + 4u + 64u);
+  EXPECT_EQ(rd32(out, 64), 64u);
+  EXPECT_EQ(Bytes(out.begin() + 68, out.end()), expected_payload);
+
+  const std::size_t oversize = 0x80000000u;
+  void* mapping = mmap(nullptr, oversize, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  ASSERT_NE(mapping, MAP_FAILED);
+  const auto unmap = [oversize](std::uint8_t* ptr) { (void)munmap(ptr, oversize); };
+  const std::unique_ptr<std::uint8_t, decltype(unmap)> memory(
+      static_cast<std::uint8_t*>(mapping), unmap);
+  Bytes target;
+  EXPECT_THROW(encode_transport_message(ProtoTag::Intermediate,
+                                        std::span<const std::uint8_t>(memory.get(), oversize),
+                                        target),
+               std::length_error);
+  EXPECT_TRUE(target.empty());
 }
 
 }  // namespace mtdd::protocol

@@ -45,20 +45,73 @@ std::uint16_t port_at(const Bytes& bytes, std::size_t pos) {
 }  // namespace
 
 Socks5Client::Socks5Client(Endpoint target, std::string username, std::string password)
-    : target_(target), username_(std::move(username)), password_(std::move(password)) {
+    : target_(target),
+      username_(std::move(username)),
+      password_(std::move(password)),
+      use_auth_(!username_.empty()) {
   if (username_.size() > 255 || password_.size() > 255) {
+    wipe_credentials();
     throw std::invalid_argument("SOCKS5 username and password are at most 255 bytes");
   }
   if (username_.empty() != password_.empty()) {
+    wipe_credentials();
     throw std::invalid_argument("SOCKS5 username and password are set together");
   }
-  if (target_.port == 0) throw std::invalid_argument("SOCKS5 target port must be non-zero");
+  if (target_.port == 0) {
+    wipe_credentials();
+    throw std::invalid_argument("SOCKS5 target port must be non-zero");
+  }
+}
+
+Socks5Client::~Socks5Client() { wipe_credentials(); }
+
+Socks5Client::Socks5Client(Socks5Client&& other) noexcept
+    : target_(other.target_),
+      username_(std::move(other.username_)),
+      password_(std::move(other.password_)),
+      use_auth_(other.use_auth_),
+      stage_(other.stage_),
+      status_(other.status_),
+      started_(other.started_),
+      need_(other.need_),
+      have_(std::move(other.have_)),
+      address_type_(other.address_type_),
+      bound_(std::move(other.bound_)),
+      error_(std::move(other.error_)) {
+  other.wipe_credentials();
+}
+
+Socks5Client& Socks5Client::operator=(Socks5Client&& other) noexcept {
+  if (this != &other) {
+    wipe_credentials();
+    target_ = other.target_;
+    username_ = std::move(other.username_);
+    password_ = std::move(other.password_);
+    use_auth_ = other.use_auth_;
+    stage_ = other.stage_;
+    status_ = other.status_;
+    started_ = other.started_;
+    need_ = other.need_;
+    have_ = std::move(other.have_);
+    address_type_ = other.address_type_;
+    bound_ = std::move(other.bound_);
+    error_ = std::move(other.error_);
+    other.wipe_credentials();
+  }
+  return *this;
+}
+
+void Socks5Client::wipe_credentials() noexcept {
+  crypto::secure_zero(username_.data(), username_.size());
+  username_.clear();
+  crypto::secure_zero(password_.data(), password_.size());
+  password_.clear();
 }
 
 Bytes Socks5Client::start() {
+  if (started_) throw std::logic_error("Socks5Client::start called twice");
   started_ = true;
-  const bool auth = !username_.empty();
-  return Bytes{kVersion, 1, auth ? kMethodPassword : kMethodNone};
+  return Bytes{kVersion, 1, use_auth_ ? kMethodPassword : kMethodNone};
 }
 
 std::size_t Socks5Client::want() const noexcept {
@@ -67,6 +120,7 @@ std::size_t Socks5Client::want() const noexcept {
 }
 
 Socks5Client::Status Socks5Client::fail(std::string message) {
+  wipe_credentials();
   status_ = Status::Failed;
   stage_ = Stage::Finished;
   error_ = std::move(message);
@@ -93,7 +147,7 @@ Socks5Client::Status Socks5Client::feed(std::span<const std::uint8_t> in, Bytes&
 void Socks5Client::advance(Bytes& out) {
   switch (stage_) {
     case Stage::Method: {
-      const std::uint8_t offered = username_.empty() ? kMethodNone : kMethodPassword;
+      const std::uint8_t offered = use_auth_ ? kMethodPassword : kMethodNone;
       if (have_[0] != kVersion) {
         fail("not a SOCKS5 server");
         return;
@@ -110,6 +164,7 @@ void Socks5Client::advance(Bytes& out) {
         out.insert(out.end(), username_.begin(), username_.end());
         out.push_back(static_cast<std::uint8_t>(password_.size()));
         out.insert(out.end(), password_.begin(), password_.end());
+        wipe_credentials();
         stage_ = Stage::Auth;
         need_ = 2;
         return;
@@ -118,6 +173,10 @@ void Socks5Client::advance(Bytes& out) {
     }
     case Stage::Auth: {
       if (stage_ == Stage::Auth) {
+        if (have_[0] != kAuthVersion) {
+          fail("invalid SOCKS5 authentication reply version");
+          return;
+        }
         if (have_[1] != 0) {
           fail("SOCKS5 authentication failed");
           return;
@@ -142,6 +201,10 @@ void Socks5Client::advance(Bytes& out) {
     case Stage::Head: {
       if (have_[0] != kVersion) {
         fail("not a SOCKS5 reply");
+        return;
+      }
+      if (have_[2] != 0) {
+        fail("invalid SOCKS5 reply reserved byte");
         return;
       }
       if (have_[1] != 0) {
