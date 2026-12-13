@@ -58,7 +58,39 @@ class KernelTuningTest(unittest.TestCase):
                 conf = self.generate(4096, files)
                 self.assertNotIn("tcp_mem", conf)
                 self.assertNotIn("tcp_max_orphans", conf)
+                self.assertNotIn("tcp_max_tw_buckets", conf)
                 self.assertIn("net.core.somaxconn = 20000", conf)
+
+    def test_tcp_max_orphans_scales_safely_with_ram(self):
+        conf = self.generate(4096, {"sys/fs/cgroup/memory.max": "max"})
+        # 1 GiB RAM -> 32768 orphans instead of 131072 (which risks kernel OOM).
+        self.assertIn("net.ipv4.tcp_max_orphans = 32768\n", conf)
+
+    def test_network_proxy_tunables_and_conditional_bbr(self):
+        conf = self.generate(4096, {
+            "sys/fs/cgroup/memory.max": "max",
+            "proc/sys/net/ipv4/tcp_slow_start_after_idle": "1",
+            "proc/sys/net/ipv4/tcp_notsent_lowat": "4294967295",
+            "proc/sys/net/ipv4/ip_local_port_range": "32768 60999",
+            "proc/sys/net/ipv4/tcp_available_congestion_control": "reno cubic bbr",
+            "proc/sys/net/ipv4/tcp_congestion_control": "cubic",
+            "proc/sys/net/core/default_qdisc": "fq_codel",
+        })
+        self.assertIn("net.ipv4.tcp_slow_start_after_idle = 0\n", conf)
+        self.assertIn("net.ipv4.tcp_notsent_lowat = 32768\n", conf)
+        self.assertIn("net.ipv4.ip_local_port_range = 10240 65535\n", conf)
+        self.assertIn("net.core.default_qdisc = fq\n", conf)
+        self.assertIn("net.ipv4.tcp_congestion_control = bbr\n", conf)
+
+        # Operator's non-default congestion control is preserved.
+        custom = self.generate(4096, {
+            "sys/fs/cgroup/memory.max": "max",
+            "proc/sys/net/ipv4/tcp_available_congestion_control": "reno cubic bbr",
+            "proc/sys/net/ipv4/tcp_congestion_control": "htcp",
+            "proc/sys/net/core/default_qdisc": "cake",
+        })
+        self.assertNotIn("tcp_congestion_control", custom)
+        self.assertNotIn("default_qdisc", custom)
 
 
 class QuietHandler(http.server.SimpleHTTPRequestHandler):

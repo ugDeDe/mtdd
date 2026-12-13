@@ -3395,6 +3395,8 @@ ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=3
 LimitNOFILE=1048576
+TasksMax=4096
+OOMScoreAdjust=-200
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
@@ -3826,19 +3828,33 @@ try:
     ram = next(int(l.split()[1]) * 1024 for l in open('/proc/meminfo') if l.startswith('MemTotal:'))
     page_size = os.sysconf('SC_PAGE_SIZE')
     pages = ram // page_size if ram > 0 and page_size > 0 and not memory_restricted(ram) else 0
+    ram_mib = ram // (1024 * 1024) if pages else 0
 except (OSError, StopIteration, ValueError, IndexError):
     pages = 0
+    ram_mib = 0
 wanted = {
     'net.core.somaxconn': ('max', [16384]),
     'net.ipv4.tcp_max_syn_backlog': ('max', [16384]),
     'net.core.netdev_max_backlog': ('max', [16384]),
+    'net.core.netdev_budget': ('max', [600]),
+    'net.core.netdev_budget_usecs': ('max', [8000]),
     # FIN, не подтверждённый ушедшим клиентом, не должен висеть минутами.
     'net.ipv4.tcp_orphan_retries': ('low', [3]),
     'net.ipv4.tcp_fin_timeout': ('low', [15]),
     'net.ipv4.tcp_tw_reuse': ('set', [2]),
+    # Не сбрасывать cwnd после короткого простоя на долгоживущих MTProto/ME-потоках.
+    'net.ipv4.tcp_slow_start_after_idle': ('zero', [0]),
+    # Ограничивать неотправленный хвост в kernel sendbuf (меньше bufferbloat и RAM).
+    'net.ipv4.tcp_notsent_lowat': ('low', [32768]),
+    'net.ipv4.tcp_mtu_probing': ('set', [1]),
+    'net.ipv4.tcp_syncookies': ('set', [1]),
+    'net.ipv4.ip_local_port_range': ('range', [10240, 65535]),
 }
 if pages:
-    wanted['net.ipv4.tcp_max_orphans'] = ('max', [max(65536, min(pages // 2, 262144))])
+    # Масштабируем orphan-лимит от объёма RAM: слишком высокий лимит на малых VPS
+    # рискует исчерпать несвопируемую память ядра при шторме закрытий.
+    wanted['net.ipv4.tcp_max_orphans'] = ('max', [max(16384, min(ram_mib * 32, 262144))])
+    wanted['net.ipv4.tcp_max_tw_buckets'] = ('max', [max(65536, min(ram_mib * 64, 262144))])
     wanted['net.ipv4.tcp_mem'] = ('max', [pages // 16, pages // 8, pages // 4])
 lines = []
 for key, (mode, target) in wanted.items():
@@ -3858,9 +3874,22 @@ for key, (mode, target) in wanted.items():
         value = [t if c == 0 or c > t else c for c, t in zip(current, target)]
         if key == 'net.ipv4.tcp_fin_timeout':
             value = [min(c, t) for c, t in zip(current, target)]
+    elif mode == 'zero':
+        value = [0]
+    elif mode == 'range':
+        value = [min(current[0], target[0]), max(current[1], target[1])]
     else:
         value = target if current[0] == 0 else current
     lines.append('%s = %s' % (key, ' '.join(str(v) for v in value)))
+# BBR + fq pacing: включаем только если ядро уже имеет модуль bbr и оператор
+# не выбрал иной нестандартный алгоритм (отличный от cubic/reno).
+avail_cc = read('net.ipv4.tcp_available_congestion_control')
+cur_cc = read('net.ipv4.tcp_congestion_control')
+cur_qdisc = read('net.core.default_qdisc')
+if avail_cc and 'bbr' in avail_cc and cur_cc and cur_cc[0] in ('cubic', 'reno'):
+    if cur_qdisc and cur_qdisc[0] in ('pfifo_fast', 'fq_codel', 'mq', 'noqueue'):
+        lines.append('net.core.default_qdisc = fq')
+    lines.append('net.ipv4.tcp_congestion_control = bbr')
 Path(sys.argv[1]).write_text(
     '# Managed by the mtdd installer; capacity limits are floors, FIN timeout and retries are capped.\n' + '\n'.join(lines) + '\n')
 PY

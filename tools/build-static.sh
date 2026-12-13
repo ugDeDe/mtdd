@@ -42,6 +42,7 @@ JOBS=${MTDD_STATIC_JOBS:-8}
 CLEAN=0
 VERIFY=1
 WEBRTC=${MTDD_STATIC_WEBRTC:-1}
+LTO=${MTDD_STATIC_LTO:-1}
 
 while (($#)); do
     case "$1" in
@@ -371,14 +372,19 @@ build_libevent
 build_nghttp2
 build_curl
 if ((WEBRTC)); then
-    log "building usrsctp $USRSCTP_VERSION (musl)"
-    cmake -S "$SRC/usrsctp-$USRSCTP_VERSION" -B "$BUILD/usrsctp" -G Ninja \
-        -DCMAKE_C_COMPILER="$CC" -DCMAKE_INSTALL_PREFIX="$PREFIX" \
-        -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
-        -Dsctp_build_shared_lib=OFF -Dsctp_build_programs=OFF -Dsctp_werror=OFF \
-        >"$LOGS/usrsctp-configure.log" 2>&1
-    cmake --build "$BUILD/usrsctp" -j "$JOBS" >"$LOGS/usrsctp-build.log" 2>&1
-    cmake --install "$BUILD/usrsctp" >>"$LOGS/usrsctp-build.log" 2>&1
+    if [[ ! -f $PREFIX/lib/libusrsctp.a || ! -f $PREFIX/.usrsctp-version ]] \
+        || [[ $(<"$PREFIX/.usrsctp-version") != "$USRSCTP_VERSION" ]]; then
+        log "building usrsctp $USRSCTP_VERSION (musl)"
+        cmake -S "$SRC/usrsctp-$USRSCTP_VERSION" -B "$BUILD/usrsctp" -G Ninja \
+            -DCMAKE_C_COMPILER="$CC" -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -Dsctp_build_shared_lib=OFF -Dsctp_build_programs=OFF -Dsctp_werror=OFF \
+            >"$LOGS/usrsctp-configure.log" 2>&1
+        cmake --build "$BUILD/usrsctp" -j "$JOBS" >"$LOGS/usrsctp-build.log" 2>&1
+        cmake --install "$BUILD/usrsctp" >>"$LOGS/usrsctp-build.log" 2>&1
+        [[ -f $PREFIX/lib/libusrsctp.a ]] || die "usrsctp static library was not installed"
+        printf '%s\n' "$USRSCTP_VERSION" >"$PREFIX/.usrsctp-version"
+    fi
 fi
 MIMALLOC_LINK=""
 if ((MIMALLOC)); then
@@ -434,13 +440,28 @@ set(CMAKE_CXX_FLAGS_INIT "-O2 -fno-pie -pthread -ffile-prefix-map=$ROOT=mtdd-sta
 set(CMAKE_EXE_LINKER_FLAGS_INIT "-static -no-pie -pthread -Wl,--build-id=none $MIMALLOC_LINK")
 EOF
 
+LTO_CXX_FLAGS=""
+LTO_LD_FLAGS=""
+LTO_AR="$AR"
+LTO_RANLIB="$RANLIB"
+if ((LTO)); then
+    LTO_CXX_FLAGS="-flto=auto"
+    LTO_LD_FLAGS="-flto=auto"
+    if [[ -x $TC_DIR/bin/x86_64-linux-gcc-ar && -x $TC_DIR/bin/x86_64-linux-gcc-ranlib ]]; then
+        LTO_AR="$TC_DIR/bin/x86_64-linux-gcc-ar"
+        LTO_RANLIB="$TC_DIR/bin/x86_64-linux-gcc-ranlib"
+    fi
+fi
 BUILD_DIR="$BUILD/mtdd"
-log "configuring mtdd (Release, BUILD_TESTING=OFF, static musl)"
+log "configuring mtdd (Release, BUILD_TESTING=OFF, static musl, lto=$LTO)"
 rm -rf "$BUILD_DIR"
 cmake -S "$REPO_ROOT" -B "$BUILD_DIR" -G Ninja \
     -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN_FILE" \
+    -DCMAKE_AR="$LTO_AR" \
+    -DCMAKE_RANLIB="$LTO_RANLIB" \
     -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_CXX_FLAGS_RELEASE="-O2 -DNDEBUG" \
+    -DCMAKE_CXX_FLAGS_RELEASE="-O2 -DNDEBUG $LTO_CXX_FLAGS" \
+    -DCMAKE_EXE_LINKER_FLAGS_RELEASE="$LTO_LD_FLAGS" \
     -DCMAKE_PREFIX_PATH="$PREFIX" \
     -DOPENSSL_ROOT_DIR="$PREFIX" \
     -DOPENSSL_USE_STATIC_LIBS=TRUE \
