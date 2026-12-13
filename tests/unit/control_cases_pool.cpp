@@ -2,6 +2,7 @@
 // unique-IP history (control::PoolProfile, /v1/pool).
 #include <mtdd/pool_profile.hpp>
 
+#include <fstream>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
@@ -201,6 +202,44 @@ TEST(PoolProfiles, PersistsTheSet) {
   EXPECT_TRUE(again.acquire("pb"));
   again.clear();
   EXPECT_FALSE(std::filesystem::exists(dir / "unique_ips.json.pools.json"));
+  std::filesystem::remove_all(dir);
+}
+
+TEST(PoolProfile, ClearUnlinksPoolFileAndRejectsUnknownAdTagKeysAndSymlinks) {
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("mtdd-pool-hardening-" + std::to_string(::getpid()));
+  std::filesystem::remove_all(dir);
+  std::filesystem::create_directories(dir);
+  const auto base = dir / "unique_ips.json";
+  {
+    PoolProfile pool;
+    pool.open(base);
+    // Unknown key inside ad_tags item must be rejected.
+    const json bad = {{"users", {"alice"}},
+                      {"ad_tags", {{{"ad_tag", kTagA}, {"weight", 1}, {"extra", true}}}}};
+    EXPECT_NE(pool.apply(bad), "");
+
+    ASSERT_EQ(pool.apply({{"users", {"alice"}},
+                          {"hll_key", kKey},
+                          {"ad_tags", {{{"ad_tag", kTagA}, {"weight", 1}}}}}),
+              "");
+    pool.observe("alice", ip(1), false);
+    EXPECT_TRUE(std::filesystem::exists(dir / "unique_ips.json.pool.json"));
+    pool.clear();
+    EXPECT_FALSE(std::filesystem::exists(dir / "unique_ips.json.pool.json"));
+    EXPECT_FALSE(std::filesystem::exists(dir / "unique_ips.json.pool"));
+  }
+  // Symlinked config path is ignored/rejected on open() (O_NOFOLLOW).
+  const auto real_file = dir / "real.json";
+  {
+    std::ofstream out(real_file);
+    out << json{{"users", {"alice"}}, {"ad_tags", {{{"ad_tag", kTagA}, {"weight", 1}}}}}.dump();
+  }
+  const auto symlink_base = dir / "sym.json";
+  ASSERT_EQ(::symlink(real_file.c_str(), (dir / "sym.json.pool.json").c_str()), 0);
+  PoolProfile sym_pool;
+  sym_pool.open(symlink_base);
+  EXPECT_FALSE(sym_pool.member("alice"));
   std::filesystem::remove_all(dir);
 }
 

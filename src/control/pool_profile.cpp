@@ -6,14 +6,15 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include <fstream>
-#include <sstream>
+#include <cerrno>
 #include <utility>
 
 namespace mtdd::control {
 namespace {
 
 using json = nlohmann::json;
+
+constexpr uint64_t kMaxPoolFileBytes = 1024ull * 1024;
 
 int hex_digit(char c) {
   if (c >= '0' && c <= '9') return c - '0';
@@ -49,49 +50,129 @@ std::filesystem::path with_suffix(const std::filesystem::path& base, const char*
   return std::filesystem::path(base.string() + suffix);
 }
 
+bool read_regular_file(const std::filesystem::path& path, std::string& out) {
+  out.clear();
+  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+  if (fd < 0) return false;
+  struct FdGuard {
+    int fd;
+    ~FdGuard() {
+      if (fd >= 0) ::close(fd);
+    }
+  } guard{fd};
+  struct stat st {};
+  if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+  if (st.st_size < 0 || static_cast<uint64_t>(st.st_size) > kMaxPoolFileBytes) return false;
+  out.reserve(static_cast<size_t>(st.st_size));
+  std::array<char, 4096> chunk{};
+  while (true) {
+    const ssize_t got = ::read(fd, chunk.data(), chunk.size());
+    if (got == 0) break;
+    if (got < 0) {
+      if (errno == EINTR) continue;
+      out.clear();
+      return false;
+    }
+    if (out.size() + static_cast<size_t>(got) > kMaxPoolFileBytes) {
+      out.clear();
+      return false;
+    }
+    out.append(chunk.data(), static_cast<size_t>(got));
+  }
+  return true;
+}
+
+bool write_all(int fd, std::string_view data) {
+  size_t offset = 0;
+  while (offset < data.size()) {
+    const ssize_t n = ::write(fd, data.data() + offset, data.size() - offset);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (n == 0) return false;
+    offset += static_cast<size_t>(n);
+  }
+  return true;
+}
+
+bool write_atomic_private(const std::filesystem::path& path, std::string_view text) {
+  const std::filesystem::path directory =
+      path.parent_path().empty() ? std::filesystem::path(".") : path.parent_path();
+  const std::string base = path.filename().string();
+  if (base.empty()) return false;
+  struct stat target {};
+  if (::lstat(path.c_str(), &target) == 0) {
+    if (S_ISLNK(target.st_mode) || !S_ISREG(target.st_mode)) return false;
+  } else if (errno != ENOENT) {
+    return false;
+  }
+  static std::atomic<uint64_t> sequence{0};
+  std::string temp_path;
+  int fd = -1;
+  for (int attempt = 0; attempt < 8; ++attempt) {
+    temp_path =
+        (directory / ("." + base + ".tmp." + std::to_string(::getpid()) + "." +
+                      std::to_string(sequence.fetch_add(1, std::memory_order_relaxed))))
+            .string();
+    fd = ::open(temp_path.c_str(),
+                O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
+                static_cast<mode_t>(0600));
+    if (fd >= 0) break;
+    if (errno != EEXIST) return false;
+  }
+  if (fd < 0) return false;
+  bool ok = ::fchmod(fd, static_cast<mode_t>(0600)) == 0;
+  ok = ok && write_all(fd, text);
+  ok = ok && ::fsync(fd) == 0;
+  ::close(fd);
+  if (!ok) {
+    ::unlink(temp_path.c_str());
+    return false;
+  }
+  if (::rename(temp_path.c_str(), path.c_str()) != 0) {
+    ::unlink(temp_path.c_str());
+    return false;
+  }
+  const int dir_fd =
+      ::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+  if (dir_fd < 0) return false;
+  const bool synced = ::fsync(dir_fd) == 0;
+  ::close(dir_fd);
+  return synced;
+}
+
 }  // namespace
 
 PoolProfile::PoolProfile(std::atomic<std::uint64_t>* generations)
-    : generations_(generations != nullptr ? generations : &own_generations_), generation_(++*generations_) {}
+    : generations_(generations != nullptr ? generations : &own_generations_),
+      generation_(++*generations_) {}
 
-void PoolProfile::open(const std::filesystem::path& base) {
-  std::lock_guard lock(mutex_);
-  base_ = base;
-  if (base_.empty()) return;
-  std::ifstream in(with_suffix(base_, ".pool.json"));
-  if (!in) return;
-  std::stringstream text;
-  text << in.rdbuf();
-  const json body = json::parse(text.str(), nullptr, false);
-  if (body.is_discarded() || !body.is_object()) return;
-  try {
-    (void)apply_locked(body, false);
-  } catch (...) {
-    // A broken saved profile is dropped: the controller re-applies it.
-  }
-}
-
-std::string PoolProfile::apply(const json& body) {
-  std::lock_guard lock(mutex_);
-  return apply_locked(body, true);
-}
-
-std::string PoolProfile::apply_locked(const json& body, bool persist) {
+std::string PoolProfile::validate_body(
+    const json& body,
+    std::unordered_set<std::string, detail::PoolStringHash, detail::PoolStringEqual>& users,
+    std::optional<std::array<uint8_t, 32>>& key,
+    std::vector<Tag>& tags) {
+  users.clear();
+  key.reset();
+  tags.clear();
   if (!body.is_object()) return "body must be a JSON object";
   for (auto it = body.begin(); it != body.end(); ++it) {
     if (it.key() != "users" && it.key() != "hll_key" && it.key() != "ad_tags") {
       return "unknown field '" + it.key() + "'";
     }
   }
-  std::unordered_set<std::string> users;
   const auto u = body.find("users");
   if (u == body.end() || !u->is_array() || u->empty()) return "users must be a non-empty array";
   if (u->size() > kMaxUsers) return "too many users";
   for (const auto& name : *u) {
-    if (!name.is_string() || name.get<std::string>().empty()) return "users must be non-empty strings";
-    users.insert(name.get<std::string>());
+    if (!name.is_string()) return "users must be non-empty strings";
+    std::string value = name.get<std::string>();
+    if (value.empty() || value.find('\0') != std::string::npos) {
+      return "users must be non-empty strings";
+    }
+    users.insert(std::move(value));
   }
-  std::optional<std::array<uint8_t, 32>> key;
   if (const auto k = body.find("hll_key"); k != body.end() && !k->is_null()) {
     std::array<uint8_t, 32> parsed{};
     if (!k->is_string() || !parse_hex(k->get<std::string>(), parsed)) {
@@ -99,12 +180,16 @@ std::string PoolProfile::apply_locked(const json& body, bool persist) {
     }
     key = parsed;
   }
-  std::vector<Tag> tags;
   if (const auto t = body.find("ad_tags"); t != body.end() && !t->is_null()) {
     if (!t->is_array()) return "ad_tags must be an array";
     if (t->size() > kMaxTags) return "too many ad_tags";
     for (const auto& item : *t) {
       if (!item.is_object()) return "ad_tags items must be objects";
+      for (auto it = item.begin(); it != item.end(); ++it) {
+        if (it.key() != "ad_tag" && it.key() != "weight") {
+          return "unknown ad_tags field '" + it.key() + "'";
+        }
+      }
       Tag tag;
       const auto hex = item.find("ad_tag");
       bool nonzero = false;
@@ -122,87 +207,132 @@ std::string PoolProfile::apply_locked(const json& body, bool persist) {
       tags.push_back(tag);
     }
   }
+  return {};
+}
 
-  // History: a new key (or none before) restarts it; the same key keeps it.
-  if (key != key_) {
-    history_.reset();
-    if (key) {
-      history_ = std::make_shared<IpHistory>(
-          base_.empty() ? std::filesystem::path{} : with_suffix(base_, ".pool"), *key);
+void PoolProfile::open(const std::filesystem::path& base) {
+  std::lock_guard io_lock(io_mutex_);
+  {
+    std::lock_guard lock(mutex_);
+    base_ = base;
+  }
+  if (base.empty()) return;
+  std::string text;
+  if (!read_regular_file(with_suffix(base, ".pool.json"), text)) return;
+  const json body = json::parse(text, nullptr, false);
+  if (body.is_discarded() || !body.is_object()) return;
+  try {
+    (void)apply_impl(body, false);
+  } catch (...) {
+    // A broken saved profile is dropped: the controller re-applies it.
+  }
+}
+
+std::string PoolProfile::apply(const json& body) {
+  std::lock_guard io_lock(io_mutex_);
+  return apply_impl(body, true);
+}
+
+std::string PoolProfile::apply_impl(const json& body, bool persist) {
+  std::unordered_set<std::string, detail::PoolStringHash, detail::PoolStringEqual> users;
+  std::optional<std::array<uint8_t, 32>> key;
+  std::vector<Tag> tags;
+  if (auto error = validate_body(body, users, key, tags); !error.empty()) {
+    return error;
+  }
+
+  std::filesystem::path base;
+  bool key_changed = false;
+  std::shared_ptr<IpHistory> old_history;
+  {
+    std::lock_guard lock(mutex_);
+    base = base_;
+    key_changed = (key != key_);
+    if (key_changed) {
+      // Detach the previous history before destroying it outside mutex_, so
+      // its background thread and final checkpoint finish before a new
+      // IpHistory opens the same .pool path.
+      old_history = std::move(history_);
+      key_.reset();
     }
   }
-  const bool key_changed = key != key_;
-  const bool users_changed = users != users_;
-  // The controller re-sends the profile periodically: the same tag list keeps
-  // the round-robin state and counters. A new list starts a new generation;
-  // connections holding a slot of the old one release nothing.
-  bool same_tags = tags.size() == tags_.size();
-  for (size_t i = 0; same_tags && i < tags.size(); ++i) {
-    same_tags = tags[i].bytes == tags_[i].bytes && tags[i].weight == tags_[i].weight;
+  old_history.reset();
+
+  std::shared_ptr<IpHistory> new_history;
+  if (key_changed && key) {
+    new_history = std::make_shared<IpHistory>(
+        base.empty() ? std::filesystem::path{} : with_suffix(base, ".pool"), *key);
   }
-  key_ = key;
-  users_ = std::move(users);
-  if (!same_tags) {
-    tags_ = std::move(tags);
-    generation_ = ++*generations_;
+
+  std::string persist_text;
+  {
+    std::lock_guard lock(mutex_);
+    const bool users_changed = (users != users_);
+    // The controller re-sends the profile periodically: the same tag list keeps
+    // the round-robin state and counters. A new list starts a new generation;
+    // connections holding a slot of the old one release nothing.
+    bool same_tags = tags.size() == tags_.size();
+    for (size_t i = 0; same_tags && i < tags.size(); ++i) {
+      same_tags = tags[i].bytes == tags_[i].bytes && tags[i].weight == tags_[i].weight;
+    }
+    if (key_changed) {
+      history_ = std::move(new_history);
+      key_ = key;
+    }
+    users_ = std::move(users);
+    if (!same_tags) {
+      tags_ = std::move(tags);
+      generation_.store(++*generations_, std::memory_order_release);
+    }
+    if (persist && !base_.empty() && (key_changed || users_changed || !same_tags)) {
+      json out;
+      out["users"] = json::array();
+      for (const auto& name : users_) out["users"].push_back(name);
+      out["hll_key"] = key_ ? json(to_hex(*key_)) : json(nullptr);
+      out["ad_tags"] = json::array();
+      for (const auto& tag : tags_) {
+        out["ad_tags"].push_back({{"ad_tag", to_hex(tag.bytes)}, {"weight", tag.weight}});
+      }
+      persist_text = out.dump();
+    }
   }
-  if (persist && (key_changed || users_changed || !same_tags)) persist_locked();
+  if (!persist_text.empty()) {
+    (void)write_atomic_private(with_suffix(base, ".pool.json"), persist_text);
+  }
   return {};
 }
 
 void PoolProfile::clear() {
-  std::lock_guard lock(mutex_);
-  users_.clear();
-  tags_.clear();
-  key_.reset();
-  history_.reset();
-  generation_ = ++*generations_;
-  if (!base_.empty()) {
-    std::error_code ignored;
-    std::filesystem::remove(with_suffix(base_, ".pool.json"), ignored);
+  std::lock_guard io_lock(io_mutex_);
+  std::shared_ptr<IpHistory> old_history;
+  std::filesystem::path base;
+  {
+    std::lock_guard lock(mutex_);
+    users_.clear();
+    tags_.clear();
+    key_.reset();
+    old_history = std::move(history_);
+    generation_.store(++*generations_, std::memory_order_release);
+    base = base_;
   }
-}
-
-void PoolProfile::persist_locked() const {
-  if (base_.empty()) return;
-  json body;
-  body["users"] = json::array();
-  for (const auto& name : users_) body["users"].push_back(name);
-  body["hll_key"] = key_ ? json(to_hex(*key_)) : json(nullptr);
-  body["ad_tags"] = json::array();
-  for (const auto& tag : tags_) body["ad_tags"].push_back({{"ad_tag", to_hex(tag.bytes)}, {"weight", tag.weight}});
-  // Owner-only: the file holds the pool's HMAC key.
-  const auto path = with_suffix(base_, ".pool.json");
-  const auto tmp = with_suffix(base_, ".pool.json.tmp");
-  const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
-  if (fd < 0) return;
-  const std::string text = body.dump();
-  size_t offset = 0;
-  bool ok = true;
-  while (offset < text.size()) {
-    const ssize_t n = ::write(fd, text.data() + offset, text.size() - offset);
-    if (n <= 0) {
-      ok = false;
-      break;
-    }
-    offset += static_cast<size_t>(n);
-  }
-  ok = ::fsync(fd) == 0 && ok;
-  ::close(fd);
-  if (!ok || ::rename(tmp.c_str(), path.c_str()) != 0) {
+  // Destroy history outside mutex_ and before unlinking .pool so its final
+  // destructor flush finishes first and never recreates the removed file.
+  old_history.reset();
+  if (!base.empty()) {
     std::error_code ignored;
-    std::filesystem::remove(tmp, ignored);
+    std::filesystem::remove(with_suffix(base, ".pool.json"), ignored);
+    std::filesystem::remove(with_suffix(base, ".pool"), ignored);
   }
 }
 
 bool PoolProfile::member(std::string_view user) const {
   std::lock_guard lock(mutex_);
-  return users_.find(std::string(user)) != users_.end();
+  return users_.find(user) != users_.end();
 }
 
 std::optional<PoolProfile::Pick> PoolProfile::acquire(std::string_view user) {
   std::lock_guard lock(mutex_);
-  if (tags_.empty() || users_.find(std::string(user)) == users_.end()) return std::nullopt;
+  if (tags_.empty() || users_.find(user) == users_.end()) return std::nullopt;
   // Smooth weighted round-robin (nginx): every tag gains its weight, the
   // largest current wins and pays back the total.
   int64_t total = 0;
@@ -216,25 +346,28 @@ std::optional<PoolProfile::Pick> PoolProfile::acquire(std::string_view user) {
   chosen.current -= total;
   ++chosen.assigned;
   ++chosen.active;
-  return Pick{chosen.bytes, static_cast<uint32_t>(best), generation_};
+  return Pick{chosen.bytes, static_cast<uint32_t>(best),
+              generation_.load(std::memory_order_relaxed)};
 }
 
 void PoolProfile::release(uint32_t slot, uint64_t generation) noexcept {
   std::lock_guard lock(mutex_);
-  if (generation != generation_ || slot >= tags_.size()) return;
+  if (generation != generation_.load(std::memory_order_relaxed) ||
+      slot >= tags_.size()) {
+    return;
+  }
   if (tags_[slot].active > 0) --tags_[slot].active;
 }
 
 uint64_t PoolProfile::generation() const noexcept {
-  std::lock_guard lock(mutex_);
-  return generation_;
+  return generation_.load(std::memory_order_acquire);
 }
 
 void PoolProfile::observe(std::string_view user, const IpHistory::Ip& ip, bool active) noexcept {
   std::shared_ptr<IpHistory> history;
   {
     std::lock_guard lock(mutex_);
-    if (!history_ || users_.find(std::string(user)) == users_.end()) return;
+    if (!history_ || users_.find(user) == users_.end()) return;
     history = history_;
   }
   try {
@@ -258,18 +391,28 @@ bool PoolProfile::rotate(int64_t unix_seconds) noexcept {
 }
 
 json PoolProfile::view() const {
-  std::lock_guard lock(mutex_);
+  std::vector<std::string> users_copy;
+  std::vector<Tag> tags_copy;
+  bool key_set = false;
+  std::shared_ptr<IpHistory> history;
+  {
+    std::lock_guard lock(mutex_);
+    users_copy.assign(users_.begin(), users_.end());
+    tags_copy = tags_;
+    key_set = key_.has_value();
+    history = history_;
+  }
   json out;
   out["users"] = json::array();
-  for (const auto& name : users_) out["users"].push_back(name);
+  for (const auto& name : users_copy) out["users"].push_back(name);
   out["ad_tags"] = json::array();
-  for (const auto& tag : tags_) {
+  for (const auto& tag : tags_copy) {
     out["ad_tags"].push_back({{"ad_tag", to_hex(tag.bytes)}, {"weight", tag.weight},
                               {"assigned", tag.assigned}, {"active", tag.active}});
   }
-  out["hll_key_set"] = key_.has_value();
-  if (history_) {
-    const auto s = history_->snapshot();
+  out["hll_key_set"] = key_set;
+  if (history) {
+    const auto s = history->snapshot();
     out["hll"] = {{"hour", s.hour}, {"day", s.day}, {"week", s.week},
                   {"hour_active", s.hour_active}, {"day_active", s.day_active},
                   {"week_active", s.week_active}};
@@ -314,27 +457,40 @@ std::filesystem::path profile_base(const std::filesystem::path& base, const std:
 }  // namespace
 
 void PoolProfiles::open(const std::filesystem::path& base) {
-  std::lock_guard lock(mutex_);
-  base_ = base;
-  if (base_.empty()) return;
-  std::ifstream in(with_suffix(base_, ".pools.json"));
-  if (!in) return;
-  std::stringstream text;
-  text << in.rdbuf();
-  const json ids = json::parse(text.str(), nullptr, false);
+  std::lock_guard io_lock(io_mutex_);
+  {
+    std::lock_guard lock(mutex_);
+    base_ = base;
+  }
+  if (base.empty()) return;
+  std::string text;
+  if (!read_regular_file(with_suffix(base, ".pools.json"), text)) return;
+  const json ids = json::parse(text, nullptr, false);
   if (!ids.is_array()) return;
+
+  std::map<std::string, std::shared_ptr<PoolProfile>> loaded;
+  std::unordered_map<std::string, std::string, detail::PoolStringHash, detail::PoolStringEqual> loaded_owner;
   for (const auto& item : ids) {
     if (!item.is_string() || !valid_profile_id(item.get<std::string>())) continue;
     const std::string id = item.get<std::string>();
     auto profile = std::make_shared<PoolProfile>(&generations_);
-    profile->open(profile_base(base_, id));
-    profiles_[id] = profile;
+    profile->open(profile_base(base, id));
+    loaded[id] = profile;
   }
-  owner_.clear();
-  for (const auto& [id, profile] : profiles_) {
+  for (const auto& [id, profile] : loaded) {
     const json view = profile->view();  // the loop must not iterate a temporary
-    for (const auto& user : view["users"]) owner_[user.get<std::string>()] = id;
+    for (const auto& user : view["users"]) loaded_owner[user.get<std::string>()] = id;
   }
+
+  std::map<std::string, std::shared_ptr<PoolProfile>> old_profiles;
+  {
+    std::lock_guard lock(mutex_);
+    old_profiles = std::move(profiles_);
+    profiles_ = std::move(loaded);
+    owner_ = std::move(loaded_owner);
+  }
+  // Destroy old profiles (and their IpHistory threads) outside mutex_.
+  old_profiles.clear();
 }
 
 std::string PoolProfiles::apply(const json& body) {
@@ -345,72 +501,91 @@ std::string PoolProfiles::apply(const json& body) {
   const auto p = body.find("profiles");
   if (p == body.end() || !p->is_object()) return "profiles must be an object";
   if (p->size() > kMaxProfiles) return "too many profiles";
-  // Validate everything first: a bad profile changes nothing.
-  std::unordered_map<std::string, std::string> owner;
+  // Validate everything first without touching locks or constructing IpHistory:
+  // a bad profile changes nothing.
+  std::unordered_map<std::string, std::string, detail::PoolStringHash, detail::PoolStringEqual> owner;
   for (auto it = p->begin(); it != p->end(); ++it) {
     if (!valid_profile_id(it.key())) return "profile id '" + it.key() + "' must be 1..32 of a-z, 0-9, -, _";
-    PoolProfile probe;
-    if (const auto error = probe.apply(it.value()); !error.empty()) return it.key() + ": " + error;
-    for (const auto& user : it.value()["users"]) {
-      const std::string name = user.get<std::string>();
+    std::unordered_set<std::string, detail::PoolStringHash, detail::PoolStringEqual> users;
+    std::optional<std::array<uint8_t, 32>> key;
+    std::vector<PoolProfile::Tag> tags;
+    if (const auto error = PoolProfile::validate_body(it.value(), users, key, tags); !error.empty()) {
+      return it.key() + ": " + error;
+    }
+    for (const auto& name : users) {
       if (const auto o = owner.find(name); o != owner.end()) {
         return "user '" + name + "' is in profiles " + o->second + " and " + it.key();
       }
       owner[name] = it.key();
     }
   }
-  std::lock_guard lock(mutex_);
-  for (auto it = profiles_.begin(); it != profiles_.end();) {
-    if (p->find(it->first) == p->end()) {
-      it->second->clear();
-      it = profiles_.erase(it);
-    } else {
-      ++it;
-    }
+
+  std::lock_guard io_lock(io_mutex_);
+  std::filesystem::path base;
+  std::map<std::string, std::shared_ptr<PoolProfile>> existing;
+  {
+    std::lock_guard lock(mutex_);
+    base = base_;
+    existing = profiles_;
   }
+
+  std::vector<std::shared_ptr<PoolProfile>> removed;
+  for (const auto& [id, profile] : existing) {
+    if (p->find(id) == p->end()) removed.push_back(profile);
+  }
+
+  std::map<std::string, std::shared_ptr<PoolProfile>> next_profiles;
   for (auto it = p->begin(); it != p->end(); ++it) {
-    auto& profile = profiles_[it.key()];
-    if (!profile) {
+    std::shared_ptr<PoolProfile> profile;
+    if (const auto found = existing.find(it.key()); found != existing.end()) {
+      profile = found->second;
+    } else {
       profile = std::make_shared<PoolProfile>(&generations_);
-      profile->open(profile_base(base_, it.key()));
+      profile->open(profile_base(base, it.key()));
     }
     (void)profile->apply(it.value());
+    next_profiles.emplace(it.key(), std::move(profile));
   }
-  owner_ = std::move(owner);
-  persist_locked();
+
+  json ids = json::array();
+  for (const auto& [id, profile] : next_profiles) ids.push_back(id);
+
+  {
+    std::lock_guard lock(mutex_);
+    profiles_ = std::move(next_profiles);
+    owner_ = std::move(owner);
+  }
+
+  // Clear removed profiles and persist the profile list outside mutex_.
+  for (auto& profile : removed) profile->clear();
+  removed.clear();
+  if (!base.empty()) {
+    (void)write_atomic_private(with_suffix(base, ".pools.json"), ids.dump());
+  }
   return {};
 }
 
 void PoolProfiles::clear() {
-  std::lock_guard lock(mutex_);
-  for (auto& [id, profile] : profiles_) profile->clear();
-  profiles_.clear();
-  owner_.clear();
-  if (!base_.empty()) {
-    std::error_code ignored;
-    std::filesystem::remove(with_suffix(base_, ".pools.json"), ignored);
-  }
-}
-
-void PoolProfiles::persist_locked() const {
-  if (base_.empty()) return;
-  json ids = json::array();
-  for (const auto& [id, profile] : profiles_) ids.push_back(id);
-  const auto path = with_suffix(base_, ".pools.json");
-  const auto tmp = with_suffix(base_, ".pools.json.tmp");
+  std::lock_guard io_lock(io_mutex_);
+  std::map<std::string, std::shared_ptr<PoolProfile>> old_profiles;
+  std::filesystem::path base;
   {
-    std::ofstream out(tmp, std::ios::trunc);
-    if (!out) return;
-    out << ids.dump();
-    if (!out) return;
+    std::lock_guard lock(mutex_);
+    old_profiles = std::move(profiles_);
+    owner_.clear();
+    base = base_;
   }
-  std::error_code ignored;
-  std::filesystem::rename(tmp, path, ignored);
+  for (auto& [id, profile] : old_profiles) profile->clear();
+  old_profiles.clear();
+  if (!base.empty()) {
+    std::error_code ignored;
+    std::filesystem::remove(with_suffix(base, ".pools.json"), ignored);
+  }
 }
 
 std::shared_ptr<PoolProfile> PoolProfiles::of(std::string_view user) const {
   std::lock_guard lock(mutex_);
-  const auto o = owner_.find(std::string(user));
+  const auto o = owner_.find(user);
   if (o == owner_.end()) return nullptr;
   const auto p = profiles_.find(o->second);
   return p == profiles_.end() ? nullptr : p->second;
@@ -424,19 +599,17 @@ std::optional<PoolProfiles::Pick> PoolProfiles::acquire(std::string_view user) {
 }
 
 void PoolProfiles::release(uint32_t slot, uint64_t generation) noexcept {
-  std::vector<std::shared_ptr<PoolProfile>> all;
-  try {
+  std::shared_ptr<PoolProfile> target;
+  {
     std::lock_guard lock(mutex_);
-    for (const auto& [id, profile] : profiles_) all.push_back(profile);
-  } catch (...) {
-    return;
-  }
-  for (const auto& profile : all) {
-    if (profile->generation() == generation) {
-      profile->release(slot, generation);
-      return;
+    for (const auto& [id, profile] : profiles_) {
+      if (profile->generation() == generation) {
+        target = profile;
+        break;
+      }
     }
   }
+  if (target) target->release(slot, generation);
 }
 
 uint64_t PoolProfiles::generation(std::string_view user) const noexcept {
@@ -459,6 +632,7 @@ bool PoolProfiles::rotate(int64_t unix_seconds) noexcept {
   std::vector<std::shared_ptr<PoolProfile>> all;
   try {
     std::lock_guard lock(mutex_);
+    all.reserve(profiles_.size());
     for (const auto& [id, profile] : profiles_) all.push_back(profile);
   } catch (...) {
     return false;
@@ -469,16 +643,24 @@ bool PoolProfiles::rotate(int64_t unix_seconds) noexcept {
 }
 
 json PoolProfiles::view() const {
-  std::lock_guard lock(mutex_);
+  std::map<std::string, std::shared_ptr<PoolProfile>> copy;
+  {
+    std::lock_guard lock(mutex_);
+    copy = profiles_;
+  }
   json out = json::object();
-  for (const auto& [id, profile] : profiles_) out[id] = profile->view();
+  for (const auto& [id, profile] : copy) out[id] = profile->view();
   return json{{"profiles", std::move(out)}};
 }
 
 json PoolProfiles::registers() const {
-  std::lock_guard lock(mutex_);
+  std::map<std::string, std::shared_ptr<PoolProfile>> copy;
+  {
+    std::lock_guard lock(mutex_);
+    copy = profiles_;
+  }
   json out = json::object();
-  for (const auto& [id, profile] : profiles_) {
+  for (const auto& [id, profile] : copy) {
     json r = profile->registers();
     if (!r.is_null()) out[id] = std::move(r);
   }

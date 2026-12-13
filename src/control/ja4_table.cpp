@@ -18,7 +18,29 @@ const char* to_string(Ja4Outcome outcome) noexcept {
   return "unauthenticated";
 }
 
+struct SvHash {
+  using is_transparent = void;
+  size_t operator()(std::string_view sv) const noexcept {
+    return std::hash<std::string_view>{}(sv);
+  }
+  size_t operator()(const std::string& s) const noexcept {
+    return std::hash<std::string_view>{}(s);
+  }
+};
+
+struct SvEqual {
+  using is_transparent = void;
+  bool operator()(std::string_view a, std::string_view b) const noexcept {
+    return a == b;
+  }
+};
+
 struct Ja4Table::Impl {
+  static constexpr unsigned kCountBits = 20;
+  static constexpr uint64_t kCountMask = (uint64_t{1} << kCountBits) - 1;
+  static constexpr uint64_t kSecMask = (uint64_t{1} << (64 - kCountBits)) - 1;
+  static_assert(kFailedPerSecond < kCountMask, "count bitfield must fit budget");
+
   struct Slot {
     Entry entry;
     uint64_t touched{0};  // recency sequence, the eviction tie-breaker
@@ -28,29 +50,41 @@ struct Ja4Table::Impl {
   }
   const std::size_t capacity;
   mutable std::mutex mutex;
-  std::unordered_map<std::string, Slot> slots;
+  std::unordered_map<std::string, Slot, SvHash, SvEqual> slots;
   uint64_t sequence{0};
   std::atomic<uint64_t> evictions{0};
   std::atomic<uint64_t> unsampled{0};
-  std::atomic<int64_t> budget_second{0};
-  std::atomic<uint32_t> budget_used{0};
+  // Packed (second << kCountBits) | count. Stops mutating once count hits
+  // kFailedPerSecond so floods do not bounce the cache line or race across
+  // second boundaries.
+  std::atomic<uint64_t> budget{0};
 };
 
 Ja4Table::Ja4Table(std::size_t capacity) : impl_(std::make_unique<Impl>(capacity)) {}
 Ja4Table::~Ja4Table() = default;
 
 bool Ja4Table::sample_failed(int64_t unix_now) noexcept {
-  int64_t current = impl_->budget_second.load(std::memory_order_relaxed);
-  if (current != unix_now &&
-      impl_->budget_second.compare_exchange_strong(current, unix_now,
-                                                   std::memory_order_relaxed)) {
-    impl_->budget_used.store(0, std::memory_order_relaxed);
+  const uint64_t sec = static_cast<uint64_t>(unix_now) & Impl::kSecMask;
+  uint64_t cur = impl_->budget.load(std::memory_order_relaxed);
+  for (;;) {
+    const uint64_t cur_sec = cur >> Impl::kCountBits;
+    const uint64_t cur_count = cur & Impl::kCountMask;
+    uint64_t next = 0;
+    if (cur_sec == sec) {
+      if (cur_count >= kFailedPerSecond) {
+        impl_->unsampled.fetch_add(1, std::memory_order_relaxed);
+        return false;
+      }
+      next = (sec << Impl::kCountBits) | (cur_count + 1);
+    } else {
+      next = (sec << Impl::kCountBits) | uint64_t{1};
+    }
+    if (impl_->budget.compare_exchange_weak(cur, next,
+                                            std::memory_order_relaxed,
+                                            std::memory_order_relaxed)) {
+      return true;
+    }
   }
-  if (impl_->budget_used.fetch_add(1, std::memory_order_relaxed) < kFailedPerSecond) {
-    return true;
-  }
-  impl_->unsampled.fetch_add(1, std::memory_order_relaxed);
-  return false;
 }
 
 void Ja4Table::record(std::string_view ja4, Ja4Outcome outcome, int64_t unix_now) {
@@ -58,7 +92,7 @@ void Ja4Table::record(std::string_view ja4, Ja4Outcome outcome, int64_t unix_now
   const auto index = static_cast<std::size_t>(outcome);
   if (index >= kJa4Outcomes) return;
   std::lock_guard<std::mutex> lock(impl_->mutex);
-  auto found = impl_->slots.find(std::string(ja4));
+  auto found = impl_->slots.find(ja4);
   if (found == impl_->slots.end()) {
     if (impl_->slots.size() >= impl_->capacity) {
       // O(capacity) scan, only when a new fingerprint meets a full table.

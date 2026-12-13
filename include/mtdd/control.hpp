@@ -694,9 +694,11 @@ class SharedRateBucket {
   int64_t resume_at(uint64_t rate, uint64_t tolerance_bytes, int64_t now_ns) const noexcept;
   // Gives back `bytes` charged earlier (an unused advance charge).
   void refund(uint64_t bytes, uint64_t rate) noexcept;
+  void refund(uint64_t bytes, uint64_t rate, int64_t now_ns) noexcept;
 
  private:
   std::atomic<int64_t> tat_{0};
+  std::atomic<int64_t> last_now_ns_{0};
 };
 
 class UserMetrics {
@@ -719,6 +721,8 @@ class UserMetrics {
   // Zeroes the counter and records the wall-clock reset time (unix seconds).
   void reset_quota() noexcept;
   int64_t quota_reset_at() const noexcept;
+  // Atomic (quota_used_bytes, quota_reset_at) pair without torn reads across reset_quota().
+  std::pair<uint64_t, int64_t> quota_state() const noexcept;
 
   // Connections of this user that moved payload in the last second, summed
   // over reactors: all of them (for the user's own rate limits) and those in
@@ -777,9 +781,12 @@ class UserMetrics {
   // rate buckets below).
   alignas(64) std::atomic<uint64_t> payload_c2s_{0};
   std::atomic<uint64_t> payload_s2c_{0};
-  // Quota usage is (c2s + s2c) - quota_base_: the hot path pays only the
-  // existing per-direction counter, and reset/restore just move the base.
-  std::atomic<int64_t> quota_base_{0};
+  // Quota usage is (c2s + s2c) - quota_sub_ + quota_add_ (unsigned, saturating).
+  // The hot path only increments payload_c2s_/payload_s2c_; reset/restore move
+  // the base under quota_seq_ (seqlock) so (used, reset_at) never tear.
+  std::atomic<uint64_t> quota_seq_{0};
+  std::atomic<uint64_t> quota_sub_{0};
+  std::atomic<uint64_t> quota_add_{0};
   std::atomic<int64_t> quota_reset_at_{0};
   // Own cache line: active counts are written by every reactor serving the
   // user whenever a limited connection becomes active or idle.
@@ -1024,6 +1031,8 @@ class Statistics {
   // contract or once max_tracked_users is reached. Callers keep the shared
   // handle for the connection lifetime.
   std::shared_ptr<UserMetrics> user(std::string_view name);
+  // Read-only lookup: never creates an entry in the tracked-users map.
+  std::shared_ptr<UserMetrics> find_user(std::string_view name) const noexcept;
   void forget_user(std::string_view name) noexcept;
 
   void set_active_unique_ips(uint64_t value) noexcept;
@@ -1176,6 +1185,23 @@ class Statistics {
   void me_pending_buffer_bytes(uint64_t bytes) noexcept;
   void me_pending_buffer_bytes(std::size_t worker, uint64_t bytes) noexcept;
 
+  struct BasicSnapshot {
+    std::string build_version;
+    uint64_t uptime_seconds{0};
+    bool ready{false};
+  };
+  struct MeSnapshot {
+    uint64_t me_pending_buffer_bytes{0};
+    std::map<std::string, MeDcSnapshot> me_dcs;
+  };
+
+  BasicSnapshot basic_snapshot() const;
+  MeSnapshot me_snapshot() const;
+  UserMetricsSnapshot user_snapshot(std::string_view name) const noexcept;
+  std::map<std::string, std::pair<uint64_t, int64_t>> quota_snapshot() const;
+  // Same as snapshot() without copying per-user entries (for /v1/status).
+  StatisticsSnapshot status_snapshot() const;
+
   StatisticsSnapshot snapshot() const;
   std::string prometheus_text() const;
 
@@ -1259,6 +1285,9 @@ struct HttpOptions {
   // persisted. Without both hooks the route answers 404.
   std::function<std::string()> shaping_view_hook;
   std::function<std::string(const std::optional<std::string>&)> shaping_update_hook;
+  // api role, optional: dynamic config JSON provider for GET /v1/config (e.g.
+  // updated after SIGHUP reload). When unset, static config_json is served.
+  std::function<std::string()> config_view_hook;
 };
 
 class ControlServer {

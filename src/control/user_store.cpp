@@ -4,6 +4,7 @@
 
 #include "store_internal.hpp"
 
+#include <openssl/crypto.h>
 #include <openssl/rand.h>
 
 #include <algorithm>
@@ -165,13 +166,17 @@ struct UserStore::Impl {
 Result<std::string> UserStore::generate_secret() {
   unsigned char bytes[kSecretBytes];
   if (RAND_bytes(bytes, static_cast<int>(sizeof(bytes))) != 1) {
+    OPENSSL_cleanse(bytes, sizeof(bytes));
     return Error{ErrorCode::io_error, "RAND_bytes failed"};
   }
-  return hex_encode(bytes, sizeof(bytes));
+  std::string secret = hex_encode(bytes, sizeof(bytes));
+  OPENSSL_cleanse(bytes, sizeof(bytes));
+  return secret;
 }
 
 bool UserStore::is_valid_name(std::string_view name) noexcept {
   if (name.empty() || name.size() > kMaxNameLength) return false;
+  if (name == "." || name == "..") return false;
   for (char c : name) {
     const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
                     (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-';
@@ -316,7 +321,8 @@ Result<UserStore> UserStore::open(std::string path, StoreOptions options) {
 
   uint64_t revision = 0;
   std::vector<UserRecord> users;
-  const int fd = ::open(impl->path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  const int fd =
+      ::open(impl->path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
   if (fd < 0) {
     if (errno == ENOENT) {
       // Not yet shared with any reader: no publication lock needed.

@@ -47,7 +47,6 @@ constexpr int64_t kSecondsPerHour = 3600;
 constexpr int64_t kSecondsPerDay = 86400;
 constexpr int64_t kSecondsPerWeek = 7 * kSecondsPerDay;
 constexpr std::chrono::seconds kCheckpointInterval{60};
-constexpr auto kCheckpointPoll = std::chrono::seconds(1);
 
 char kDigestName[] = "SHA256";
 
@@ -408,11 +407,12 @@ bool write_state_file(const std::filesystem::path& path, const StateImage& image
   return synced;
 }
 
-// Reusable HMAC-SHA256 context. Not thread-safe by itself; IpHistory serializes
-// access with its state mutex.
+// Reusable HMAC-SHA256 context. After set_key(), ctx_ is an immutable template
+// duplicated once per calling thread so observe() computes HMAC without taking
+// IpHistory's state mutex or rebuilding OSSL_PARAM on every call.
 class Mac {
  public:
-  Mac() noexcept {
+  Mac() noexcept : id_(next_id()) {
     mac_ = EVP_MAC_fetch(nullptr, "HMAC", nullptr);
     if (mac_ != nullptr) ctx_ = EVP_MAC_CTX_new(mac_);
   }
@@ -425,42 +425,88 @@ class Mac {
 
   bool ok() const noexcept { return ctx_ != nullptr; }
 
-  // Installs the long-lived HMAC key. IpHistory calls this once during
-  // construction; every subsequent message reuses that key.
+  // Installs the long-lived HMAC key and digest once during construction.
+  // Every subsequent compute_next() duplicates this template once per thread
+  // and resets with nullptr params.
   bool set_key(std::span<const uint8_t> key) noexcept {
-    return init(key.data(), key.size());
+    return init_with_params(ctx_, key.data(), key.size());
   }
 
-  // Resets the MAC and reuses the key installed by set_key(). OpenSSL HMAC
-  // supports key reuse when EVP_MAC_init() receives a null key.
+  // Computes HMAC-SHA256 using the key installed by set_key(). Safe to call
+  // concurrently across threads without holding IpHistory::Impl::mutex_.
   bool compute_next(std::span<const uint8_t> data,
-                    detail::HistoryDigest& out) noexcept {
-    return init(nullptr, 0) && finish(data, out);
+                    detail::HistoryDigest& out) const noexcept {
+    EVP_MAC_CTX* local = thread_context();
+    if (local == nullptr) return false;
+    return EVP_MAC_init(local, nullptr, 0, nullptr) == 1 &&
+           finish(local, data, out);
   }
 
   bool compute(std::span<const uint8_t> key, std::span<const uint8_t> data,
                detail::HistoryDigest& out) noexcept {
-    return init(key.data(), key.size()) && finish(data, out);
+    return init_with_params(ctx_, key.data(), key.size()) &&
+           finish(ctx_, data, out);
   }
 
  private:
-  bool init(const uint8_t* key, size_t key_size) noexcept {
-    if (ctx_ == nullptr) return false;
+  struct ThreadCache {
+    static constexpr size_t kSlots = 8;
+    struct Slot {
+      uint64_t id{0};
+      EVP_MAC_CTX* ctx{nullptr};
+      ~Slot() {
+        if (ctx != nullptr) EVP_MAC_CTX_free(ctx);
+      }
+    };
+    std::array<Slot, kSlots> slots{};
+    size_t next_evict{0};
+  };
+
+  static uint64_t next_id() noexcept {
+    static std::atomic<uint64_t> counter{1};
+    return counter.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  EVP_MAC_CTX* thread_context() const noexcept {
+    if (ctx_ == nullptr) return nullptr;
+    thread_local ThreadCache cache;
+    for (auto& slot : cache.slots) {
+      if (slot.id == id_ && slot.ctx != nullptr) return slot.ctx;
+    }
+    EVP_MAC_CTX* dup = nullptr;
+    {
+      std::lock_guard lock(dup_mutex_);
+      dup = EVP_MAC_CTX_dup(ctx_);
+    }
+    if (dup == nullptr) return nullptr;
+    auto& slot = cache.slots[cache.next_evict];
+    cache.next_evict = (cache.next_evict + 1) % ThreadCache::kSlots;
+    if (slot.ctx != nullptr) EVP_MAC_CTX_free(slot.ctx);
+    slot.id = id_;
+    slot.ctx = dup;
+    return dup;
+  }
+
+  static bool init_with_params(EVP_MAC_CTX* target, const uint8_t* key,
+                               size_t key_size) noexcept {
+    if (target == nullptr) return false;
     OSSL_PARAM params[2];
     params[0] = OSSL_PARAM_construct_utf8_string(OSSL_MAC_PARAM_DIGEST, kDigestName, 0);
     params[1] = OSSL_PARAM_construct_end();
-    return EVP_MAC_init(ctx_, key, key_size, params) == 1;
+    return EVP_MAC_init(target, key, key_size, params) == 1;
   }
 
-  bool finish(std::span<const uint8_t> data,
-              detail::HistoryDigest& out) noexcept {
+  static bool finish(EVP_MAC_CTX* target, std::span<const uint8_t> data,
+                     detail::HistoryDigest& out) noexcept {
     size_t out_length = 0;
     out.fill(0);
-    if (EVP_MAC_update(ctx_, data.data(), data.size()) != 1) return false;
-    if (EVP_MAC_final(ctx_, out.data(), &out_length, out.size()) != 1) return false;
+    if (EVP_MAC_update(target, data.data(), data.size()) != 1) return false;
+    if (EVP_MAC_final(target, out.data(), &out_length, out.size()) != 1) return false;
     return out_length == out.size();
   }
 
+  uint64_t id_{0};
+  mutable std::mutex dup_mutex_;
   EVP_MAC* mac_{nullptr};
   EVP_MAC_CTX* ctx_{nullptr};
 };
@@ -545,8 +591,9 @@ struct IpHistory::Impl {
   bool checkpoint(bool force);
 
   StateImage capture_locked() const;
+  void notify_dirty();
   void checkpoint_loop();
-  void maybe_checkpoint();
+  std::chrono::milliseconds maybe_checkpoint();
 
   mutable std::mutex mutex_;
   std::array<uint8_t, kKeyBytes> key_{};
@@ -571,8 +618,10 @@ struct IpHistory::Impl {
   std::chrono::steady_clock::time_point last_checkpoint_{};
   bool checkpointed_once_{false};
 
+  std::atomic<bool> dirty_notified_{false};
   std::mutex background_mutex_;
   std::condition_variable background_cv_;
+  bool dirty_{false};
   bool stop_{false};
   std::thread background_;
 };
@@ -602,27 +651,48 @@ IpHistory::Impl::Impl(std::filesystem::path path, const std::array<uint8_t, kKey
     } else if (readable) {
       key_ = loaded.key;
       collection_started_at_ = loaded.collection_started_at;
-      bool stale = false;
-      if (loaded.hour_started_at == starts_.hour) {
+      if (loaded.hour_started_at > starts_.hour) {
+        // System clock stepped backward (e.g. before NTP sync): preserve the
+        // loaded sketches and advance monotonic effective time so restart does
+        // not wipe active counts.
+        last_timestamp_ = std::max(now, loaded.hour_started_at);
+        starts_.hour = loaded.hour_started_at;
+        starts_.day = loaded.day_started_at;
+        starts_.week = loaded.week_started_at;
         hour_ = loaded.hour;
         hour_active_ = loaded.hour_active;
-      } else {
-        stale = true;
-      }
-      if (loaded.day_started_at == starts_.day) {
         day_ = loaded.day;
         day_active_ = loaded.day_active;
-      } else {
-        stale = true;
-      }
-      if (loaded.week_started_at == starts_.week) {
         week_ = loaded.week;
         week_active_ = loaded.week_active;
+        persisted_version_ = (loaded.version < 2) ? 0 : 1;
       } else {
-        stale = true;
+        bool stale = false;
+        if (loaded.hour_started_at == starts_.hour) {
+          hour_ = loaded.hour;
+          hour_active_ = loaded.hour_active;
+        } else {
+          stale = true;
+        }
+        if (loaded.day_started_at == starts_.day) {
+          day_ = loaded.day;
+          day_active_ = loaded.day_active;
+        } else {
+          stale = true;
+        }
+        if (loaded.week_started_at == starts_.week) {
+          week_ = loaded.week;
+          week_active_ = loaded.week_active;
+        } else {
+          stale = true;
+        }
+        // A v1 file is rewritten as v2 by the first checkpoint.
+        persisted_version_ = (stale || loaded.version < 2) ? 0 : 1;
       }
-      // A v1 file is rewritten as v2 by the first checkpoint.
-      persisted_version_ = (stale || loaded.version < 2) ? 0 : 1;
+      if (persisted_version_ == 0) {
+        dirty_ = true;
+        dirty_notified_.store(true, std::memory_order_relaxed);
+      }
     } else if (fixed_key != nullptr) {
       key_ = *fixed_key;
     } else if (RAND_bytes(key_.data(), static_cast<int>(key_.size())) != 1) {
@@ -663,60 +733,66 @@ IpHistory::Impl::~Impl() {
 }
 
 bool IpHistory::Impl::rotate(int64_t unix_seconds) {
-  std::lock_guard lock(mutex_);
-  // Clamp to the documented timestamp domain so calendar math cannot overflow;
-  // productive callers pass a wall-clock value.
-  const int64_t bounded =
-      std::clamp<int64_t>(unix_seconds, 0, static_cast<int64_t>(kMaxStateTimestamp));
-  const int64_t effective = std::max(last_timestamp_, bounded);
-  last_timestamp_ = effective;
-  const detail::CalendarStarts starts = detail::calendar_starts(effective);
   bool changed = false;
-  if (starts.hour != starts_.hour) {
-    hour_.fill(0);
-    hour_active_.fill(0);
-    starts_.hour = starts.hour;
-    changed = true;
+  {
+    std::lock_guard lock(mutex_);
+    // Clamp to the documented timestamp domain so calendar math cannot overflow;
+    // productive callers pass a wall-clock value.
+    const int64_t bounded =
+        std::clamp<int64_t>(unix_seconds, 0, static_cast<int64_t>(kMaxStateTimestamp));
+    const int64_t effective = std::max(last_timestamp_, bounded);
+    last_timestamp_ = effective;
+    const detail::CalendarStarts starts = detail::calendar_starts(effective);
+    if (starts.hour != starts_.hour) {
+      hour_.fill(0);
+      hour_active_.fill(0);
+      starts_.hour = starts.hour;
+      changed = true;
+    }
+    if (starts.day != starts_.day) {
+      day_.fill(0);
+      day_active_.fill(0);
+      starts_.day = starts.day;
+      changed = true;
+    }
+    if (starts.week != starts_.week) {
+      week_.fill(0);
+      week_active_.fill(0);
+      starts_.week = starts.week;
+      changed = true;
+    }
+    if (changed) ++state_version_;
   }
-  if (starts.day != starts_.day) {
-    day_.fill(0);
-    day_active_.fill(0);
-    starts_.day = starts.day;
-    changed = true;
-  }
-  if (starts.week != starts_.week) {
-    week_.fill(0);
-    week_active_.fill(0);
-    starts_.week = starts.week;
-    changed = true;
-  }
-  if (changed) ++state_version_;
+  if (changed) notify_dirty();
   return changed;
 }
 
 bool IpHistory::Impl::observe(const Ip& ip, bool active) {
-  std::lock_guard lock(mutex_);
   detail::HistoryDigest digest{};
   if (!mac_.compute_next(ip, digest)) return false;
   const uint32_t index = detail::hll_index(digest);
   const uint8_t rank = detail::hll_rank(digest);
-  detail::HistoryRegisters& hour = active ? hour_active_ : hour_;
-  detail::HistoryRegisters& day = active ? day_active_ : day_;
-  detail::HistoryRegisters& week = active ? week_active_ : week_;
   bool changed = false;
-  if (rank > hour[index]) {
-    hour[index] = rank;
-    changed = true;
+  {
+    std::lock_guard lock(mutex_);
+    detail::HistoryRegisters& hour = active ? hour_active_ : hour_;
+    detail::HistoryRegisters& day = active ? day_active_ : day_;
+    detail::HistoryRegisters& week = active ? week_active_ : week_;
+    if (rank > hour[index]) {
+      hour[index] = rank;
+      changed = true;
+    }
+    if (rank > day[index]) {
+      day[index] = rank;
+      changed = true;
+    }
+    if (rank > week[index]) {
+      week[index] = rank;
+      changed = true;
+    }
+    if (changed) ++state_version_;
   }
-  if (rank > day[index]) {
-    day[index] = rank;
-    changed = true;
-  }
-  if (rank > week[index]) {
-    week[index] = rank;
-    changed = true;
-  }
-  if (changed) ++state_version_;
+  if (changed) notify_dirty();
   return true;
 }
 
@@ -810,22 +886,62 @@ bool IpHistory::Impl::checkpoint(bool force) {
   }
 }
 
-void IpHistory::Impl::maybe_checkpoint() {
+void IpHistory::Impl::notify_dirty() {
+  if (!persistence_enabled_) return;
+  if (!dirty_notified_.exchange(true, std::memory_order_acq_rel)) {
+    {
+      std::lock_guard lock(background_mutex_);
+      dirty_ = true;
+    }
+    background_cv_.notify_one();
+  }
+}
+
+std::chrono::milliseconds IpHistory::Impl::maybe_checkpoint() {
   {
     std::lock_guard lock(mutex_);
-    if (state_version_ == persisted_version_) return;
+    if (state_version_ == persisted_version_) return std::chrono::milliseconds(0);
   }
-  checkpoint(false);
+  {
+    std::unique_lock io_lock(io_mutex_);
+    const auto now = std::chrono::steady_clock::now();
+    if (checkpointed_once_ && now - last_checkpoint_ < kCheckpointInterval) {
+      const auto remaining = kCheckpointInterval - (now - last_checkpoint_);
+      const auto ms =
+          std::chrono::duration_cast<std::chrono::milliseconds>(remaining);
+      return ms.count() > 0 ? ms : std::chrono::milliseconds(1);
+    }
+  }
+  const bool ok = checkpoint(false);
+  if (!ok) {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        kCheckpointInterval);
+  }
+  std::lock_guard lock(mutex_);
+  if (state_version_ != persisted_version_) {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        kCheckpointInterval);
+  }
+  return std::chrono::milliseconds(0);
 }
 
 void IpHistory::Impl::checkpoint_loop() {
   std::unique_lock lock(background_mutex_);
   while (!stop_) {
-    background_cv_.wait_for(lock, kCheckpointPoll, [this] { return stop_; });
-    if (stop_) break;
+    if (!dirty_) {
+      background_cv_.wait(lock, [this] { return stop_ || dirty_; });
+      if (stop_) break;
+    }
+    dirty_ = false;
+    dirty_notified_.store(false, std::memory_order_release);
     lock.unlock();
-    maybe_checkpoint();
+    const auto wait_for = maybe_checkpoint();
     lock.lock();
+    if (stop_) break;
+    if (wait_for.count() > 0) {
+      dirty_ = true;
+      background_cv_.wait_for(lock, wait_for, [this] { return stop_; });
+    }
   }
 }
 

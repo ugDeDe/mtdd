@@ -36,6 +36,21 @@
 
 namespace mtdd::control {
 
+namespace detail {
+struct PoolStringHash {
+  using is_transparent = void;
+  size_t operator()(std::string_view sv) const noexcept {
+    return std::hash<std::string_view>{}(sv);
+  }
+};
+struct PoolStringEqual {
+  using is_transparent = void;
+  bool operator()(std::string_view a, std::string_view b) const noexcept {
+    return a == b;
+  }
+};
+}  // namespace detail
+
 class PoolProfile {
  public:
   static constexpr size_t kMaxTags = 64;
@@ -87,6 +102,7 @@ class PoolProfile {
   nlohmann::json registers() const;
 
  private:
+  friend class PoolProfiles;
   struct Tag {
     std::array<uint8_t, 16> bytes{};
     uint32_t weight{};
@@ -95,17 +111,21 @@ class PoolProfile {
     uint64_t active{};
   };
 
-  void persist_locked() const;
-  std::string apply_locked(const nlohmann::json& body, bool persist);
+  std::string apply_impl(const nlohmann::json& body, bool persist);
+  static std::string validate_body(const nlohmann::json& body,
+                                   std::unordered_set<std::string, detail::PoolStringHash, detail::PoolStringEqual>& users,
+                                   std::optional<std::array<uint8_t, 32>>& key,
+                                   std::vector<Tag>& tags);
 
-  mutable std::mutex mutex_;
-  std::unordered_set<std::string> users_;
+  mutable std::mutex io_mutex_;  // serializes open/apply/clear and disk I/O (never held by hot path)
+  mutable std::mutex mutex_;     // short in-memory state lock only; never held across disk I/O or IpHistory lifecycle
+  std::unordered_set<std::string, detail::PoolStringHash, detail::PoolStringEqual> users_;
   std::vector<Tag> tags_;
   std::optional<std::array<uint8_t, 32>> key_;
   std::shared_ptr<IpHistory> history_;
   std::atomic<std::uint64_t> own_generations_{0};
   std::atomic<std::uint64_t>* generations_;
-  uint64_t generation_{0};
+  std::atomic<uint64_t> generation_{0};
   std::filesystem::path base_;
 };
 
@@ -145,11 +165,11 @@ class PoolProfiles {
 
  private:
   std::shared_ptr<PoolProfile> of(std::string_view user) const;
-  void persist_locked() const;
 
-  mutable std::mutex mutex_;
+  mutable std::mutex io_mutex_;  // serializes open/apply/clear and disk I/O
+  mutable std::mutex mutex_;     // short in-memory map lock only
   std::map<std::string, std::shared_ptr<PoolProfile>> profiles_;
-  std::unordered_map<std::string, std::string> owner_;  // user → profile id
+  std::unordered_map<std::string, std::string, detail::PoolStringHash, detail::PoolStringEqual> owner_;  // user → profile id
   std::atomic<std::uint64_t> generations_{0};
   std::filesystem::path base_;
 };

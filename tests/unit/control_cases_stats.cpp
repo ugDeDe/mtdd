@@ -683,3 +683,120 @@ TEST(StatisticsTest, DirectFallbackSeriesUseBoundedDcLabels) {
   EXPECT_EQ(bounded.me_dcs.at("other").direct_active, 1u);
   EXPECT_LE(bounded.me_dcs.size(), 13u);
 }
+
+TEST(StatisticsTest, UserQuotaArithmeticIsUnsignedSafeAndConsistent) {
+  Statistics stats;
+  auto u = stats.user("heavy");
+  // Restore near the upper bound of kMaxQuotaBytes without signed overflow.
+  constexpr uint64_t kLarge = (uint64_t{1} << 60);
+  u->restore_quota(kLarge, 1700000000);
+  u->add_payload(Direction::client_to_server, 4096);
+  const auto state = u->quota_state();
+  EXPECT_EQ(state.first, kLarge + 4096);
+  EXPECT_EQ(state.second, 1700000000);
+  EXPECT_EQ(u->quota_used_bytes(), kLarge + 4096);
+
+  // Reset zeros usage atomically and updates reset timestamp.
+  u->reset_quota();
+  const auto after = u->quota_state();
+  EXPECT_EQ(after.first, 0u);
+  EXPECT_GT(after.second, 0);
+
+  // Adding payload after reset tracks only new bytes.
+  u->add_payload(Direction::server_to_client, 512);
+  EXPECT_EQ(u->quota_used_bytes(), 512u);
+}
+
+TEST(StatisticsTest, SharedRateBucketRefundDoesNotUnderflowAndSmallBytesAdvanceTat) {
+  mtdd::control::SharedRateBucket bucket;
+  constexpr uint64_t kHighRate = 10'000'000'000ULL;  // 10 GB/s -> 1 byte < 1 ns
+  constexpr int64_t kNow = 1'000'000'000LL;
+  // Even 1 byte at 10 GB/s charges at least 1 ns so pacing cannot be bypassed.
+  EXPECT_EQ(bucket.charge(1, kHighRate, 0, kNow), kNow + 1);
+  EXPECT_EQ(bucket.resume_at(kHighRate, 0, kNow), kNow + 1);
+  // Refunding a huge number of bytes must never push tat below kNow.
+  bucket.refund(1'000'000'000ULL, 1000, kNow);
+  EXPECT_EQ(bucket.charge(1000, 1000, 1000, kNow), 0);
+  // Next 1000 bytes at 1000 B/s with 1000 B burst must wait ~1s (not free due to negative tat).
+  EXPECT_GT(bucket.charge(1000, 1000, 1000, kNow), kNow);
+}
+
+TEST(StatisticsTest, MeWriterSlotAndShapingClampingAndRtcHistogramGrouping) {
+  Statistics stats;
+  // me_writer_slot must not underflow when released from 0.
+  stats.me_writer_slot(2, false);
+  stats.me_writer_slot(2, false);
+  EXPECT_EQ(stats.me_snapshot().me_dcs.at("2").writer_slots, 0u);
+
+  // Negative shaping gauges must be clamped to 0 in Prometheus output.
+  mtdd::control::ShapingClassSnapshot neg{};
+  neg.active_users = -3;
+  neg.heavy_users = -2;
+  stats.set_shaping_class(1, neg);
+
+  // WebRTC histograms must group by metric name, escape labels, and survive missing dot.
+  stats.set_web_lister([] {
+    Statistics::WebStats ws;
+    ws.rtc_paths = {{"443", 1}};
+    ws.rtc_bridges = {{"a\"b\\c\nd", 1}};
+    Statistics::WebStats::Histogram h1;
+    h1.name = "mtdd_web_rtc_channel_seconds";
+    h1.reason = "a\"b\\c\nd";
+    h1.scale = 1000.0;
+    h1.bounds = {1000};
+    h1.counts = {1, 0};
+    h1.sum = 500;
+    Statistics::WebStats::Histogram h2 = h1;
+    h2.name = "mtdd_web_rtc_channel_down_bytes";
+    h2.scale = 1.0;
+    Statistics::WebStats::Histogram h3 = h1;
+    h3.reason = "peer";
+    ws.rtc_histograms = {h1, h2, h3};  // interleaved metric names
+    return ws;
+  });
+
+  const std::string text = stats.prometheus_text();
+  EXPECT_NE(text.find("mtdd_shaping_active_users{class=\"media_download\"} 0\n"),
+            std::string::npos);
+  EXPECT_NE(text.find("mtdd_shaping_heavy_users{class=\"media_download\"} 0\n"),
+            std::string::npos);
+  // Each WebRTC histogram TYPE header must appear exactly once even when interleaved.
+  const auto count_occurrences = [&](std::string_view needle) {
+    size_t count = 0;
+    size_t pos = 0;
+    while ((pos = text.find(needle, pos)) != std::string::npos) {
+      ++count;
+      pos += needle.size();
+    }
+    return count;
+  };
+  EXPECT_EQ(count_occurrences("# TYPE mtdd_web_rtc_channel_seconds histogram"), 1u);
+  EXPECT_EQ(count_occurrences("# TYPE mtdd_web_rtc_channel_down_bytes histogram"), 1u);
+  // Label escaping: quotes, backslashes, and newlines are escaped.
+  EXPECT_NE(text.find("a\\\"b\\\\c\\nd"), std::string::npos);
+  stats.set_web_lister({});
+}
+
+TEST(StatisticsTest, TargetedSnapshotsAndReadOnlyFindUser) {
+  Statistics stats;
+  stats.set_build_info("1.2.3");
+  stats.set_ready(true);
+  EXPECT_EQ(stats.find_user("missing"), nullptr);
+  auto alice = stats.user("alice");
+  alice->add_payload(Direction::client_to_server, 777);
+  EXPECT_EQ(stats.find_user("alice").get(), alice.get());
+  EXPECT_EQ(stats.find_user("missing"), nullptr);
+
+  const auto basic = stats.basic_snapshot();
+  EXPECT_EQ(basic.build_version, "1.2.3");
+  EXPECT_TRUE(basic.ready);
+  const auto user_snap = stats.user_snapshot("alice");
+  EXPECT_EQ(user_snap.payload_c2s_bytes, 777u);
+  const auto empty_snap = stats.user_snapshot("missing");
+  EXPECT_EQ(empty_snap.payload_c2s_bytes, 0u);
+  EXPECT_EQ(stats.find_user("missing"), nullptr);
+
+  const auto quota = stats.quota_snapshot();
+  ASSERT_EQ(quota.count("alice"), 1u);
+  EXPECT_EQ(quota.at("alice").first, 777u);
+}

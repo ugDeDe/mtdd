@@ -653,5 +653,20 @@ TEST(UserStorePersistenceTest, IfMatchProtectsMutations) {
 // UserStore: snapshot publication is independent of durable persistence
 // ---------------------------------------------------------------------------
 
+TEST(UserStoreValidationTest, RejectsDotAndDotDotNames) {
+  EXPECT_FALSE(UserStore::is_valid_name("."));
+  EXPECT_FALSE(UserStore::is_valid_name(".."));
+  EXPECT_TRUE(UserStore::is_valid_name("a.b"));
+  EXPECT_TRUE(UserStore::is_valid_name("..a"));
+}
+
+TEST(UserStorePersistenceTest, RejectsFifoWithoutBlocking) {
+  TempDir dir;
+  const std::string fifo = dir.file("users.fifo");
+  ASSERT_EQ(::mkfifo(fifo.c_str(), 0600), 0);
+  auto result = UserStore::open(fifo);
+  ASSERT_FALSE(result.ok());
+  EXPECT_EQ(result.error().code, ErrorCode::invalid_file);
+}
 
 }  // namespace

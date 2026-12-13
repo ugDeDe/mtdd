@@ -6,17 +6,21 @@
 #include "mtdd/web_gateway.hpp"
 #include "shaping_override.hpp"
 
+#include <curl/curl.h>
 #include <pthread.h>
 #include <signal.h>
 
 #include <algorithm>
+#include <condition_variable>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <mutex>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <stdexcept>
 #include <string_view>
+#include <thread>
 #include <tuple>
 
 #ifndef MTDD_VERSION
@@ -90,6 +94,8 @@ void report_buffer_budget(const mtdd::Config& config) {
 std::string optional_token(const std::string& name) { return name.empty() ? std::string{} : token_from_env(name); }
 
 void block_shutdown_signals() {
+    if (::signal(SIGPIPE, SIG_IGN) == SIG_ERR)
+        throw std::runtime_error("cannot ignore SIGPIPE");
     sigset_t signals;
     ::sigemptyset(&signals);
     ::sigaddset(&signals, SIGINT);
@@ -100,6 +106,16 @@ void block_shutdown_signals() {
     if (::pthread_sigmask(SIG_BLOCK, &signals, nullptr) != 0)
         throw std::runtime_error("cannot configure shutdown signals");
 }
+
+struct CurlGlobalGuard {
+    CurlGlobalGuard() {
+        if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK)
+            throw std::runtime_error("curl initialization failed");
+    }
+    ~CurlGlobalGuard() { curl_global_cleanup(); }
+    CurlGlobalGuard(const CurlGlobalGuard&) = delete;
+    CurlGlobalGuard& operator=(const CurlGlobalGuard&) = delete;
+};
 
 int serve(const mtdd::Config& config, const std::filesystem::path& config_path) {
     const auto token = api_token(config.api_token_env);
@@ -130,36 +146,111 @@ int serve(const mtdd::Config& config, const std::filesystem::path& config_path) 
     mtdd::ShapingOverride shaping{config.shaping, [&runtime](const mtdd::ShapingConfig& rules) {
                                       runtime.set_shaping(rules);
                                   }};
-    // systemctl reload mtdd (SIGHUP): re-read the file and apply the settings
-    // that can change without dropping clients. Others need a restart.
-    runtime.on_reload([&runtime, &shaping, config_path] {
-        try {
-            const auto fresh = mtdd::Config::load(config_path);
-            runtime.set_tunables(fresh.me_clients_per_writer, fresh.me_connections_per_dc);
-            runtime.set_me_writer_cap(fresh.me_connections_per_dc_total);
-            if (shaping.reload(fresh.shaping))
-                std::cerr << "mtdd: shaping override from the API stays in effect; the reloaded "
-                             "rules apply after DELETE /v1/shaping\n";
-            const auto rule = [](const mtdd::MediaShapingRule& r) {
-                std::string out = "user_kbps=" + std::to_string(r.user_kbps) +
-                                  " total_kbps=" + std::to_string(r.total_kbps) +
-                                  " burst_kib=" + std::to_string(r.burst_kib) + " dcs=";
-                if (r.dcs.empty()) out += "all";
-                for (std::size_t i = 0; i < r.dcs.size(); ++i) {
-                    out += (i == 0 ? "" : ",") + std::to_string(r.dcs[i]);
-                }
-                return out;
-            };
-            std::cerr << "mtdd: reloaded me_clients_per_writer=" << fresh.me_clients_per_writer
-                      << " me_connections_per_dc=" << fresh.me_connections_per_dc
-                      << " me_connections_per_dc_total=" << fresh.me_connections_per_dc_total
-                      << " media_download{" << rule(fresh.shaping.media_download) << "}"
-                      << " media_upload{" << rule(fresh.shaping.media_upload) << "}\n";
-        } catch (const std::exception& error) {
-            std::cerr << "mtdd: reload rejected, keeping current settings: " << error.what()
-                      << '\n';
+    // Offload SIGHUP config reloads off reactor 0 so disk I/O never stalls
+    // client traffic, and keep GET /v1/config reflecting the live reloadable
+    // settings.
+    struct ReloadWorker {
+        ReloadWorker(mtdd::Runtime& rt, mtdd::ShapingOverride& sh, mtdd::Config initial,
+                     std::filesystem::path path)
+            : runtime_(rt),
+              shaping_(sh),
+              config_path_(std::move(path)),
+              live_config_(std::move(initial)),
+              live_config_json_(live_config_.public_view().dump()) {
+            thread_ = std::thread([this] { run(); });
         }
-    });
+        ~ReloadWorker() { stop(); }
+        ReloadWorker(const ReloadWorker&) = delete;
+        ReloadWorker& operator=(const ReloadWorker&) = delete;
+
+        void request() noexcept {
+            {
+                std::lock_guard lock{mutex_};
+                requested_ = true;
+            }
+            cv_.notify_one();
+        }
+
+        void stop() noexcept {
+            {
+                std::lock_guard lock{mutex_};
+                stop_ = true;
+            }
+            cv_.notify_one();
+            if (thread_.joinable()) thread_.join();
+        }
+
+        std::string config_json() const {
+            std::lock_guard lock{config_mutex_};
+            return live_config_json_;
+        }
+
+    private:
+        void run() {
+            std::unique_lock lock{mutex_};
+            while (true) {
+                cv_.wait(lock, [this] { return stop_ || requested_; });
+                if (stop_) break;
+                requested_ = false;
+                lock.unlock();
+                apply_reload();
+                lock.lock();
+            }
+        }
+
+        void apply_reload() {
+            try {
+                const auto fresh = mtdd::Config::load(config_path_);
+                runtime_.set_tunables(fresh.me_clients_per_writer, fresh.me_connections_per_dc);
+                runtime_.set_me_writer_cap(fresh.me_connections_per_dc_total);
+                if (shaping_.reload(fresh.shaping))
+                    std::cerr << "mtdd: shaping override from the API stays in effect; the reloaded "
+                                 "rules apply after DELETE /v1/shaping\n";
+                {
+                    std::lock_guard lock{config_mutex_};
+                    live_config_.me_clients_per_writer = fresh.me_clients_per_writer;
+                    live_config_.me_connections_per_dc = fresh.me_connections_per_dc;
+                    live_config_.me_connections_per_dc_total = fresh.me_connections_per_dc_total;
+                    live_config_.shaping = fresh.shaping;
+                    live_config_json_ = live_config_.public_view().dump();
+                }
+                const auto rule = [](const mtdd::MediaShapingRule& r) {
+                    std::string out = "user_kbps=" + std::to_string(r.user_kbps) +
+                                      " total_kbps=" + std::to_string(r.total_kbps) +
+                                      " burst_kib=" + std::to_string(r.burst_kib) + " dcs=";
+                    if (r.dcs.empty()) out += "all";
+                    for (std::size_t i = 0; i < r.dcs.size(); ++i) {
+                        out += (i == 0 ? "" : ",") + std::to_string(r.dcs[i]);
+                    }
+                    return out;
+                };
+                std::cerr << "mtdd: reloaded me_clients_per_writer=" << fresh.me_clients_per_writer
+                          << " me_connections_per_dc=" << fresh.me_connections_per_dc
+                          << " me_connections_per_dc_total=" << fresh.me_connections_per_dc_total
+                          << " media_download{" << rule(fresh.shaping.media_download) << "}"
+                          << " media_upload{" << rule(fresh.shaping.media_upload) << "}\n";
+            } catch (const std::exception& error) {
+                std::cerr << "mtdd: reload rejected, keeping current settings: " << error.what()
+                          << '\n';
+            }
+        }
+
+        mtdd::Runtime& runtime_;
+        mtdd::ShapingOverride& shaping_;
+        std::filesystem::path config_path_;
+        mutable std::mutex config_mutex_;
+        mtdd::Config live_config_;
+        std::string live_config_json_;
+        std::mutex mutex_;
+        std::condition_variable cv_;
+        bool requested_{false};
+        bool stop_{false};
+        std::thread thread_;
+    };
+    ReloadWorker reload_worker{runtime, shaping, config, config_path};
+    // systemctl reload mtdd (SIGHUP): re-read the file off reactor 0 and apply
+    // the settings that can change without dropping clients.
+    runtime.on_reload([&reload_worker] { reload_worker.request(); });
     mtdd::control::HttpOptions http;
     http.bind_address = config.control_host;
     http.port = config.control_port;
@@ -177,6 +268,7 @@ int serve(const mtdd::Config& config, const std::filesystem::path& config_path) 
     }
     http.modes = config.modes;
     http.config_json = config.public_view().dump();
+    http.config_view_hook = [&reload_worker] { return reload_worker.config_json(); };
     http.system_info_json =
         nlohmann::json{{"workers_configured", config.workers},
                        {"security", config.security_posture()}}.dump();
@@ -313,16 +405,25 @@ int serve(const mtdd::Config& config, const std::filesystem::path& config_path) 
                         c.rtc_bridge_ends[i][j]);
                 }
             }
-            for (std::size_t i = 0; c.rtc_ports[0] != 0 && i < c.rtc_channel_ends.size(); ++i) {
-                const auto& shape = c.rtc_channel_ends[i];
-                for (const auto& [name, scale, bounds, h] :
-                     {std::tuple{"mtdd_web_rtc_channel_seconds", 1000.0, &mtdd::web::kRtcLifetimeMs, &shape.lifetime_ms},
-                      std::tuple{"mtdd_web_rtc_channel_down_bytes", 1.0, &mtdd::web::kRtcDownBytes, &shape.down_bytes},
-                      std::tuple{"mtdd_web_rtc_channel_silence_seconds", 1000.0, &mtdd::web::kRtcSilenceMs,
-                                 &shape.silence_ms}}) {
-                    out.rtc_histograms.push_back({name, mtdd::web::kRtcEndNames[i], scale,
-                                                  {bounds->begin(), bounds->end()},
-                                                  {h->counts.begin(), h->counts.end()}, h->sum});
+            if (c.rtc_ports[0] != 0) {
+                for (std::size_t i = 0; i < c.rtc_channel_ends.size(); ++i) {
+                    const auto& h = c.rtc_channel_ends[i].lifetime_ms;
+                    out.rtc_histograms.push_back({"mtdd_web_rtc_channel_seconds", mtdd::web::kRtcEndNames[i], 1000.0,
+                                                  {mtdd::web::kRtcLifetimeMs.begin(), mtdd::web::kRtcLifetimeMs.end()},
+                                                  {h.counts.begin(), h.counts.end()}, h.sum});
+                }
+                for (std::size_t i = 0; i < c.rtc_channel_ends.size(); ++i) {
+                    const auto& h = c.rtc_channel_ends[i].down_bytes;
+                    out.rtc_histograms.push_back({"mtdd_web_rtc_channel_down_bytes", mtdd::web::kRtcEndNames[i], 1.0,
+                                                  {mtdd::web::kRtcDownBytes.begin(), mtdd::web::kRtcDownBytes.end()},
+                                                  {h.counts.begin(), h.counts.end()}, h.sum});
+                }
+                for (std::size_t i = 0; i < c.rtc_channel_ends.size(); ++i) {
+                    const auto& h = c.rtc_channel_ends[i].silence_ms;
+                    out.rtc_histograms.push_back({"mtdd_web_rtc_channel_silence_seconds", mtdd::web::kRtcEndNames[i],
+                                                  1000.0,
+                                                  {mtdd::web::kRtcSilenceMs.begin(), mtdd::web::kRtcSilenceMs.end()},
+                                                  {h.counts.begin(), h.counts.end()}, h.sum});
                 }
             }
             for (std::size_t i = 0; c.rtc_ports[0] != 0 && i < c.rtc_bridge_silence_ms.size(); ++i) {
@@ -352,6 +453,7 @@ int serve(const mtdd::Config& config, const std::filesystem::path& config_path) 
                               : std::string{})
               << '\n';
     const auto stop_listeners = [&] {
+        reload_worker.stop();
         if (web_gateway) {
             stats.set_web_lister(nullptr);  // before the gateway it reads goes away
             web_gateway->stop();
@@ -386,6 +488,7 @@ int main(int argc, char** argv) {
             std::cout << "configuration valid (syntax and static limits only)\n";
             return 0;
         }
+        CurlGlobalGuard curl_global;
         return serve(config, args.path);
     } catch (const std::exception& error) {
         std::cerr << "mtdd: " << error.what() << '\n';

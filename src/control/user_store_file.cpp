@@ -245,13 +245,13 @@ std::optional<Error> validate_policy_json(const json& j, UserPolicy& out) {
     if (!j["tls_domain"].is_string()) {
       return Error{ErrorCode::invalid_field, "user.tls_domain must be a string"};
     }
-    out.tls_domain = j["tls_domain"].get<std::string>();
+    out.tls_domain = lower_ascii(j["tls_domain"].get<std::string>());
   }
   if (j.contains("ad_tag")) {
     if (!j["ad_tag"].is_string()) {
       return Error{ErrorCode::invalid_field, "user.ad_tag must be a string"};
     }
-    out.ad_tag = j["ad_tag"].get<std::string>();
+    out.ad_tag = lower_ascii(j["ad_tag"].get<std::string>());
   }
   if (j.contains("modes")) {
     const auto& list = j["modes"];

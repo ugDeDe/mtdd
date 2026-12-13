@@ -1005,4 +1005,42 @@ TEST(IpHistory, VersionMismatchesInStateFileAreRejected) {
   EXPECT_THROW((void)IpHistory{path}, std::runtime_error);
 }
 
+TEST(IpHistory, BackwardNtpJumpOnLoadPreservesSketchesAndMonotonicTime) {
+  TempDir directory;
+  const std::filesystem::path path = directory.file("unique-ips.json");
+  IpHistorySnapshot before;
+  {
+    IpHistory history(path);
+    ASSERT_TRUE(history.rotate(kTue1030));
+    for (uint32_t i = 0; i < 40; ++i) {
+      ASSERT_TRUE(history.observe(make_ip(i)));
+      ASSERT_TRUE(history.observe_active(make_ip(1000 + i)));
+    }
+    ASSERT_TRUE(history.flush());
+    before = history.snapshot();
+    ASSERT_EQ(before.hour_started_at, detail::calendar_starts(kTue1030).hour);
+    ASSERT_GT(before.hour, 0u);
+    ASSERT_GT(before.hour_active, 0u);
+  }
+
+  // Real wall clock is years earlier than kTue1030 (simulating a backward NTP
+  // step before restart). Reloading must preserve the sketches and period
+  // starts rather than wiping them.
+  IpHistory restarted(path);
+  const IpHistorySnapshot after = restarted.snapshot();
+  EXPECT_EQ(after.hour, before.hour);
+  EXPECT_EQ(after.day, before.day);
+  EXPECT_EQ(after.week, before.week);
+  EXPECT_EQ(after.hour_active, before.hour_active);
+  EXPECT_EQ(after.day_active, before.day_active);
+  EXPECT_EQ(after.week_active, before.week_active);
+  EXPECT_EQ(after.hour_started_at, before.hour_started_at);
+  EXPECT_EQ(after.day_started_at, before.day_started_at);
+  EXPECT_EQ(after.week_started_at, before.week_started_at);
+
+  // Subsequent rotate() with an earlier timestamp must stay monotonic.
+  EXPECT_FALSE(restarted.rotate(before.hour_started_at - 7200));
+  EXPECT_EQ(restarted.snapshot().hour, before.hour);
+}
+
 }  // namespace

@@ -1,8 +1,13 @@
 #include "mtdd/config.hpp"
 
 #include <arpa/inet.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
+#include <cstring>
 #include <fstream>
 #include <nlohmann/json.hpp>
 #include <optional>
@@ -109,16 +114,48 @@ bool valid_domain(const std::string& domain) {
     return false;
 }
 
-bool numeric_ip(const std::string& host) {
-    std::array<unsigned char, 16> address{};
-    return inet_pton(AF_INET, host.c_str(), address.data()) == 1 ||
-           inet_pton(AF_INET6, host.c_str(), address.data()) == 1;
+struct ParsedIp {
+    bool valid{false};
+    std::array<std::uint8_t, 16> bytes{};
+};
+
+bool is_v4_mapped(const std::array<std::uint8_t, 16>& bytes) noexcept {
+    for (std::size_t i = 0; i < 10; ++i) {
+        if (bytes[i] != 0) return false;
+    }
+    return bytes[10] == 0xff && bytes[11] == 0xff;
 }
 
-bool loopback(const std::string& host) {
+ParsedIp parse_ip(const std::string& host) {
+    ParsedIp out;
+    if (host.empty() || host.find('\0') != std::string::npos) return out;
     in_addr v4{};
-    if (inet_pton(AF_INET, host.c_str(), &v4) == 1) return (ntohl(v4.s_addr) >> 24) == 127;
-    return host == "::1";
+    if (inet_pton(AF_INET, host.c_str(), &v4) == 1) {
+        out.valid = true;
+        out.bytes[10] = 0xff;
+        out.bytes[11] = 0xff;
+        std::memcpy(out.bytes.data() + 12, &v4, 4);
+        return out;
+    }
+    in6_addr v6{};
+    if (inet_pton(AF_INET6, host.c_str(), &v6) == 1) {
+        out.valid = true;
+        std::memcpy(out.bytes.data(), v6.s6_addr, 16);
+        return out;
+    }
+    return out;
+}
+
+bool numeric_ip(const std::string& host) { return parse_ip(host).valid; }
+
+bool loopback(const std::string& host) {
+    const auto parsed = parse_ip(host);
+    if (!parsed.valid) return false;
+    if (is_v4_mapped(parsed.bytes)) return parsed.bytes[12] == 127;
+    for (std::size_t i = 0; i < 15; ++i) {
+        if (parsed.bytes[i] != 0) return false;
+    }
+    return parsed.bytes[15] == 1;
 }
 
 bool env_name(const std::string& name) {
@@ -129,6 +166,7 @@ bool env_name(const std::string& name) {
 
 // Same grammar as the control server's allowlist parser: address[/prefix].
 bool network(const std::string& entry) {
+    if (entry.find('\0') != std::string::npos) return false;
     const auto slash = entry.find('/');
     const auto address = entry.substr(0, slash);
     std::array<unsigned char, 16> bytes{};
@@ -237,6 +275,8 @@ std::vector<UpstreamConfig> parse_upstreams(const nlohmann::json& value) {
                 if (!entry.at(key).is_string())
                     throw std::invalid_argument(std::string("socks5 ") + key + " must be a string");
                 *target = entry.at(key).get<std::string>();
+                if (target->find('\0') != std::string::npos)
+                    throw std::invalid_argument(std::string("socks5 ") + key + " must not contain NUL bytes");
             }
             if (upstream.username.size() > 255 || upstream.password.size() > 255 ||
                 upstream.username.empty() != upstream.password.empty())
@@ -280,10 +320,22 @@ std::vector<UpstreamConfig> parse_upstreams(const nlohmann::json& value) {
     return result;
 }
 
-bool wildcard(const std::string& host) { return host == "0.0.0.0" || host == "::"; }
+bool wildcard(const std::string& host) {
+    const auto parsed = parse_ip(host);
+    if (!parsed.valid) return false;
+    if (is_v4_mapped(parsed.bytes)) {
+        return parsed.bytes[12] == 0 && parsed.bytes[13] == 0 && parsed.bytes[14] == 0 && parsed.bytes[15] == 0;
+    }
+    return std::all_of(parsed.bytes.begin(), parsed.bytes.end(), [](std::uint8_t b) { return b == 0; });
+}
 
 bool overlaps(const std::string& a_host, std::uint16_t a_port, const std::string& b_host, std::uint16_t b_port) {
-    return a_port == b_port && (a_host == b_host || wildcard(a_host) || wildcard(b_host));
+    if (a_port != b_port) return false;
+    if (wildcard(a_host) || wildcard(b_host)) return true;
+    const auto a = parse_ip(a_host);
+    const auto b = parse_ip(b_host);
+    if (a.valid && b.valid) return a.bytes == b.bytes;
+    return a_host == b_host;
 }
 
 unsigned hex_digit(char c) {
@@ -426,10 +478,14 @@ std::vector<std::string> string_list(const nlohmann::json& value, const char* ke
                                     std::to_string(limit) + " strings");
     }
     for (const auto& entry : field) {
-        if (!entry.is_string() || entry.get<std::string>().empty() || entry.get<std::string>().size() > 253) {
+        if (!entry.is_string()) {
             throw std::invalid_argument(std::string("web.") + key + " entries must be non-empty strings");
         }
-        out.push_back(entry.get<std::string>());
+        auto item = entry.get<std::string>();
+        if (item.empty() || item.size() > 253 || item.find('\0') != std::string::npos) {
+            throw std::invalid_argument(std::string("web.") + key + " entries must be non-empty strings");
+        }
+        out.push_back(std::move(item));
     }
     return out;
 }
@@ -529,25 +585,37 @@ void parse_web(const nlohmann::json& value, Config& config, const std::filesyste
     web.max_streams_per_session = number(value, "max_streams_per_session", 64, 1, 1024);
     // A range whose max defaults to its min; 0 is off, otherwise at least `floor`.
     const auto range = [&](const char* min_key, const char* max_key, std::uint64_t floor, std::uint64_t ceiling,
+                           std::uint64_t default_min, std::uint64_t default_max,
                            std::uint64_t& min, std::uint64_t& max) {
-        min = number(value, min_key, 0, 0, ceiling);
-        max = number(value, max_key, min, 0, ceiling);
-        if ((min != 0 && min < floor) || (max != 0 && max < floor))
+        const bool has_min = value.contains(min_key);
+        const bool has_max = value.contains(max_key);
+        if (!has_min && !has_max) {
+            min = default_min;
+            max = default_max;
+            return;
+        }
+        if (has_min) {
+            min = number(value, min_key, 0, 0, ceiling);
+            max = has_max ? number(value, max_key, 0, 0, ceiling) : min;
+        } else {
+            max = number(value, max_key, 0, 0, ceiling);
+            min = max == 0 ? 0 : default_min;
+        }
+        if ((min != 0 && min < floor) || (max != 0 && max < floor) || (max != 0 && min < floor))
             throw std::invalid_argument(std::string("web.") + min_key + " and " + max_key + " must be 0 or at least " +
                                         std::to_string(floor));
         if (min > max) throw std::invalid_argument(std::string("web.") + min_key + " must not exceed " + max_key);
     };
-    range("rotate_kib_min", "rotate_kib_max", 64, 16ULL << 20, web.rotate_kib_min, web.rotate_kib_max);
+    range("rotate_kib_min", "rotate_kib_max", 64, 16ULL << 20, 0, 0, web.rotate_kib_min, web.rotate_kib_max);
     std::uint64_t seconds_min = 0, seconds_max = 0;
-    range("rotate_seconds_min", "rotate_seconds_max", 1, 86400, seconds_min, seconds_max);
+    range("rotate_seconds_min", "rotate_seconds_max", 1, 86400, 0, 0, seconds_min, seconds_max);
     web.rotate_seconds_min = std::chrono::seconds(seconds_min);
     web.rotate_seconds_max = std::chrono::seconds(seconds_max);
     web.stall = std::chrono::seconds(number(value, "stall_seconds", 10, 0, 120));
     if (web.stall.count() != 0 && web.stall.count() < 3)
         throw std::invalid_argument("web.stall_seconds must be 0 or 3..120");
     std::uint64_t stall_min = 30, stall_max = 90;
-    if (value.contains("stall_rotate_seconds_min") || value.contains("stall_rotate_seconds_max"))
-        range("stall_rotate_seconds_min", "stall_rotate_seconds_max", 1, 86400, stall_min, stall_max);
+    range("stall_rotate_seconds_min", "stall_rotate_seconds_max", 1, 86400, 30, 90, stall_min, stall_max);
     web.stall_rotate_seconds_min = std::chrono::seconds(stall_min);
     web.stall_rotate_seconds_max = std::chrono::seconds(stall_max);
     web.pad_bucket_max = number(value, "pad_bucket_max_bytes", 0, 0, 16384);
@@ -618,11 +686,13 @@ void parse_web(const nlohmann::json& value, Config& config, const std::filesyste
     if (!web.enabled) return;
     if (web.hosts.empty()) throw std::invalid_argument("web.hosts is required when tls_domain is not set");
     if (web.decoy_port == 0) throw std::invalid_argument("web.decoy is required: the site the WEB hosts serve");
-    for (const std::uint16_t taken : {config.proxy_port, config.control_port, config.metrics_port}) {
-        if (taken != 0 && taken == web.listen_port && loopback(config.proxy_host))
+    for (const auto& [host, port] : {std::pair{&config.proxy_host, config.proxy_port},
+                                     std::pair{&config.control_host, config.control_port},
+                                     std::pair{&config.metrics_host, config.metrics_port}}) {
+        if (port != 0 && overlaps(web.listen_host, web.listen_port, *host, port))
             throw std::invalid_argument("web.listen must not reuse another listener's port");
     }
-    if (web.decoy_port == web.listen_port && web.decoy_host == web.listen_host)
+    if (overlaps(web.decoy_host, web.decoy_port, web.listen_host, web.listen_port))
         throw std::invalid_argument("web.decoy must not point at web.listen");
 }
 
@@ -647,10 +717,9 @@ void parse_own_tls(const nlohmann::json& value, Config& config, const std::files
     if (!value.contains("site") || !split_address(text(value, "site", ""), own.site_host, own.site_port) ||
         own.site_port == 0)
         throw std::invalid_argument("own_tls.site must be IPv4:port or [IPv6]:port of the HTTP site");
-    if (own.site_host == "0.0.0.0" || own.site_host == "::")
+    if (wildcard(own.site_host))
         throw std::invalid_argument("own_tls.site must not be a wildcard address");
-    if (own.site_port == config.proxy_port &&
-        (own.site_host == config.proxy_host || wildcard(config.proxy_host)))
+    if (overlaps(own.site_host, own.site_port, config.proxy_host, config.proxy_port))
         throw std::invalid_argument("own_tls.site must not point at the proxy listener");
 }
 
@@ -690,17 +759,15 @@ Config Config::parse(const nlohmann::json& value, const std::filesystem::path& b
     config.public_host = text(value, "public_host", "");
     if (!config.public_host.empty() && (!numeric_ip(config.public_host) && !valid_domain(config.public_host)))
         throw std::invalid_argument("public_host must be an IP address or DNS hostname");
-    if (config.public_host == "0.0.0.0" || config.public_host == "::")
+    if (wildcard(config.public_host))
         throw std::invalid_argument("public_host must not be an unspecified address");
     config.public_port = static_cast<std::uint16_t>(number(value, "public_port", config.proxy_port, 1, 65535));
     config.control_port = static_cast<std::uint16_t>(number(value, "control_port", config.control_port, 1, 65535));
-    if (config.proxy_port == config.control_port &&
-        (config.proxy_host == config.control_host || config.proxy_host == "0.0.0.0" ||
-         config.control_host == "0.0.0.0" || config.proxy_host == "::" || config.control_host == "::"))
+    if (overlaps(config.proxy_host, config.proxy_port, config.control_host, config.control_port))
         throw std::invalid_argument("proxy and control listener endpoints overlap");
     config.fallback_host = text(value, "fallback_host", config.fallback_host);
     if (numeric_ip(config.fallback_host)) {
-        if (config.fallback_host == "0.0.0.0" || config.fallback_host == "::")
+        if (wildcard(config.fallback_host))
             throw std::invalid_argument("fallback_host must not be a wildcard address");
     } else if (!valid_domain(config.fallback_host)) {
         throw std::invalid_argument("fallback_host must be an IP address or a DNS hostname");
@@ -997,15 +1064,29 @@ Config Config::parse(const nlohmann::json& value, const std::filesystem::path& b
 }
 
 Config Config::load(const std::filesystem::path& path) {
-    std::ifstream file(path, std::ios::binary);
-    if (!file) throw std::runtime_error("cannot open configuration file");
+    struct Fd {
+        int value;
+        ~Fd() { if (value >= 0) ::close(value); }
+    } file{::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)};
+    if (file.value < 0) throw std::runtime_error("cannot open configuration file");
+    struct stat info{};
+    if (::fstat(file.value, &info) != 0 || !S_ISREG(info.st_mode))
+        throw std::runtime_error("configuration must be a regular, non-symlink file");
+    if (info.st_size < 0 || static_cast<std::uint64_t>(info.st_size) > max_config_bytes)
+        throw std::invalid_argument("configuration file is too large");
     std::string bytes;
+    bytes.reserve(static_cast<std::size_t>(info.st_size));
     std::array<char, 4096> chunk{};
-    while (file.read(chunk.data(), static_cast<std::streamsize>(chunk.size())) || file.gcount() != 0) {
-        bytes.append(chunk.data(), static_cast<std::size_t>(file.gcount()));
+    while (true) {
+        const ssize_t got = ::read(file.value, chunk.data(), chunk.size());
+        if (got == 0) break;
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            throw std::runtime_error("cannot read configuration file");
+        }
+        bytes.append(chunk.data(), static_cast<std::size_t>(got));
         if (bytes.size() > max_config_bytes) throw std::invalid_argument("configuration file is too large");
     }
-    if (file.bad()) throw std::runtime_error("cannot read configuration file");
     try {
         return parse(nlohmann::json::parse(bytes), std::filesystem::absolute(path).parent_path());
     } catch (const nlohmann::json::exception&) {

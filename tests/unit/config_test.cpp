@@ -1539,3 +1539,103 @@ TEST(ShapingOverride, ReloadWhileOverriddenKeepsTheOverride) {
     EXPECT_TRUE(state.reset());
     EXPECT_EQ(applied.back(), newer);
 }
+
+TEST(Config, WebListenRejectsPortOverlapWithProxyControlAndMetrics) {
+    // Same host/port as control
+    {
+        auto value = minimal_config();
+        value["control_host"] = "127.0.0.1";
+        value["control_port"] = 8443;
+        value["web"] = {{"enabled", true}, {"listen_host", "127.0.0.1"}, {"listen_port", 8443},
+                        {"hosts", {"example.com"}}};
+        EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+    }
+    // Wildcard proxy overlaps specific web.listen_host on same port
+    {
+        auto value = minimal_config();
+        value["proxy_host"] = "::0";
+        value["proxy_port"] = 8443;
+        value["web"] = {{"enabled", true}, {"listen_host", "127.0.0.1"}, {"listen_port", 8443},
+                        {"hosts", {"example.com"}}};
+        EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+    }
+    // Same host/port as metrics
+    {
+        auto value = minimal_config();
+        value["metrics_host"] = "0:0:0:0:0:0:0:1";
+        value["metrics_port"] = 9090;
+        value["web"] = {{"enabled", true}, {"listen_host", "::1"}, {"listen_port", 9090},
+                        {"hosts", {"example.com"}}};
+        EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+    }
+}
+
+TEST(Config, CanonicalIpDetectionHandlesAlternateIpv6Spellings) {
+    // Alternate wildcard / loopback spellings are detected via inet_pton.
+    for (const char* wildcard_host : {"::0", "0:0:0:0:0:0:0:0", "::ffff:0.0.0.0"}) {
+        auto value = minimal_config();
+        value["proxy_host"] = wildcard_host;
+        value["proxy_port"] = 9443;
+        value["control_host"] = "127.0.0.1";
+        value["control_port"] = 9443;
+        EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument) << wildcard_host;
+    }
+    for (const char* loopback_host : {"0:0:0:0:0:0:0:1", "::ffff:127.0.0.1"}) {
+        auto value = minimal_config();
+        value["control_host"] = loopback_host;
+        const auto cfg = mtdd::Config::parse(value, "/work");
+        EXPECT_EQ(cfg.security_posture()["api"]["loopback_only"], true) << loopback_host;
+    }
+}
+
+TEST(Config, WebRangeRejectsZeroFloorBypassAndPreservesDefaultMin) {
+    // Setting rotate_kib_max without rotate_kib_min must not bypass the 64 KiB floor.
+    {
+        auto value = minimal_config();
+        value["web"] = {{"enabled", true}, {"hosts", {"example.com"}},
+                        {"decoy", "127.0.0.1:8080"}, {"rotate_kib_max", 512}};
+        EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+    }
+    // Setting only stall_rotate_seconds_max preserves the default min = 30.
+    {
+        auto value = minimal_config();
+        value["web"] = {{"enabled", true}, {"hosts", {"example.com"}},
+                        {"decoy", "127.0.0.1:8080"}, {"stall_rotate_seconds_max", 120}};
+        const auto cfg = mtdd::Config::parse(value, "/work");
+        EXPECT_EQ(cfg.web.stall_rotate_seconds_min, std::chrono::seconds{30});
+        EXPECT_EQ(cfg.web.stall_rotate_seconds_max, std::chrono::seconds{120});
+    }
+}
+
+TEST(Config, RejectsEmbeddedNulBytesInStringListsNetworksAndSocksCredentials) {
+    {
+        auto value = minimal_config();
+        value["control_allow_networks"] = {std::string("127.0.0.1\0/32", 13)};
+        EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+    }
+    {
+        auto value = minimal_config();
+        value["web"] = {{"enabled", true},
+                        {"hosts", {std::string("example.com\0evil", 16)}}};
+        EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+    }
+    {
+        auto value = minimal_config();
+        value["upstream"] = {{"type", "socks5"},
+                             {"host", "127.0.0.1"},
+                             {"port", 1080},
+                             {"username", std::string("user\0x", 6)},
+                             {"password", "pass"}};
+        EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+    }
+}
+
+TEST_F(ConfigFiles, LoadRejectsSymlinksAndFifos) {
+    write("real.json", minimal_config().dump());
+    std::filesystem::create_symlink(directory / "real.json", directory / "link.json");
+    EXPECT_THROW(mtdd::Config::load(directory / "link.json"), std::runtime_error);
+
+    const auto fifo = directory / "config.fifo";
+    ASSERT_EQ(::mkfifo(fifo.c_str(), 0600), 0);
+    EXPECT_THROW(mtdd::Config::load(fifo), std::runtime_error);
+}

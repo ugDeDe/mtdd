@@ -11,6 +11,7 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <sys/socket.h>
 #include <tuple>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -63,6 +64,16 @@ int transfer_progress(void* opaque, curl_off_t, curl_off_t, curl_off_t, curl_off
     return static_cast<std::stop_token*>(opaque)->stop_requested() ? 1 : 0;
 }
 
+int bind_interface_sockopt(void* opaque, curl_socket_t fd, curlsocktype) noexcept {
+    const auto* iface = static_cast<const std::string*>(opaque);
+    if (iface == nullptr || iface->empty()) return CURL_SOCKOPT_OK;
+    if (::setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, iface->c_str(),
+                     static_cast<socklen_t>(iface->size() + 1)) != 0) {
+        return CURL_SOCKOPT_ERROR;
+    }
+    return CURL_SOCKOPT_OK;
+}
+
 // `upstream` (nullptr: plain) is how the request leaves the host, the same
 // way as the Telegram connections (Config::upstreams, default scope).
 std::string download(const char* url, std::stop_token stop, std::chrono::seconds shutdown_budget,
@@ -92,13 +103,23 @@ std::string download(const char* url, std::stop_token stop, std::chrono::seconds
     option(CURLOPT_XFERINFODATA, &stop);
     std::string proxy;
     std::string interface;
+    std::string bind_iface;
     if (upstream != nullptr) {
-        if (!upstream->interface.empty()) {
+        if (!upstream->interface.empty() && !upstream->bind_address.empty()) {
+            // libcurl's CURLOPT_INTERFACE takes a single selector; apply
+            // SO_BINDTODEVICE via sockopt and bind_address via host!.
+            bind_iface = upstream->interface;
+            interface = "host!" + upstream->bind_address;
+            option(CURLOPT_SOCKOPTFUNCTION, bind_interface_sockopt);
+            option(CURLOPT_SOCKOPTDATA, &bind_iface);
+            option(CURLOPT_INTERFACE, interface.c_str());
+        } else if (!upstream->interface.empty()) {
             interface = "if!" + upstream->interface;
+            option(CURLOPT_INTERFACE, interface.c_str());
         } else if (!upstream->bind_address.empty()) {
             interface = "host!" + upstream->bind_address;
+            option(CURLOPT_INTERFACE, interface.c_str());
         }
-        if (!interface.empty()) option(CURLOPT_INTERFACE, interface.c_str());
         if (upstream->type == UpstreamConfig::Type::socks5) {
             // socks5h: the proxy resolves core.telegram.org.
             proxy = upstream->host.find(':') == std::string::npos

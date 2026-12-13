@@ -6,10 +6,14 @@
 #include <event2/http.h>
 #include <event2/keyvalq_struct.h>
 #include <openssl/crypto.h>
+#include <openssl/evp.h>
+#include <openssl/hmac.h>
+#include <openssl/rand.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <charconv>
 #include <cstring>
 #include <string>
 #include <utility>
@@ -43,9 +47,51 @@ bool ascii_iequals(std::string_view a, std::string_view b) {
   return true;
 }
 
+namespace {
+struct CompareKey {
+  std::array<unsigned char, 32> bytes{};
+  bool ready{false};
+  CompareKey() noexcept {
+    if (RAND_bytes(bytes.data(), static_cast<int>(bytes.size())) == 1) {
+      ready = true;
+    }
+  }
+  ~CompareKey() { OPENSSL_cleanse(bytes.data(), bytes.size()); }
+};
+
+const CompareKey& compare_key() noexcept {
+  static const CompareKey key;
+  return key;
+}
+}  // namespace
+
 bool constant_time_equal(std::string_view a, std::string_view b) noexcept {
-  if (a.size() != b.size()) return false;
-  return CRYPTO_memcmp(a.data(), b.data(), a.size()) == 0;
+  const auto& key = compare_key();
+  if (!key.ready) {
+    if (a.size() != b.size()) return false;
+    return a.empty() || CRYPTO_memcmp(a.data(), b.data(), a.size()) == 0;
+  }
+  unsigned char mac_a[32]{};
+  unsigned char mac_b[32]{};
+  unsigned int len_a = 0;
+  unsigned int len_b = 0;
+  const unsigned char empty = 0;
+  const unsigned char* pa =
+      a.empty() ? &empty : reinterpret_cast<const unsigned char*>(a.data());
+  const unsigned char* pb =
+      b.empty() ? &empty : reinterpret_cast<const unsigned char*>(b.data());
+  if (HMAC(EVP_sha256(), key.bytes.data(), static_cast<int>(key.bytes.size()),
+           pa, a.size(), mac_a, &len_a) == nullptr ||
+      HMAC(EVP_sha256(), key.bytes.data(), static_cast<int>(key.bytes.size()),
+           pb, b.size(), mac_b, &len_b) == nullptr) {
+    OPENSSL_cleanse(mac_a, sizeof(mac_a));
+    OPENSSL_cleanse(mac_b, sizeof(mac_b));
+    return false;
+  }
+  const int eq = CRYPTO_memcmp(mac_a, mac_b, sizeof(mac_a));
+  OPENSSL_cleanse(mac_a, sizeof(mac_a));
+  OPENSSL_cleanse(mac_b, sizeof(mac_b));
+  return eq == 0 && len_a == sizeof(mac_a) && len_b == sizeof(mac_b);
 }
 
 ApiMethod parse_method(evhttp_request* request) {
@@ -459,10 +505,13 @@ std::optional<HttpError> parse_policy_patch(const json& body, UserPolicyPatch& o
     out.canary = body["canary"].get<bool>();
   }
   if (body.contains("tls_domain")) {
-    if (!body["tls_domain"].is_string()) {
-      return HttpError{400, "invalid_field", "tls_domain must be a string"};
+    if (body["tls_domain"].is_null()) {
+      out.tls_domain = std::string{};
+    } else if (!body["tls_domain"].is_string()) {
+      return HttpError{400, "invalid_field", "tls_domain must be a string or null"};
+    } else {
+      out.tls_domain = body["tls_domain"].get<std::string>();
     }
-    out.tls_domain = body["tls_domain"].get<std::string>();
   }
   if (body.contains("ad_tag")) {
     if (body["ad_tag"].is_null()) {
@@ -559,7 +608,7 @@ json policy_json(const UserPolicy& policy) {
   return out;
 }
 
-json user_json(const UserRecord& user, const StatisticsSnapshot& stats) {
+json user_json(const UserRecord& user, const UserMetricsSnapshot& metrics) {
   json entry;
   entry["name"] = user.name;
   entry["enabled"] = user.enabled;
@@ -570,9 +619,6 @@ json user_json(const UserRecord& user, const StatisticsSnapshot& stats) {
   }
   entry["generation"] = user.generation;
   entry.update(policy_json(user.policy));
-  UserMetricsSnapshot metrics;
-  const auto found = stats.users.find(user.name);
-  if (found != stats.users.end()) metrics = found->second;
   entry["stats"] = {{"active_connections", metrics.active_connections},
                     {"unique_ips_active", metrics.unique_ips_qualified},
                     {"unique_ips_seen", metrics.unique_ips_active},
@@ -589,6 +635,13 @@ json user_json(const UserRecord& user, const StatisticsSnapshot& stats) {
   return entry;
 }
 
+json user_json(const UserRecord& user, const StatisticsSnapshot& stats) {
+  UserMetricsSnapshot metrics;
+  const auto found = stats.users.find(user.name);
+  if (found != stats.users.end()) metrics = found->second;
+  return user_json(user, metrics);
+}
+
 BodyRead read_body(evhttp_request* request, size_t max_body_bytes,
                    bool allow_empty) {
   BodyRead result;
@@ -596,14 +649,26 @@ BodyRead read_body(evhttp_request* request, size_t max_body_bytes,
       evhttp_find_header(evhttp_request_get_input_headers(request),
                          "Content-Length");
   if (content_length != nullptr) {
-    try {
-      const unsigned long long declared = std::stoull(content_length);
-      if (declared > max_body_bytes) {
-        result.error = HttpError{413, "body_too_large",
-                                 "request body exceeds max_body_bytes"};
-        return result;
-      }
-    } catch (...) {
+    const std::string_view raw(content_length);
+    const bool digits_only =
+        !raw.empty() &&
+        std::all_of(raw.begin(), raw.end(),
+                    [](char c) { return c >= '0' && c <= '9'; });
+    size_t declared = 0;
+    const auto [end, ec] =
+        digits_only ? std::from_chars(raw.data(), raw.data() + raw.size(), declared)
+                    : std::from_chars_result{raw.data(), std::errc::invalid_argument};
+    if (!digits_only || end != raw.data() + raw.size()) {
+      result.error =
+          HttpError{400, "invalid_field", "invalid Content-Length header"};
+      return result;
+    }
+    if (ec == std::errc::result_out_of_range || declared > max_body_bytes) {
+      result.error = HttpError{413, "body_too_large",
+                               "request body exceeds max_body_bytes"};
+      return result;
+    }
+    if (ec != std::errc{}) {
       result.error =
           HttpError{400, "invalid_field", "invalid Content-Length header"};
       return result;
@@ -718,20 +783,23 @@ std::optional<HttpError> query_uint(const Query& query, std::string_view key,
 void send_json(evhttp_request* request, int status, const json& body,
                std::optional<uint64_t> revision) {
   // Query keys and values are echoed in errors and may be invalid UTF-8.
-  std::string text = body.dump(-1, ' ', false, json::error_handler_t::replace);
-  // Envelope: {"ok":bool,"request_id":N, ...body}. Spliced into the dumped text
-  // so large listings are not copied once more.
-  if (body.is_object()) {
-    std::string prefix = std::string("{\"ok\":") + (status < 400 ? "true" : "false");
-    if (t_request_id != 0) prefix += ",\"request_id\":" + std::to_string(t_request_id);
-    text = prefix + (text.size() > 2 ? "," : "") + text.substr(1);
-  }
+  const std::string text = body.dump(-1, ' ', false, json::error_handler_t::replace);
   evbuffer* buffer = evbuffer_new();
   if (buffer == nullptr) {
     evhttp_send_reply(request, 500, nullptr, nullptr);
     return;
   }
-  evbuffer_add(buffer, text.data(), text.size());
+  // Envelope: {"ok":bool,"request_id":N, ...body}. Written directly into the
+  // evbuffer so large listings are not copied again.
+  if (body.is_object() && text.size() >= 2 && text.front() == '{') {
+    std::string prefix = std::string("{\"ok\":") + (status < 400 ? "true" : "false");
+    if (t_request_id != 0) prefix += ",\"request_id\":" + std::to_string(t_request_id);
+    if (text.size() > 2) prefix.push_back(',');
+    evbuffer_add(buffer, prefix.data(), prefix.size());
+    evbuffer_add(buffer, text.data() + 1, text.size() - 1);
+  } else {
+    evbuffer_add(buffer, text.data(), text.size());
+  }
   evkeyvalq* headers = evhttp_request_get_output_headers(request);
   evhttp_add_header(headers, "Content-Type", "application/json");
   evhttp_add_header(headers, "Cache-Control", "no-store");
@@ -760,6 +828,7 @@ void send_text(evhttp_request* request, int status, const std::string& body,
   const std::string type(content_type);
   evhttp_add_header(headers, "Content-Type", type.c_str());
   evhttp_add_header(headers, "Cache-Control", "no-store");
+  evhttp_add_header(headers, "X-Content-Type-Options", "nosniff");
   if (t_request_id != 0) {
     evhttp_add_header(headers, "X-Request-Id", std::to_string(t_request_id).c_str());
   }
