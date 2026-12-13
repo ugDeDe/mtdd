@@ -25,7 +25,9 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
-#include <netinet/tcp.h>
+// tcp_info from the kernel UAPI header: glibc's <netinet/tcp.h> (2.39, Ubuntu
+// 24.04 / CI) lacks tcpi_notsent_bytes.
+#include <linux/tcp.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
