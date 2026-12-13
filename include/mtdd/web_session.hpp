@@ -195,6 +195,10 @@ public:
 
     // Ends every stream (hooks.closed for each).
     void close_all();
+    void set_batch_limits(std::size_t batch_bytes, std::size_t data_frame) noexcept {
+        limits_.batch_bytes = batch_bytes;
+        limits_.data_frame = data_frame;
+    }
     std::size_t uplink_pending() const { return uplink_pending_; }
     std::size_t downlink_pending() const { return downlink_pending_; }
     std::size_t queue_bytes() const {
@@ -211,7 +215,8 @@ private:
         std::uint64_t recv_credit{kInitialCredit};  // client may still send
         std::uint64_t send_credit{kInitialCredit};  // relay may still send
         std::uint32_t window_due{0};      // credit to return in WINDOW
-        std::size_t down_queued{0};       // its DATA bytes in down_
+        std::size_t down_queued{0};       // its DATA bytes in urgent_down_ + bulk_down_
+        std::size_t bulk_frames{0};       // its DATA frames currently in bulk_down_
     };
     struct Queued {
         std::vector<std::uint8_t> bytes;
@@ -221,7 +226,7 @@ private:
 
     void remember_closed(std::uint32_t stream);
     bool tombstoned(std::uint32_t stream) const { return closed_.count(stream) != 0; }
-    void queue_frame(FrameType type, std::uint32_t stream, std::span<const std::uint8_t> payload);
+    void queue_frame(FrameType type, std::uint32_t stream, std::span<const std::uint8_t> payload, bool bulk = false);
     void flush_windows();
     std::vector<std::uint8_t> build_batch();
     void build_batch_into(std::vector<std::uint8_t>& out, std::size_t max_bytes = 0);
@@ -235,7 +240,8 @@ private:
     std::unordered_map<std::uint32_t, Stream> streams_;
     std::set<std::uint32_t> closed_;
     std::deque<std::uint32_t> closed_order_;
-    std::deque<Queued> down_;
+    std::deque<Queued> urgent_down_;
+    std::deque<Queued> bulk_down_;
     std::map<std::uint32_t, std::uint32_t> windows_due_;  // ordered for determinism
     std::size_t uplink_pending_{0};
     std::size_t downlink_pending_{0};

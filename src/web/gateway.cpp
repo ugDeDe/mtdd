@@ -91,6 +91,13 @@ constexpr std::size_t kMaxCreateBody = 64;
 constexpr std::size_t kSpliceBuffer = 256U * 1024U;
 constexpr std::size_t kWsMaxMessage = 4U << 20;
 constexpr std::size_t kWsOutLimit = 2U << 20;
+constexpr std::size_t kH2OutLimit = 64U * 1024U;
+constexpr std::size_t kMaxConnsPerLoop = 16384;
+constexpr std::size_t kShrinkCapacity = 64U * 1024U;
+#ifdef MTDD_WEBRTC
+constexpr std::size_t kMaxRtcDtlsQueue = 1024;
+constexpr std::size_t kMaxRtcStunQueue = 512;
+#endif
 // v2: a standalone uplink ACK once this much client data was applied.
 constexpr std::size_t kAckBytes = 256U * 1024U;
 // v2 coalescing (web.coalesce): a downlink below this waits for more.
@@ -108,10 +115,15 @@ constexpr std::uint16_t kStripeRetiredCode = 4001;
 // tens of thousands of devices after a restart.
 constexpr std::size_t kMaxBootstraps = 65536;
 constexpr auto kHeadTimeout = std::chrono::seconds(30);
+constexpr auto kBodyTimeout = std::chrono::seconds(90);
 constexpr auto kDecoyIdle = std::chrono::seconds(300);
 constexpr auto kDecoyUploadGrace = std::chrono::seconds(30);
 constexpr auto kBootstrapTtl = std::chrono::seconds(120);
 constexpr auto kTick = std::chrono::milliseconds(250);
+
+void shrink_if_empty(Bytes& bytes) {
+    if (bytes.empty() && bytes.capacity() > kShrinkCapacity) Bytes{}.swap(bytes);
+}
 
 std::string lower(std::string_view text) {
     std::string out(text);
@@ -137,7 +149,17 @@ std::optional<Net> parse_net(const std::string& entry) {
     } else {
         return std::nullopt;
     }
-    if (slash != std::string::npos) net.prefix = static_cast<unsigned>(std::stoul(entry.substr(slash + 1)));
+    if (slash != std::string::npos) {
+        const std::string_view suffix(entry.data() + slash + 1, entry.size() - slash - 1);
+        if (suffix.empty()) return std::nullopt;
+        unsigned parsed = 0;
+        const auto [stop, error] = std::from_chars(suffix.data(), suffix.data() + suffix.size(), parsed);
+        const unsigned max_prefix = net.v6 ? 128U : 32U;
+        if (error != std::errc{} || stop != suffix.data() + suffix.size() || parsed > max_prefix) {
+            return std::nullopt;
+        }
+        net.prefix = parsed;
+    }
     return net;
 }
 
@@ -185,12 +207,16 @@ std::array<std::uint8_t, 32> load_token_key(const std::filesystem::path& path, c
     }
     if (errno != ENOENT) throw std::runtime_error("cannot open web.token_key_path");
     random(key);
-    const int out = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    const std::string tmp = path.string() + ".tmp." + std::to_string(::getpid());
+    const int out = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (out < 0) throw std::runtime_error("cannot create web.token_key_path");
     const bool written = ::write(out, key.data(), key.size()) == static_cast<ssize_t>(key.size()) &&
                          ::fsync(out) == 0;
-    ::close(out);
-    if (!written) throw std::runtime_error("cannot write web.token_key_path");
+    const bool closed = ::close(out) == 0;
+    if (!written || !closed || ::rename(tmp.c_str(), path.c_str()) != 0) {
+        (void)::unlink(tmp.c_str());
+        throw std::runtime_error("cannot write web.token_key_path");
+    }
     return key;
 }
 
@@ -207,6 +233,18 @@ using StringSet = std::unordered_set<std::string, SvHash, SvEqual>;
 bool url_char(char c) noexcept {
     return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' ||
            c == '_';
+}
+
+std::size_t url_index(char c) noexcept {
+    if (c >= 'A' && c <= 'Z') return static_cast<std::size_t>(c - 'A');
+    if (c >= 'a' && c <= 'z') return static_cast<std::size_t>(c - 'a' + 26);
+    if (c >= '0' && c <= '9') return static_cast<std::size_t>(c - '0' + 52);
+    if (c == '-') return 62;
+    return 63;
+}
+
+std::size_t prefix12(std::string_view token) noexcept {
+    return (url_index(token[0]) << 6) | url_index(token[1]);
 }
 
 int hex(char c) noexcept {
@@ -303,11 +341,17 @@ struct Shared {
 
     void add_token(const std::string& token) {
         const std::unique_lock lock{tokens_mutex};
-        tokens.insert(token);
+        if (tokens.insert(token).second && token.size() >= 2) {
+            token_prefix_counts[prefix12(token)].fetch_add(1, std::memory_order_release);
+            token_count.fetch_add(1, std::memory_order_release);
+        }
     }
     void remove_token(const std::string& token) {
         const std::unique_lock lock{tokens_mutex};
-        tokens.erase(token);
+        if (tokens.erase(token) != 0 && token.size() >= 2) {
+            token_prefix_counts[prefix12(token)].fetch_sub(1, std::memory_order_acq_rel);
+            token_count.fetch_sub(1, std::memory_order_acq_rel);
+        }
     }
     // One more session for `user` if the limits allow it.
     bool reserve_session(const std::string& user) {
@@ -342,6 +386,8 @@ struct Shared {
     AtomicCounters counters;
     std::shared_mutex tokens_mutex;
     StringSet tokens;  // live bootstrap and session tokens of every loop
+    std::atomic<std::size_t> token_count{0};
+    std::array<std::atomic<std::uint32_t>, 4096> token_prefix_counts{};
     std::mutex sessions_mutex;
     std::unordered_map<std::string, std::size_t> user_sessions;
     std::size_t total_sessions{0};
@@ -686,7 +732,8 @@ struct Loop {
             shut = true;
             adopted.clear();
 #ifdef MTDD_WEBRTC
-            rtc_packets.clear();
+            rtc_dtls_packets.clear();
+            rtc_stun_packets.clear();
 #endif
         }
         std::vector<std::string> tokens;
@@ -694,6 +741,7 @@ struct Loop {
         for (const auto& token : tokens) close_session(token, SessionEnd::shutdown);
         pending_pumps.clear();
         ended_streams.clear();
+        bootstrap_order.clear();
         for (auto& [id, conn] : conns) {
             if (conn->state != Conn::State::closing) drop(*conn);
         }
@@ -779,6 +827,7 @@ struct Loop {
             batch.swap(adopted);
         }
         for (auto& item : batch) {
+            if (conns.size() >= kMaxConnsPerLoop) continue;
             auto conn = std::make_unique<Conn>();
             conn->id = ++next_id;
             conn->fd = std::move(item.fd);
@@ -827,6 +876,10 @@ struct Loop {
             const int fd = ::accept4(listener.get(), reinterpret_cast<sockaddr*>(&address), &length,
                                      SOCK_NONBLOCK | SOCK_CLOEXEC);
             if (fd < 0) return;
+            if (conns.size() >= kMaxConnsPerLoop) {
+                ::close(fd);
+                continue;
+            }
             auto conn = std::make_unique<Conn>();
             conn->id = ++next_id;
             conn->fd.reset(fd);
@@ -851,6 +904,8 @@ struct Loop {
     // HTTP/1.1, and the decoy gets the rest.
     void start_h2(Conn& conn, Clock::time_point now) {
         conn.state = Conn::State::h2;
+        const auto h2_timeout = std::max<std::chrono::seconds>(
+            std::chrono::seconds(60), web.long_poll + std::chrono::seconds(15));
         conn.h2 = std::make_unique<H2>(
             [](const HttpRequest&) { return false; },
             [this, &conn](io::UniqueFd fd, Bytes initial, std::span<const std::uint8_t>, const HttpRequest&) {
@@ -860,7 +915,7 @@ struct Loop {
                 item.prefix = std::move(initial);
                 item.via_h2 = true;
                 return post(std::move(item));
-            }, random, now);
+            }, random, now, h2_timeout);
         if (!conn.h2->valid()) {
             drop(conn);
             return;
@@ -872,10 +927,7 @@ struct Loop {
     }
 
     void drive_h2(Conn& conn) {
-        if (conn.out_offset != 0) {
-            conn.out.erase(conn.out.begin(), conn.out.begin() + static_cast<std::ptrdiff_t>(conn.out_offset));
-            conn.out_offset = 0;
-        }
+        detail::compact_sent(conn.out, conn.out_offset);
         if (!conn.h2->run(conn.out, conn.h2_more)) {
             drop(conn);
             return;
@@ -887,6 +939,10 @@ struct Loop {
         if ((events & (EPOLLERR | EPOLLHUP)) != 0) {
             drop(conn);
             return;
+        }
+        if ((events & EPOLLOUT) != 0) {
+            flush(conn);
+            if (conn.state == Conn::State::closing) return;
         }
         if ((events & (EPOLLIN | EPOLLRDHUP)) != 0) {
             const auto count = ::recv(conn.fd.get(), scratch.data(), scratch.size(), 0);
@@ -927,6 +983,7 @@ struct Loop {
         while (conn.in.size() < kMaxConnBuffer) {
             const ssize_t got = ::recv(conn.fd.get(), chunk.data(), chunk.size(), 0);
             if (got > 0) {
+                if (conn.state == Conn::State::head && conn.in.empty()) conn.started = now;
                 conn.in.insert(conn.in.end(), chunk.begin(), chunk.begin() + got);
                 conn.last_io = now;
                 conn.last_rx = now;
@@ -975,8 +1032,13 @@ struct Loop {
                 const auto status = parse_request_head(conn.in, conn.request, used);
                 if (status == HttpStatus::need_more) return;
                 if (status == HttpStatus::invalid) {
-                    // Not ours to judge: the site answers malformed requests.
-                    start_decoy(conn, conn.in.size(), now);
+                    // Not ours to judge: the site answers malformed requests,
+                    // unless the bytes carry an authentic credential.
+                    if (leaks_credential_bytes(conn.in)) {
+                        local_404(conn, false, Miss::leak);
+                        return;
+                    }
+                    start_decoy(conn, conn.in.size(), now, false);
                     return;
                 }
                 conn.head_bytes = used;
@@ -993,13 +1055,17 @@ struct Loop {
                 }
                 if (status == HttpStatus::need_more) {
                     conn.in.erase(conn.in.begin(), conn.in.begin() + static_cast<std::ptrdiff_t>(conn.head_bytes + used));
+                    shrink_if_empty(conn.in);
                     conn.head_bytes = 0;
                     return;
                 }
                 conn.in.erase(conn.in.begin(), conn.in.begin() + static_cast<std::ptrdiff_t>(conn.head_bytes + used));
+                shrink_if_empty(conn.in);
                 conn.head_bytes = 0;
                 conn.body.reset();
                 handle(conn, now);
+                conn.body_bytes.clear();
+                shrink_if_empty(conn.body_bytes);
                 if (conn.state != Conn::State::head) return;
             }
         }
@@ -1008,7 +1074,7 @@ struct Loop {
     // --- routing ----------------------------------------------------------------
 
     void route(Conn& conn, Clock::time_point now) {
-        refresh_users();
+        if (users_dirty || now - last_user_refresh >= kTick) refresh_users(now);
         const auto& request = conn.request;
         const std::string* host_header = request.header("host");
         std::string host = host_header ? lower(*host_header) : std::string{};
@@ -1027,6 +1093,7 @@ struct Loop {
             const std::string_view rest = path.substr(base.size());
             if (rest.empty() && query.size() == 7 + 43 && query.substr(0, 7) == "bridge=" &&
                 request.method == "GET") {
+                refresh_users(now);
                 const auto found = capabilities.find(host + "\n" + std::string(query.substr(7)));
                 if (found != capabilities.end()) {
                     serve_bridge(conn, host, found->second, now);
@@ -1046,7 +1113,7 @@ struct Loop {
             conn.miss = Miss::leak;
         }
         if (kind == kDecoy) {
-            start_decoy(conn, conn.head_bytes, now);
+            start_decoy(conn, conn.head_bytes, now, true);
             return;
         }
         if (kind == kLocal404) {
@@ -1094,24 +1161,32 @@ struct Loop {
         const auto& request = conn.request;
         std::string token;
         if (rest == "api/v1/ws") {
-            const std::string* protocols = request.header("sec-websocket-protocol");
-            if (protocols) {
-                std::string_view list = *protocols;
+            conn.v2 = false;
+            conn.ws_ack = 0;
+            conn.ws_rotation = false;
+            conn.stripe = false;
+            conn.ws_knows_gone = false;
+            conn.ws_rtc_api = -1;
+            conn.ws_rtc_end = -1;
+            conn.ws_rtc_end_silence = 0;
+            conn.ws_protocol.clear();
+            for (const auto& [hdr_name, hdr_value] : request.headers) {
+                if (hdr_name != "sec-websocket-protocol") continue;
+                std::string_view list = hdr_value;
                 while (!list.empty()) {
                     const auto comma = list.find(',');
                     std::string_view item = list.substr(0, comma);
-                    while (!item.empty() && item.front() == ' ') item.remove_prefix(1);
-                    while (!item.empty() && item.back() == ' ') item.remove_suffix(1);
-                    if (item.substr(0, 10) == "tproxy-v1.") {
+                    while (!item.empty() && (item.front() == ' ' || item.front() == '\t')) item.remove_prefix(1);
+                    while (!item.empty() && (item.back() == ' ' || item.back() == '\t')) item.remove_suffix(1);
+                    if (token.empty() && item.substr(0, 10) == "tproxy-v1.") {
                         token = std::string(item.substr(10));
                         conn.v2 = false;
                         conn.ws_protocol = std::string(item);
-                        break;
-                    }
-                    // tproxy-v2.<token>.<last downlink batch received>[.r|.s]
-                    // (".r": a planned rotation, not a lost socket; ".s": one
-                    // more socket of a striped session)
-                    if (item.substr(0, 10) == "tproxy-v2." && item.size() > 10 + 43 + 1 && item[10 + 43] == '.') {
+                    } else if (token.empty() && item.substr(0, 10) == "tproxy-v2." &&
+                               item.size() > 10 + 43 + 1 && item[10 + 43] == '.') {
+                        // tproxy-v2.<token>.<last downlink batch received>[.r|.s]
+                        // (".r": a planned rotation, not a lost socket; ".s": one
+                        // more socket of a striped session)
                         std::string_view digits = item.substr(10 + 43 + 1);
                         const bool rotation = digits.size() > 2 && digits.substr(digits.size() - 2) == ".r";
                         const bool stripe = digits.size() > 2 && digits.substr(digits.size() - 2) == ".s";
@@ -1125,31 +1200,23 @@ struct Loop {
                             conn.ws_rotation = rotation;
                             conn.stripe = stripe;
                             conn.ws_protocol = std::string(item);
-                            break;
                         }
+                    } else if (item == "tproxy-gone") {
+                        // A bridge that handles close code 4404 offers this item too.
+                        conn.ws_knows_gone = true;
+                    } else if (item.starts_with("tproxy-rtc.") && item.size() >= 12 &&
+                               (item[11] == '0' || item[11] == '1')) {
+                        // A bridge offered WebRTC says whether its document has the API.
+                        const auto tail = item.substr(12);
+                        if (tail.empty() || tail == "l") {
+                            conn.ws_rtc_api = (item[11] - '0') + (tail == "l" ? 2 : 0);
+                        }
+                    } else if (item.starts_with("tproxy-rtc-end.")) {
+                        // ...and, after leaving a channel, why.
+                        parse_rtc_end(item.substr(15), conn.ws_rtc_end, conn.ws_rtc_end_silence);
                     }
                     if (comma == std::string_view::npos) break;
                     list.remove_prefix(comma + 1);
-                }
-                // A bridge that handles close code 4404 offers this item too.
-                conn.ws_knows_gone = protocols->find("tproxy-gone") != std::string::npos;
-                // A bridge offered WebRTC says whether its document has the API.
-                if (const auto at = protocols->find("tproxy-rtc."); at != std::string::npos &&
-                    at + 11 < protocols->size() && ((*protocols)[at + 11] == '0' || (*protocols)[at + 11] == '1')) {
-                    const auto end = protocols->find_first_of(", ", at + 12);
-                    const auto tail = std::string_view(*protocols).substr(at + 12, end == std::string::npos
-                                                                                       ? std::string::npos
-                                                                                       : end - at - 12);
-                    if (tail.empty() || tail == "l")
-                        conn.ws_rtc_api = ((*protocols)[at + 11] - '0') + (tail == "l" ? 2 : 0);
-                }
-                // ...and, after leaving a channel, why.
-                if (const auto at = protocols->find("tproxy-rtc-end."); at != std::string::npos) {
-                    const auto end = protocols->find_first_of(", ", at);
-                    parse_rtc_end(std::string_view(*protocols).substr(at + 15, end == std::string::npos
-                                                                                   ? std::string::npos
-                                                                                   : end - at - 15),
-                                  conn.ws_rtc_end, conn.ws_rtc_end_silence);
                 }
             }
         } else if (const std::string* auth = request.header("authorization");
@@ -1158,8 +1225,9 @@ struct Loop {
         }
         if (token.size() != 43) return kDecoy;
         const auto raw = base64url_decode(token);
-        if (!raw || !signer.verify(*raw)) return kDecoy;
+        if (!raw) return kDecoy;
         const auto info = signer.verify(*raw);
+        if (!info) return kDecoy;
         conn.token = token;
         if (info->owner != index) {
             // Another loop owns this session or bootstrap: the connection
@@ -1208,35 +1276,52 @@ struct Loop {
 
     // An authentic capability or live token anywhere in the request head
     // (percent-decoded) never reaches the site.
-    bool leaks_credential(const Conn& conn) {
+    bool leaks_credential_bytes(std::span<const std::uint8_t> data) {
+        if (data.size() < 43) return false;
+        const bool has_creds = !credential_strings.empty();
+        const bool has_tokens = shared.token_count.load(std::memory_order_acquire) != 0;
+        if (!has_creds && !has_tokens) return false;
+        std::string_view scan(reinterpret_cast<const char*>(data.data()), data.size());
         std::string decoded;
-        const std::string_view head(reinterpret_cast<const char*>(conn.in.data()), conn.head_bytes);
-        decoded.reserve(head.size());
-        for (std::size_t i = 0; i < head.size(); ++i) {
-            if (head[i] == '%' && i + 2 < head.size() && hex(head[i + 1]) >= 0 && hex(head[i + 2]) >= 0) {
-                decoded.push_back(static_cast<char>(hex(head[i + 1]) * 16 + hex(head[i + 2])));
-                i += 2;
-            } else {
-                decoded.push_back(head[i]);
+        if (scan.find('%') != std::string_view::npos) {
+            decoded.reserve(scan.size());
+            for (std::size_t i = 0; i < scan.size(); ++i) {
+                if (scan[i] == '%' && i + 2 < scan.size() && hex(scan[i + 1]) >= 0 && hex(scan[i + 2]) >= 0) {
+                    decoded.push_back(static_cast<char>(hex(scan[i + 1]) * 16 + hex(scan[i + 2])));
+                    i += 2;
+                } else {
+                    decoded.push_back(scan[i]);
+                }
             }
+            scan = decoded;
         }
         std::size_t run = 0;
-        const std::shared_lock lock{shared.tokens_mutex};
-        for (std::size_t i = 0; i < decoded.size(); ++i) {
-            run = url_char(decoded[i]) ? run + 1 : 0;
+        std::shared_lock<std::shared_mutex> lock;
+        for (std::size_t i = 0; i < scan.size(); ++i) {
+            run = url_char(scan[i]) ? run + 1 : 0;
             if (run < 43) continue;
-            const std::string_view window(decoded.data() + i + 1 - 43, 43);
-            if (credential_strings.find(window) != credential_strings.end() ||
-                shared.tokens.find(window) != shared.tokens.end()) {
+            const std::string_view window(scan.data() + i + 1 - 43, 43);
+            const std::size_t idx = prefix12(window);
+            if (has_creds && (cred_prefix_bits[idx >> 6] & (std::uint64_t{1} << (idx & 63))) != 0 &&
+                credential_strings.find(window) != credential_strings.end()) {
                 return true;
+            }
+            if (has_tokens && shared.token_prefix_counts[idx].load(std::memory_order_acquire) != 0) {
+                if (!lock.owns_lock()) lock = std::shared_lock<std::shared_mutex>{shared.tokens_mutex};
+                if (shared.tokens.find(window) != shared.tokens.end()) return true;
             }
         }
         return false;
     }
 
+    bool leaks_credential(const Conn& conn) {
+        return leaks_credential_bytes(std::span<const std::uint8_t>(conn.in).first(conn.head_bytes));
+    }
+
     // --- users and capabilities ----------------------------------------------
 
-    void refresh_users() {
+    void refresh_users(Clock::time_point now) {
+        last_user_refresh = now;
         const auto snapshot = deps.users ? deps.users->snapshot() : nullptr;
         if (snapshot == users_snapshot && !users_dirty) return;
         users_snapshot = snapshot;
@@ -1286,7 +1371,15 @@ struct Loop {
 
     void rebuild_credential_strings() {
         credential_strings.clear();
-        for (const auto& [key, cap] : capabilities) credential_strings.insert(key.substr(key.find('\n') + 1));
+        cred_prefix_bits.fill(0);
+        for (const auto& [key, cap] : capabilities) {
+            const auto value = key.substr(key.find('\n') + 1);
+            if (value.size() >= 2) {
+                const std::size_t idx = prefix12(value);
+                cred_prefix_bits[idx >> 6] |= std::uint64_t{1} << (idx & 63);
+            }
+            credential_strings.insert(value);
+        }
     }
 
     // --- local responses -------------------------------------------------------
@@ -1297,6 +1390,7 @@ struct Loop {
         const auto wire = response.serialize(keep_alive);
         conn.out.insert(conn.out.end(), wire.begin(), wire.end());
         conn.state = keep_alive ? Conn::State::head : Conn::State::closing;
+        if (keep_alive) conn.started = Clock::now();
         conn.close_after_write = !keep_alive;
         conn.route = 0;
         flush(conn);
@@ -1312,6 +1406,7 @@ struct Loop {
             keep_alive = keep_alive && !conn.request.chunked && conn.request.content_length.value_or(0) == 0;
             conn.in.erase(conn.in.begin(), conn.in.begin() + static_cast<std::ptrdiff_t>(
                                                               std::min(conn.head_bytes, conn.in.size())));
+            shrink_if_empty(conn.in);
             conn.head_bytes = 0;
             conn.body.reset();
         }
@@ -1319,8 +1414,13 @@ struct Loop {
     }
 
     void serve_bridge(Conn& conn, const std::string& host, const Capability& who, Clock::time_point now) {
+        if (conn.request.chunked || conn.request.content_length.value_or(0) > 0) {
+            local_404(conn, false);
+            return;
+        }
         purge_bootstraps(now);
         conn.in.erase(conn.in.begin(), conn.in.begin() + static_cast<std::ptrdiff_t>(conn.head_bytes));
+        shrink_if_empty(conn.in);
         conn.head_bytes = 0;
         if (bootstraps.size() >= kMaxBootstraps) {
             HttpResponse busy;
@@ -1330,7 +1430,9 @@ struct Loop {
             return;
         }
         const auto token = base64url(signer.issue(TokenKind::bootstrap, static_cast<std::uint8_t>(index), random));
-        bootstraps[token] = Bootstrap{who, now + kBootstrapTtl, {}};
+        const auto expires = now + kBootstrapTtl;
+        bootstraps[token] = Bootstrap{who, expires, {}};
+        bootstrap_order.emplace_back(expires, token);
         shared.add_token(token);
         std::array<std::uint8_t, 18> nonce_bytes{};
         random(nonce_bytes);
@@ -1382,14 +1484,15 @@ struct Loop {
     }
 
     void purge_bootstraps(Clock::time_point now) {
-        for (auto it = bootstraps.begin(); it != bootstraps.end();) {
+        while (!bootstrap_order.empty() && bootstrap_order.front().first <= now) {
+            const auto token = std::move(bootstrap_order.front().second);
+            bootstrap_order.pop_front();
+            const auto it = bootstraps.find(token);
+            if (it == bootstraps.end()) continue;
             const bool session_alive = !it->second.session.empty() && sessions.count(it->second.session);
-            if (it->second.expires <= now && !session_alive) {
-                shared.remove_token(it->first);
-                it = bootstraps.erase(it);
-            } else {
-                ++it;
-            }
+            if (session_alive) continue;
+            shared.remove_token(it->first);
+            bootstraps.erase(it);
         }
     }
 
@@ -1473,9 +1576,11 @@ struct Loop {
             limits.batch_bytes = web.batch_bytes;
             limits.pad_bucket_max = web.pad_bucket_max;
 #ifdef MTDD_WEBRTC
-            if (!rtc_sockets.empty()) {
+            if (!rtc_sockets.empty() && web.rtc_attempts > 0) {
                 limits.batch_bytes = std::min(limits.batch_bytes, kRtcBatch);
-                limits.data_frame = kStripeDataFrame;
+                const std::size_t rtc_frame =
+                    limits.batch_bytes > 1024 ? limits.batch_bytes - 1024 : limits.batch_bytes;
+                limits.data_frame = std::min(limits.data_frame, rtc_frame);
             }
 #endif
             if (web.stripes >= 2) {
@@ -1548,6 +1653,9 @@ struct Loop {
             local_404(conn, true, Miss::ws_taken);
             return;
         }
+        if (!session->http_v1 && !session->striped) {
+            session->logic->set_batch_limits(web.batch_bytes, kMaxRelayData);
+        }
         session->http_v1 = true;
         session->last_seen = now;
         const auto result = session->logic->apply_sequenced(*seq, conn.body_bytes);
@@ -1585,6 +1693,9 @@ struct Loop {
             local_404(conn, true, Miss::ws_taken);
             return;
         }
+        if (!session->http_v1 && !session->striped) {
+            session->logic->set_batch_limits(web.batch_bytes, kMaxRelayData);
+        }
         session->http_v1 = true;
         session->last_seen = now;
         // The newest poll wins; the older one completes empty.
@@ -1609,6 +1720,7 @@ struct Loop {
     }
 
     void answer_down(Conn& conn, const Session::Down& down) {
+        const bool was_parked = conn.state == Conn::State::parked;
         HttpResponse response;
         response.status = 200;
         response.headers = {{"Content-Type", "application/octet-stream"},
@@ -1616,6 +1728,7 @@ struct Loop {
         response.body.assign(down.body.begin(), down.body.end());
         conn.state = Conn::State::head;
         respond(conn, std::move(response), true);
+        if (was_parked && conn.state == Conn::State::head && !conn.in.empty()) process(conn, Clock::now());
     }
 
     void answer_down_empty(Conn& conn, std::uint64_t cursor) {
@@ -1804,8 +1917,10 @@ struct Loop {
             finish_framed(out, at);
         }
         session.hold_until = {};
+        const bool was_parked = conn.state == Conn::State::parked;
         conn.state = Conn::State::head;
         respond(conn, std::move(response), true);
+        if (was_parked && conn.state == Conn::State::head && !conn.in.empty()) process(conn, Clock::now());
     }
 
     void upgrade(Conn& conn, Clock::time_point now) {
@@ -1820,10 +1935,14 @@ struct Loop {
             return;
         }
         // Striped: one more socket next to the others (up to web.stripes plus
-        // room for replacements). Never mixed with a single-socket carrier.
+        // room for replacements, capped at 2 * web.stripes total including retiring).
+        // Never mixed with a single-socket carrier.
         if (conn.stripe) {
+            const std::size_t active_stripes = static_cast<std::size_t>(std::count_if(
+                session->stripes.begin(), session->stripes.end(),
+                [](const Conn* s) { return !s->retired; }));
             if (web.stripes < 2 || session->ws != nullptr || session->http_v2 ||
-                session->stripes.size() >= web.stripes + 2) {
+                active_stripes >= web.stripes + 2 || session->stripes.size() >= 2 * web.stripes) {
                 local_404(conn, false, Miss::ws_taken);
                 return;
             }
@@ -1889,6 +2008,9 @@ struct Loop {
             const auto kind = static_cast<std::size_t>(session->rtc_bridge);
             counters.rtc_bridges[kind].fetch_add(1, std::memory_order_relaxed);
             counters.rtc_bridges_live[kind].fetch_add(1, std::memory_order_relaxed);
+            if ((conn.ws_rtc_api == 0 || conn.ws_rtc_api == 2) && !session->striped) {
+                session->logic->set_batch_limits(web.batch_bytes, kMaxRelayData);
+            }
         }
         HttpResponse response;
         response.status = 101;
@@ -1931,18 +2053,15 @@ struct Loop {
             // Everything the client has not acknowledged, in order, then
             // where the uplink stands, so it can drop what was applied.
             for (std::size_t i = 0; i < session->logic->journal_size(); ++i) {
-                const auto message = session->logic->journal(i);
-                const auto start = begin_ws_binary(conn.out);
-                conn.out.insert(conn.out.end(), message.begin(), message.end());
-                finish_ws_binary(conn.out, start);
+                append_ws_frame(conn.out, WsOpcode::binary, session->logic->journal(i));
             }
             const auto start = begin_ws_binary(conn.out);
             session->logic->append_ack(conn.out);
             finish_ws_binary(conn.out, start);
         }
+        queue_pump(*session);  // before flush/ws_input: either may end the session
         flush(conn);
-        if (!conn.in.empty()) ws_input(conn, now);
-        pump(*session);
+        if (conn.state == Conn::State::websocket && !conn.in.empty()) ws_input(conn, now);
     }
 
     // The session behind this v2 WebSocket has ended: accept the upgrade and
@@ -2013,33 +2132,49 @@ struct Loop {
             respond(conn, std::move(busy), true);
             return;
         }
-        ++session->rtc_attempts;
-        session->rtc_retry = now + web.rtc_retry;
         const auto body = std::string_view(reinterpret_cast<const char*>(conn.body_bytes.data()),
                                            conn.body_bytes.size());
         const auto offer = rtc::parse_offer(body);
-        if (!offer || !shared.reserve_rtc(session->user)) {
+        if (!offer) {
+            session->rtc_retry = now + web.rtc_retry;
             local_404(conn, false);
             return;
         }
+        if (!shared.reserve_rtc(session->user)) {
+            HttpResponse busy;
+            busy.status = 429;
+            busy.headers.emplace_back("Retry-After", "5");
+            respond(conn, std::move(busy), true);
+            return;
+        }
         std::string answer;
+        std::string inserted_ufrag;
         try {
             auto state = std::make_unique<RtcState>();
             state->peer = std::make_unique<rtc::Peer>(*shared.rtc_context, rtc_sockets, *offer, index, now);
             state->deadline = now + kRtcSetupTimeout + web.rtc_probe;
             std::vector<std::uint16_t> ports;
+            ports.reserve(rtc_sockets.size());
             for (const auto* socket : rtc_sockets) ports.push_back(socket->port());
             answer = rtc::make_answer(*offer, web.rtc_public_ip, ports, state->peer->ufrag(),
-                                      state->peer->password(), shared.rtc_context->fingerprint());
+                                      state->peer->password(), state->peer->fingerprint());
             if (!rtc_sessions.try_emplace(state->peer->ufrag(), session).second)
                 throw std::runtime_error("WebRTC ICE credential collision");
+            inserted_ufrag = state->peer->ufrag();
             session->rtc_state = std::move(state);
             rtc_wake(*session);
         } catch (const std::exception&) {
+            if (!inserted_ufrag.empty()) rtc_sessions.erase(inserted_ufrag);
+            if (session->rtc_state) {
+                rtc_unschedule(*session, *session->rtc_state);
+                session->rtc_state.reset();
+            }
             shared.release_rtc(session->user);
             local_404(conn, false);
             return;
         }
+        ++session->rtc_attempts;
+        session->rtc_retry = now + web.rtc_retry;
         if (rtc_sessions.size() == 1) rtc_timer_armed(true);
         counters.rtc_offers.fetch_add(1, std::memory_order_relaxed);
         HttpResponse response;
@@ -2153,45 +2288,130 @@ struct Loop {
         if (session.ws) drop(*session.ws);
     }
 
-    void post_rtc(rtc::Path from, std::span<const std::uint8_t> packet) {
+    struct RtcPacket {
+        rtc::Path from{};
+        Bytes data;
+        std::size_t integrity_offset{0};
+        std::size_t username_offset{0};
+        std::size_t username_length{0};
+        bool nominated{false};
+    };
+
+    void post_rtc_batch(std::vector<RtcPacket>& dtls_batch, std::vector<RtcPacket>& stun_batch) {
+        if (dtls_batch.empty() && stun_batch.empty()) return;
+        bool pushed = false;
         {
             const std::lock_guard lock{adopt_mutex};
-            if (shut || stopping.load(std::memory_order_relaxed) || rtc_packets.size() >= 1024) return;
-            rtc_packets.emplace_back(from, Bytes(packet.begin(), packet.end()));
+            if (shut || stopping.load(std::memory_order_relaxed)) {
+                dtls_batch.clear();
+                stun_batch.clear();
+                return;
+            }
+            for (auto& pkt : dtls_batch) {
+                if (rtc_dtls_packets.size() >= kMaxRtcDtlsQueue) break;
+                rtc_dtls_packets.push_back(std::move(pkt));
+                pushed = true;
+            }
+            for (auto& pkt : stun_batch) {
+                if (rtc_stun_packets.size() >= kMaxRtcStunQueue) break;
+                rtc_stun_packets.push_back(std::move(pkt));
+                pushed = true;
+            }
         }
-        const std::uint64_t one = 1;
-        (void)::write(wake.get(), &one, sizeof(one));
+        dtls_batch.clear();
+        stun_batch.clear();
+        if (pushed) {
+            const std::uint64_t one = 1;
+            (void)::write(wake.get(), &one, sizeof(one));
+        }
     }
 
     void take_rtc_packets(Clock::time_point now) {
-        std::vector<std::pair<rtc::Path, Bytes>> packets;
+        std::vector<RtcPacket> dtls_batch;
+        std::vector<RtcPacket> stun_batch;
         {
             const std::lock_guard lock{adopt_mutex};
-            packets.swap(rtc_packets);
+            dtls_batch.swap(rtc_dtls_packets);
+            stun_batch.swap(rtc_stun_packets);
         }
-        for (const auto& [from, packet] : packets) handle_rtc_packet(from, packet, now);
+        // Drain established DTLS before unauthenticated STUN.
+        for (const auto& pkt : dtls_batch) handle_rtc_dtls(pkt.from, pkt.data, now);
+        for (const auto& pkt : stun_batch) {
+            if (pkt.username_offset + pkt.username_length > pkt.data.size()) continue;
+            const rtc::Binding request{
+                {reinterpret_cast<const char*>(pkt.data.data() + pkt.username_offset), pkt.username_length},
+                pkt.integrity_offset,
+                pkt.nominated,
+            };
+            handle_rtc_stun(pkt.from, pkt.data, request, now);
+        }
     }
 
     void rtc_input(std::uint8_t socket, Clock::time_point now) {
-        std::array<std::uint8_t, 2048> buffer;
-        for (int i = 0; i < 64; ++i) {
-            rtc::Path from{{}, socket};
-            const auto size = rtc_sockets[socket]->receive(buffer, from.address);
-            if (size == 0) break;
-            if (size > buffer.size()) continue;
-            const auto packet = std::span{buffer}.first(size);
-            std::size_t owner = shared.loops.size();
+        if (rtc_rx_batch.size() < 64) rtc_rx_batch.resize(64);
+        const std::size_t got = rtc_sockets[socket]->receive_batch(rtc_rx_batch);
+        if (got == 0) return;
+        const std::size_t loop_count = shared.loops.size();
+        if (rtc_staged_dtls.size() < loop_count) rtc_staged_dtls.resize(loop_count);
+        if (rtc_staged_stun.size() < loop_count) rtc_staged_stun.resize(loop_count);
+        std::array<std::size_t, 64> dtls_indices{};
+        std::array<std::size_t, 64> dtls_owners{};
+        std::size_t dtls_count = 0;
+        for (std::size_t i = 0; i < got; ++i) {
+            const auto& item = rtc_rx_batch[i];
+            if (item.size == 0 || item.size > item.data.size()) continue;
+            const auto packet = std::span{item.data}.first(item.size);
+            const rtc::Path from{item.from, socket};
             if (packet[0] <= 3) {
                 const auto request = rtc::parse_binding(packet);
                 if (!request) continue;
-                owner = rtc::kOwnerCharacters.find(request->username.front());
+                const std::size_t owner = rtc::kOwnerCharacters.find(request->username.front());
+                if (owner == index) {
+                    handle_rtc_stun(from, packet, *request, now);
+                } else if (owner < loop_count) {
+                    RtcPacket pkt;
+                    pkt.from = from;
+                    pkt.data.assign(packet.begin(), packet.end());
+                    pkt.integrity_offset = request->integrity_offset;
+                    pkt.username_offset = static_cast<std::size_t>(
+                        reinterpret_cast<const std::uint8_t*>(request->username.data()) - packet.data());
+                    pkt.username_length = request->username.size();
+                    pkt.nominated = request->nominated;
+                    rtc_staged_stun[owner].push_back(std::move(pkt));
+                }
             } else if (packet[0] >= 20 && packet[0] <= 63) {
-                const std::lock_guard lock{shared.rtc_paths_mutex};
-                const auto found = shared.rtc_path_owners.find(from.key());
-                if (found != shared.rtc_path_owners.end()) owner = found->second;
+                dtls_indices[dtls_count++] = i;
             }
-            if (owner == index) handle_rtc_packet(from, packet, now);
-            else if (owner < shared.loops.size()) shared.loops[owner]->post_rtc(from, packet);
+        }
+        if (dtls_count != 0) {
+            {
+                const std::lock_guard lock{shared.rtc_paths_mutex};
+                for (std::size_t k = 0; k < dtls_count; ++k) {
+                    const rtc::Path from{rtc_rx_batch[dtls_indices[k]].from, socket};
+                    const auto found = shared.rtc_path_owners.find(from.key());
+                    dtls_owners[k] = found != shared.rtc_path_owners.end() ? found->second : loop_count;
+                }
+            }
+            for (std::size_t k = 0; k < dtls_count; ++k) {
+                const std::size_t owner = dtls_owners[k];
+                const auto& item = rtc_rx_batch[dtls_indices[k]];
+                const auto packet = std::span{item.data}.first(item.size);
+                const rtc::Path from{item.from, socket};
+                if (owner == index) {
+                    handle_rtc_dtls(from, packet, now);
+                } else if (owner < loop_count) {
+                    RtcPacket pkt;
+                    pkt.from = from;
+                    pkt.data.assign(packet.begin(), packet.end());
+                    rtc_staged_dtls[owner].push_back(std::move(pkt));
+                }
+            }
+        }
+        for (std::size_t owner = 0; owner < loop_count; ++owner) {
+            if (owner == index) continue;
+            if (!rtc_staged_dtls[owner].empty() || !rtc_staged_stun[owner].empty()) {
+                shared.loops[owner]->post_rtc_batch(rtc_staged_dtls[owner], rtc_staged_stun[owner]);
+            }
         }
     }
 
@@ -2201,38 +2421,42 @@ struct Loop {
         if (change.moved) counters.rtc_path_moves.fetch_add(1, std::memory_order_relaxed);
     }
 
-    void handle_rtc_packet(rtc::Path from, std::span<const std::uint8_t> packet, Clock::time_point now) {
-        if (packet[0] <= 3) {
-            const auto request = rtc::parse_binding(packet);
-            if (!request) return;
-            const auto name = request->username.substr(0, request->username.find(':'));
-            if (name.size() != 16) return;
-            const auto found = rtc_sessions.find(std::string(name));
-            if (found == rtc_sessions.end()) return;
-            auto& peer = *found->second->rtc_state->peer;
-            // A path is one association's: another session's address and
-            // port is answered but not taken.
-            const std::lock_guard lock{shared.rtc_paths_mutex};
-            const bool may_add = peer.paths().known(from) || !shared.rtc_path_owners.contains(from.key());
-            const auto checked = peer.binding(packet, *request, from, may_add, now);
-            if (!checked.answered) return;
-            found->second->rtc_state->last_heard = now;
-            if (checked.change.added) {
-                rtc_paths.emplace(from.key(), found->second);
-                shared.rtc_path_owners.emplace(from.key(), index);
-            }
-            if (checked.change.evicted) rtc_forget_path(*checked.change.evicted);
-            rtc_path_change(checked.change, from);
-            return;
+    void handle_rtc_stun(rtc::Path from, std::span<const std::uint8_t> packet, const rtc::Binding& request,
+                         Clock::time_point now) {
+        const auto name = request.username.substr(0, request.username.find(':'));
+        if (name.size() != 16) return;
+        const auto found = rtc_sessions.find(std::string(name));
+        if (found == rtc_sessions.end()) return;
+        auto& peer = *found->second->rtc_state->peer;
+        // A path is one association's: another session's address and
+        // port is answered but not taken.
+        const std::lock_guard lock{shared.rtc_paths_mutex};
+        const bool may_add = peer.paths().known(from) || !shared.rtc_path_owners.contains(from.key());
+        const auto checked = peer.binding(packet, request, from, may_add, now);
+        if (!checked.answered) return;
+        found->second->rtc_state->last_heard = now;
+        if (checked.change.added) {
+            rtc_paths.emplace(from.key(), found->second);
+            shared.rtc_path_owners.emplace(from.key(), index);
         }
+        if (checked.change.evicted) rtc_forget_path(*checked.change.evicted);
+        rtc_path_change(checked.change, from);
+    }
+
+    void handle_rtc_dtls(rtc::Path from, std::span<const std::uint8_t> packet, Clock::time_point now) {
         const auto found = rtc_paths.find(from.key());
         if (found == rtc_paths.end()) return;
         auto& session = *found->second;
         const auto change = session.rtc_state->peer->datagram(packet, from, now);
-        if (change) rtc_path_change(*change, from);
-        session.rtc_state->last_heard = now;
-        rtc_uplink(session, now);
-        rtc_wake(session);  // SCTP state moved (acks, window): look again
+        if (change) {
+            rtc_path_change(*change, from);
+            session.rtc_state->last_heard = now;
+            rtc_uplink(session, now);
+            rtc_wake(session);  // SCTP state moved (acks, window): look again
+        } else if (session.rtc_state->peer->failed()) {
+            rtc_uplink(session, now);
+            rtc_wake(session);
+        }
     }
 
     static std::uint64_t rtc_read_seq(std::span<const std::uint8_t> message, std::size_t offset) {
@@ -2271,6 +2495,7 @@ struct Loop {
         if (session.ws) {
             session.ws->ws_has_pending = false;
             session.ws->ws_pending.clear();
+            shrink_if_empty(session.ws->ws_pending);
             if (web.rtc_standby.count() == 0) drop(*session.ws);
         }
         if (session.http_v2) {
@@ -2460,6 +2685,7 @@ struct Loop {
             if (result == Session::Uplink::retry) return;  // still no room
             conn.ws_has_pending = false;
             conn.ws_pending.clear();
+            shrink_if_empty(conn.ws_pending);
             if (result == Session::Uplink::fail) {
                 close_session(session->token, SessionEnd::protocol_error);
                 return;
@@ -2480,7 +2706,9 @@ struct Loop {
             session->last_seen = now;
             conn.ping_sent = false;
             if (message.opcode == WsOpcode::ping) {
-                append_ws_frame(conn.out, WsOpcode::pong, message.payload);
+                if (conn.out.size() - conn.out_offset < kWsOutLimit) {
+                    append_ws_frame(conn.out, WsOpcode::pong, message.payload);
+                }
                 continue;
             }
             if (message.opcode == WsOpcode::pong) continue;
@@ -2512,6 +2740,7 @@ struct Loop {
             }
         }
         conn.in.erase(conn.in.begin(), conn.in.begin() + static_cast<std::ptrdiff_t>(pos));
+        shrink_if_empty(conn.in);
         pump(*session);
     }
 
@@ -2958,7 +3187,7 @@ struct Loop {
     // head with "Connection: close" added unless it is an upgrade, so the
     // site ends the exchange and no later request of this connection is ever
     // judged by the site), then a byte splice both ways.
-    void start_decoy(Conn& conn, std::size_t head_bytes, Clock::time_point now) {
+    void start_decoy(Conn& conn, std::size_t head_bytes, Clock::time_point now, bool parsed_ok) {
         counters.decoy_requests.fetch_add(1, std::memory_order_relaxed);
         auto connected = io::connect_tcp(web.decoy_host, web.decoy_port);
         if (!connected.ok()) {
@@ -2969,7 +3198,7 @@ struct Loop {
         }
         conn.decoy = std::move(connected.fd);
         conn.decoy_connecting = connected.in_progress;
-        const bool parsed = head_bytes >= 4 && head_bytes <= conn.in.size() &&
+        const bool parsed = parsed_ok && head_bytes >= 4 && head_bytes <= conn.in.size() &&
                             std::equal(conn.in.begin() + static_cast<std::ptrdiff_t>(head_bytes - 4),
                                        conn.in.begin() + static_cast<std::ptrdiff_t>(head_bytes),
                                        "\r\n\r\n") &&
@@ -2985,6 +3214,7 @@ struct Loop {
             conn.to_decoy = std::move(conn.in);
         }
         conn.in.clear();
+        shrink_if_empty(conn.in);
         conn.to_decoy_offset = 0;
         conn.state = Conn::State::decoy;
         conn.last_io = now;
@@ -3039,7 +3269,7 @@ struct Loop {
             drop(conn);
             return;
         }
-        if ((events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP)) != 0 && !conn.read_eof) {
+        if ((events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP)) != 0 && !conn.read_eof && !conn.decoy_write_shut) {
             auto& chunk = scratch;
             while (conn.to_decoy.size() - conn.to_decoy_offset < kSpliceBuffer) {
                 const ssize_t got = ::recv(conn.fd.get(), chunk.data(), chunk.size(), 0);
@@ -3072,6 +3302,14 @@ struct Loop {
                 } else if (sent < 0 && errno == EINTR) {
                     continue;
                 } else if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    break;
+                } else if (sent < 0 && errno == EPIPE) {
+                    // The decoy closed its read half (e.g. early error response):
+                    // stop sending the upload and keep draining the response.
+                    conn.to_decoy.clear();
+                    conn.to_decoy_offset = 0;
+                    shrink_if_empty(conn.to_decoy);
+                    conn.decoy_write_shut = true;
                     break;
                 } else {
                     drop(conn);
@@ -3114,7 +3352,8 @@ struct Loop {
             return;
         }
         std::uint32_t client = 0;
-        if (!conn.read_eof && conn.to_decoy.size() - conn.to_decoy_offset < kSpliceBuffer) client |= EPOLLIN | EPOLLRDHUP;
+        if (!conn.read_eof && !conn.decoy_write_shut &&
+            conn.to_decoy.size() - conn.to_decoy_offset < kSpliceBuffer) client |= EPOLLIN | EPOLLRDHUP;
         if (conn.out_offset < conn.out.size()) client |= EPOLLOUT;
         // A fully shut socket reports level-triggered HUP even with no interests.
         if (client == 0) client = EPOLLET;
@@ -3166,8 +3405,10 @@ struct Loop {
         if (conn.state == Conn::State::closing && !conn.close_after_write) return;
         if (conn.state == Conn::State::decoy || !conn.fd.valid()) return;
         std::uint32_t desired = 0;
+        const bool h2_reading =
+            conn.state == Conn::State::h2 && !conn.h2_more && (conn.out.size() - conn.out_offset) < kH2OutLimit;
         const bool reading = conn.state == Conn::State::head || conn.state == Conn::State::body ||
-                             conn.state == Conn::State::parked || conn.state == Conn::State::h2 ||
+                             conn.state == Conn::State::parked || h2_reading ||
                              (conn.state == Conn::State::websocket && !conn.ws_has_pending);
         if (reading && !conn.read_eof && conn.in.size() < kMaxConnBuffer) desired |= EPOLLIN | EPOLLRDHUP;
         if (conn.out_offset < conn.out.size() || conn.h2_more) desired |= EPOLLOUT;
@@ -3297,7 +3538,7 @@ struct Loop {
     }
 
     void housekeeping(Clock::time_point now) {
-        refresh_users();
+        refresh_users(now);
         drop_stalled(now);
         purge_bootstraps(now);
         std::vector<std::string> expired;
@@ -3339,8 +3580,13 @@ struct Loop {
                 }
                 continue;
             }
-            if ((conn.state == Conn::State::head || conn.state == Conn::State::body) &&
-                now - conn.last_io > kHeadTimeout) {
+            if (conn.state == Conn::State::head &&
+                (now - conn.last_io > kHeadTimeout || now - conn.started > kHeadTimeout)) {
+                drop(conn);
+                continue;
+            }
+            if (conn.state == Conn::State::body &&
+                (now - conn.last_io > kHeadTimeout || now - conn.started > kBodyTimeout)) {
                 drop(conn);
                 continue;
             }
@@ -3460,12 +3706,18 @@ struct Loop {
     std::set<std::pair<Clock::time_point, SessionEntry*>> rtc_idle;
     std::vector<rtc::Peer*> rtc_ready;  // scratch for Context::take_ready
     std::unordered_map<std::uint64_t, SessionEntry*> rtc_paths;
-    std::vector<std::pair<rtc::Path, Bytes>> rtc_packets;  // guarded by adopt_mutex
+    std::vector<RtcPacket> rtc_dtls_packets;  // guarded by adopt_mutex
+    std::vector<RtcPacket> rtc_stun_packets;  // guarded by adopt_mutex
+    std::vector<rtc::Udp::ReceivedPacket> rtc_rx_batch;
+    std::vector<std::vector<RtcPacket>> rtc_staged_dtls;
+    std::vector<std::vector<RtcPacket>> rtc_staged_stun;
 #endif
     std::deque<std::pair<Clock::time_point, std::string>> holds;
+    std::deque<std::pair<Clock::time_point, std::string>> bootstrap_order;
     std::uint16_t bound_port{0};
     Clock::time_point next_tick{};
     Clock::time_point next_stall_check{};
+    Clock::time_point last_user_refresh{};
     bool shut{false};  // guarded by adopt_mutex for post()
     std::atomic<std::uint64_t> live_sessions{0};
     std::uint64_t sampled_bytes{0};
@@ -3482,6 +3734,7 @@ struct Loop {
     std::unordered_map<std::string, Capability> capabilities;  // host "\n" capability
     std::unordered_map<std::string, std::uint64_t> user_generations;
     StringSet credential_strings;  // this host's capabilities (live tokens are in Shared)
+    std::array<std::uint64_t, 64> cred_prefix_bits{};
     // Receive scratch, never zeroed: every read fills only what it returns.
     std::vector<std::uint8_t> scratch = std::vector<std::uint8_t>(std::max(kReadChunk, kMaxRelayData));
     std::mutex adopt_mutex;

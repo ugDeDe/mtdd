@@ -383,11 +383,11 @@ const startHttpsV2=()=>{
  // from.owns(): `from` still carries the session (the setup goes on).
  const startRtc=from=>{
   S.rtcAttempts++;S.rtcAfter=Date.now()+CFG.rtc[2];
-  let pc,dc,timer,watch=0,ackTimer=0,active=false,stopped=false,activeAt=0,lastRx=0,progress=0;
+  let pc,dc,timer,watch=0,ackTimer=0,pumpTimer=0,active=false,stopped=false,activeAt=0,lastRx=0,progress=0;
   const abort=new AbortController();
   const stop=()=>{
    if(stopped)return;
-   stopped=true;S.rtcStop=null;clearTimeout(timer);clearInterval(watch);clearTimeout(ackTimer);abort.abort();
+   stopped=true;S.rtcStop=null;clearTimeout(timer);clearInterval(watch);clearTimeout(ackTimer);clearTimeout(pumpTimer);pumpTimer=0;abort.abort();
    if(dc){dc.onclose=dc.onerror=dc.onmessage=null;try{dc.close()}catch(e){}}
    if(pc){pc.onconnectionstatechange=null;try{pc.close()}catch(e){}}
    if(active){rtcEnded(Date.now()-activeAt);from.drop();}
@@ -420,7 +420,7 @@ const startHttpsV2=()=>{
     S.sent.push({seq:S.upSeq,buf,at:Date.now(),rtcSent:true});S.sentBytes+=buf.byteLength;
     try{dc.send(buf);}catch(e){lost('send');return;}
    }
-   if(S.queue.length&&S.sentBytes<MAX_SENT)setTimeout(()=>pump(),50);
+   if(S.queue.length&&S.sentBytes<MAX_SENT&&!pumpTimer)pumpTimer=setTimeout(()=>{pumpTimer=0;pump();},50);
   };
   const position=()=>{
    const b=new ArrayBuffer(11),v=new DataView(b);
@@ -494,7 +494,7 @@ const startHttpsV2=()=>{
  // the last two take over once open.
  const startWs=kind=>{
   const rotating=kind===1,candidate=kind>0;
-  let opened=false,ended=false,standby=false,ws,ackTimer=null,watch=null,lastRx=0,lastIo=0,born=0,bytes=0,dueAt=0,busyAt=0;
+  let opened=false,ended=false,standby=false,ws,ackTimer=null,pumpTimer=0,watch=null,lastRx=0,lastIo=0,born=0,bytes=0,dueAt=0,busyAt=0;
   let rtcDue=0,buffered=0,handed=0;
   // The downlink position this socket announced: the server replays after it.
   const announced=S.downSeq;
@@ -523,6 +523,7 @@ const startHttpsV2=()=>{
  const abandon=()=>{
   if(watch){clearInterval(watch);watch=null;}
   if(ackTimer){clearTimeout(ackTimer);ackTimer=null;}
+  if(pumpTimer){clearTimeout(pumpTimer);pumpTimer=0;}
   if(S.ws!==ws){try{ws.close()}catch(e){}return;}
   S.tcpTrouble=true;S.ws=null;
   if(S.rtcStop)S.rtcStop();
@@ -533,7 +534,7 @@ const startHttpsV2=()=>{
  // This socket under a WebRTC channel: a standby once the channel takes
  // over, closed when it ends; then the session resumes on a new socket.
  const host={owns:()=>S.ws===ws,
-  yield:()=>{standby=true;if(watch){clearInterval(watch);watch=null;}if(ackTimer){clearTimeout(ackTimer);ackTimer=null;}},
+  yield:()=>{standby=true;if(watch){clearInterval(watch);watch=null;}if(ackTimer){clearTimeout(ackTimer);ackTimer=null;}if(pumpTimer){clearTimeout(pumpTimer);pumpTimer=0;}},
   drop:()=>{try{ws.close()}catch(e){}},
   lost:()=>{lived();if(!S.next)reconnect();}};
  const rotateDue=now=>{
@@ -550,12 +551,12 @@ const startHttpsV2=()=>{
    if(kind===2&&S.httpStop){S.httpStop();S.backAt=Date.now();S.retryUntil=0;}
    const old=S.ws;S.ws=ws;
    if(old){try{old.close()}catch(e){}}
-  }
+  }else if(S.ws!==ws||S.closed){try{ws.close()}catch(e){}return;}
   // Uplink is ours from now on (a replacement that never opens takes nothing).
   pump=pumpWs;
   opened=true;S.wsOpened=true;clearTimeout(timer);
   born=lastIo=lastRx=Date.now();
-  for(const m of S.sent){m.at=born;ws.send(m.buf);tx(m.buf.byteLength);}
+  for(const m of S.sent){m.at=born;try{ws.send(m.buf);tx(m.buf.byteLength);}catch(e){abandon();return;}}
   // Batches received after this socket announced its position (by the one it
   // replaces) are replayed here unless acknowledged: say where we are.
   if(S.downSeq>announced){S.ackedDown=-1;ackSoon();}
@@ -591,7 +592,7 @@ const startHttpsV2=()=>{
  const closed=ev=>{
   if(ended||standby)return;  // once; under a channel: its end decides
   ended=true;
-  clearTimeout(timer);if(watch)clearInterval(watch);if(ackTimer)clearTimeout(ackTimer);
+  clearTimeout(timer);if(watch)clearInterval(watch);if(ackTimer)clearTimeout(ackTimer);if(pumpTimer){clearTimeout(pumpTimer);pumpTimer=0;}
   // 4404: the session has ended on the server; the app starts a new one.
   if(ev&&ev.code===4404&&(S.ws===ws||S.next===ws)){if(S.next===ws)S.next=null;fail();return;}
   if(S.next===ws){
@@ -625,7 +626,7 @@ const startHttpsV2=()=>{
    S.sent.push({seq:S.upSeq,buf,at:Date.now(),rtcSent:false});S.sentBytes+=buf.byteLength;
    try{ws.send(buf);tx(buf.byteLength);}catch(e){abandon();return;}
   }
-  if(S.queue.length&&S.sentBytes<MAX_SENT)setTimeout(()=>pump(),50);
+  if(S.queue.length&&S.sentBytes<MAX_SENT&&!pumpTimer)pumpTimer=setTimeout(()=>{pumpTimer=0;pump();},50);
  };
  // A first socket owns the uplink at once (it is all there is); a candidate
  // only when it opens.
@@ -663,7 +664,7 @@ const startStripes=()=>{
  };
  const leave=k=>{if(detach(k)){try{k.ws.close()}catch(e){}gone(k);}};
  const count=(k,n)=>{k.bytes+=n;if(!k.retired&&k.bytes>=k.limit){k.retired=true;k.retiredAt=Date.now();schedule();}};
- const sendOn=(k,buf)=>{k.ws.send(buf);k.lastUse=Date.now();count(k,buf.byteLength);};
+ const sendOn=(k,buf)=>{try{k.ws.send(buf);}catch(e){leave(k);return false;}k.lastUse=Date.now();count(k,buf.byteLength);return true;};
  // The least loaded open socket; one where `need` bytes fit if there is one.
  const pick=need=>{
   let best=null,fits=null;
@@ -767,7 +768,7 @@ const startStripes=()=>{
   for(const m of S.sent){
    if(m.sock)continue;
    const k=pick(m.buf.byteLength);if(!k)break;
-   m.sock=k;m.at=Date.now();k.inflight+=m.buf.byteLength;sendOn(k,m.buf);
+   m.sock=k;m.at=Date.now();k.inflight+=m.buf.byteLength;if(!sendOn(k,m.buf))break;
   }
   if(holding())return;
   while(S.queue.length&&S.sentBytes<MAX_SENT){
@@ -775,7 +776,7 @@ const startStripes=()=>{
    const buf=batchOf(takeBatch(Math.max(1024,Math.min(16384,k.limit-k.bytes))));
    S.ackedDown=S.downSeq;S.recvSinceAck=0;
    S.sent.push({seq:S.upSeq,buf,at:Date.now(),sock:k});S.sentBytes+=buf.byteLength;k.inflight+=buf.byteLength;
-   sendOn(k,buf);
+   if(!sendOn(k,buf))break;
   }
   if(S.queue.length&&S.sentBytes<MAX_SENT&&!pumpTimer)pumpTimer=setTimeout(()=>{pumpTimer=0;pump();},50);
  };

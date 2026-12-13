@@ -231,8 +231,9 @@ namespace {
 
 std::array<std::uint8_t, 32> token_mac(const std::array<std::uint8_t, 32>& key,
                                        std::span<const std::uint8_t> nonce) {
-    std::vector<std::uint8_t> input(kTokenLabel.begin(), kTokenLabel.end());
-    input.insert(input.end(), nonce.begin(), nonce.end());
+    std::array<std::uint8_t, 34> input{};
+    std::copy(kTokenLabel.begin(), kTokenLabel.end(), input.begin());
+    std::copy_n(nonce.begin(), std::min<std::size_t>(nonce.size(), 16), input.begin() + kTokenLabel.size());
     return protocol::crypto::hmac_sha256(key, input);
 }
 

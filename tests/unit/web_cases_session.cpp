@@ -601,5 +601,36 @@ TEST(WebSession, AStreamKeepsItsOrderWhenItTurnsBulk) {
     EXPECT_EQ(bytes_one, 40U * 1024U);
 }
 
+TEST(WebSession, ClosedShortStreamKeepsUrgentPriorityOverBulk) {
+    SessionLimits limits;
+    limits.batch_bytes = 4 * 1024;
+    Harness h(limits);
+    ASSERT_EQ(h.session.apply(frames({{FrameType::open, 1, {}}, {FrameType::open, 2, {}}})), Session::Uplink::ok);
+    h.session.push_downlink(1, Bytes(64 * 1024, 1));
+    h.session.push_downlink(2, Bytes(500, 2));
+    h.session.backend_closed(2);
+    const auto first = parse_all(h.session.take_batch());
+    ASSERT_EQ(first.size(), 2U);
+    EXPECT_EQ(first[0].type, FrameType::data);
+    EXPECT_EQ(first[0].stream, 2U);
+    EXPECT_EQ(first[0].payload.size(), 500U);
+    EXPECT_EQ(first[1].type, FrameType::close);
+    EXPECT_EQ(first[1].stream, 2U);
+}
+
+TEST(WebSession, SetBatchLimitsRestoresFullFrameSize) {
+    SessionLimits limits;
+    limits.batch_bytes = 48 * 1024;
+    limits.data_frame = 4096;
+    Harness h(limits);
+    ASSERT_EQ(h.session.apply(frames({{FrameType::open, 1, {}}})), Session::Uplink::ok);
+    h.session.set_batch_limits(2U << 20, kMaxRelayData);
+    h.session.push_downlink(1, Bytes(kMaxRelayData, 0x55));
+    const auto out = parse_all(h.session.take_batch());
+    ASSERT_EQ(out.size(), 1U);
+    EXPECT_EQ(out[0].type, FrameType::data);
+    EXPECT_EQ(out[0].payload.size(), kMaxRelayData);
+}
+
 }  // namespace
 }  // namespace mtdd::web

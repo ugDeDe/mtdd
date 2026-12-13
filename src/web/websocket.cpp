@@ -56,6 +56,7 @@ WsReader::Status WsReader::feed(std::span<const std::uint8_t> input, WsMessage& 
             const bool control = op >= 0x8;
             if (control) {
                 if (!fin_ || length > 125) return Status::invalid;
+                if (opcode_ == WsOpcode::close && length == 1) return Status::invalid;  // RFC 6455 §5.5.1
                 control_.clear();
             } else if (opcode_ == WsOpcode::continuation) {
                 if (!fragmented_) return Status::invalid;
@@ -76,8 +77,23 @@ WsReader::Status WsReader::feed(std::span<const std::uint8_t> input, WsMessage& 
             std::min<std::uint64_t>(remaining_, input.size() - consumed));
         const std::size_t old = target.size();
         target.resize(old + take);
-        for (std::size_t i = 0; i < take; ++i) {
-            target[old + i] = static_cast<std::uint8_t>(input[consumed + i] ^ mask_[mask_pos_]);
+        const std::uint8_t* src = input.data() + consumed;
+        std::uint8_t* dst = target.data() + old;
+        std::size_t i = 0;
+        if (take >= 8) {
+            std::array<std::uint8_t, 8> m8{};
+            for (std::size_t k = 0; k < 8; ++k) m8[k] = mask_[(mask_pos_ + k) & 3];
+            std::uint64_t mask64 = 0;
+            std::memcpy(&mask64, m8.data(), 8);
+            for (; i + 8 <= take; i += 8) {
+                std::uint64_t word = 0;
+                std::memcpy(&word, src + i, 8);
+                word ^= mask64;
+                std::memcpy(dst + i, &word, 8);
+            }
+        }
+        for (; i < take; ++i) {
+            dst[i] = static_cast<std::uint8_t>(src[i] ^ mask_[mask_pos_]);
             mask_pos_ = (mask_pos_ + 1) & 3;
         }
         consumed += take;
@@ -124,12 +140,14 @@ void append_ws_frame(std::vector<std::uint8_t>& out, WsOpcode opcode,
 
 std::size_t begin_ws_binary(std::vector<std::uint8_t>& out) {
     const std::size_t start = out.size();
-    out.resize(start + 10);
+    // Reserve the 4-byte header (126..65535 bytes) so the common case needs no memmove.
+    out.resize(start + 4);
     return start;
 }
 
 void finish_ws_binary(std::vector<std::uint8_t>& out, std::size_t start) {
-    const std::size_t n = out.size() - start - 10;
+    constexpr std::size_t kReserved = 4;
+    const std::size_t n = out.size() - start - kReserved;
     std::array<std::uint8_t, 10> header{};
     std::size_t size = 0;
     header[size++] = 0x82;
@@ -145,10 +163,12 @@ void finish_ws_binary(std::vector<std::uint8_t>& out, std::size_t start) {
             header[size++] = static_cast<std::uint8_t>(static_cast<std::uint64_t>(n) >> shift);
         }
     }
-    const std::size_t gap = 10 - size;
-    if (gap != 0) {
-        std::memmove(out.data() + start + size, out.data() + start + 10, n);
-        out.resize(out.size() - gap);
+    if (size < kReserved) {
+        std::memmove(out.data() + start + size, out.data() + start + kReserved, n);
+        out.resize(start + size + n);
+    } else if (size > kReserved) {
+        out.resize(start + size + n);
+        std::memmove(out.data() + start + size, out.data() + start + kReserved, n);
     }
     std::copy_n(header.begin(), size, out.begin() + static_cast<std::ptrdiff_t>(start));
 }

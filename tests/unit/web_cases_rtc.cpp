@@ -65,6 +65,66 @@ TEST(WebRtcSignaling, NegotiatesADataSectionAndRejectsOtherMedia) {
     EXPECT_NE(answer.find("a=candidate:2 1 UDP 2130706175 127.0.0.1 3478 typ host\r\n"), std::string::npos);
     EXPECT_LT(answer.find("a=candidate:2"), answer.find("a=end-of-candidates"));
     EXPECT_FALSE(parse_offer(offer + "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"));
+    // Conflicting duplicate a=ice-ufrag inside m=application is rejected.
+    EXPECT_FALSE(parse_offer(offer + "a=ice-ufrag:other\r\n"));
+    // Session-level ice-ufrag overridden once by media-level ice-ufrag is allowed.
+    const std::string overridden =
+        "v=0\r\na=ice-ufrag:sess\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n"
+        "a=mid:0\r\na=ice-ufrag:med1\r\na=ice-pwd:abcdefghijklmnopqrstuvwxyz\r\n"
+        "a=fingerprint:sha-256 "
+        "00:01:02:03:04:05:06:07:08:09:0a:0b:0c:0d:0e:0f:"
+        "10:11:12:13:14:15:16:17:18:19:1a:1b:1c:1d:1e:1f\r\n"
+        "a=setup:actpass\r\na=sctp-port:5000\r\n";
+    const auto parsed_override = parse_offer(overridden);
+    ASSERT_TRUE(parsed_override);
+    EXPECT_EQ(parsed_override->ufrag, "med1");
+}
+
+TEST(WebRtcSignaling, AcceptsRfc8489AttributeAfterIntegrityAndRejectsPostIntegrityUseCandidate) {
+    const auto build = [](bool trailing_sha256, bool trailing_use_candidate) {
+        Bytes req{0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xa4, 0x42};
+        for (int i = 0; i < 12; ++i) req.push_back(static_cast<std::uint8_t>(i + 1));
+        const auto add_attr = [&](std::uint16_t type, const Bytes& val) {
+            req.push_back(static_cast<std::uint8_t>(type >> 8));
+            req.push_back(static_cast<std::uint8_t>(type));
+            req.push_back(static_cast<std::uint8_t>(val.size() >> 8));
+            req.push_back(static_cast<std::uint8_t>(val.size()));
+            req.insert(req.end(), val.begin(), val.end());
+            while (req.size() % 4 != 0) req.push_back(0);
+        };
+        const auto set_len = [&](std::size_t len) {
+            req[2] = static_cast<std::uint8_t>(len >> 8);
+            req[3] = static_cast<std::uint8_t>(len);
+        };
+        const std::string user = "evtj:h6vY";
+        const std::string pass = "VOkJxbRl1RmTxUk/WvJxBt";
+        add_attr(0x0006, {user.begin(), user.end()});
+        set_len(req.size() - 20 + 24);
+        std::array<unsigned char, 20> mac{};
+        unsigned mac_len = 0;
+        HMAC(EVP_sha1(), pass.data(), static_cast<int>(pass.size()), req.data(), req.size(), mac.data(), &mac_len);
+        add_attr(0x0008, {mac.begin(), mac.end()});
+        if (trailing_sha256) add_attr(0x001c, Bytes(32, 0xaa));
+        if (trailing_use_candidate) add_attr(0x0025, {});
+        set_len(req.size() - 20 + 8);
+        std::uint32_t crc = 0xffffffff;
+        for (const auto byte : req) {
+            crc ^= byte;
+            for (int bit = 0; bit < 8; ++bit) crc = (crc >> 1) ^ (0xedb88320U & (0U - (crc & 1U)));
+        }
+        crc = ~crc ^ 0x5354554eU;
+        add_attr(0x8028, {static_cast<std::uint8_t>(crc >> 24), static_cast<std::uint8_t>(crc >> 16),
+                          static_cast<std::uint8_t>(crc >> 8), static_cast<std::uint8_t>(crc)});
+        return req;
+    };
+    const auto with_sha256 = build(true, false);
+    const auto parsed = parse_binding(with_sha256);
+    ASSERT_TRUE(parsed);
+    EXPECT_EQ(parsed->username, "evtj:h6vY");
+    EXPECT_TRUE(authenticate(with_sha256, *parsed, "VOkJxbRl1RmTxUk/WvJxBt"));
+
+    const auto with_post_use = build(false, true);
+    EXPECT_FALSE(parse_binding(with_post_use));
 }
 using namespace std::chrono_literals;
 
@@ -103,11 +163,13 @@ TEST(WebRtcPaths, FollowsTheBrowserToAnotherCheckedPath) {
     ASSERT_TRUE(moved);
     EXPECT_TRUE(moved->moved);
     EXPECT_EQ(paths.selected(), path(1001));
-    EXPECT_EQ(paths.consent(), t0 + 2s);
+    // DTLS never refreshes consent: switching carries over the path's last STUN check.
+    EXPECT_EQ(paths.consent(), t0 + 1s);
     // DTLS on the selected path changes nothing; an unchecked path is not ours.
     moved = paths.received(path(1001), t0 + 3s);
     ASSERT_TRUE(moved);
     EXPECT_FALSE(moved->moved);
+    EXPECT_EQ(paths.consent(), t0 + 1s);
     EXPECT_FALSE(paths.received(path(1002), t0 + 3s));
     // A renomination (here: our second port) moves it too.
     paths.checked(path(1001, 1), true, true, t0 + 4s);
@@ -293,6 +355,70 @@ TEST(WebRtcUdp, SharedSocketsGetLargerKernelBuffersThanTheDefault) {
     // Even capped by net.core.*mem_max the kernel doubles the request.
     EXPECT_GT(buffers[0], defaults[0]);
     EXPECT_GT(buffers[1], defaults[1]);
+}
+
+TEST(WebRtcPeer, UnauthenticatedDatagramDoesNotSwitchPathOrRefreshConsent) {
+    Context context;
+    Udp first("127.0.0.1", 0), second("127.0.0.1", 0);
+    const auto t0 = Clock::now();
+    Peer peer(context, {&first, &second}, test_offer(), 0, t0);
+    const auto username = peer.ufrag() + ":cli1";
+    StunClient home, alt;
+
+    home.check(first, username, peer.password(), true);
+    ASSERT_TRUE(deliver(peer, first, 0, true, t0).answered);
+    alt.check(second, username, peer.password(), false);
+    ASSERT_TRUE(deliver(peer, second, 1, true, t0 + 1s).answered);
+    ASSERT_EQ(peer.paths().selected(), (Path{{0x7f000001, home.port()}, 0}));
+
+    // Garbage DTLS record arriving from an alternate checked path must not hijack selected path or refresh consent.
+    const Bytes garbage{23, 0xfe, 0xfd, 0, 1, 0, 0, 0, 0, 0, 1, 0, 8, 1, 2, 3, 4, 5, 6, 7, 8};
+    const auto change = peer.datagram(garbage, {{0x7f000001, alt.port()}, 1}, t0 + 10s);
+    EXPECT_FALSE(change.has_value());
+    EXPECT_EQ(peer.paths().selected(), (Path{{0x7f000001, home.port()}, 0}));
+    EXPECT_EQ(peer.paths().consent(), t0);
+}
+
+TEST(WebRtcPeer, RotatesCertificateAfterFifteenDays) {
+    Context context;
+    Udp socket("127.0.0.1", 0);
+    const auto t0 = Clock::now();
+    Peer first(context, {&socket}, test_offer(), 0, t0);
+    Peer second(context, {&socket}, test_offer(), 0, t0 + std::chrono::hours(24));
+    EXPECT_EQ(first.fingerprint(), second.fingerprint());
+    Peer rotated(context, {&socket}, test_offer(), 0, t0 + std::chrono::hours(24 * 16));
+    EXPECT_NE(first.fingerprint(), rotated.fingerprint());
+    EXPECT_EQ(context.fingerprint(), rotated.fingerprint());
+}
+
+TEST(WebRtcUdp, ReceiveBatchReadsMultipleDatagrams) {
+    Udp server("127.0.0.1", 0);
+    const int client = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    ASSERT_GE(client, 0);
+    sockaddr_in to{};
+    to.sin_family = AF_INET;
+    to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    to.sin_port = htons(server.port());
+    for (std::uint8_t i = 0; i < 5; ++i) {
+        const std::array<std::uint8_t, 4> payload{0x10, 0x20, 0x30, i};
+        ASSERT_EQ(::sendto(client, payload.data(), payload.size(), 0, reinterpret_cast<const sockaddr*>(&to),
+                           sizeof(to)),
+                  4);
+    }
+    ::close(client);
+    std::vector<Udp::ReceivedPacket> batch(16);
+    std::size_t total = 0;
+    for (int tries = 0; tries < 5 && total < 5; ++tries) {
+        pollfd pfd{server.fd(), POLLIN, 0};
+        if (::poll(&pfd, 1, 200) <= 0) break;
+        const auto got = server.receive_batch(batch);
+        for (std::size_t i = 0; i < got; ++i) {
+            EXPECT_EQ(batch[i].size, 4U);
+            EXPECT_EQ(batch[i].data[3], static_cast<std::uint8_t>(total));
+            ++total;
+        }
+    }
+    EXPECT_EQ(total, 5U);
 }
 }
 #endif

@@ -18,7 +18,8 @@ public:
     using IsCarrier = std::function<bool(const HttpRequest&)>;
     using Attach = std::function<bool(io::UniqueFd, Bytes, std::span<const std::uint8_t>, const HttpRequest&)>;
 
-    H2(IsCarrier is_carrier, Attach attach, const RandomBytes& random, Time now);
+    H2(IsCarrier is_carrier, Attach attach, const RandomBytes& random, Time now,
+       std::chrono::seconds request_timeout = std::chrono::seconds(60));
     ~H2();
     int watch_fd() const;
     bool valid() const;

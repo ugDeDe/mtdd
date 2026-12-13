@@ -60,7 +60,7 @@ private:
         Path path;
         Clock::time_point seen;
     };
-    void select(Path path, Clock::time_point now, Change& change);
+    void select(Path path, Clock::time_point now, Clock::time_point checked_at, Change& change);
 
     std::vector<Entry> entries_;
     std::optional<Path> selected_;
@@ -70,11 +70,18 @@ private:
 
 class Udp {
 public:
+    struct ReceivedPacket {
+        Address from{};
+        std::size_t size{0};
+        std::array<std::uint8_t, 2048> data{};
+    };
+
     Udp(std::string_view ip, std::uint16_t port);
     ~Udp();
     int fd() const;
     std::uint16_t port() const;
     std::size_t receive(std::span<std::uint8_t> buffer, Address& from);
+    std::size_t receive_batch(std::span<ReceivedPacket> batch);
     void send(std::span<const std::uint8_t> packet, Address to);
 
 private:
@@ -90,7 +97,7 @@ public:
     // keeps 256 KiB and 128 KiB otherwise).
     explicit Context(std::size_t sctp_buffer = 1 << 20);
     ~Context();
-    const Fingerprint& fingerprint() const;
+    Fingerprint fingerprint() const;
     // SCTP timers of every association (whichever reactor calls it first).
     void tick(Clock::time_point now);
     // Peers created with `owner` whose SCTP queued packets since the last
@@ -128,6 +135,7 @@ public:
     ~Peer();
     const std::string& ufrag() const;
     const std::string& password() const;
+    const Fingerprint& fingerprint() const;
     const Paths& paths() const;
     Checked binding(std::span<const std::uint8_t> packet, const Binding& request, Path from, bool may_add,
                     Clock::time_point now);

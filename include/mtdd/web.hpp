@@ -182,6 +182,8 @@ private:
     std::size_t limit_{0};
     std::size_t total_{0};
     std::string line_;
+    std::size_t trailer_lines_{0};
+    std::size_t trailer_bytes_{0};
 };
 
 struct HttpResponse {

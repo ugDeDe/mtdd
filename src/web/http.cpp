@@ -77,10 +77,19 @@ HttpStatus parse_request_head(std::span<const std::uint8_t> input, HttpRequest& 
     }
     HttpRequest request;
     std::string_view head = text.substr(0, end + 2);
-    for (const char c : head) {
-        // CR/LF only as line ends, HTAB allowed, no other control bytes or NUL.
+    for (std::size_t i = 0; i < head.size(); ++i) {
+        const char c = head[i];
+        // CR/LF only as CRLF line ends, HTAB allowed, no other control bytes or NUL.
+        if (c == '\r') {
+            if (i + 1 >= head.size() || head[i + 1] != '\n') return HttpStatus::invalid;
+            continue;
+        }
+        if (c == '\n') {
+            if (i == 0 || head[i - 1] != '\r') return HttpStatus::invalid;
+            continue;
+        }
         const auto u = static_cast<unsigned char>(c);
-        if ((u < 0x20 && c != '\r' && c != '\n' && c != '\t') || u == 0x7f) return HttpStatus::invalid;
+        if ((u < 0x20 && c != '\t') || u == 0x7f) return HttpStatus::invalid;
     }
     auto next_line = [&head]() -> std::optional<std::string_view> {
         const auto eol = head.find("\r\n");
@@ -101,7 +110,8 @@ HttpStatus parse_request_head(std::span<const std::uint8_t> input, HttpRequest& 
         const auto version = request_line->substr(sp2 + 1);
         if (!std::all_of(method.begin(), method.end(), tchar)) return HttpStatus::invalid;
         for (const char c : target) {
-            if (c == ' ' || c == '\t' || static_cast<unsigned char>(c) > 0x7e) return HttpStatus::invalid;
+            const auto u = static_cast<unsigned char>(c);
+            if (u < 0x21 || u > 0x7e) return HttpStatus::invalid;
         }
         if (version == "HTTP/1.1") {
             request.minor = 1;
@@ -148,9 +158,14 @@ HttpStatus parse_request_head(std::span<const std::uint8_t> input, HttpRequest& 
     // gateway disagree on the virtual host.
     const auto hosts = request.count("host");
     if (hosts > 1 || (request.minor == 1 && hosts == 0)) return HttpStatus::invalid;
-    const auto* connection = request.header("connection");
-    request.keep_alive = request.minor == 1 ? !(connection && list_has(*connection, "close"))
-                                            : (connection && list_has(*connection, "keep-alive"));
+    bool has_close = false;
+    bool has_keep_alive = false;
+    for (const auto& [name, value] : request.headers) {
+        if (name != "connection") continue;
+        if (list_has(value, "close")) has_close = true;
+        if (list_has(value, "keep-alive")) has_keep_alive = true;
+    }
+    request.keep_alive = request.minor == 1 ? !has_close : (has_keep_alive && !has_close);
     out = std::move(request);
     consumed = end + 4;
     return HttpStatus::ok;
@@ -190,7 +205,7 @@ HttpStatus BodyDecoder::feed(std::span<const std::uint8_t> input, std::vector<st
                 if (consumed == input.size()) return HttpStatus::need_more;
                 const std::size_t take = static_cast<std::size_t>(
                     std::min<std::uint64_t>(remaining_, input.size() - consumed));
-                if (total_ + take > limit_) return HttpStatus::invalid;
+                if (take > limit_ - total_) return HttpStatus::invalid;
                 out.insert(out.end(), input.begin() + static_cast<std::ptrdiff_t>(consumed),
                            input.begin() + static_cast<std::ptrdiff_t>(consumed + take));
                 consumed += take;
@@ -206,6 +221,8 @@ HttpStatus BodyDecoder::feed(std::span<const std::uint8_t> input, std::vector<st
                 std::string_view size = line_;
                 if (const auto semi = size.find(';'); semi != std::string_view::npos) {
                     size = size.substr(0, semi);  // chunk extensions are ignored
+                    // RFC 9112 §7.1.1 allows BWS before ';'.
+                    while (!size.empty() && (size.back() == ' ' || size.back() == '\t')) size.remove_suffix(1);
                 }
                 std::uint64_t value = 0;
                 const auto parsed = std::from_chars(size.data(), size.data() + size.size(), value, 16);
@@ -213,7 +230,7 @@ HttpStatus BodyDecoder::feed(std::span<const std::uint8_t> input, std::vector<st
                     return HttpStatus::invalid;
                 }
                 line_.clear();
-                if (value > limit_) return HttpStatus::invalid;
+                if (value > limit_ - total_) return HttpStatus::invalid;
                 remaining_ = value;
                 state_ = value == 0 ? State::trailer : State::chunk_data;
                 break;
@@ -230,6 +247,13 @@ HttpStatus BodyDecoder::feed(std::span<const std::uint8_t> input, std::vector<st
                 if (!got) return HttpStatus::invalid;
                 if (!*got) return HttpStatus::need_more;
                 const bool end = line_.empty();
+                if (!end) {
+                    ++trailer_lines_;
+                    trailer_bytes_ += line_.size() + 2;
+                    if (trailer_lines_ > kMaxHeaders || trailer_bytes_ > kMaxRequestHead) {
+                        return HttpStatus::invalid;
+                    }
+                }
                 line_.clear();
                 if (end) state_ = State::done;  // trailer fields are ignored
                 break;

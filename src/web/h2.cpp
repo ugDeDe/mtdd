@@ -1,5 +1,7 @@
 #include "h2.hpp"
 
+#include "send_buffer.hpp"
+
 #include <nghttp2/nghttp2.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
@@ -44,6 +46,84 @@ void consume(Bytes& bytes, std::size_t count) {
 bool hop_header(std::string_view name) {
     return name == "connection" || name == "keep-alive" || name == "proxy-connection" ||
            name == "transfer-encoding" || name == "upgrade" || name == "trailer" || name == "te";
+}
+
+bool h1_tchar(char c) noexcept {
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) return true;
+    switch (c) {
+        case '!': case '#': case '$': case '%': case '&': case '\'': case '*': case '+':
+        case '-': case '.': case '^': case '_': case '`': case '|': case '~':
+            return true;
+        default:
+            return false;
+    }
+}
+
+char h1_lower(char c) noexcept { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; }
+
+std::string h1_lowered(std::string_view text) {
+    std::string out(text);
+    for (auto& c : out) c = h1_lower(c);
+    return out;
+}
+
+bool h1_iequals(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (h1_lower(a[i]) != h1_lower(b[i])) return false;
+    }
+    return true;
+}
+
+std::string_view h1_trim(std::string_view text) noexcept {
+    while (!text.empty() && (text.front() == ' ' || text.front() == '\t')) text.remove_prefix(1);
+    while (!text.empty() && (text.back() == ' ' || text.back() == '\t')) text.remove_suffix(1);
+    return text;
+}
+
+bool parse_response_headers(std::string_view head, HttpRequest& out) {
+    for (std::size_t i = 0; i < head.size(); ++i) {
+        const char c = head[i];
+        if (c == '\r') {
+            if (i + 1 >= head.size() || head[i + 1] != '\n') return false;
+            continue;
+        }
+        if (c == '\n') {
+            if (i == 0 || head[i - 1] != '\r') return false;
+            continue;
+        }
+        const auto u = static_cast<unsigned char>(c);
+        if ((u < 0x20 && c != '\t') || u == 0x7f) return false;
+    }
+    while (!head.empty()) {
+        const auto eol = head.find("\r\n");
+        if (eol == std::string_view::npos) return false;
+        const auto line = head.substr(0, eol);
+        head.remove_prefix(eol + 2);
+        if (line.empty()) break;
+        if (line.front() == ' ' || line.front() == '\t') return false;  // obs-fold
+        const auto colon = line.find(':');
+        if (colon == std::string_view::npos || colon == 0) return false;
+        const auto name = line.substr(0, colon);
+        if (!std::all_of(name.begin(), name.end(), h1_tchar)) return false;
+        if (out.headers.size() >= kMaxHeaders) return false;
+        out.headers.emplace_back(h1_lowered(name), std::string(h1_trim(line.substr(colon + 1))));
+    }
+    const auto te_count = out.count("transfer-encoding");
+    const auto cl_count = out.count("content-length");
+    if (te_count > 1 || cl_count > 1 || (te_count && cl_count)) return false;
+    if (te_count) {
+        if (!h1_iequals(*out.header("transfer-encoding"), "chunked")) return false;
+        out.chunked = true;
+    }
+    if (cl_count) {
+        const auto& value = *out.header("content-length");
+        std::uint64_t length = 0;
+        const auto parsed = std::from_chars(value.data(), value.data() + value.size(), length);
+        if (value.empty() || parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size()) return false;
+        out.content_length = length;
+    }
+    return true;
 }
 
 bool connection_option(const HttpRequest& head, std::string_view name) {
@@ -108,11 +188,15 @@ struct H2::Impl {
         std::string protocol;
         std::string upgrade_key;
         std::size_t head_size{0};
+        std::size_t trailer_size{0};
+        std::size_t trailer_count{0};
         Fd upstream;
         Bytes pending;
         Bytes to_upstream;
+        std::size_t to_upstream_offset{0};
         Bytes from_upstream;
         Bytes response;
+        std::size_t response_offset{0};
         std::optional<BodyDecoder> decoder;
         Time started{};
         std::uint32_t interest{0};
@@ -123,14 +207,16 @@ struct H2::Impl {
         bool chunked{false};
         bool request_end{false};
         bool write_shutdown{false};
+        bool shut_wr_sent{false};
         bool replied{false};
         bool response_end{false};
         bool reset{false};
     };
 
-    Impl(IsCarrier is_carrier_in, Attach attach_in, const RandomBytes& random_in, Time now)
+    Impl(IsCarrier is_carrier_in, Attach attach_in, const RandomBytes& random_in, Time now,
+         std::chrono::seconds request_timeout_in)
         : watch(::epoll_create1(EPOLL_CLOEXEC)), is_carrier(std::move(is_carrier_in)),
-          attach(std::move(attach_in)), random(random_in), activity(now) {
+          attach(std::move(attach_in)), random(random_in), request_timeout(request_timeout_in), activity(now) {
         nghttp2_session_callbacks* raw_callbacks = nullptr;
         if (!watch.valid() || nghttp2_session_callbacks_new(&raw_callbacks) != 0) return;
         const std::unique_ptr<nghttp2_session_callbacks, decltype(&nghttp2_session_callbacks_del)>
@@ -148,11 +234,11 @@ struct H2::Impl {
         nghttp2_session* raw_session = nullptr;
         if (nghttp2_session_server_new2(&raw_session, callbacks.get(), this, option.get()) != 0) return;
         session.reset(raw_session);
-        // nginx 1.28's default HTTP/2 settings, plus RFC 8441.
+        // HTTP/2 settings, plus RFC 8441 extended CONNECT.
         const std::array<nghttp2_settings_entry, 4> settings{{
             {NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, kStreams},
             {NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, 64U * 1024U},
-            {NGHTTP2_SETTINGS_MAX_FRAME_SIZE, 0x00ffffffU},
+            {NGHTTP2_SETTINGS_MAX_FRAME_SIZE, 16384U},
             {NGHTTP2_SETTINGS_ENABLE_CONNECT_PROTOCOL, 1},
         }};
         if (nghttp2_submit_settings(session.get(), NGHTTP2_FLAG_NONE, settings.data(), settings.size()) != 0 ||
@@ -173,8 +259,15 @@ struct H2::Impl {
                          std::uint8_t, void* context) {
         auto& self = *static_cast<Impl*>(context);
         const auto found = self.streams.find(frame->hd.stream_id);
-        if (found == self.streams.end() || found->second.headers) return 0;
+        if (found == self.streams.end()) return 0;
         Stream& stream = found->second;
+        if (stream.headers) {
+            stream.trailer_size += name_size + value_size + 4;
+            ++stream.trailer_count;
+            if (stream.trailer_size > kMaxRequestHead || stream.trailer_count > kMaxHeaders)
+                return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+            return 0;
+        }
         stream.head_size += name_size + value_size + 4;
         if (stream.head_size > kMaxRequestHead || stream.request.headers.size() >= kMaxHeaders)
             return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
@@ -188,10 +281,18 @@ struct H2::Impl {
         return 0;
     }
 
-    static int on_frame(nghttp2_session*, const nghttp2_frame* frame, void* context) {
+    static int on_frame(nghttp2_session* session_in, const nghttp2_frame* frame, void* context) {
         auto& self = *static_cast<Impl*>(context);
         if (frame->hd.type == NGHTTP2_SETTINGS && (frame->hd.flags & NGHTTP2_FLAG_ACK) == 0)
             self.settings_received = true;
+        if (frame->hd.type == NGHTTP2_DATA && frame->data.padlen > 0) {
+            if (nghttp2_session_consume_connection(session_in, frame->data.padlen) != 0)
+                return NGHTTP2_ERR_CALLBACK_FAILURE;
+            const auto found_pad = self.streams.find(frame->hd.stream_id);
+            if (found_pad != self.streams.end() && !found_pad->second.reset &&
+                nghttp2_session_consume_stream(session_in, frame->hd.stream_id, frame->data.padlen) != 0)
+                return NGHTTP2_ERR_CALLBACK_FAILURE;
+        }
         if (frame->hd.type != NGHTTP2_HEADERS && frame->hd.type != NGHTTP2_DATA) return 0;
         const auto id = frame->hd.stream_id;
         const auto found = self.streams.find(id);
@@ -310,12 +411,14 @@ struct H2::Impl {
     static ssize_t read_response(nghttp2_session*, std::int32_t, std::uint8_t* output,
                                  std::size_t limit, std::uint32_t* flags, nghttp2_data_source* source, void*) {
         auto& stream = *static_cast<Stream*>(source->ptr);
-        const auto count = std::min(limit, stream.response.size());
+        const auto available = stream.response.size() - stream.response_offset;
+        const auto count = std::min(limit, available);
         if (count != 0) {
-            std::memcpy(output, stream.response.data(), count);
-            consume(stream.response, count);
+            std::memcpy(output, stream.response.data() + stream.response_offset, count);
+            stream.response_offset += count;
+            detail::compact_sent(stream.response, stream.response_offset);
         }
-        if (stream.response_end && stream.response.empty()) *flags |= NGHTTP2_DATA_FLAG_EOF;
+        if (stream.response_end && stream.response_offset == stream.response.size()) *flags |= NGHTTP2_DATA_FLAG_EOF;
         else if (count == 0) return NGHTTP2_ERR_DEFERRED;
         return static_cast<ssize_t>(count);
     }
@@ -341,17 +444,14 @@ struct H2::Impl {
         const auto end = head.find("\r\n\r\n");
         if (end == head.npos || end + 4 > kMaxRequestHead) return head.size() < kMaxRequestHead;
         const auto line = head.find("\r\n");
-        if (line < 12 || !head.starts_with("HTTP/1.") || head[8] != ' ') return false;
+        if (line < 12 || !head.starts_with("HTTP/1.") || (head[7] != '0' && head[7] != '1') || head[8] != ' ' ||
+            (line > 12 && head[12] != ' ')) return false;
         int status = 0;
         const auto parsed = std::from_chars(head.data() + 9, head.data() + 12, status);
         if (parsed.ec != std::errc{} || parsed.ptr != head.data() + 12 ||
             status < 100 || status > 599) return false;
-        Bytes request;
-        append(request, "GET / HTTP/1.1\r\nHost: localhost");
-        append(request, head.substr(line, end + 4 - line));
         HttpRequest fields;
-        std::size_t used = 0;
-        if (parse_request_head(request, fields, used) != HttpStatus::ok) return false;
+        if (!parse_response_headers(head.substr(line + 2, end + 2 - (line + 2)), fields)) return false;
         consume(stream.from_upstream, end + 4);
         if (status == 101) {
             const auto* accept = fields.header("sec-websocket-accept");
@@ -396,7 +496,9 @@ struct H2::Impl {
     }
 
     bool write_request(std::int32_t id, Stream& stream) {
-        if (stream.to_upstream.empty() && !stream.pending.empty()) {
+        if (stream.to_upstream_offset == stream.to_upstream.size() && !stream.pending.empty()) {
+            stream.to_upstream.clear();
+            stream.to_upstream_offset = 0;
             if (stream.chunked) {
                 char count[2 * sizeof(std::size_t)]{};
                 const auto result = std::to_chars(count, count + sizeof(count), stream.pending.size(), 16);
@@ -412,16 +514,30 @@ struct H2::Impl {
             if (stream.chunked) append(stream.to_upstream, "0\r\n\r\n");
             stream.write_shutdown = true;
         }
-        if (!stream.to_upstream.empty()) {
-            const auto sent = ::send(stream.upstream.get(), stream.to_upstream.data(), stream.to_upstream.size(),
+        while (stream.to_upstream_offset < stream.to_upstream.size()) {
+            const auto sent = ::send(stream.upstream.get(),
+                                     stream.to_upstream.data() + stream.to_upstream_offset,
+                                     stream.to_upstream.size() - stream.to_upstream_offset,
                                      MSG_NOSIGNAL);
-            if (sent > 0) consume(stream.to_upstream, static_cast<std::size_t>(sent));
-            else if (sent < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR && errno != EPIPE)
-                return false;
-            else if (sent < 0 && errno == EPIPE) stream.to_upstream.clear();  // origin may answer early
+            if (sent > 0) {
+                stream.to_upstream_offset += static_cast<std::size_t>(sent);
+                continue;
+            }
+            if (sent < 0 && errno == EINTR) continue;
+            if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+            if (sent < 0 && errno == EPIPE) {
+                stream.to_upstream.clear();
+                stream.to_upstream_offset = 0;
+                break;  // origin may answer early
+            }
+            return false;
         }
-        if (stream.write_shutdown && stream.to_upstream.empty() && (stream.websocket || stream.tunnel))
+        detail::compact_sent(stream.to_upstream, stream.to_upstream_offset);
+        if (stream.write_shutdown && !stream.shut_wr_sent &&
+            stream.to_upstream_offset == stream.to_upstream.size() && (stream.websocket || stream.tunnel)) {
+            stream.shut_wr_sent = true;
             (void)::shutdown(stream.upstream.get(), SHUT_WR);
+        }
         return true;
     }
 
@@ -434,15 +550,31 @@ struct H2::Impl {
     bool drive(std::int32_t id, Stream& stream) {
         if (!stream.upstream.valid()) return true;
         if (!write_request(id, stream)) return reset_stream(id, stream);
-        if (stream.response.size() < kQueue && !stream.response_end) {
+        while (stream.response.size() - stream.response_offset < kQueue && !stream.response_end) {
             std::array<std::uint8_t, 16 * 1024> input;
             const auto count = ::recv(stream.upstream.get(), input.data(), input.size(), 0);
-            if (count > 0) stream.from_upstream.insert(stream.from_upstream.end(), input.begin(), input.begin() + count);
-            if ((count < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) ||
-                (count >= 0 && !process_response(id, stream, count == 0))) {
-                if (stream.replied) return reset_stream(id, stream);
-                if (!reply(id, stream, 502, {}, true)) return false;
+            if (count > 0) {
+                stream.from_upstream.insert(stream.from_upstream.end(), input.begin(), input.begin() + count);
+                if (!process_response(id, stream, false)) {
+                    if (stream.replied) return reset_stream(id, stream);
+                    if (!reply(id, stream, 502, {}, true)) return false;
+                    break;
+                }
+                if (static_cast<std::size_t>(count) < input.size()) break;
+                continue;
             }
+            if (count == 0) {
+                if (!process_response(id, stream, true)) {
+                    if (stream.replied) return reset_stream(id, stream);
+                    if (!reply(id, stream, 502, {}, true)) return false;
+                }
+                break;
+            }
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            if (stream.replied) return reset_stream(id, stream);
+            if (!reply(id, stream, 502, {}, true)) return false;
+            break;
         }
         if (stream.response_end) {
             stream.upstream.close();
@@ -457,8 +589,8 @@ struct H2::Impl {
         if (!stream.upstream.valid()) return true;
         epoll_event event{};
         event.data.u32 = static_cast<std::uint32_t>(id);
-        if (stream.response.size() < kQueue) event.events |= EPOLLIN | EPOLLRDHUP;
-        if (!stream.to_upstream.empty() || !stream.pending.empty()) event.events |= EPOLLOUT;
+        if (stream.response.size() - stream.response_offset < kQueue) event.events |= EPOLLIN | EPOLLRDHUP;
+        if (stream.to_upstream_offset < stream.to_upstream.size() || !stream.pending.empty()) event.events |= EPOLLOUT;
         if (event.events == stream.interest) return true;
         // A flow-controlled response must not keep waking the loop on upstream HUP.
         const auto operation = event.events == 0 ? EPOLL_CTL_DEL :
@@ -472,6 +604,7 @@ struct H2::Impl {
     IsCarrier is_carrier;
     Attach attach;
     const RandomBytes& random;
+    std::chrono::seconds request_timeout{kRequestTimeout};
     Time activity;
     bool settings_received{false};
     bool draining{false};
@@ -479,8 +612,9 @@ struct H2::Impl {
     std::unique_ptr<nghttp2_session, decltype(&nghttp2_session_del)> session{nullptr, nghttp2_session_del};
 };
 
-H2::H2(IsCarrier is_carrier, Attach attach, const RandomBytes& random, Time now)
-    : impl_(std::make_unique<Impl>(std::move(is_carrier), std::move(attach), random, now)) {}
+H2::H2(IsCarrier is_carrier, Attach attach, const RandomBytes& random, Time now,
+       std::chrono::seconds request_timeout)
+    : impl_(std::make_unique<Impl>(std::move(is_carrier), std::move(attach), random, now, request_timeout)) {}
 H2::~H2() = default;
 int H2::watch_fd() const { return impl_->watch.get(); }
 bool H2::valid() const { return impl_->session != nullptr; }
@@ -522,13 +656,13 @@ bool H2::run(Bytes& output, bool& more) {
 }
 
 bool H2::tick(Time now) {
-    const auto idle_limit = impl_->settings_received ? kKeepalive : kRequestTimeout;
+    const auto idle_limit = impl_->settings_received ? kKeepalive : impl_->request_timeout;
     if (impl_->streams.empty() && !impl_->draining && now - impl_->activity > idle_limit) {
         impl_->draining = true;
         return nghttp2_session_terminate_session(impl_->session.get(), NGHTTP2_NO_ERROR) == 0;
     }
     for (auto& [id, stream] : impl_->streams) {
-        if (!stream.replied && !stream.reset && now - stream.started > kRequestTimeout &&
+        if (!stream.replied && !stream.reset && now - stream.started > impl_->request_timeout &&
             !impl_->reset_stream(id, stream)) return false;
     }
     return true;
