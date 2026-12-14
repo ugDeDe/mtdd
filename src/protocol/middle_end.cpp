@@ -8,7 +8,10 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <memory>
+#include <new>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 
 namespace mtdd::protocol {
@@ -121,8 +124,36 @@ std::int64_t system_now() {
       .count();
 }
 
-void release_if_large(Bytes& b) {
-  if (b.capacity() > 64u * 1024u && b.empty()) Bytes().swap(b);
+// Default-initializing allocator so resizing the ME decrypt destination does
+// not zero-fill 16-64 KiB immediately before AES-CBC decryption overwrites it.
+template <typename T>
+struct DefaultInitAllocator : std::allocator<T> {
+  DefaultInitAllocator() noexcept = default;
+  DefaultInitAllocator(const DefaultInitAllocator&) noexcept = default;
+  template <typename U>
+  DefaultInitAllocator(const DefaultInitAllocator<U>&) noexcept {}
+
+  template <typename U>
+  struct rebind {
+    using other = DefaultInitAllocator<U>;
+  };
+
+  template <typename U>
+  void construct(U* ptr) noexcept(std::is_nothrow_default_constructible_v<U>) {
+    ::new (static_cast<void*>(ptr)) U;
+  }
+
+  template <typename U, typename... Args>
+  void construct(U* ptr, Args&&... args) {
+    ::new (static_cast<void*>(ptr)) U(std::forward<Args>(args)...);
+  }
+};
+
+using UninitBytes = std::vector<std::uint8_t, DefaultInitAllocator<std::uint8_t>>;
+
+template <typename Vec>
+void release_if_large(Vec& b) {
+  if (b.capacity() > 64u * 1024u && b.empty()) Vec().swap(b);
 }
 
 // Geometric capacity growth with bounded slack so repeated frame appends into a
@@ -208,9 +239,9 @@ struct MiddleEndSession::Impl {
   std::array<std::uint8_t, 20> advertised_wire{};
   bool has_session_tag{false};
 
-  Bytes nonce_wire;   // plaintext RPC_NONCE exchange only
-  Bytes cipher_wire;  // encrypted bytes waiting for a 16-byte block (< 16 bytes)
-  Bytes plaintext;    // decrypted RPC frames; consumed prefix tracked by offset
+  Bytes nonce_wire;         // plaintext RPC_NONCE exchange only
+  Bytes cipher_wire;        // encrypted bytes waiting for a 16-byte block (< 16 bytes)
+  UninitBytes plaintext;    // decrypted RPC frames; consumed prefix tracked by offset
   std::size_t plaintext_pos{0};  // read offset into plaintext (avoids per-call erase)
   ChecksumMode crc_mode{ChecksumMode::Crc32};
 
@@ -218,7 +249,7 @@ struct MiddleEndSession::Impl {
     crypto::secure_zero(cfg.secret);
     crypto::secure_zero(nonce_wire);
     crypto::secure_zero(cipher_wire);
-    crypto::secure_zero(plaintext);
+    crypto::secure_zero(std::span<std::uint8_t>(plaintext));
   }
 
   Status fail(std::string msg) {
@@ -417,7 +448,7 @@ struct MiddleEndSession::Impl {
     compact_plaintext();
     std::size_t pos = plaintext_pos;
     while (plaintext.size() - pos >= 4) {
-      const std::size_t len = rd32(plaintext, pos);
+      const std::size_t len = rd32(std::span<const std::uint8_t>(plaintext), pos);
       if (len == 4) {
         pos += 4;
         continue;
@@ -727,13 +758,24 @@ Status MiddleEndSession::encode_client_message(const ConnId& conn_id,
                                                const Endpoint& peer, ProtoTag tag, bool quick_ack,
                                                std::vector<std::uint8_t>& to_me,
                                                const AdTag* ad_tag) {
+  const auto peer_wire = peer.wire20();
+  return encode_client_message(conn_id, payload, std::span<const std::uint8_t, 20>(peer_wire), tag,
+                               quick_ack, to_me, ad_tag);
+}
+
+Status MiddleEndSession::encode_client_message(const ConnId& conn_id,
+                                               std::span<const std::uint8_t> payload,
+                                               std::span<const std::uint8_t, 20> peer_wire,
+                                               ProtoTag proto_tag, bool quick_ack,
+                                               std::vector<std::uint8_t>& to_me,
+                                               const AdTag* ad_tag) {
   auto& s = *impl_;
   if (s.state != State::Ready) return Status::ProtocolError;
   s.error.clear();
   if (payload.empty() || payload.size() % 4 != 0) {
     return s.local_error("client payload must be 4-byte aligned");
   }
-  if (tag == ProtoTag::Abridged) return s.local_error("abridged transport is not supported");
+  if (proto_tag == ProtoTag::Abridged) return s.local_error("abridged transport is not supported");
 
   // A caller may pass a span into `to_me` (zero-copy forwarding). Preserve it
   // before reserve()/insert() can reallocate and free that storage; this must
@@ -751,7 +793,7 @@ Status MiddleEndSession::encode_client_message(const ConnId& conn_id,
 
   std::uint32_t flags = kFlagMagic | kFlagExtMode2;
   if (has_tag) flags |= kFlagHasAdTag;
-  flags |= (tag == ProtoTag::Secure) ? (kFlagIntermediate | kFlagPad) : kFlagIntermediate;
+  flags |= (proto_tag == ProtoTag::Secure) ? (kFlagIntermediate | kFlagPad) : kFlagIntermediate;
   if (quick_ack) flags |= kFlagQuickAck;
   if (payload.size() >= 8 &&
       std::all_of(payload.begin(), payload.begin() + 8, [](std::uint8_t b) { return b == 0; })) {
@@ -779,7 +821,6 @@ Status MiddleEndSession::encode_client_message(const ConnId& conn_id,
   put32(to_me, kRpcProxyReq);
   put32(to_me, flags);
   to_me.insert(to_me.end(), conn_id.begin(), conn_id.end());
-  const auto peer_wire = peer.wire20();
   append(to_me, peer_wire);
   append(to_me, s.advertised_wire);
   if (has_tag) {

@@ -152,7 +152,7 @@ class HmacSha256Key {
   // HMAC-SHA256 over a || b || c without concatenating them.
   std::array<std::uint8_t, 32> mac(std::span<const std::uint8_t> a,
                                    std::span<const std::uint8_t> b,
-                                   std::span<const std::uint8_t> c) const;
+                                   std::span<const std::uint8_t> c = {}) const;
   std::span<const std::uint8_t, 16> key() const noexcept { return key_; }
 
  private:
@@ -173,8 +173,9 @@ std::uint32_t crc32c(std::span<const std::uint8_t> data);
 // should call crc32c().
 std::uint32_t crc32c_portable(std::span<const std::uint8_t> data);
 bool constant_time_equal(std::span<const std::uint8_t> a, std::span<const std::uint8_t> b);
-// RFC 7748 X25519 public key of `private_key` (OpenSSL clamps the scalar).
-// Costs one scalar multiplication (~25 us); hot paths use pre-generated keys.
+// RFC 7748 X25519 public key of `private_key` (clamps the scalar per RFC 7748).
+// Uses constant-time fixed-base Curve25519 scalar multiplication with zero heap
+// allocations; hot paths may still use pre-generated keys.
 std::array<std::uint8_t, 32> x25519_public_key(std::span<const std::uint8_t, 32> private_key);
 void secure_zero(std::span<std::uint8_t> data);
 void secure_zero(void* data, std::size_t size);
@@ -198,7 +199,13 @@ class AesCtr {
   void wipe();
 
  private:
+  alignas(16) std::array<std::uint8_t, 240> round_keys_{};
+  alignas(16) std::array<std::uint8_t, 16> counter_{};
+  alignas(16) std::array<std::uint8_t, 16> keystream_{};
   ::evp_cipher_ctx_st* ctx_{nullptr};
+  std::uint8_t ks_used_{16};
+  bool use_aesni_{false};
+  bool active_{false};
 };
 
 // AES-256-CBC without padding. The IV is carried across calls, so a single
@@ -540,7 +547,8 @@ struct ServerHelloOptions {
 // order and group can therefore follow the real server freely: the record
 // lengths are recomputed and the HMAC covers the bytes as sent.
 std::vector<std::uint8_t> build_server_hello(const ClientHelloInfo& info, const RandomFn& random,
-                                             const ServerHelloOptions& options = {});
+                                             const ServerHelloOptions& options = {},
+                                             const crypto::HmacSha256Key* hmac_key = nullptr);
 
 // ---------------------------------------------------------------------------
 // MTProto obfuscation (obfuscated2)
@@ -637,6 +645,13 @@ class FakeTlsConnection {
   // the obfuscation handshake has been parsed.
   Status feed(std::span<const std::uint8_t> wire, std::vector<std::uint8_t>& to_client,
               std::vector<std::uint8_t>& plaintext_out);
+
+  // Accepts a ClientHello that the caller already authenticated via
+  // validate_client_hello(), skipping redundant parsing and HMAC verification.
+  // Checks expected_server_name (when configured), appends ServerHello to
+  // to_client (using hmac_key when non-null), and transitions to Obfuscation.
+  Status accept_validated_hello(ClientHelloInfo info, std::vector<std::uint8_t>& to_client,
+                                const crypto::HmacSha256Key* hmac_key = nullptr);
 
   // Encrypts and TLS-frames payload for the client, appending to to_client.
   // Splits into application-data records of at most kFakeTlsServerRecordBody.
@@ -927,6 +942,12 @@ class MiddleEndSession {
   Status encode_client_message(const ConnId& conn_id, std::span<const std::uint8_t> payload,
                                const Endpoint& peer, ProtoTag tag, bool quick_ack,
                                std::vector<std::uint8_t>& to_me,
+                               const AdTag* ad_tag = nullptr);
+  // Same, with a precomputed 20-byte ME wire representation (Endpoint::wire20())
+  // so hot callers avoid re-encoding the client address on every message.
+  Status encode_client_message(const ConnId& conn_id, std::span<const std::uint8_t> payload,
+                               std::span<const std::uint8_t, 20> peer_wire, ProtoTag proto_tag,
+                               bool quick_ack, std::vector<std::uint8_t>& to_me,
                                const AdTag* ad_tag = nullptr);
   // RPC_CLOSE_CONN (0x1fcf425d) for one logical connection; transport stays up.
   // This is the outgoing notification. Inbound RPC_CLOSE_CONN and RPC_CLOSE_EXT

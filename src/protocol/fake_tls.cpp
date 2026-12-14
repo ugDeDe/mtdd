@@ -429,7 +429,8 @@ std::size_t server_flight_length(const ServerHelloOptions& options, const Random
 }  // namespace
 
 std::vector<std::uint8_t> build_server_hello(const ClientHelloInfo& info, const RandomFn& random,
-                                             const ServerHelloOptions& options) {
+                                             const ServerHelloOptions& options,
+                                             const crypto::HmacSha256Key* hmac_key) {
   if (!random) throw std::invalid_argument("build_server_hello requires a random source");
   std::array<std::uint8_t, 32> x25519{};
   if (options.x25519_public) {
@@ -502,7 +503,9 @@ std::vector<std::uint8_t> build_server_hello(const ClientHelloInfo& info, const 
   std::span<std::uint8_t> cert(out.data() + ad + 5, flight);
   random(cert);
 
-  const auto digest = crypto::hmac_sha256(info.secret, info.digest, out);
+  const auto digest = hmac_key != nullptr
+                          ? hmac_key->mac(info.digest, out)
+                          : crypto::hmac_sha256(info.secret, info.digest, out);
   std::copy(digest.begin(), digest.end(), out.begin() + 11);
   return out;
 }
@@ -927,6 +930,22 @@ Status FakeTlsConnection::feed(std::span<const std::uint8_t> wire,
   return progress ? Status::Ok : Status::NeedMoreData;
 }
 
+Status FakeTlsConnection::accept_validated_hello(ClientHelloInfo info,
+                                                 std::vector<std::uint8_t>& to_client,
+                                                 const crypto::HmacSha256Key* hmac_key) {
+  auto& s = *impl_;
+  if (s.state != State::ClientHello) return Status::ProtocolError;
+  if (s.cfg.expected_server_name &&
+      !ascii_iequals(info.server_name, *s.cfg.expected_server_name)) {
+    return s.fail("ClientHello SNI mismatch");
+  }
+  s.hello = std::move(info);
+  auto server_hello = build_server_hello(s.hello, s.cfg.random, s.cfg.server_hello, hmac_key);
+  append(to_client, server_hello);
+  s.state = State::Obfuscation;
+  return Status::Ok;
+}
+
 Status FakeTlsConnection::send(std::span<const std::uint8_t> plaintext,
                                std::vector<std::uint8_t>& to_client, std::size_t* open_record) {
   auto& s = *impl_;
@@ -1071,9 +1090,10 @@ Status FakeTlsConnection::send_transport_message(ProtoTag tag,
   reserve_growing(to_client, orig_size + frame_size +
                                  (s.cfg.raw_obfuscation ? std::size_t{0} : records * kTlsHeaderSize));
 
-  // The intermediate transport frame is [u32 len][payload][padding]; encrypt
-  // each slice directly into the TLS record body without copying plaintext into
-  // `to_client` first.
+  // The intermediate transport frame is [u32 len][payload][padding]; append
+  // each slice straight into the reserved TLS record body (avoiding a
+  // zero-filling resize) and encrypt the whole record slice in one in-place
+  // AES-CTR call.
   const std::array<std::uint8_t, 4> length_bytes{
       static_cast<std::uint8_t>(payload.size() + padding),
       static_cast<std::uint8_t>((payload.size() + padding) >> 8),
@@ -1084,25 +1104,27 @@ Status FakeTlsConnection::send_transport_message(ProtoTag tag,
     const std::size_t payload_end = len_end + payload.size();
     const std::size_t frame_end = payload_end + padding;
     std::size_t pos = begin;
+    std::size_t remaining = count;
     const std::size_t out_start = to_client.size();
-    to_client.resize(out_start + count);
-    std::size_t dst_off = 0;
-    while (count != 0 && pos < frame_end) {
+    while (remaining != 0 && pos < frame_end) {
       std::span<const std::uint8_t> src;
       if (pos < len_end) {
-        const std::size_t take = std::min(count, len_end - pos);
+        const std::size_t take = std::min(remaining, len_end - pos);
         src = std::span<const std::uint8_t>(length_bytes).subspan(pos, take);
       } else if (pos < payload_end) {
-        const std::size_t take = std::min(count, payload_end - pos);
+        const std::size_t take = std::min(remaining, payload_end - pos);
         src = payload.subspan(pos - len_end, take);
       } else {
-        src = std::span<const std::uint8_t>(pad).subspan(pos - payload_end, count);
+        const std::size_t take = std::min(remaining, frame_end - pos);
+        src = std::span<const std::uint8_t>(pad).subspan(pos - payload_end, take);
       }
-      s.encryptor->apply(
-          src, std::span<std::uint8_t>(to_client).subspan(out_start + dst_off, src.size()));
+      to_client.insert(to_client.end(), src.begin(), src.end());
       pos += src.size();
-      dst_off += src.size();
-      count -= src.size();
+      remaining -= src.size();
+    }
+    const std::size_t written = to_client.size() - out_start;
+    if (written != 0) {
+      s.encryptor->apply(std::span<std::uint8_t>(to_client).subspan(out_start, written));
     }
   };
 
