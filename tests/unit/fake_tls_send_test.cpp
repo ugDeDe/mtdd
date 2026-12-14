@@ -46,6 +46,28 @@ namespace {
 
 using Bytes = std::vector<std::uint8_t>;
 
+TEST(FakeTlsSend, RuntimeBufferMatchesSeparateFramingAcrossRecordBoundaries) {
+    auto reference = ready_fake_tls();
+    auto runtime = ready_fake_tls();
+    const protocol::RandomFn random = [](std::span<std::uint8_t> bytes) {
+        std::fill(bytes.begin(), bytes.end(), 3);
+    };
+    Bytes expected;
+    protocol::UninitBytes actual;
+    auto ref_record = protocol::FakeTlsConnection::kNoOpenRecord;
+    auto record = ref_record;
+    for (const auto size : {16376u, 64u, 4u, 256u, 260u, 65536u}) {
+        const Bytes payload(size, 0x5a);
+        Bytes frame;
+        protocol::encode_transport_message(protocol::ProtoTag::Secure, payload, frame, &random);
+        ASSERT_EQ(reference.send(frame, expected, &ref_record), protocol::Status::Ok);
+        ASSERT_EQ(runtime.send_transport_message(protocol::ProtoTag::Secure, payload, actual,
+                                                 random, &record), protocol::Status::Ok);
+        ASSERT_EQ(record, ref_record);
+        ASSERT_TRUE(std::equal(expected.begin(), expected.end(), actual.begin(), actual.end()));
+    }
+}
+
 TEST(FakeTlsSend, PreallocatedOutputNeedsNoPerRecordCppAllocation) {
     auto connection = ready_fake_tls();
     const Bytes plaintext(65537, 0x5a);

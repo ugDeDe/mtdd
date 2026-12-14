@@ -624,8 +624,12 @@ void Runtime::Impl::run() {
                 reaccount_shared();
                 unpause_clients_if_possible(now);
                 if (worker_index_ == 0) publish_shaping_state();
-                // Buffer/replay gauges are refreshed at 1 Hz, not per packet.
-                stats_.set_replay_cache_entries(worker_index_, shared_->replay.size());
+                // The cache is shared. insert() checks expiry immediately;
+                // sweeping only reclaims stale entries for the size gauge.
+                if (worker_index_ == 0) {
+                    shared_->replay.evict(now);
+                    stats_.set_replay_cache_entries(0, shared_->replay.size());
+                }
 
                 // 1. Flush per-user batched payload only for clients that moved
                 //    bytes since the last tick (never touches idle clients).
@@ -727,8 +731,8 @@ void Runtime::Impl::run() {
                         dc_depth += static_cast<std::uint64_t>(me->ready_clients.size());
                         dc_clients += static_cast<std::uint64_t>(me->queued_clients);
                         dc_frames += static_cast<std::uint64_t>(me->frame_bytes);
-                        if (me->out) {
-                            const auto ob = me->out->bytes();
+                        const auto ob = me->pending_out_bytes();
+                        if (ob != 0) {
                             pending_write += ob;
                             me_pending += ob;
                             dc_out_bytes += static_cast<std::uint64_t>(ob);
@@ -1022,7 +1026,7 @@ void Runtime::Impl::update_me_interest(MeConn& me) {
         // level-triggered FIN bit may keep the reactor spinning. The 150 ms
         // housekeeping tick retries the unpause and re-arms the mask.
         if (!me.budget_paused) desired |= EPOLLIN | EPOLLRDHUP;
-        if ((me.out && !me.out->empty()) || !me.frames.empty()) desired |= EPOLLOUT;
+        if (me.has_pending_out()) desired |= EPOLLOUT;
     }
     set_interest(me.token, me.fd.get(), me.armed, desired);
 }

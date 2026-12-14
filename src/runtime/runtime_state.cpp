@@ -317,13 +317,22 @@ void Runtime::RuntimeState::run_impl() {
     };
     if (usage_keeper) usage_keeper->start();
     masking_dns->start();
-    // Reactor i on the i-th allowed CPU, only with one reactor per CPU at
+    // Prefer distinct physical cores, only with one reactor per CPU at
     // most. Every helper thread already exists, so pinning the calling thread
     // (reactor 0) below cannot leak into threads created later.
     std::vector<int> cpus;
     if (cpu_affinity && workers > 1) {
         cpus = allowed_cpus();
         if (cpus.size() < workers) cpus.clear();
+        if (cpus.size() > workers) {
+            cpus = detail::core_first(cpus, [](int cpu) {
+                std::ifstream topology("/sys/devices/system/cpu/cpu" + std::to_string(cpu) +
+                                       "/topology/thread_siblings_list");
+                std::string siblings;
+                std::getline(topology, siblings);
+                return siblings;
+            });
+        }
     }
     try {
         threads.reserve(workers > 0 ? workers - 1 : 0);

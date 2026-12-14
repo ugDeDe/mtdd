@@ -20,18 +20,48 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <new>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 struct evp_cipher_ctx_st;
 
 namespace mtdd::protocol {
 
+// Default-initializing allocator for hot-path byte buffers whose elements are
+// immediately overwritten by cipher output or socket reads, avoiding redundant
+// zero-fill memset on resize().
+template <typename T>
+struct DefaultInitAllocator : std::allocator<T> {
+  DefaultInitAllocator() noexcept = default;
+  DefaultInitAllocator(const DefaultInitAllocator&) noexcept = default;
+  template <typename U>
+  DefaultInitAllocator(const DefaultInitAllocator<U>&) noexcept {}
+
+  template <typename U>
+  struct rebind {
+    using other = DefaultInitAllocator<U>;
+  };
+
+  template <typename U>
+  void construct(U* ptr) noexcept(std::is_nothrow_default_constructible_v<U>) {
+    ::new (static_cast<void*>(ptr)) U;
+  }
+
+  template <typename U, typename... Args>
+  void construct(U* ptr, Args&&... args) {
+    ::new (static_cast<void*>(ptr)) U(std::forward<Args>(args)...);
+  }
+};
+
 using Bytes = std::vector<std::uint8_t>;
+using UninitBytes = std::vector<std::uint8_t, DefaultInitAllocator<std::uint8_t>>;
 using RandomFn = std::function<void(std::span<std::uint8_t>)>;
 using ClockFn = std::function<std::int64_t()>;
 
@@ -645,6 +675,8 @@ class FakeTlsConnection {
   // the obfuscation handshake has been parsed.
   Status feed(std::span<const std::uint8_t> wire, std::vector<std::uint8_t>& to_client,
               std::vector<std::uint8_t>& plaintext_out);
+  Status feed(std::span<const std::uint8_t> wire, std::vector<std::uint8_t>& to_client,
+              UninitBytes& plaintext_out);
 
   // Accepts a ClientHello that the caller already authenticated via
   // validate_client_hello(), skipping redundant parsing and HMAC verification.
@@ -666,15 +698,19 @@ class FakeTlsConnection {
   static constexpr std::size_t kNoOpenRecord = static_cast<std::size_t>(-1);
   Status send(std::span<const std::uint8_t> plaintext, std::vector<std::uint8_t>& to_client,
               std::size_t* open_record = nullptr);
+  Status send(std::span<const std::uint8_t> plaintext, UninitBytes& to_client,
+              std::size_t* open_record = nullptr);
 
   // Fused transport framing + TLS record encoding: equivalent to
   // encode_transport_message(tag, payload, tmp, &random) followed by
   // send(tmp, to_client) — byte-identical on the wire for the same random
-  // stream — but writes the intermediate transport header, payload and padding
-  // straight into the TLS record body and applies AES-CTR in place. This removes
-  // one full-payload copy and one scratch buffer from the S2C hot path.
+  // stream — but encrypts the intermediate transport header, payload and
+  // padding directly into the TLS record body in a single AES-CTR pass.
   Status send_transport_message(ProtoTag tag, std::span<const std::uint8_t> payload,
                                 std::vector<std::uint8_t>& to_client, const RandomFn& random,
+                                std::size_t* open_record = nullptr);
+  Status send_transport_message(ProtoTag tag, std::span<const std::uint8_t> payload,
+                                UninitBytes& to_client, const RandomFn& random,
                                 std::size_t* open_record = nullptr);
 
   State state() const;

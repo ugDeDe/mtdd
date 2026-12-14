@@ -162,12 +162,13 @@ inline void trim_buffer(std::vector<std::uint8_t>& buffer) {
 inline constexpr std::size_t kScratchShrinkBytes = 256U * 1024U;
 inline constexpr std::size_t kScratchRetainBytes = 64U * 1024U;
 
-inline void trim_scratch(std::vector<std::uint8_t>& buffer) {
+template <typename Vec>
+inline void trim_scratch(Vec& buffer) {
     if (buffer.capacity() <= kScratchShrinkBytes) {
         buffer.clear();
         return;
     }
-    std::vector<std::uint8_t> warm;
+    Vec warm;
     warm.reserve(kScratchRetainBytes);
     buffer = std::move(warm);
 }
@@ -1786,7 +1787,7 @@ struct Runtime::Impl {
         // ME answers for this client decoded during the current ME read,
         // coalesced into open TLS records and written once per read by
         // flush_s2c_batches(). Empty outside read_me().
-        std::vector<std::uint8_t> s2c_batch;
+        protocol::UninitBytes s2c_batch;
         std::size_t s2c_open_record{protocol::FakeTlsConnection::kNoOpenRecord};
         bool in_s2c_batch{false};
         // Latest RPC_SIMPLE_ACK confirm not yet sent. A quick ack is never
@@ -1810,6 +1811,8 @@ struct Runtime::Impl {
         detail::PayloadBatch payload_pending;
         detail::ConnId conn_id{};
         MeConn* me{nullptr};
+        Client* me_prev{nullptr};
+        Client* me_next{nullptr};
         DeadlineKind deadline_kind{DeadlineKind::handshake};
         Time last_activity{};
         std::uint32_t armed{0};
@@ -2107,6 +2110,31 @@ struct Runtime::Impl {
             frame_capacity = 0;
         }
 
+        // Contiguous C2S fast-path staging buffer. Used only while `out` and
+        // `frames` are empty so encoded ME frames are written straight into one
+        // flat buffer and flushed with a single ::send() without copying
+        // through me_encode_buffer_ -> ByteQueue chunks.
+        protocol::Bytes fast_out;
+        std::size_t fast_offset{0};
+
+        void clear_fast_out() noexcept {
+            fast_offset = 0;
+            protocol::Bytes().swap(fast_out);
+        }
+
+        bool can_batch(std::size_t bytes) const noexcept {
+            return out && out->empty() && frames.empty() &&
+                   bytes <= out->max_bytes() - fast_out.size();
+        }
+
+        std::size_t pending_out_bytes() const noexcept {
+            return fast_out.size() - fast_offset + (out ? out->bytes() : 0);
+        }
+
+        bool has_pending_out() const noexcept {
+            return !fast_out.empty() || (out && !out->empty()) || !frames.empty();
+        }
+
         std::optional<io::ByteQueue> out;
         std::deque<std::uint64_t> ready_clients;
         // Unique live clients currently present in ready_clients. depth minus
@@ -2182,6 +2210,25 @@ struct Runtime::Impl {
         // A connection failure closes only these clients; conn ids are
         // protocol-bound and cannot migrate to another ME socket.
         std::size_t clients{0};
+        // Clients have stable addresses until close_client unlinks them.
+        // No per-connection node allocation or reactor-wide reconnect scan.
+        Client* first_client{nullptr};
+        void link_client(Client& client) noexcept {
+            client.me = this;
+            client.me_next = first_client;
+            if (first_client) first_client->me_prev = &client;
+            first_client = &client;
+            ++clients;
+        }
+
+        void unlink_client(Client& client) noexcept {
+            if (client.me_prev) client.me_prev->me_next = client.me_next;
+            else first_client = client.me_next;
+            if (client.me_next) client.me_next->me_prev = client.me_prev;
+            client.me_prev = client.me_next = nullptr;
+            client.me = nullptr;
+            --clients;
+        }
         // Metadata replacement: no new client attaches once draining is set.
         // The connection is retired at zero clients or at the hard deadline.
         bool draining{false};
@@ -2377,11 +2424,10 @@ struct Runtime::Impl {
                          bool own = false);
     // own_tls after kernel TLS: relays the plain session to own_tls.site.
     void start_own_site(Client& client, Time now);
-    // The masking relay's connection to the first reachable target.
+    // The masking relay's connection to the configured target.
     // `automatic`: the test endpoint override and hooks may replace it.
-    void connect_masking_backend(Client& client,
-                                 const std::vector<std::pair<std::string, std::uint16_t>>& targets,
-                                 Time now, bool automatic);
+    void connect_masking_backend(Client& client, const std::string& host,
+                                 std::uint16_t port, Time now, bool automatic);
     void feed_tls_front(Client& client, Time now);
     void finish_tls_front(Client& client, Time now);
     void drain_inbox(Time now);
@@ -2411,7 +2457,7 @@ struct Runtime::Impl {
     // Peer-dependent admission work (watch_ips, suspects), run at accept or,
     // with PROXY protocol, once the header named the client.
     void admit_client_peer(Client& client, Time now);
-    void process_client_hello(Client& client, Time now);
+    void process_client_hello(Client& client, Time now, std::size_t records);
     void refresh_personal_domains();
     /// The configured domain (global first, then personal) that covers `sni`
     /// (equal or a subdomain); empty when the name is not ours.
@@ -2646,15 +2692,18 @@ struct Runtime::Impl {
     // `prefetched` is queued to the backend verbatim; `client_hello` (the
     // reassembled ClientHello, when it differs) selects the SNI target.
     bool start_fallback(Client& client, std::span<const std::uint8_t> prefetched, Time now,
-                        std::span<const std::uint8_t> client_hello = {});
+                        std::span<const std::uint8_t> client_hello = {},
+                        std::optional<std::string> matched_domain = std::nullopt);
     void handle_fallback_client(Client& client, std::uint32_t events, Time now);
     void handle_fallback_backend(Client& client, std::uint32_t events, Time now);
+    std::size_t fallback_read_batch() const;
     void read_fallback_client(Client& client, Time now);
     void read_fallback_backend(Client& client, Time now);
     void on_fallback_connected(Client& client, Time now);
     void pump_fallback_c2b(Client& client, Time now = Time{});
     void pump_fallback_b2c(Client& client, Time now = Time{});
     void finish_fallback_pairs(Time now);
+    void track_fallback_drain(Client& client);
     void on_fallback_deadline(Client& client, Time now);
     bool append_fallback_bytes(Client& client, io::ByteQueue& queue,
                                std::span<const std::uint8_t> bytes);
@@ -2809,7 +2858,7 @@ struct Runtime::Impl {
     // so media answers do not malloc/free per client per read_me().
     static constexpr std::size_t kS2cBatchPoolMax = 64;
     static constexpr std::size_t kS2cBatchPoolMaxBuf = 64U * 1024U;
-    std::vector<std::vector<std::uint8_t>> s2c_batch_pool_;
+    std::vector<protocol::UninitBytes> s2c_batch_pool_;
     std::size_t s2c_batch_pool_bytes_{0};
     // Pre-generated ServerHello X25519 public keys (kX25519PoolSize), topped
     // up by housekeeping; each is used for exactly one handshake.
@@ -2854,6 +2903,7 @@ struct Runtime::Impl {
     std::vector<Client*> free_clients_;
     std::size_t client_pool_limit_{0};
     std::map<std::int16_t, DcPool> me_pool_;
+    bool me_resume_needed_{false};
     // Masking-target DNS cache, owned by RuntimeState (null for a reactor
     // built without one: hostname targets then never resolve). Literal IPs
     // bypass it entirely.
@@ -2958,7 +3008,8 @@ struct Runtime::Impl {
     std::size_t handshake_count_{0};
 
     std::vector<std::uint8_t> read_buffer_;
-    std::vector<std::uint8_t> plain_buffer_;
+    std::vector<std::uint8_t> spare_hello_;
+    protocol::UninitBytes plain_buffer_;
     std::vector<std::uint8_t> frame_buffer_;
     std::vector<std::uint8_t> wire_buffer_;
     std::vector<std::uint8_t> to_me_buffer_;

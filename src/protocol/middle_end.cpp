@@ -124,33 +124,6 @@ std::int64_t system_now() {
       .count();
 }
 
-// Default-initializing allocator so resizing the ME decrypt destination does
-// not zero-fill 16-64 KiB immediately before AES-CBC decryption overwrites it.
-template <typename T>
-struct DefaultInitAllocator : std::allocator<T> {
-  DefaultInitAllocator() noexcept = default;
-  DefaultInitAllocator(const DefaultInitAllocator&) noexcept = default;
-  template <typename U>
-  DefaultInitAllocator(const DefaultInitAllocator<U>&) noexcept {}
-
-  template <typename U>
-  struct rebind {
-    using other = DefaultInitAllocator<U>;
-  };
-
-  template <typename U>
-  void construct(U* ptr) noexcept(std::is_nothrow_default_constructible_v<U>) {
-    ::new (static_cast<void*>(ptr)) U;
-  }
-
-  template <typename U, typename... Args>
-  void construct(U* ptr, Args&&... args) {
-    ::new (static_cast<void*>(ptr)) U(std::forward<Args>(args)...);
-  }
-};
-
-using UninitBytes = std::vector<std::uint8_t, DefaultInitAllocator<std::uint8_t>>;
-
 template <typename Vec>
 void release_if_large(Vec& b) {
   if (b.capacity() > 64u * 1024u && b.empty()) Vec().swap(b);

@@ -202,8 +202,8 @@ Runtime::Impl::MeConn* Runtime::Impl::pick_me(std::int16_t dc) noexcept {
             if (connection->clients < best->clients) best = connection.get();
             continue;
         }
-        const std::size_t left_queue = connection->out ? connection->out->bytes() : 0;
-        const std::size_t right_queue = best->out ? best->out->bytes() : 0;
+        const std::size_t left_queue = connection->pending_out_bytes();
+        const std::size_t right_queue = best->pending_out_bytes();
         if (left_queue != right_queue) {
             if (left_queue < right_queue) best = connection.get();
             continue;
@@ -564,8 +564,16 @@ void Runtime::Impl::drain_me_pool(std::int16_t dc, Time now) {
 }
 
 Runtime::Impl::MeConn* Runtime::Impl::ensure_me(std::int16_t dc, Time now) {
-    std::vector<MeEndpoint> candidates;
-    if (!me_candidates(dc, candidates)) return nullptr;
+    // Admission only needs the route count to spread new writers. The
+    // actual dial builds its own family-ordered list in me_dial_candidates.
+    if (!metadata_snapshot_ || metadata_snapshot_->secret.empty()) return nullptr;
+    const auto count_routes = [dc](const auto& endpoints) {
+        return static_cast<std::size_t>(std::count_if(
+            endpoints.begin(), endpoints.end(), [dc](const auto& ep) { return ep.dc == dc; }));
+    };
+    auto routes = count_routes(metadata_snapshot_->endpoints);
+    if (config_.me_ipv6 != Config::MeIpv6::off) routes += count_routes(metadata_snapshot_->endpoints_v6);
+    if (routes == 0) return nullptr;
 
     auto [slot, inserted] = me_pool_.try_emplace(dc);
     (void)inserted;
@@ -582,7 +590,14 @@ Runtime::Impl::MeConn* Runtime::Impl::ensure_me(std::int16_t dc, Time now) {
     // target is reached as a batch, so this is what keeps a cold pool from
     // opening all missing writers in one burst.
     std::size_t pending = 0;
-    if (me_generation_count(pool, generation) < target) {
+    std::size_t members = me_generation_count(pool, generation);
+    if (members >= target && pool.serving_generation == generation) {
+        // A normal client attachment changes neither readiness nor pool
+        // membership. Bound-client gauges are refreshed by the 1 Hz pass.
+        auto* writer = pick_me(dc);
+        if (writer && writer->state == MeConn::State::ready) return writer;
+    }
+    if (members < target) {
         for (const auto& [other_dc, other_pool] : me_pool_) {
             (void)other_dc;
             reactor_writers += other_pool.conns.size();
@@ -616,12 +631,11 @@ Runtime::Impl::MeConn* Runtime::Impl::ensure_me(std::int16_t dc, Time now) {
     // may still be present (successor-first replacement), so counting every
     // non-draining slot would suppress the successor entirely.
     std::size_t dialed = 0;
-    while (me_generation_count(pool, generation) < target &&
+    while (members < target &&
            pool.conns.size() < 2U * config_.me_connections_per_dc &&
            reactor_writers < reactor_limit &&
            pending < detail::kMePendingBatch &&
            dialed < detail::kMeDialBatch) {
-        const std::size_t members = me_generation_count(pool, generation);
         if (members > 0 && !budget_allows(65536)) {
             note_budget_refusal(control::BudgetRefusal::me_dial);
             break;
@@ -651,7 +665,7 @@ Runtime::Impl::MeConn* Runtime::Impl::ensure_me(std::int16_t dc, Time now) {
             owned->out.emplace(config_.connection_queue_bytes);
             // Spread pool members over the DC endpoint list instead of dialling
             // the same address from every slot (candidate rotates on failure).
-            owned->candidate = pool.conns.size() % candidates.size();
+            owned->candidate = pool.conns.size() % routes;
             connection = owned.get();
             // unique_ptr keeps the address stable across vector growth. The
             // object is owned by the pool before any target/me_by_token_ entry
@@ -684,6 +698,7 @@ Runtime::Impl::MeConn* Runtime::Impl::ensure_me(std::int16_t dc, Time now) {
             break;
         }
         ++dialed;
+        ++members;
         // A successful attempt is now a concurrent handshake and counts against
         // the pool bound; a synchronous failure leaves a backoff member, which
         // does not occupy a dial slot.
@@ -705,10 +720,9 @@ void Runtime::Impl::reap_me_pool(Time now) {
         std::vector<MeConn*> dead;
         for (const auto& connection : pool.conns) {
             if (!connection || !connection->draining) continue;
-            const bool queues_empty = connection->frames.empty() &&
-                connection->ready_clients.empty() &&
+            const bool queues_empty = connection->ready_clients.empty() &&
                 connection->remote_close.pending_size() == 0 &&
-                (!connection->out || connection->out->empty());
+                !connection->has_pending_out();
             if (connection->scale_draining ? (connection->clients == 0 && queues_empty)
                                            : (connection->clients == 0 || now >= connection->draining_deadline)) {
                 dead.push_back(connection.get());
@@ -799,8 +813,7 @@ void Runtime::Impl::scale_me_pool(std::int16_t dc, Time now) {
         if (connection->draining || connection->generation != pool.desired_generation) continue;
         ++active;
         connecting |= connection->state != MeConn::State::ready;
-        const std::size_t queued = connection->frame_bytes +
-            (connection->out ? connection->out->bytes() : 0);
+        const std::size_t queued = connection->frame_bytes + connection->pending_out_bytes();
         pressure |= connection->queued_clients > 0 &&
                     queued >= config_.connection_queue_bytes * 3 / 4;
     }

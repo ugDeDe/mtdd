@@ -290,6 +290,13 @@ Runtime::Impl::Client* Runtime::Impl::make_client(io::UniqueFd fd, Time now,
     std::unique_ptr<Client> owned;
     try {
         owned = acquire_client();
+        if (!web_stream) {
+            if (spare_hello_.capacity() != 0) {
+                owned->hello.swap(spare_hello_);
+                reaccount_shared();
+            }
+            owned->hello.reserve(512);
+        }
     } catch (...) {
         release_handshake();
         throw;
@@ -324,7 +331,6 @@ Runtime::Impl::Client* Runtime::Impl::make_client(io::UniqueFd fd, Time now,
                        : config_.server_hello_split != Config::ServerHelloSplit::off ? detail::kChopUndecided
                        : config_.server_hello_chop_bytes != 0        ? config_.server_hello_chop_limit_bytes
                                                                      : 0;
-    if (!web_stream) owned->hello.reserve(512);
 
     std::uint64_t token = 0;
     Client* raw = owned.get();
@@ -700,14 +706,27 @@ void Runtime::Impl::classify_client_hello(Client& client, Time now) {
     }
     if (scan.status == protocol::HelloStatus::Ok) {
         const std::uint64_t token = client.token;
-        process_client_hello(client, now);
+        process_client_hello(client, now, scan.records);
+        reaccount_shared();
         if (clients_.find(token) == clients_.end()) return;
     }
     reaccount(client);
 }
 
-void Runtime::Impl::process_client_hello(Client& client, Time now) {
-    const auto original = std::move(client.hello);
+void Runtime::Impl::process_client_hello(Client& client, Time now, std::size_t records) {
+    // Keep ownership local even if a callback closes/recycles this client.
+    // Retain at most one ordinary hello per reactor for the next accept.
+    auto original = std::move(client.hello);
+    struct ReturnHello {
+        protocol::Bytes& bytes;
+        protocol::Bytes& spare;
+        ~ReturnHello() {
+            if (bytes.capacity() <= protocol::kFakeTlsMaxClientHello) {
+                bytes.clear();
+                spare.swap(bytes);
+            }
+        }
+    } return_hello{original, spare_hello_};
     client.hello.clear();
     const std::uint64_t token = client.token;
     // A ClientHello split over several records is authenticated, replay-keyed
@@ -715,7 +734,7 @@ void Runtime::Impl::process_client_hello(Client& client, Time now) {
     // `original` exactly as it arrived.
     std::vector<std::uint8_t> reassembled;
     std::span<const std::uint8_t> record = original;
-    if (protocol::scan_client_hello(original).records > 1) {
+    if (records > 1) {
         reassembled = protocol::reassemble_client_hello(original);
         record = reassembled;
     }
@@ -795,14 +814,14 @@ void Runtime::Impl::process_client_hello(Client& client, Time now) {
         } else if (client.watched) {
             watch_log(client, "auth", "result=bad_secret");
         }
+        std::optional<std::string> matched_domain;
         if (config_.suspects && !clock_skew && !web_host_hello(record)) {
             // E: someone who knows our domain but not a valid secret. (A WEB
             // host's ordinary TLS clients are the WEB proxy's users.)
             const auto sni = protocol::client_hello_sni(record);
-            const bool ours = sni && !domain_for_sni(*sni).empty();
-            if (config_.fingerprint || config_.suspects) {
-                client.tls_template = detail::classify_client_hello(record);
-            }
+            matched_domain = sni ? domain_for_sni(*sni) : std::string{};
+            const bool ours = !matched_domain->empty();
+            client.tls_template = detail::classify_client_hello(record);
             if (config_.fingerprint) {
                 client.platform = detail::classify_platform(client.syn, client.tls_template);
             }
@@ -810,7 +829,7 @@ void Runtime::Impl::process_client_hello(Client& client, Time now) {
                     sni ? std::string_view(*sni) : std::string_view{});
         }
         if (masking_enabled()) {
-            start_fallback(client, original, now, record);
+            start_fallback(client, original, now, record, std::move(matched_domain));
             return;
         }
         reject_close(client, control::RejectReason::auth_failed,
@@ -1611,8 +1630,31 @@ bool Runtime::Impl::pace_server_hello(Client& client, Time now, std::chrono::mic
 void Runtime::Impl::release_server_hello(Client& client, Time now) {
     std::vector<std::uint8_t> wire;
     wire.swap(client.held_server_hello);
-    // Queued without arming EPOLLOUT: pump_client_out() below writes it.
-    if (!push_client_wire(client, wire, false)) {
+    const std::uint64_t token = client.token;
+    bool attempted_write = false;
+    std::span<const std::uint8_t> pending(wire);
+    if (client.chop_left == 0 && !client.pipe && client.out && client.out->empty() &&
+        client.s2c_offset >= client.s2c_wire.size() && !pending.empty()) {
+        // Fast path: write the delayed ServerHello straight from `wire`
+        // without allocating a 16 KiB ByteQueue chunk.
+        const ssize_t sent = ::send(client.fd.get(), pending.data(), pending.size(),
+                                    MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (sent > 0) {
+            pending = pending.subspan(static_cast<std::size_t>(sent));
+            touch(client, now);
+            attempted_write = true;
+        } else if (sent == 0 || errno == EAGAIN || errno == EWOULDBLOCK) {
+            attempted_write = true;
+        } else if (errno != EINTR) {
+            const int error = errno;
+            reaccount(client);
+            close_client(token, error == ETIMEDOUT
+                                    ? control::RelayCloseReason::client_timeout
+                                    : control::RelayCloseReason::client_error);
+            return;
+        }
+    }
+    if (!pending.empty() && !push_client_wire(client, pending, false)) {
         stats_.add_backpressure(control::Direction::server_to_client);
         reaccount(client);
         if (client.phase == Client::Phase::tls_front) {
@@ -1621,7 +1663,7 @@ void Runtime::Impl::release_server_hello(Client& client, Time now) {
             } else {
                 stats_.web_tls(control::WebTlsResult::tls_failed);
             }
-            close_client(client.token, false);
+            close_client(token, false);
             return;
         }
         reject_close(client, control::RejectReason::overload,
@@ -1629,10 +1671,14 @@ void Runtime::Impl::release_server_hello(Client& client, Time now) {
         return;
     }
     client.deadline_kind = Client::DeadlineKind::handshake;
-    deadlines_.set(client.token, now + config_.handshake_timeout);
+    deadlines_.set(token, now + config_.handshake_timeout);
     reaccount(client);
-    // Writes now and re-arms EPOLLIN (the held hello no longer blocks it).
-    pump_client_out(client, now);
+    if (attempted_write) {
+        update_client_interest(client);
+    } else {
+        // Chopped/split/pipe/EINTR path: write now and re-arm EPOLLIN.
+        pump_client_out(client, now);
+    }
 }
 
 void Runtime::Impl::feed_client_tls(Client& client, std::span<const std::uint8_t> wire, Time now) {
@@ -1776,12 +1822,13 @@ void Runtime::Impl::feed_client_tls(Client& client, std::span<const std::uint8_t
                         aborted = true;
                         return;
                     }
+                    const bool use_fast_out = me->can_batch(estimate);
+                    auto& output = use_fast_out ? me->fast_out : me_encode_buffer_;
+                    if (!use_fast_out) output.clear();
                     try {
-                        me_encode_buffer_.clear();
                         const auto st = me->session->encode_client_message(
-                            client.conn_id, payload,
-                            std::span<const std::uint8_t, 20>(client.peer_wire),
-                            client.tls->proto_tag(), quick_ack, me_encode_buffer_,
+                            client.conn_id, payload, client.peer_wire,
+                            client.tls->proto_tag(), quick_ack, output,
                             client.has_ad_tag ? &client.ad_tag : nullptr);
                         if (st != protocol::Status::Ok) {
                             if (me->session->state() == protocol::MiddleEndSession::State::Failed) {
@@ -1799,7 +1846,7 @@ void Runtime::Impl::feed_client_tls(Client& client, std::span<const std::uint8_t
                         aborted = true;
                         return;
                     }
-                    if (!stage_me_bytes(*me, me_encode_buffer_)) {
+                    if (!use_fast_out && !stage_me_bytes(*me, me_encode_buffer_)) {
                         defer_me_failure(*me);
                         aborted = true;
                         return;

@@ -42,6 +42,17 @@ void operator delete[](void* value, const std::nothrow_t&) noexcept { ::operator
 namespace {
 using namespace std::chrono_literals;
 
+TEST(RuntimeCpu, UsesDistinctCoresBeforeSiblingsWithinAllowedMask) {
+    const std::vector<int> allowed{1, 2, 3, 6, 8};
+    const auto siblings = [](int cpu) {
+        if (cpu == 1) return "0-1";
+        if (cpu <= 3) return "2-3";
+        return "6,8";
+    };
+    EXPECT_EQ(mtdd::detail::core_first(allowed, siblings), (std::vector<int>{1, 2, 6, 3, 8}));
+    EXPECT_EQ(mtdd::detail::core_first(allowed, [](int) { return ""; }), allowed);
+}
+
 TEST(RuntimeCpu, AppliesTightestVisibleQuotaAndRoundsUp) {
     const auto read = [](const std::string& path) {
         if (path == "/team/job") return "400000 100000";

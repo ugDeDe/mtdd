@@ -49,7 +49,8 @@ bool ascii_iequals(std::string_view a, std::string_view b) {
 // exact reserve() reallocated and copied the whole accumulated prefix on every
 // append (quadratic). Grow by at least half, but never by more than 128 KiB of
 // slack beyond what is needed.
-void reserve_growing(Bytes& b, std::size_t needed) {
+template <typename Vec>
+void reserve_growing(Vec& b, std::size_t needed) {
   if (needed <= b.capacity()) return;
   constexpr std::size_t kMaxSlack = 128u * 1024u;
   const std::size_t grown = b.capacity() + b.capacity() / 2;
@@ -87,7 +88,8 @@ bool reserved_nonce(std::span<const std::uint8_t> raw) {
 
 // Room left in the record that `open_record` names, or 0 when it is not the
 // final, extendable ApplicationData record of `wire`.
-std::size_t open_record_room(const Bytes& wire, const std::size_t* open_record,
+template <typename Vec>
+std::size_t open_record_room(const Vec& wire, const std::size_t* open_record,
                              std::size_t max_body) {
   if (open_record == nullptr || *open_record == FakeTlsConnection::kNoOpenRecord) return 0;
   const std::size_t header = *open_record;
@@ -97,7 +99,8 @@ std::size_t open_record_room(const Bytes& wire, const std::size_t* open_record,
   return max_body - length;
 }
 
-void grow_open_record(Bytes& wire, std::size_t header, std::size_t added) {
+template <typename Vec>
+void grow_open_record(Vec& wire, std::size_t header, std::size_t added) {
   const std::size_t length =
       ((static_cast<std::size_t>(wire[header + 3]) << 8) | wire[header + 4]) + added;
   wire[header + 3] = static_cast<std::uint8_t>(length >> 8);
@@ -651,8 +654,9 @@ struct FakeTlsConnection::Impl {
     return Status::Ok;
   }
 
-  Status decrypt_append(std::span<const std::uint8_t> cipher,
-                        std::vector<std::uint8_t>& plaintext_out, bool& progress) {
+  template <typename OutVec>
+  Status decrypt_append(std::span<const std::uint8_t> cipher, OutVec& plaintext_out,
+                        bool& progress) {
     if (cipher.empty()) return Status::Ok;
     if (cipher.size() > cfg.max_pending_plaintext ||
         plaintext_out.size() > cfg.max_pending_plaintext - cipher.size()) {
@@ -675,8 +679,9 @@ struct FakeTlsConnection::Impl {
   // One complete record (header + body) after the obfuscation handshake.
   // Application data is decrypted straight from the record into
   // plaintext_out: no copy of the ciphertext into tls_wire/stream first.
-  Status consume_ready_record(std::span<const std::uint8_t> record,
-                              std::vector<std::uint8_t>& plaintext_out, bool& progress) {
+  template <typename OutVec>
+  Status consume_ready_record(std::span<const std::uint8_t> record, OutVec& plaintext_out,
+                              bool& progress) {
     const auto body = record.subspan(kTlsHeaderSize);
     switch (record[0]) {
       case 0x17:
@@ -693,8 +698,8 @@ struct FakeTlsConnection::Impl {
   // span (normally the reactor's recv buffer); only an incomplete trailing
   // record is buffered in tls_wire, and is completed from the next input
   // first. Ciphertext is never copied before decryption.
-  Status feed_ready(std::span<const std::uint8_t> wire, std::vector<std::uint8_t>& plaintext_out,
-                    bool& progress) {
+  template <typename OutVec>
+  Status feed_ready(std::span<const std::uint8_t> wire, OutVec& plaintext_out, bool& progress) {
     while (!tls_wire.empty() && !wire.empty()) {
       std::size_t need = 0;
       if (tls_wire.size() < kTlsHeaderSize) {
@@ -767,7 +772,8 @@ struct FakeTlsConnection::Impl {
     return Status::Ok;
   }
 
-  Status flush_stream(std::vector<std::uint8_t>& plaintext_out, bool& progress) {
+  template <typename OutVec>
+  Status flush_stream(OutVec& plaintext_out, bool& progress) {
     if (state == State::Obfuscation && stream.size() >= kObfuscationHandshakeSize) {
       const Status st = take_obfuscation(progress);
       if (st != Status::Ok && st != Status::NeedMoreData) return st;
@@ -784,7 +790,8 @@ struct FakeTlsConnection::Impl {
 
   // Raw mode: the init, then AES-CTR ciphertext decrypted straight from `wire`
   // into plaintext_out (no copy of the ciphertext).
-  Status feed_raw(std::span<const std::uint8_t> wire, std::vector<std::uint8_t>& plaintext_out) {
+  template <typename OutVec>
+  Status feed_raw(std::span<const std::uint8_t> wire, OutVec& plaintext_out) {
     bool progress = false;
     if (state == State::Obfuscation) {
       const std::size_t take = std::min(kObfuscationHandshakeSize - stream.size(), wire.size());
@@ -804,8 +811,9 @@ struct FakeTlsConnection::Impl {
 
   // Consume every complete TLS record currently buffered. The caller bounds the
   // *residue* after this returns, so a recv() batch can contain many records.
+  template <typename OutVec>
   Status consume_tls_records(bool& progress, std::vector<std::uint8_t>& to_client,
-                             std::vector<std::uint8_t>& plaintext_out) {
+                             OutVec& plaintext_out) {
     std::size_t pos = 0;
     while (tls_wire.size() - pos >= kTlsHeaderSize) {
       const std::uint8_t type = tls_wire[pos];
@@ -874,6 +882,267 @@ struct FakeTlsConnection::Impl {
     release_if_large(tls_wire);
     return Status::Ok;
   }
+  template <typename OutVec>
+  Status feed_impl(std::span<const std::uint8_t> wire, std::vector<std::uint8_t>& to_client,
+                   OutVec& plaintext_out) {
+    if (state == State::Failed) return Status::ProtocolError;
+    if (state == State::Closed) return Status::Closed;
+    if (cfg.raw_obfuscation) return feed_raw(wire, plaintext_out);
+
+    // Relay hot path: records straight from `wire`, bodies decrypted directly
+    // into plaintext_out (see feed_ready).
+    if (state == State::Ready && stream.empty()) {
+      bool progress = false;
+      const Status st = feed_ready(wire, plaintext_out, progress);
+      if (st != Status::Ok) return st;
+      return progress ? Status::Ok : Status::NeedMoreData;
+    }
+
+    // Feed arbitrarily large recv() batches in bounded internal chunks. The
+    // aggregate check is on the unconsumed residue after complete records are
+    // parsed, never on the caller's input span.
+    constexpr std::size_t kChunk = 16 * 1024;
+    const std::size_t residue_limit = cfg.max_client_hello + cfg.max_record_body + kTlsHeaderSize;
+    bool progress = false;
+    for (std::size_t off = 0; off < wire.size(); off += kChunk) {
+      append(tls_wire, wire.subspan(off, std::min(kChunk, wire.size() - off)));
+      const Status st = consume_tls_records(progress, to_client, plaintext_out);
+      if (st != Status::Ok) return st;
+      if (tls_wire.size() > residue_limit) {
+        return fail("TLS record buffering limit exceeded");
+      }
+      release_if_large(tls_wire);
+    }
+
+    if (const Status fst = flush_stream(plaintext_out, progress); fst != Status::Ok) return fst;
+    return progress ? Status::Ok : Status::NeedMoreData;
+  }
+
+  template <typename OutVec>
+  Status send_impl(std::span<const std::uint8_t> plaintext, OutVec& to_client,
+                   std::size_t* open_record) {
+    if (state != State::Ready) return Status::ProtocolError;
+    constexpr std::size_t kMaxBody = kFakeTlsServerRecordBody;
+    const std::size_t records = plaintext.size() / kMaxBody + (plaintext.size() % kMaxBody != 0);
+    const std::size_t available = to_client.max_size() - to_client.size();
+    if (plaintext.size() > available || records > (available - plaintext.size()) / kTlsHeaderSize) {
+      throw std::length_error("FakeTLS output too large");
+    }
+    Bytes alias_copy;
+    const std::less<const std::uint8_t*> before;
+    if (!plaintext.empty() && !to_client.empty() &&
+        before(plaintext.data(), to_client.data() + to_client.size()) &&
+        before(to_client.data(), plaintext.data() + plaintext.size())) {
+      alias_copy.assign(plaintext.begin(), plaintext.end());
+      plaintext = alias_copy;
+    }
+
+    const std::size_t orig_size = to_client.size();
+    const std::size_t orig_open = open_record ? *open_record : kNoOpenRecord;
+    bool grew_open = false;
+    std::uint8_t orig_open_hi = 0;
+    std::uint8_t orig_open_lo = 0;
+
+    if (cfg.raw_obfuscation) {
+      reserve_growing(to_client, orig_size + plaintext.size());
+      try {
+        if (open_record) *open_record = kNoOpenRecord;
+        to_client.resize(orig_size + plaintext.size());
+        encryptor->apply(plaintext, std::span<std::uint8_t>(to_client).subspan(orig_size));
+      } catch (...) {
+        if (to_client.size() > orig_size) {
+          crypto::secure_zero(std::span<std::uint8_t>(to_client).subspan(orig_size));
+          to_client.resize(orig_size);
+        }
+        if (open_record) *open_record = orig_open;
+        fail("FakeTLS encryption failure");
+        throw;
+      }
+      return Status::Ok;
+    }
+    reserve_growing(to_client, orig_size + plaintext.size() + records * kTlsHeaderSize);
+    try {
+      std::size_t off = 0;
+      if (const std::size_t room = open_record_room(to_client, open_record, kMaxBody);
+          room != 0 && !plaintext.empty()) {
+        const std::size_t n = std::min(room, plaintext.size());
+        orig_open_hi = to_client[orig_open + 3];
+        orig_open_lo = to_client[orig_open + 4];
+        const std::size_t body_offset = to_client.size();
+        to_client.resize(body_offset + n);
+        encryptor->apply(plaintext.first(n),
+                         std::span<std::uint8_t>(to_client).subspan(body_offset, n));
+        grow_open_record(to_client, *open_record, n);
+        grew_open = true;
+        off = n;
+      }
+      while (off < plaintext.size()) {
+        const std::size_t n = std::min(kMaxBody, plaintext.size() - off);
+        if (open_record) *open_record = to_client.size();
+        to_client.push_back(0x17);
+        to_client.push_back(0x03);
+        to_client.push_back(0x03);
+        to_client.push_back(static_cast<std::uint8_t>(n >> 8));
+        to_client.push_back(static_cast<std::uint8_t>(n));
+        const std::size_t body_offset = to_client.size();
+        to_client.resize(body_offset + n);
+        encryptor->apply(plaintext.subspan(off, n),
+                         std::span<std::uint8_t>(to_client).subspan(body_offset, n));
+        off += n;
+      }
+    } catch (...) {
+      if (to_client.size() > orig_size) {
+        crypto::secure_zero(std::span<std::uint8_t>(to_client).subspan(orig_size));
+        to_client.resize(orig_size);
+      }
+      if (grew_open) {
+        to_client[orig_open + 3] = orig_open_hi;
+        to_client[orig_open + 4] = orig_open_lo;
+      }
+      if (open_record) *open_record = orig_open;
+      fail("FakeTLS encryption failure");
+      throw;
+    }
+    return Status::Ok;
+  }
+
+  template <typename OutVec>
+  Status send_transport_message_impl(ProtoTag tag, std::span<const std::uint8_t> payload,
+                                     OutVec& to_client, const RandomFn& random,
+                                     std::size_t* open_record) {
+    // Same validation order and messages as encode_transport_message() + send().
+    if (tag == ProtoTag::Abridged) throw std::invalid_argument("abridged transport is not supported");
+    if (payload.empty() || payload.size() % 4 != 0) {
+      throw std::invalid_argument("transport payload must be non-empty and 4-byte aligned");
+    }
+    if (state != State::Ready) return Status::ProtocolError;
+
+    std::size_t padding = 0;
+    std::array<std::uint8_t, kSecureMaxPadding> pad{};
+    if (tag == ProtoTag::Secure && random) {
+      std::uint8_t r = 0;
+      random(std::span<std::uint8_t>(&r, 1));
+      padding = r % (secure_padding_limit(payload.size(), cfg.secure_max_padding) + 1);
+      if (padding) random(std::span<std::uint8_t>(pad).first(padding));
+    }
+
+    if (payload.size() > 0x7fffffffu - padding) {
+      throw std::length_error("transport frame exceeds 31-bit length limit");
+    }
+
+    Bytes alias_copy;
+    const std::less<const std::uint8_t*> before;
+    if (!to_client.empty() && before(payload.data(), to_client.data() + to_client.size()) &&
+        before(to_client.data(), payload.data() + payload.size())) {
+      alias_copy.assign(payload.begin(), payload.end());
+      payload = alias_copy;
+    }
+
+    const std::size_t frame_size = 4 + payload.size() + padding;
+    constexpr std::size_t kMaxBody = kFakeTlsServerRecordBody;
+    const std::size_t records = frame_size / kMaxBody + (frame_size % kMaxBody != 0);
+    const std::size_t available = to_client.max_size() - to_client.size();
+    if (frame_size > available || records > (available - frame_size) / kTlsHeaderSize) {
+      throw std::length_error("FakeTLS output too large");
+    }
+
+    const std::size_t orig_size = to_client.size();
+    const std::size_t orig_open = open_record ? *open_record : kNoOpenRecord;
+    bool grew_open = false;
+    std::uint8_t orig_open_hi = 0;
+    std::uint8_t orig_open_lo = 0;
+
+    reserve_growing(to_client, orig_size + frame_size +
+                                   (cfg.raw_obfuscation ? std::size_t{0} : records * kTlsHeaderSize));
+
+    // Single-pass encryption directly from [u32 len][payload][padding] into
+    // `to_client` (zero-copy; with UninitBytes also zero-memset).
+    const std::array<std::uint8_t, 4> length_bytes{
+        static_cast<std::uint8_t>(payload.size() + padding),
+        static_cast<std::uint8_t>((payload.size() + padding) >> 8),
+        static_cast<std::uint8_t>((payload.size() + padding) >> 16),
+        static_cast<std::uint8_t>((payload.size() + padding) >> 24)};
+    const auto encrypt_frame_range = [&](std::size_t begin, std::size_t count) {
+      const std::size_t len_end = length_bytes.size();
+      const std::size_t payload_end = len_end + payload.size();
+      const std::size_t frame_end = payload_end + padding;
+      std::size_t pos = begin;
+      std::size_t remaining = count;
+      const std::size_t out_start = to_client.size();
+      to_client.resize(out_start + count);
+      // For a small, unsplit frame one CTR call costs less than separate
+      // updates for the length, payload and padding.
+      if (count == frame_size && payload.size() <= 256) {
+        auto body = std::span<std::uint8_t>(to_client).subspan(out_start);
+        std::memcpy(body.data(), length_bytes.data(), len_end);
+        std::memcpy(body.data() + len_end, payload.data(), payload.size());
+        if (padding) std::memcpy(body.data() + payload_end, pad.data(), padding);
+        encryptor->apply(body, body);
+        return;
+      }
+      std::size_t dst_off = 0;
+      while (remaining != 0 && pos < frame_end) {
+        std::span<const std::uint8_t> src;
+        if (pos < len_end) {
+          const std::size_t take = std::min(remaining, len_end - pos);
+          src = std::span<const std::uint8_t>(length_bytes).subspan(pos, take);
+        } else if (pos < payload_end) {
+          const std::size_t take = std::min(remaining, payload_end - pos);
+          src = payload.subspan(pos - len_end, take);
+        } else {
+          const std::size_t take = std::min(remaining, frame_end - pos);
+          src = std::span<const std::uint8_t>(pad).subspan(pos - payload_end, take);
+        }
+        encryptor->apply(src,
+                         std::span<std::uint8_t>(to_client).subspan(out_start + dst_off, src.size()));
+        pos += src.size();
+        dst_off += src.size();
+        remaining -= src.size();
+      }
+    };
+
+    try {
+      if (cfg.raw_obfuscation) {
+        if (open_record) *open_record = kNoOpenRecord;
+        encrypt_frame_range(0, frame_size);
+        return Status::Ok;
+      }
+      std::size_t off = 0;
+      if (const std::size_t room = open_record_room(to_client, open_record, kMaxBody); room != 0) {
+        const std::size_t n = std::min(room, frame_size);
+        orig_open_hi = to_client[orig_open + 3];
+        orig_open_lo = to_client[orig_open + 4];
+        encrypt_frame_range(0, n);
+        grow_open_record(to_client, *open_record, n);
+        grew_open = true;
+        off = n;
+      }
+      while (off < frame_size) {
+        const std::size_t n = std::min(kMaxBody, frame_size - off);
+        if (open_record) *open_record = to_client.size();
+        to_client.push_back(0x17);
+        to_client.push_back(0x03);
+        to_client.push_back(0x03);
+        to_client.push_back(static_cast<std::uint8_t>(n >> 8));
+        to_client.push_back(static_cast<std::uint8_t>(n));
+        encrypt_frame_range(off, n);
+        off += n;
+      }
+    } catch (...) {
+      if (to_client.size() > orig_size) {
+        crypto::secure_zero(std::span<std::uint8_t>(to_client).subspan(orig_size));
+        to_client.resize(orig_size);
+      }
+      if (grew_open) {
+        to_client[orig_open + 3] = orig_open_hi;
+        to_client[orig_open + 4] = orig_open_lo;
+      }
+      if (open_record) *open_record = orig_open;
+      fail("FakeTLS encryption failure");
+      throw;
+    }
+    return Status::Ok;
+  }
 };
 
 FakeTlsConnection::FakeTlsConnection(Config config) {
@@ -895,39 +1164,13 @@ FakeTlsConnection& FakeTlsConnection::operator=(FakeTlsConnection&&) noexcept = 
 Status FakeTlsConnection::feed(std::span<const std::uint8_t> wire,
                                std::vector<std::uint8_t>& to_client,
                                std::vector<std::uint8_t>& plaintext_out) {
-  auto& s = *impl_;
-  if (s.state == State::Failed) return Status::ProtocolError;
-  if (s.state == State::Closed) return Status::Closed;
-  if (s.cfg.raw_obfuscation) return s.feed_raw(wire, plaintext_out);
+  return impl_->feed_impl(wire, to_client, plaintext_out);
+}
 
-  // Relay hot path: records straight from `wire`, bodies decrypted directly
-  // into plaintext_out (see feed_ready).
-  if (s.state == State::Ready && s.stream.empty()) {
-    bool progress = false;
-    const Status st = s.feed_ready(wire, plaintext_out, progress);
-    if (st != Status::Ok) return st;
-    return progress ? Status::Ok : Status::NeedMoreData;
-  }
-
-  // Feed arbitrarily large recv() batches in bounded internal chunks. The
-  // aggregate check is on the unconsumed residue after complete records are
-  // parsed, never on the caller's input span.
-  constexpr std::size_t kChunk = 16 * 1024;
-  const std::size_t residue_limit =
-      s.cfg.max_client_hello + s.cfg.max_record_body + kTlsHeaderSize;
-  bool progress = false;
-  for (std::size_t off = 0; off < wire.size(); off += kChunk) {
-    append(s.tls_wire, wire.subspan(off, std::min(kChunk, wire.size() - off)));
-    const Status st = s.consume_tls_records(progress, to_client, plaintext_out);
-    if (st != Status::Ok) return st;
-    if (s.tls_wire.size() > residue_limit) {
-      return s.fail("TLS record buffering limit exceeded");
-    }
-    release_if_large(s.tls_wire);
-  }
-
-  if (const Status fst = s.flush_stream(plaintext_out, progress); fst != Status::Ok) return fst;
-  return progress ? Status::Ok : Status::NeedMoreData;
+Status FakeTlsConnection::feed(std::span<const std::uint8_t> wire,
+                               std::vector<std::uint8_t>& to_client,
+                               UninitBytes& plaintext_out) {
+  return impl_->feed_impl(wire, to_client, plaintext_out);
 }
 
 Status FakeTlsConnection::accept_validated_hello(ClientHelloInfo info,
@@ -948,93 +1191,12 @@ Status FakeTlsConnection::accept_validated_hello(ClientHelloInfo info,
 
 Status FakeTlsConnection::send(std::span<const std::uint8_t> plaintext,
                                std::vector<std::uint8_t>& to_client, std::size_t* open_record) {
-  auto& s = *impl_;
-  if (s.state != State::Ready) return Status::ProtocolError;
-  constexpr std::size_t kMaxBody = kFakeTlsServerRecordBody;
-  const std::size_t records = plaintext.size() / kMaxBody + (plaintext.size() % kMaxBody != 0);
-  const std::size_t available = to_client.max_size() - to_client.size();
-  if (plaintext.size() > available || records > (available - plaintext.size()) / kTlsHeaderSize) {
-    throw std::length_error("FakeTLS output too large");
-  }
-  // Normally the input is a separate worker frame buffer. Preserve aliased input
-  // before reserve/append can invalidate it; the hot non-aliasing path allocates
-  // only when the caller's output capacity actually needs to grow.
-  Bytes alias_copy;
-  const std::less<const std::uint8_t*> before;
-  if (!plaintext.empty() && !to_client.empty() &&
-      before(plaintext.data(), to_client.data() + to_client.size()) &&
-      before(to_client.data(), plaintext.data() + plaintext.size())) {
-    alias_copy.assign(plaintext.begin(), plaintext.end());
-    plaintext = alias_copy;
-  }
+  return impl_->send_impl(plaintext, to_client, open_record);
+}
 
-  const std::size_t orig_size = to_client.size();
-  const std::size_t orig_open = open_record ? *open_record : kNoOpenRecord;
-  bool grew_open = false;
-  std::uint8_t orig_open_hi = 0;
-  std::uint8_t orig_open_lo = 0;
-
-  if (s.cfg.raw_obfuscation) {
-    reserve_growing(to_client, orig_size + plaintext.size());
-    try {
-      if (open_record) *open_record = kNoOpenRecord;
-      to_client.resize(orig_size + plaintext.size());
-      s.encryptor->apply(plaintext, std::span<std::uint8_t>(to_client).subspan(orig_size));
-    } catch (...) {
-      if (to_client.size() > orig_size) {
-        crypto::secure_zero(std::span<std::uint8_t>(to_client).subspan(orig_size));
-        to_client.resize(orig_size);
-      }
-      if (open_record) *open_record = orig_open;
-      s.fail("FakeTLS encryption failure");
-      throw;
-    }
-    return Status::Ok;
-  }
-  reserve_growing(to_client, orig_size + plaintext.size() + records * kTlsHeaderSize);
-  try {
-    std::size_t off = 0;
-    if (const std::size_t room = open_record_room(to_client, open_record, kMaxBody);
-        room != 0 && !plaintext.empty()) {
-      const std::size_t n = std::min(room, plaintext.size());
-      orig_open_hi = to_client[orig_open + 3];
-      orig_open_lo = to_client[orig_open + 4];
-      const std::size_t body_offset = to_client.size();
-      to_client.resize(body_offset + n);
-      s.encryptor->apply(plaintext.first(n),
-                         std::span<std::uint8_t>(to_client).subspan(body_offset, n));
-      grow_open_record(to_client, *open_record, n);
-      grew_open = true;
-      off = n;
-    }
-    while (off < plaintext.size()) {
-      const std::size_t n = std::min(kMaxBody, plaintext.size() - off);
-      if (open_record) *open_record = to_client.size();
-      to_client.push_back(0x17);
-      to_client.push_back(0x03);
-      to_client.push_back(0x03);
-      to_client.push_back(static_cast<std::uint8_t>(n >> 8));
-      to_client.push_back(static_cast<std::uint8_t>(n));
-      const std::size_t body_offset = to_client.size();
-      to_client.resize(body_offset + n);
-      s.encryptor->apply(plaintext.subspan(off, n),
-                         std::span<std::uint8_t>(to_client).subspan(body_offset, n));
-      off += n;
-    }
-  } catch (...) {
-    if (to_client.size() > orig_size) {
-      crypto::secure_zero(std::span<std::uint8_t>(to_client).subspan(orig_size));
-      to_client.resize(orig_size);
-    }
-    if (grew_open) {
-      to_client[orig_open + 3] = orig_open_hi;
-      to_client[orig_open + 4] = orig_open_lo;
-    }
-    if (open_record) *open_record = orig_open;
-    s.fail("FakeTLS encryption failure");
-    throw;
-  }
-  return Status::Ok;
+Status FakeTlsConnection::send(std::span<const std::uint8_t> plaintext, UninitBytes& to_client,
+                               std::size_t* open_record) {
+  return impl_->send_impl(plaintext, to_client, open_record);
 }
 
 Status FakeTlsConnection::send_transport_message(ProtoTag tag,
@@ -1042,133 +1204,14 @@ Status FakeTlsConnection::send_transport_message(ProtoTag tag,
                                                  std::vector<std::uint8_t>& to_client,
                                                  const RandomFn& random,
                                                  std::size_t* open_record) {
-  auto& s = *impl_;
-  // Same validation order and messages as encode_transport_message() + send().
-  if (tag == ProtoTag::Abridged) throw std::invalid_argument("abridged transport is not supported");
-  if (payload.empty() || payload.size() % 4 != 0) {
-    throw std::invalid_argument("transport payload must be non-empty and 4-byte aligned");
-  }
-  if (s.state != State::Ready) return Status::ProtocolError;
+  return impl_->send_transport_message_impl(tag, payload, to_client, random, open_record);
+}
 
-  std::size_t padding = 0;
-  std::array<std::uint8_t, kSecureMaxPadding> pad{};
-  if (tag == ProtoTag::Secure && random) {
-    std::uint8_t r = 0;
-    random(std::span<std::uint8_t>(&r, 1));
-    padding = r % (secure_padding_limit(payload.size(), s.cfg.secure_max_padding) + 1);
-    if (padding) random(std::span<std::uint8_t>(pad).first(padding));
-  }
-
-  if (payload.size() > 0x7fffffffu - padding) {
-    throw std::length_error("transport frame exceeds 31-bit length limit");
-  }
-
-  // Preserve aliased input before reserve/append can invalidate it (same guard
-  // as send()); the runtime passes an unrelated ME buffer on the hot path.
-  Bytes alias_copy;
-  const std::less<const std::uint8_t*> before;
-  if (!to_client.empty() && before(payload.data(), to_client.data() + to_client.size()) &&
-      before(to_client.data(), payload.data() + payload.size())) {
-    alias_copy.assign(payload.begin(), payload.end());
-    payload = alias_copy;
-  }
-
-  const std::size_t frame_size = 4 + payload.size() + padding;
-  constexpr std::size_t kMaxBody = kFakeTlsServerRecordBody;
-  const std::size_t records = frame_size / kMaxBody + (frame_size % kMaxBody != 0);
-  const std::size_t available = to_client.max_size() - to_client.size();
-  if (frame_size > available || records > (available - frame_size) / kTlsHeaderSize) {
-    throw std::length_error("FakeTLS output too large");
-  }
-
-  const std::size_t orig_size = to_client.size();
-  const std::size_t orig_open = open_record ? *open_record : kNoOpenRecord;
-  bool grew_open = false;
-  std::uint8_t orig_open_hi = 0;
-  std::uint8_t orig_open_lo = 0;
-
-  reserve_growing(to_client, orig_size + frame_size +
-                                 (s.cfg.raw_obfuscation ? std::size_t{0} : records * kTlsHeaderSize));
-
-  // The intermediate transport frame is [u32 len][payload][padding]; append
-  // each slice straight into the reserved TLS record body (avoiding a
-  // zero-filling resize) and encrypt the whole record slice in one in-place
-  // AES-CTR call.
-  const std::array<std::uint8_t, 4> length_bytes{
-      static_cast<std::uint8_t>(payload.size() + padding),
-      static_cast<std::uint8_t>((payload.size() + padding) >> 8),
-      static_cast<std::uint8_t>((payload.size() + padding) >> 16),
-      static_cast<std::uint8_t>((payload.size() + padding) >> 24)};
-  const auto encrypt_frame_range = [&](std::size_t begin, std::size_t count) {
-    const std::size_t len_end = length_bytes.size();
-    const std::size_t payload_end = len_end + payload.size();
-    const std::size_t frame_end = payload_end + padding;
-    std::size_t pos = begin;
-    std::size_t remaining = count;
-    const std::size_t out_start = to_client.size();
-    while (remaining != 0 && pos < frame_end) {
-      std::span<const std::uint8_t> src;
-      if (pos < len_end) {
-        const std::size_t take = std::min(remaining, len_end - pos);
-        src = std::span<const std::uint8_t>(length_bytes).subspan(pos, take);
-      } else if (pos < payload_end) {
-        const std::size_t take = std::min(remaining, payload_end - pos);
-        src = payload.subspan(pos - len_end, take);
-      } else {
-        const std::size_t take = std::min(remaining, frame_end - pos);
-        src = std::span<const std::uint8_t>(pad).subspan(pos - payload_end, take);
-      }
-      to_client.insert(to_client.end(), src.begin(), src.end());
-      pos += src.size();
-      remaining -= src.size();
-    }
-    const std::size_t written = to_client.size() - out_start;
-    if (written != 0) {
-      s.encryptor->apply(std::span<std::uint8_t>(to_client).subspan(out_start, written));
-    }
-  };
-
-  try {
-    if (s.cfg.raw_obfuscation) {
-      if (open_record) *open_record = kNoOpenRecord;
-      encrypt_frame_range(0, frame_size);
-      return Status::Ok;
-    }
-    std::size_t off = 0;
-    if (const std::size_t room = open_record_room(to_client, open_record, kMaxBody); room != 0) {
-      const std::size_t n = std::min(room, frame_size);
-      orig_open_hi = to_client[orig_open + 3];
-      orig_open_lo = to_client[orig_open + 4];
-      encrypt_frame_range(0, n);
-      grow_open_record(to_client, *open_record, n);
-      grew_open = true;
-      off = n;
-    }
-    while (off < frame_size) {
-      const std::size_t n = std::min(kMaxBody, frame_size - off);
-      if (open_record) *open_record = to_client.size();
-      to_client.push_back(0x17);
-      to_client.push_back(0x03);
-      to_client.push_back(0x03);
-      to_client.push_back(static_cast<std::uint8_t>(n >> 8));
-      to_client.push_back(static_cast<std::uint8_t>(n));
-      encrypt_frame_range(off, n);
-      off += n;
-    }
-  } catch (...) {
-    if (to_client.size() > orig_size) {
-      crypto::secure_zero(std::span<std::uint8_t>(to_client).subspan(orig_size));
-      to_client.resize(orig_size);
-    }
-    if (grew_open) {
-      to_client[orig_open + 3] = orig_open_hi;
-      to_client[orig_open + 4] = orig_open_lo;
-    }
-    if (open_record) *open_record = orig_open;
-    s.fail("FakeTLS encryption failure");
-    throw;
-  }
-  return Status::Ok;
+Status FakeTlsConnection::send_transport_message(ProtoTag tag,
+                                                 std::span<const std::uint8_t> payload,
+                                                 UninitBytes& to_client, const RandomFn& random,
+                                                 std::size_t* open_record) {
+  return impl_->send_transport_message_impl(tag, payload, to_client, random, open_record);
 }
 
 FakeTlsConnection::State FakeTlsConnection::state() const { return impl_->state; }

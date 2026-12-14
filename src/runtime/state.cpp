@@ -190,11 +190,13 @@ void Runtime::Impl::recompute_ready() {
     const bool meta_ok = has_endpoints && !metadata_snapshot_->secret.empty();
     bool any_ready = false;
     for (const auto& [dc, pool] : me_pool_) {
+        if (any_ready) break;
         (void)dc;
         for (const auto& connection : pool.conns) {
             if (connection && !connection->draining &&
                 connection->state == MeConn::State::ready) {
                 any_ready = true;
+                break;
             }
         }
     }

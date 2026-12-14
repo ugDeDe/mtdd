@@ -49,11 +49,10 @@ void Runtime::Impl::on_me_ready(MeConn& me, Time now) {
         }
     }
     publish_me_pool(me.dc);
-    for (const auto& [token, client] : clients_) {
-        if (client->me != &me) continue;
+    for (auto* client = me.first_client; client; client = client->me_next) {
         if (client->deadline_kind == Client::DeadlineKind::wait_me) {
             client->deadline_kind = Client::DeadlineKind::idle;
-            deadlines_.set(token, client->last_activity + config_.idle_timeout);
+            deadlines_.set(client->token, client->last_activity + config_.idle_timeout);
         }
     }
     recompute_ready();
@@ -96,6 +95,30 @@ bool Runtime::Impl::push_me_frame(MeConn& me, std::vector<std::uint8_t>&& frame)
 
 void Runtime::Impl::pump_me_out(MeConn& me) {
     if (!me.out) return;
+    if (!me.fast_out.empty()) {
+        // CBC stream order: fast_out, then out, then frames. Keep the
+        // unsent suffix in place across EPOLLOUT, even on repeated EAGAIN.
+        if (me.fd.valid()) {
+            const auto tail = std::span<const std::uint8_t>(me.fast_out).subspan(me.fast_offset);
+            const ssize_t sent = ::send(me.fd.get(), tail.data(), tail.size(),
+                                        MSG_NOSIGNAL | MSG_DONTWAIT);
+            if (sent > 0) {
+                me.fast_offset += static_cast<std::size_t>(sent);
+                me.tx_bytes += static_cast<std::size_t>(sent);
+            } else if (sent < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+                defer_me_failure(me);
+                return;
+            }
+        }
+        if (me.fast_offset != me.fast_out.size()) {
+            reaccount(me);
+            update_me_interest(me);
+            return;
+        }
+        me.fast_offset = 0;
+        me.fast_out.clear();
+        if (me.fast_out.capacity() > detail::kScratchShrinkBytes) me.clear_fast_out();
+    }
     while (!me.frames.empty()) {
         StagedFrame& frame = me.frames.front();
         const std::size_t space = me.out->max_bytes() - me.out->bytes();
@@ -134,10 +157,18 @@ void Runtime::Impl::pump_me_out(MeConn& me) {
 bool Runtime::Impl::stage_me_bytes(MeConn& me, std::span<const std::uint8_t> bytes) {
     if (bytes.empty()) return true;
     if (!me.out) return false;
+    if (!me.fast_out.empty() && me.can_batch(bytes.size())) {
+        try {
+            me.fast_out.insert(me.fast_out.end(), bytes.begin(), bytes.end());
+            return true;
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+    }
     std::size_t moved = 0;
     if (me.frames.empty()) {
         // FIFO: bytes go to `out` only while nothing is waiting in `frames`.
-        const std::size_t space = me.out->max_bytes() - me.out->bytes();
+        const std::size_t space = me.out->max_bytes() - me.pending_out_bytes();
         moved = std::min(space, bytes.size());
         if (moved != 0 && me.out->append(bytes.first(moved)) != io::AppendStatus::ok) return false;
     }
@@ -245,16 +276,14 @@ void Runtime::Impl::publish_me_queue(MeConn& me) {
             depth += static_cast<std::uint64_t>(connection->ready_clients.size());
             clients += static_cast<std::uint64_t>(connection->queued_clients);
             frames += static_cast<std::uint64_t>(connection->frame_bytes);
-            if (connection->out) {
-                out_bytes += static_cast<std::uint64_t>(connection->out->bytes());
-            }
+            out_bytes += static_cast<std::uint64_t>(connection->pending_out_bytes());
         }
     }
     if (!pooled) {
         depth = static_cast<std::uint64_t>(me.ready_clients.size());
         clients = static_cast<std::uint64_t>(me.queued_clients);
         frames = static_cast<std::uint64_t>(me.frame_bytes);
-        out_bytes = me.out ? static_cast<std::uint64_t>(me.out->bytes()) : 0;
+        out_bytes = static_cast<std::uint64_t>(me.pending_out_bytes());
     }
     stats_.me_queue(worker_index_, me.dc, depth, clients, frames, out_bytes);
 }
@@ -288,7 +317,7 @@ void Runtime::Impl::pump_me_ready_queue(MeConn& me, Time now) {
         ++processed;
         if (me.failure_deferred) break;
         if (!me.frames.empty()) break;
-        if (me.out && me.out->bytes() >= me.out->max_bytes()) break;
+        if (me.out && me.pending_out_bytes() >= me.out->max_bytes()) break;
     }
     publish_me_queue(me);
     arm_me_ready_wake(me, now);
@@ -301,7 +330,7 @@ void Runtime::Impl::arm_me_ready_wake(MeConn& me, Time now) {
     // readiness source: arming a timer here would poll a non-writable socket
     // and burn CPU. Wake only when the writer can actually make progress.
     if (!me.frames.empty()) return;
-    if (me.out && me.out->bytes() >= me.out->max_bytes()) return;
+    if (me.out && me.pending_out_bytes() >= me.out->max_bytes()) return;
     deadlines_.set(me.token, now + detail::kMeReadyWakeDelay);
 }
 
@@ -371,7 +400,7 @@ void Runtime::Impl::send_me_ping(MeConn& me, Time now) {
     // write_seq/CBC, so a rejected frame would desynchronise the shared stream.
     const bool writer_full =
         me.frame_bytes + detail::kEncodedPingFrameBytes > me_frame_capacity() ||
-        (me.out && me.out->bytes() >= me.out->max_bytes());
+        (me.out && me.pending_out_bytes() >= me.out->max_bytes());
     if (writer_full) {
         // Retry shortly instead of polling aggressively while the writer drains.
         deadlines_.set(me.ping_token, now + detail::kPingBusyRetry);

@@ -46,8 +46,7 @@ void Runtime::Impl::attach_to_me(Client& client, MeConn& me) {
     client.conn_id = id;
     clients_by_conn_.emplace(id, &client);
     client.conn_registered = true;
-    client.me = &me;
-    ++me.clients;
+    me.link_client(client);
 }
 
 bool Runtime::Impl::client_wants_write(const Client& client) const noexcept {
@@ -261,7 +260,7 @@ void Runtime::Impl::release_s2c_batch(Client& client) noexcept {
         } catch (...) {
         }
     }
-    std::vector<std::uint8_t>().swap(client.s2c_batch);
+    protocol::UninitBytes().swap(client.s2c_batch);
 }
 
 bool Runtime::Impl::finish_s2c_batch(Client& client, bool write_now, Time now) {
@@ -335,7 +334,9 @@ bool Runtime::Impl::finish_s2c_batch(Client& client, bool write_now, Time now) {
         reaccount(client);
         return !client.close_requested;
     }
-    if (fast_path_blocked) {
+    // When a prior batch already hit backpressure, more answers arriving
+    // from ME should not probe the same socket before its writable event.
+    if (fast_path_blocked || (!client.pipe && (client.armed & EPOLLOUT) != 0)) {
         reaccount(client);
         update_client_interest(client);
         return true;
@@ -417,17 +418,13 @@ void Runtime::Impl::pump_c2s(Client& client, Time now) {
             close_client(token, control::RelayCloseReason::backpressure);
             return;
         }
+        const bool use_fast_out = me.can_batch(estimate);
+        auto& output = use_fast_out ? me.fast_out : me_encode_buffer_;
+        if (!use_fast_out) output.clear();
         try {
-            // Encoded into a reused buffer and staged straight into the ME
-            // output queue: no vector per request, and the socket write is
-            // deferred to flush_pending_me() (one sendmsg per ME socket per
-            // reactor iteration instead of one per request).
-            me_encode_buffer_.clear();
             const auto status = me.session->encode_client_message(
-                client.conn_id, message.data,
-                std::span<const std::uint8_t, 20>(client.peer_wire), client.tls->proto_tag(),
-                message.quick_ack, me_encode_buffer_,
-                client.has_ad_tag ? &client.ad_tag : nullptr);
+                client.conn_id, message.data, client.peer_wire, client.tls->proto_tag(),
+                message.quick_ack, output, client.has_ad_tag ? &client.ad_tag : nullptr);
             if (status != protocol::Status::Ok) {
                 if (me.session->state() == protocol::MiddleEndSession::State::Failed) {
                     fail_me(me, now);
@@ -440,7 +437,7 @@ void Runtime::Impl::pump_c2s(Client& client, Time now) {
             fail_me(me, now);
             return;
         }
-        if (!stage_me_bytes(me, me_encode_buffer_)) {
+        if (!use_fast_out && !stage_me_bytes(me, me_encode_buffer_)) {
             defer_me_failure(me);
             return;
         }
@@ -691,12 +688,7 @@ void Runtime::Impl::close_client(std::uint64_t token, bool record_pending_handsh
             publish_me_queue(*bound_me);
         }
     }
-    if (bound_me != nullptr) {
-        // The client set belongs to exactly one connection. Decrement before
-        // clearing the pointer so draining/retirement sees the true load.
-        if (bound_me->clients > 0) --bound_me->clients;
-        client.me = nullptr;
-    }
+    if (bound_me != nullptr) bound_me->unlink_client(client);
     if (client.direct_link) {
         auto& direct = *client.direct_link;
         if (direct.token != 0) {
@@ -779,7 +771,7 @@ void Runtime::Impl::trim_idle_client(Client& client) {
         client.s2c_offset = 0;
     }
     if (client.s2c_batch.empty() && client.s2c_batch.capacity() != 0) {
-        std::vector<std::uint8_t>().swap(client.s2c_batch);
+        protocol::UninitBytes().swap(client.s2c_batch);
     }
     reaccount(client);
     client.idle_trimmed = true;

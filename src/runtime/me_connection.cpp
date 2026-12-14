@@ -46,6 +46,7 @@ void Runtime::Impl::connect_me(MeConn& me, Time now) {
     }
     me.session.reset();
     me.clear_frames();
+    me.clear_fast_out();
     if (me.out) me.out->clear();
     me.remote_close.clear();
 
@@ -251,6 +252,7 @@ void Runtime::Impl::fail_me(MeConn& me, Time now) {
     me.armed = 0;
     me.session.reset();
     me.clear_frames();
+    me.clear_fast_out();
     if (me.out) me.out->clear();
     me.remote_close.clear();
     publish_me_pool(me.dc);
@@ -270,11 +272,9 @@ void Runtime::Impl::fail_me(MeConn& me, Time now) {
 }
 
 void Runtime::Impl::close_me_clients(MeConn& me) {
-    std::vector<std::uint64_t> closing;
-    for (const auto& [token, client] : clients_) {
-        if (client->me == &me) closing.push_back(token);
+    while (me.first_client) {
+        close_client(me.first_client->token, control::RelayCloseReason::me_lost);
     }
-    for (const std::uint64_t token : closing) close_client(token, control::RelayCloseReason::me_lost);
 }
 
 void Runtime::Impl::shutdown_me(MeConn& me) {
@@ -293,6 +293,7 @@ void Runtime::Impl::shutdown_me(MeConn& me) {
     me.armed = 0;
     me.session.reset();
     me.clear_frames();
+    me.clear_fast_out();
     if (me.out) me.out->clear();
     me.remote_close.clear();
     me.ready_clients.clear();
@@ -402,6 +403,7 @@ void Runtime::Impl::read_me(MeConn& me, Time now) {
             // an exhausted worker into a high-rate counter stream.
             if (!me.budget_paused) {
                 me.budget_paused = true;
+                me_resume_needed_ = true;
                 me.budget_paused_at = now;
                 ++me.budget_pauses;
             }

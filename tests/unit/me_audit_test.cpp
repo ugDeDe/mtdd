@@ -274,7 +274,7 @@ TEST(MeAudit, NormalCloseMustNotLoseAdvancedCbcFrame) {
     me.frame_bytes = test.reactor->me_frame_capacity();
     auto client = std::make_unique<mtdd::Runtime::Impl::Client>();
     client->token = 12345;
-    client->me = &me;
+    me.link_client(*client);
     test.reactor->clients_.emplace(client->token, std::move(client));
     const auto seq_before = me.session->write_seq();
     test.reactor->close_client(12345);
@@ -305,7 +305,7 @@ TEST(MeAudit, LogicalClosesAreBatchedIntoOneWriteInEncodeOrder) {
     for (int i = 0; i < kClients; ++i) {
         auto client = std::make_unique<mtdd::Runtime::Impl::Client>();
         client->token = 5000U + static_cast<std::uint64_t>(i);
-        client->me = &me;
+        me.link_client(*client);
         client->conn_id.fill(static_cast<std::uint8_t>(0x40 + i));
         test.reactor->clients_.emplace(client->token, std::move(client));
     }
@@ -479,7 +479,7 @@ TEST(MeAudit, ResumingHeldMediaRequestPreservesItsNextPauseDeadline) {
     me.out.emplace(test.config.connection_queue_bytes);
     auto& client = *(reactor.clients_[12345] = std::make_unique<Impl::Client>());
     client.token = 12345;
-    client.me = &me;
+    me.link_client(client);
     client.phase = Impl::Client::Phase::relay;
     client.tls.emplace(mtdd::test::ready_fake_tls());
     client.media[1] = true;
@@ -519,6 +519,144 @@ TEST(MeAudit, StagedFrameCapacityStaysChargedUntilTheLastByteMoves) {
     EXPECT_TRUE(me.frames.empty());
     EXPECT_EQ(me.accounted, me.out->capacity_bytes());
     EXPECT_EQ(me.frame_bytes, 0U);
+}
+
+TEST(MeAudit, WriterReconnectOnlyTouchesItsRemainingClients) {
+    using Impl = mtdd::Runtime::Impl;
+    AuditReactor test("writer-members");
+    auto& reactor = *test.reactor;
+    Impl::MeConn writer, other;
+    const auto now = Impl::Clock::now();
+    for (std::uint64_t token = 200; token < 204; ++token) {
+        auto& client = *(reactor.clients_[token] = std::make_unique<Impl::Client>());
+        client.token = token;
+        client.last_activity = now;
+        client.deadline_kind = Impl::Client::DeadlineKind::wait_me;
+        reactor.attach_to_me(client, token == 203 ? other : writer);
+    }
+    reactor.close_client(201);
+    reactor.on_me_ready(writer, now);
+    EXPECT_EQ(reactor.clients_.at(200)->deadline_kind, Impl::Client::DeadlineKind::idle);
+    EXPECT_EQ(reactor.clients_.at(202)->deadline_kind, Impl::Client::DeadlineKind::idle);
+    EXPECT_EQ(reactor.clients_.at(203)->deadline_kind, Impl::Client::DeadlineKind::wait_me);
+    reactor.close_me_clients(writer);
+    EXPECT_EQ(writer.clients, 0U);
+    EXPECT_EQ(reactor.clients_.size(), 1U);
+    EXPECT_TRUE(reactor.clients_.contains(203));
+    reactor.close_me_clients(other);
+}
+
+TEST(MeAudit, FallbackBurstUsesLargerReadOnlyWithBudgetAndBufferRoom) {
+    AuditReactor test("fallback-burst");
+    auto& reactor = *test.reactor;
+    using Impl = mtdd::Runtime::Impl;
+    Impl::Client client;
+    client.phase = Impl::Client::Phase::fallback;
+    client.fb().backend_connecting = true;
+    client.fb().c2b.emplace(128 * 1024);
+    int sockets[2];
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets), 0);
+    client.fd.reset(sockets[0]);
+    mtdd::io::UniqueFd peer(sockets[1]);
+    reactor.read_buffer_.resize(65536);
+    const int send_buffer = 128 * 1024;
+    ASSERT_EQ(::setsockopt(peer.get(), SOL_SOCKET, SO_SNDBUF, &send_buffer, sizeof(send_buffer)), 0);
+    const Bytes data(96 * 1024, 0x35);
+    ASSERT_EQ(::send(peer.get(), data.data(), data.size(), 0), static_cast<ssize_t>(data.size()));
+    reactor.budget_used_ = test.config.global_buffer_bytes - mtdd::detail::kClientReadReservation;
+    reactor.read_fallback_client(client, Impl::Clock::now());
+    EXPECT_EQ(client.fb().c2b->bytes(), 32768U);
+    reactor.budget_used_ = 0;
+    reactor.read_fallback_client(client, Impl::Clock::now());
+    EXPECT_EQ(client.fb().c2b->bytes(), data.size());
+}
+
+TEST(MeAudit, FallbackClosesOnSecondEofOnlyAfterBothQueuesDrain) {
+    AuditReactor test("fallback-second-eof");
+    auto& reactor = *test.reactor;
+    using Impl = mtdd::Runtime::Impl;
+    for (const bool pending : {false, true}) {
+        const auto token = reactor.add_target({Impl::Kind::client, nullptr});
+        auto& client = *(reactor.clients_[token] = std::make_unique<Impl::Client>());
+        client.token = token;
+        client.phase = Impl::Client::Phase::fallback;
+        client.fb().backend_eof = true;
+        client.fb().c2b.emplace(1024);
+        client.out.emplace(1024);
+        if (pending) {
+            ASSERT_EQ(client.out->append(Bytes{42}), mtdd::io::AppendStatus::ok);
+        }
+        int sockets[2];
+        ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets), 0);
+        client.fd.reset(sockets[0]);
+        mtdd::io::UniqueFd peer(sockets[1]);
+        ASSERT_EQ(::shutdown(peer.get(), SHUT_WR), 0);
+        reactor.handle_fallback_client(client, EPOLLIN, Impl::Clock::now());
+        EXPECT_EQ(reactor.clients_.contains(token), pending);
+        reactor.close_client(token);
+    }
+}
+
+TEST(MeAudit, FallbackTracksBothHalfClosesOnceAndExpiresStalledDrain) {
+    AuditReactor test("fallback-drain");
+    auto& reactor = *test.reactor;
+    using Impl = mtdd::Runtime::Impl;
+    constexpr std::uint64_t token = 12345;
+    auto& client = *(reactor.clients_[token] = std::make_unique<Impl::Client>());
+    client.token = token;
+    client.phase = Impl::Client::Phase::fallback;
+    client.fb().backend_connecting = false;
+    const auto now = Impl::Clock::now();
+    reactor.handle_fallback_client(client, EPOLLRDHUP, now);
+    reactor.handle_fallback_backend(client, EPOLLRDHUP, now);
+    ASSERT_EQ(reactor.fallback_clients_.size(), 1U);
+    EXPECT_EQ(reactor.fallback_clients_.front(), token);
+    reactor.finish_fallback_pairs(now + test.config.shutdown_timeout);
+    EXPECT_FALSE(reactor.clients_.contains(token));
+    EXPECT_TRUE(reactor.fallback_clients_.empty());
+}
+
+TEST(MeAudit, PartialMeSendRetainsTailWithoutCopyAndDrainsBeforeOverflow) {
+    AuditReactor test("me-partial");
+    auto& reactor = *test.reactor;
+    using Impl = mtdd::Runtime::Impl;
+    Impl::MeConn me;
+    me.state = Impl::MeConn::State::ready;
+    me.token = reactor.add_target({Impl::Kind::me, &me});
+    me.out.emplace(65536);
+    int sockets[2];
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets), 0);
+    me.fd.reset(sockets[0]);
+    mtdd::io::UniqueFd peer(sockets[1]);
+    const int small = 4096;
+    ASSERT_EQ(::setsockopt(me.fd.get(), SOL_SOCKET, SO_SNDBUF, &small, sizeof(small)), 0);
+    Bytes expected(65536);
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        expected[i] = static_cast<std::uint8_t>(i % 251);
+    }
+    me.fast_out.assign(expected.begin(), expected.end());
+    reactor.pump_me_out(me);
+    ASSERT_GT(me.tx_bytes, 0U);
+    ASSERT_LT(me.tx_bytes, expected.size());
+    EXPECT_EQ(me.out->capacity_bytes(), 0U);
+    EXPECT_EQ(me.pending_out_bytes(), expected.size() - me.tx_bytes);
+    EXPECT_NE(me.armed & EPOLLOUT, 0U);
+    const Bytes tail(65536, 0xff);
+    ASSERT_TRUE(reactor.stage_me_bytes(me, tail));
+    expected.insert(expected.end(), tail.begin(), tail.end());
+    EXPECT_EQ(me.pending_out_bytes() + me.frame_bytes, expected.size() - me.tx_bytes);
+    EXPECT_LE(me.pending_out_bytes(), me.out->max_bytes());
+    Bytes received(expected.size());
+    for (std::size_t offset = 0; offset < received.size();) {
+        const auto n = ::recv(peer.get(), received.data() + offset, received.size() - offset, 0);
+        ASSERT_GT(n, 0);
+        offset += static_cast<std::size_t>(n);
+        reactor.pump_me_out(me);
+    }
+    EXPECT_EQ(received, expected);
+    EXPECT_EQ(me.tx_bytes, expected.size());
+    EXPECT_FALSE(me.has_pending_out());
+    EXPECT_EQ(me.armed & EPOLLOUT, 0U);
 }
 
 TEST(MeAudit, DirectSendQueuesOnlyUnwrittenBytesAndPreservesOrder) {
@@ -1005,7 +1143,7 @@ TEST(MeAudit, ClientAnswerEncodingFailureClosesOnlyThatClient) {
     const auto add_client = [&](std::uint64_t token, std::uint8_t id_byte) {
         auto client = std::make_unique<mtdd::Runtime::Impl::Client>();
         client->token = token;
-        client->me = &me;
+        me.link_client(*client);
         client->phase = mtdd::Runtime::Impl::Client::Phase::relay;
         client->tls.emplace(mtdd::test::ready_fake_tls());
         client->out.emplace(test.config.connection_queue_bytes);
@@ -1015,7 +1153,6 @@ TEST(MeAudit, ClientAnswerEncodingFailureClosesOnlyThatClient) {
         auto* raw = client.get();
         test.reactor->clients_by_conn_.emplace(client->conn_id, raw);
         test.reactor->clients_.emplace(token, std::move(client));
-        ++me.clients;
         return raw;
     };
 
@@ -1115,8 +1252,7 @@ TEST(MeAudit, PingWindowWithInboundTrafficKeepsConnectionAlive) {
 
     auto client = std::make_unique<mtdd::Runtime::Impl::Client>();
     client->token = 918273;
-    client->me = &me;
-    me.clients = 1;
+    me.link_client(*client);
     test.reactor->clients_.emplace(client->token, std::move(client));
 
     const auto now = mtdd::Runtime::Impl::Clock::now();
@@ -1173,8 +1309,7 @@ TEST(MeAudit, PingWindowWithoutAnyInboundTrafficFailsTheConnection) {
 
     auto client = std::make_unique<mtdd::Runtime::Impl::Client>();
     client->token = 564738;
-    client->me = &me;
-    me.clients = 1;
+    me.link_client(*client);
     test.reactor->clients_.emplace(client->token, std::move(client));
 
     const auto now = mtdd::Runtime::Impl::Clock::now();

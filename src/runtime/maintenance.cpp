@@ -92,7 +92,6 @@ void Runtime::Impl::housekeeping(Time now) {
         apply_shared_ad_tag();
     } catch (...) {
     }
-    shared_->replay.evict(now);
     refresh_ip_history();
     // ServerHello key shares are generated here, a few per tick, instead of
     // inside the handshake that needs one.
@@ -123,15 +122,10 @@ void Runtime::Impl::housekeeping(Time now) {
         } catch (...) {
         }
     }
-    stats_.set_replay_cache_entries(worker_index_, shared_->replay.size());
     if (!stopping_) {
         advance_warming(now);
         for (auto& [dc, pool] : me_pool_) {
-            (void)pool;
             scale_me_pool(dc, now);
-        }
-        for (auto& [dc, pool] : me_pool_) {
-            (void)dc;
             for (auto& me : pool.conns) {
                 if (!me || me->draining) continue;
                 if (me->state == MeConn::State::backoff && now >= me->next_attempt) {
@@ -283,7 +277,7 @@ void Runtime::Impl::log_budget_pressure(Time now) {
 std::size_t Runtime::Impl::shared_bytes() const noexcept {
     return read_buffer_.capacity() + plain_buffer_.capacity() + frame_buffer_.capacity() +
            wire_buffer_.capacity() + to_me_buffer_.capacity() + me_encode_buffer_.capacity() +
-           s2c_batch_pool_bytes_;
+           s2c_batch_pool_bytes_ + spare_hello_.capacity();
 }
 
 void Runtime::Impl::reaccount(Client& client) {
@@ -352,6 +346,7 @@ void Runtime::Impl::reaccount(MeConn& me) {
     std::size_t next = 0;
     if (me.session) next += me.session->retained_bytes();
     if (me.out) next += me.out->capacity_bytes();
+    next += me.fast_out.capacity();
     next += me.frame_capacity;
     if (next >= me.accounted) {
         budget_used_ += next - me.accounted;
@@ -380,7 +375,8 @@ void Runtime::Impl::forget_accounting(std::size_t accounted) {
 void Runtime::Impl::unpause_clients_if_possible(Time now) {
     // A paused ME read reserves one full read batch plus headroom, matching the
     // admission check in read_me(); a weaker threshold would only re-pause.
-    if (budget_allows(detail::kReadBatch + detail::kBudgetHeadroom / 2)) {
+    if (me_resume_needed_ && budget_allows(detail::kReadBatch + detail::kBudgetHeadroom / 2)) {
+        me_resume_needed_ = false;
         for (auto& [dc, pool] : me_pool_) {
             (void)dc;
             for (auto& me : pool.conns) {
@@ -396,6 +392,7 @@ void Runtime::Impl::unpause_clients_if_possible(Time now) {
     }
     // Clients resume only with more free budget than an ME read needs, so the
     // shared writer is always re-armed first and never starved by its clients.
+    if (paused_clients_.empty()) return;
     if (!budget_allows(detail::kClientReadReservation)) {
         reaccount_shared();
         return;

@@ -5,8 +5,24 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <unordered_set>
+#include <vector>
 
 namespace mtdd::detail {
+
+// Linux reports the same sibling list for every logical CPU of a core.
+// Only reorder the caller's mask; never add a sibling outside its cpuset.
+inline std::vector<int> core_first(const std::vector<int>& allowed, auto read_siblings) {
+    std::unordered_set<std::string> seen;
+    std::vector<int> first, rest;
+    for (const int cpu : allowed) {
+        std::string group = read_siblings(cpu);
+        if (group.empty()) return allowed;
+        (seen.insert(group).second ? first : rest).push_back(cpu);
+    }
+    first.insert(first.end(), rest.begin(), rest.end());
+    return first;
+}
 
 inline std::uint64_t quota_cpus(std::string_view line) {
     const auto split = line.find(' ');

@@ -281,12 +281,12 @@ struct Config {
     std::uint32_t workers{0};
     // Zero means unlimited; set a positive value to enforce a global cap.
     std::uint32_t max_connections{0};
-    // Maximum active ME connections per signed DC and reactor, range 1..24.
-    // Pin reactor i to the i-th CPU of the process affinity mask when there
-    // are no more reactors than CPUs. With RFS the kernel then processes each
+    // Pin reactors within the process affinity mask, preferring separate
+    // cores before SMT siblings. With RFS the kernel then processes each
     // connection's packets on the CPU of the reactor that owns it, and
     // reactors keep their caches instead of migrating.
     bool cpu_affinity{true};
+    // Maximum active ME connections per signed DC and reactor, range 1..24.
     std::uint32_t me_connections_per_dc{16};
     // Process-wide ME writers per signed DC across all reactors, 1..1024;
     // 0 = no process-wide cap. Each reactor's first writer of a DC (and of a

@@ -200,8 +200,7 @@ void Runtime::Impl::start_own_site(Client& client, Time now) {
     client.phase = Client::Phase::fallback;
     client.last_activity = now;
     reaccount(client);
-    connect_masking_backend(client, {{config_.own_tls.site_host, config_.own_tls.site_port}}, now,
-                            false);
+    connect_masking_backend(client, config_.own_tls.site_host, config_.own_tls.site_port, now, false);
 }
 
 void Runtime::Impl::finish_tls_front(Client& client, Time now) {
