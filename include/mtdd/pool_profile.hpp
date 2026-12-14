@@ -150,6 +150,7 @@ class PoolProfiles {
   std::string apply(const nlohmann::json& body);
   void clear();
 
+  bool active() const noexcept { return active_.load(std::memory_order_acquire); }
   bool member(std::string_view user) const;
   std::optional<Pick> acquire(std::string_view user);
   void release(uint32_t slot, uint64_t generation) noexcept;
@@ -171,6 +172,7 @@ class PoolProfiles {
   std::map<std::string, std::shared_ptr<PoolProfile>> profiles_;
   std::unordered_map<std::string, std::string, detail::PoolStringHash, detail::PoolStringEqual> owner_;  // user → profile id
   std::atomic<std::uint64_t> generations_{0};
+  std::atomic<bool> active_{false};
   std::filesystem::path base_;
 };
 

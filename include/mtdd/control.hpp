@@ -761,8 +761,11 @@ class UserMetrics {
 
   uint64_t active_connections() const noexcept;
   void set_active_unique_ips(uint64_t value) noexcept;
+  void add_active_unique_ips(int64_t delta) noexcept;
+  bool try_reserve_unique_ip(uint32_t limit) noexcept;
   uint64_t active_unique_ips() const noexcept;
   void set_qualified_unique_ips(uint64_t value) noexcept;
+  void add_qualified_unique_ips(int64_t delta) noexcept;
   uint64_t qualified_unique_ips() const noexcept;
   void set_devices(uint64_t recent, uint64_t connected) noexcept;
   uint64_t devices() const noexcept;
@@ -1008,9 +1011,12 @@ class Statistics {
 
   // Global connection counters.
   void connection_accepted() noexcept;
+  void connection_accepted(std::size_t worker) noexcept;
   void connection_closed() noexcept;
+  void connection_closed(std::size_t worker) noexcept;
   void connection_rejected(RejectReason reason) noexcept;
   void handshake(HandshakeResult result) noexcept;
+  void handshake(std::size_t worker, HandshakeResult result) noexcept;
   void web_tls(WebTlsResult result) noexcept;
   void own_tls(WebTlsResult result) noexcept;
   // A valid-secret ClientHello outside the timestamp window. `skew_seconds` is
@@ -1024,6 +1030,7 @@ class Statistics {
   void hello_throttled() noexcept;
   // `count` HMACs were computed to authenticate one ClientHello.
   void hello_hmac_attempts(uint64_t count) noexcept;
+  void hello_hmac_attempts(std::size_t worker, uint64_t count) noexcept;
   // A live replay-cache entry was evicted to admit a new handshake.
   void replay_cache_evicted() noexcept;
 
@@ -1036,8 +1043,10 @@ class Statistics {
   void forget_user(std::string_view name) noexcept;
 
   void set_active_unique_ips(uint64_t value) noexcept;
+  void add_active_unique_ips(int64_t delta) noexcept;
   // Online IPs past the byte threshold; see Config::unique_ip_min_bytes.
   void set_qualified_unique_ips(uint64_t value) noexcept;
+  void add_qualified_unique_ips(int64_t delta) noexcept;
   void set_unique_ip_min_bytes(uint64_t value) noexcept;
 
   // Startup-only, once, before the reactor/control threads run. An empty path
@@ -1066,6 +1075,7 @@ class Statistics {
   void add_backpressure(Direction direction) noexcept;
   void budget_refusal(BudgetRefusal kind) noexcept;
   void relay_closed(RelayCloseReason reason) noexcept;
+  void relay_closed(std::size_t worker, RelayCloseReason reason) noexcept;
   // Media shaping held a client (one count per throttle episode).
   // A media connection paused by its rate share: download (s2c) or upload.
   void media_throttled() noexcept;

@@ -488,6 +488,7 @@ void PoolProfiles::open(const std::filesystem::path& base) {
     old_profiles = std::move(profiles_);
     profiles_ = std::move(loaded);
     owner_ = std::move(loaded_owner);
+    active_.store(!profiles_.empty(), std::memory_order_release);
   }
   // Destroy old profiles (and their IpHistory threads) outside mutex_.
   old_profiles.clear();
@@ -554,6 +555,7 @@ std::string PoolProfiles::apply(const json& body) {
     std::lock_guard lock(mutex_);
     profiles_ = std::move(next_profiles);
     owner_ = std::move(owner);
+    active_.store(!profiles_.empty(), std::memory_order_release);
   }
 
   // Clear removed profiles and persist the profile list outside mutex_.
@@ -572,7 +574,9 @@ void PoolProfiles::clear() {
   {
     std::lock_guard lock(mutex_);
     old_profiles = std::move(profiles_);
+    profiles_.clear();
     owner_.clear();
+    active_.store(false, std::memory_order_release);
     base = base_;
   }
   for (auto& [id, profile] : old_profiles) profile->clear();
@@ -584,6 +588,7 @@ void PoolProfiles::clear() {
 }
 
 std::shared_ptr<PoolProfile> PoolProfiles::of(std::string_view user) const {
+  if (!active_.load(std::memory_order_acquire)) return nullptr;
   std::lock_guard lock(mutex_);
   const auto o = owner_.find(user);
   if (o == owner_.end()) return nullptr;
@@ -591,14 +596,19 @@ std::shared_ptr<PoolProfile> PoolProfiles::of(std::string_view user) const {
   return p == profiles_.end() ? nullptr : p->second;
 }
 
-bool PoolProfiles::member(std::string_view user) const { return of(user) != nullptr; }
+bool PoolProfiles::member(std::string_view user) const {
+  if (!active_.load(std::memory_order_acquire)) return false;
+  return of(user) != nullptr;
+}
 
 std::optional<PoolProfiles::Pick> PoolProfiles::acquire(std::string_view user) {
+  if (!active_.load(std::memory_order_acquire)) return std::nullopt;
   const auto profile = of(user);
   return profile ? profile->acquire(user) : std::nullopt;
 }
 
 void PoolProfiles::release(uint32_t slot, uint64_t generation) noexcept {
+  if (!active_.load(std::memory_order_acquire)) return;
   std::shared_ptr<PoolProfile> target;
   {
     std::lock_guard lock(mutex_);
@@ -613,6 +623,7 @@ void PoolProfiles::release(uint32_t slot, uint64_t generation) noexcept {
 }
 
 uint64_t PoolProfiles::generation(std::string_view user) const noexcept {
+  if (!active_.load(std::memory_order_acquire)) return 0;
   try {
     const auto profile = of(user);
     return profile ? profile->generation() : 0;
@@ -622,6 +633,7 @@ uint64_t PoolProfiles::generation(std::string_view user) const noexcept {
 }
 
 void PoolProfiles::observe(std::string_view user, const IpHistory::Ip& ip, bool active) noexcept {
+  if (!active_.load(std::memory_order_acquire)) return;
   try {
     if (const auto profile = of(user)) profile->observe(user, ip, active);
   } catch (...) {
@@ -629,6 +641,7 @@ void PoolProfiles::observe(std::string_view user, const IpHistory::Ip& ip, bool 
 }
 
 bool PoolProfiles::rotate(int64_t unix_seconds) noexcept {
+  if (!active_.load(std::memory_order_acquire)) return false;
   std::vector<std::shared_ptr<PoolProfile>> all;
   try {
     std::lock_guard lock(mutex_);

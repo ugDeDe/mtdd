@@ -451,6 +451,19 @@ TEST(IpHistory, HmacMatchesRfc4231TestCaseTwo) {
             "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
 }
 
+TEST(IpHistory, HmacMatchesRfc4231TestCaseSixLongKey) {
+  std::array<uint8_t, 131> key{};
+  key.fill(0xaa);
+  static constexpr char kDataText[] =
+      "Test Using Larger Than Block-Size Key - Hash Key First";
+  const std::span<const uint8_t> data(
+      reinterpret_cast<const uint8_t*>(kDataText), sizeof(kDataText) - 1);
+  detail::HistoryDigest digest{};
+  ASSERT_TRUE(detail::hmac_sha256(key, data, digest));
+  EXPECT_EQ(hex_text(digest),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54");
+}
+
 TEST(IpHistory, HllIndexAndRankBoundaries) {
   const detail::HistoryDigest zero = digest_from_value(0);
   EXPECT_EQ(detail::hll_index(zero), 0U);

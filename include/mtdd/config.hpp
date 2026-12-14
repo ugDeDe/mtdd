@@ -420,6 +420,10 @@ struct Config {
     // a getsockopt and a parse per connection; without it platforms are
     // "Undefined".
     bool fingerprint{false};
+    // Process-wide JA4 ClientHello fingerprint table (GET /v1/ja4, mtdd_ja4_*).
+    // Off by default: avoids computing and tracking JA4 fingerprints on every
+    // handshake when not needed.
+    bool ja4{false};
     // Suspicious-behaviour detection (GET /v1/suspects, mtdd-ctl suspects).
     // Off by default. Addresses at or above suspect_watch_score get the
     // watch_ips log automatically (0 = never). At or above suspect_ban_score

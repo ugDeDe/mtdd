@@ -131,6 +131,26 @@ TEST(Config, SuspectsAndFingerprintAreOffByDefault) {
     EXPECT_TRUE(enabled.fingerprint);
 }
 
+TEST(Config, Ja4IsOffByDefaultAndExposedInPublicView) {
+    const auto defaults = mtdd::Config::parse(minimal_config(), "/work");
+    EXPECT_FALSE(defaults.ja4);
+    EXPECT_FALSE(defaults.public_view().at("ja4").get<bool>());
+
+    auto value = minimal_config();
+    value["ja4"] = true;
+    const auto enabled = mtdd::Config::parse(value, "/work");
+    EXPECT_TRUE(enabled.ja4);
+    EXPECT_TRUE(enabled.public_view().at("ja4").get<bool>());
+
+    value["ja4"] = false;
+    const auto disabled = mtdd::Config::parse(value, "/work");
+    EXPECT_FALSE(disabled.ja4);
+    EXPECT_FALSE(disabled.public_view().at("ja4").get<bool>());
+
+    value["ja4"] = "yes";
+    EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+}
+
 TEST(Config, CpuAffinityIsOnByDefaultAndCanBeDisabled) {
     EXPECT_TRUE(mtdd::Config::parse(minimal_config(), "/work").cpu_affinity);
     auto off = minimal_config();

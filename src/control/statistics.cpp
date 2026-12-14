@@ -270,6 +270,23 @@ uint64_t saturating_add_u64(uint64_t a, uint64_t b) noexcept {
              : a + b;
 }
 
+void add_clamped_u64(std::atomic<uint64_t>& target, int64_t delta) noexcept {
+  if (delta == 0) return;
+  if (delta > 0) {
+    target.fetch_add(static_cast<uint64_t>(delta), std::memory_order_relaxed);
+    return;
+  }
+  const uint64_t sub = 0ULL - static_cast<uint64_t>(delta);
+  uint64_t current = target.load(std::memory_order_relaxed);
+  while (current > 0) {
+    const uint64_t next = current > sub ? (current - sub) : 0;
+    if (target.compare_exchange_weak(current, next, std::memory_order_relaxed,
+                                     std::memory_order_relaxed)) {
+      break;
+    }
+  }
+}
+
 uint64_t compute_quota_used(uint64_t c2s, uint64_t s2c, uint64_t sub,
                             uint64_t add) noexcept {
   const uint64_t total = saturating_add_u64(c2s, s2c);
@@ -538,11 +555,28 @@ uint64_t UserMetrics::active_connections() const noexcept {
 void UserMetrics::set_active_unique_ips(uint64_t value) noexcept {
   unique_ips_.store(value, std::memory_order_relaxed);
 }
+void UserMetrics::add_active_unique_ips(int64_t delta) noexcept {
+  add_clamped_u64(unique_ips_, delta);
+}
+bool UserMetrics::try_reserve_unique_ip(uint32_t limit) noexcept {
+  uint64_t current = unique_ips_.load(std::memory_order_relaxed);
+  while (current < limit) {
+    if (unique_ips_.compare_exchange_weak(current, current + 1,
+                                          std::memory_order_relaxed,
+                                          std::memory_order_relaxed)) {
+      return true;
+    }
+  }
+  return false;
+}
 uint64_t UserMetrics::active_unique_ips() const noexcept {
   return unique_ips_.load(std::memory_order_relaxed);
 }
 void UserMetrics::set_qualified_unique_ips(uint64_t value) noexcept {
   qualified_ips_.store(value, std::memory_order_relaxed);
+}
+void UserMetrics::add_qualified_unique_ips(int64_t delta) noexcept {
+  add_clamped_u64(qualified_ips_, delta);
 }
 uint64_t UserMetrics::qualified_unique_ips() const noexcept {
   return qualified_ips_.load(std::memory_order_relaxed);
@@ -659,6 +693,11 @@ struct Statistics::Impl {
     std::atomic<uint64_t> heartbeat_ns{0};
     std::atomic<uint64_t> housekeeping_lateness_ms{0};
     std::atomic<uint64_t> housekeeping_lateness_max_ms{0};
+    std::atomic<uint64_t> accepted{0};
+    std::atomic<uint64_t> closed{0};
+    std::atomic<uint64_t> hello_hmac_attempts{0};
+    std::array<std::atomic<uint64_t>, kHandshakeResultCount> handshakes{};
+    std::array<std::atomic<uint64_t>, kRelayCloseReasons> relay_closes{};
     std::array<MeSlot, kMeSlotCount> me;  // zero-initialized by MeSlot defaults
     std::array<MeWorkerGauges, kMeSlotCount> me_worker;
   };
@@ -668,6 +707,8 @@ struct Statistics::Impl {
     if (max_users == 0) max_users = 1;
     for (auto& worker : gauges) {
       for (auto& counter : worker.buffer_bytes) counter.store(0);
+      for (auto& counter : worker.handshakes) counter.store(0);
+      for (auto& counter : worker.relay_closes) counter.store(0);
     }
     for (auto& counter : rejected_by_reason) counter.store(0);
     for (auto& counter : handshakes) counter.store(0);
@@ -876,12 +917,22 @@ void Statistics::connection_accepted() noexcept {
   impl_->accepted.fetch_add(1, std::memory_order_relaxed);
   impl_->active.fetch_add(1, std::memory_order_relaxed);
 }
+void Statistics::connection_accepted(std::size_t worker) noexcept {
+  const std::size_t slot = worker % Impl::kMaxWorkers;
+  impl_->gauges[slot].accepted.fetch_add(1, std::memory_order_relaxed);
+  impl_->publish_slot(slot);
+}
 void Statistics::connection_closed() noexcept {
   uint64_t current = impl_->active.load(std::memory_order_relaxed);
   while (current > 0 &&
          !impl_->active.compare_exchange_weak(current, current - 1,
                                               std::memory_order_relaxed)) {
   }
+}
+void Statistics::connection_closed(std::size_t worker) noexcept {
+  const std::size_t slot = worker % Impl::kMaxWorkers;
+  impl_->gauges[slot].closed.fetch_add(1, std::memory_order_relaxed);
+  impl_->publish_slot(slot);
 }
 void Statistics::connection_rejected(RejectReason reason) noexcept {
   impl_->rejected.fetch_add(1, std::memory_order_relaxed);
@@ -891,6 +942,12 @@ void Statistics::connection_rejected(RejectReason reason) noexcept {
 void Statistics::handshake(HandshakeResult result) noexcept {
   impl_->handshakes[handshake_index(result)].fetch_add(1,
                                                        std::memory_order_relaxed);
+}
+void Statistics::handshake(std::size_t worker, HandshakeResult result) noexcept {
+  const std::size_t slot = worker % Impl::kMaxWorkers;
+  impl_->gauges[slot].handshakes[handshake_index(result)].fetch_add(
+      1, std::memory_order_relaxed);
+  impl_->publish_slot(slot);
 }
 void Statistics::web_tls(WebTlsResult result) noexcept {
   const auto index = static_cast<size_t>(result);
@@ -938,8 +995,16 @@ void Statistics::set_active_unique_ips(uint64_t value) noexcept {
   impl_->unique_ips.store(value, std::memory_order_relaxed);
 }
 
+void Statistics::add_active_unique_ips(int64_t delta) noexcept {
+  add_clamped_u64(impl_->unique_ips, delta);
+}
+
 void Statistics::set_qualified_unique_ips(uint64_t value) noexcept {
   impl_->qualified_ips.store(value, std::memory_order_relaxed);
+}
+
+void Statistics::add_qualified_unique_ips(int64_t delta) noexcept {
+  add_clamped_u64(impl_->qualified_ips, delta);
 }
 
 void Statistics::set_unique_ip_min_bytes(uint64_t value) noexcept {
@@ -1054,6 +1119,12 @@ void Statistics::hello_throttled() noexcept {
 void Statistics::hello_hmac_attempts(uint64_t count) noexcept {
   if (count != 0) impl_->hello_hmac_attempts.fetch_add(count, std::memory_order_relaxed);
 }
+void Statistics::hello_hmac_attempts(std::size_t worker, uint64_t count) noexcept {
+  if (count == 0) return;
+  const std::size_t slot = worker % Impl::kMaxWorkers;
+  impl_->gauges[slot].hello_hmac_attempts.fetch_add(count, std::memory_order_relaxed);
+  impl_->publish_slot(slot);
+}
 void Statistics::replay_cache_evicted() noexcept {
   impl_->replay_evicted.fetch_add(1, std::memory_order_relaxed);
 }
@@ -1061,6 +1132,13 @@ void Statistics::replay_cache_evicted() noexcept {
 void Statistics::relay_closed(RelayCloseReason reason) noexcept {
   const auto index = static_cast<std::size_t>(reason);
   if (index < kRelayCloseReasons) impl_->relay_closes[index].fetch_add(1, std::memory_order_relaxed);
+}
+void Statistics::relay_closed(std::size_t worker, RelayCloseReason reason) noexcept {
+  const auto index = static_cast<std::size_t>(reason);
+  if (index >= kRelayCloseReasons) return;
+  const std::size_t slot = worker % Impl::kMaxWorkers;
+  impl_->gauges[slot].relay_closes[index].fetch_add(1, std::memory_order_relaxed);
+  impl_->publish_slot(slot);
 }
 
 void Statistics::add_backpressure(Direction direction) noexcept {
@@ -1572,9 +1650,34 @@ StatisticsSnapshot Statistics::status_snapshot() const {
   out.ready = basic.ready;
   const std::size_t workers =
       impl_->worker_count.load(std::memory_order_relaxed);
+  const std::size_t cumulative_slots = std::min(
+      impl_->shard_high_water.slots.load(std::memory_order_acquire),
+      Impl::kMaxWorkers);
+  uint64_t worker_accepted = 0;
+  uint64_t worker_closed = 0;
+  uint64_t worker_hello_hmac_attempts = 0;
+  std::array<uint64_t, kHandshakeResultCount> worker_handshakes{};
+  std::array<uint64_t, kRelayCloseReasons> worker_relay_closes{};
+  for (std::size_t slot = 0; slot < cumulative_slots; ++slot) {
+    const auto& gauges = impl_->gauges[slot];
+    worker_accepted += gauges.accepted.load(std::memory_order_relaxed);
+    worker_closed += gauges.closed.load(std::memory_order_relaxed);
+    worker_hello_hmac_attempts +=
+        gauges.hello_hmac_attempts.load(std::memory_order_relaxed);
+    for (size_t i = 0; i < kHandshakeResultCount; ++i) {
+      worker_handshakes[i] +=
+          gauges.handshakes[i].load(std::memory_order_relaxed);
+    }
+    for (size_t i = 0; i < kRelayCloseReasons; ++i) {
+      worker_relay_closes[i] +=
+          gauges.relay_closes[i].load(std::memory_order_relaxed);
+    }
+  }
   out.connections_accepted_total =
-      impl_->accepted.load(std::memory_order_relaxed);
-  out.connections_active = impl_->active.load(std::memory_order_relaxed);
+      impl_->accepted.load(std::memory_order_relaxed) + worker_accepted;
+  out.connections_active =
+      impl_->active.load(std::memory_order_relaxed) +
+      (worker_accepted > worker_closed ? worker_accepted - worker_closed : 0);
   out.active_unique_ips = impl_->unique_ips.load(std::memory_order_relaxed);
   out.qualified_unique_ips = impl_->qualified_ips.load(std::memory_order_relaxed);
   out.unique_ip_min_bytes =
@@ -1587,7 +1690,9 @@ StatisticsSnapshot Statistics::status_snapshot() const {
     if (value != 0) out.rejected_by_reason[kRejectLabels[i]] = value;
   }
   for (size_t i = 0; i < kHandshakeResultCount; ++i) {
-    const uint64_t value = impl_->handshakes[i].load(std::memory_order_relaxed);
+    const uint64_t value =
+        impl_->handshakes[i].load(std::memory_order_relaxed) +
+        worker_handshakes[i];
     if (value != 0) out.handshakes_by_result[kHandshakeLabels[i]] = value;
   }
   for (size_t i = 0; i < kWebTlsResults; ++i) {
@@ -1634,9 +1739,9 @@ StatisticsSnapshot Statistics::status_snapshot() const {
     const uint64_t worker_budget_used =
         gauges.buffer_budget_used.load(std::memory_order_relaxed);
     buffer_budget_used += worker_budget_used;
-    const uint64_t worker_handshakes =
+    const uint64_t worker_handshakes_pending =
         gauges.handshakes_pending.load(std::memory_order_relaxed);
-    handshakes_pending += worker_handshakes;
+    handshakes_pending += worker_handshakes_pending;
     client_pool_objects +=
         gauges.client_pool_objects.load(std::memory_order_relaxed);
     // The replay cache is shared by every reactor, so all workers publish the
@@ -1650,7 +1755,7 @@ StatisticsSnapshot Statistics::status_snapshot() const {
         gauges.budget_limit_bytes.load(std::memory_order_relaxed);
     worker_out.active_clients =
         gauges.active_clients.load(std::memory_order_relaxed);
-    worker_out.handshakes_pending = worker_handshakes;
+    worker_out.handshakes_pending = worker_handshakes_pending;
     const uint64_t heartbeat_ns =
         gauges.heartbeat_ns.load(std::memory_order_relaxed);
     if (heartbeat_ns != 0) {
@@ -1697,7 +1802,9 @@ StatisticsSnapshot Statistics::status_snapshot() const {
   out.backpressure_s2c_total =
       impl_->backpressure_s2c.load(std::memory_order_relaxed);
   for (std::size_t index = 0; index < kRelayCloseReasons; ++index) {
-    out.relay_closes_total[index] = impl_->relay_closes[index].load(std::memory_order_relaxed);
+    out.relay_closes_total[index] =
+        impl_->relay_closes[index].load(std::memory_order_relaxed) +
+        worker_relay_closes[index];
   }
   for (size_t index = 0; index < kSuspectSignals; ++index) {
     out.suspect_events_total[index] = impl_->suspect_events[index].load(std::memory_order_relaxed);
@@ -1713,7 +1820,9 @@ StatisticsSnapshot Statistics::status_snapshot() const {
   out.replay_cache_entries = replay_entries;
   out.replay_cache_evicted_total = impl_->replay_evicted.load(std::memory_order_relaxed);
   out.hello_throttled_total = impl_->hello_throttled.load(std::memory_order_relaxed);
-  out.hello_hmac_attempts_total = impl_->hello_hmac_attempts.load(std::memory_order_relaxed);
+  out.hello_hmac_attempts_total =
+      impl_->hello_hmac_attempts.load(std::memory_order_relaxed) +
+      worker_hello_hmac_attempts;
   out.api_requests_total = impl_->api_total.load(std::memory_order_relaxed);
   out.buffer_budget_used = buffer_budget_used;
   out.handshakes_pending = handshakes_pending;

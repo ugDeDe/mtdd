@@ -800,3 +800,97 @@ TEST(StatisticsTest, TargetedSnapshotsAndReadOnlyFindUser) {
   ASSERT_EQ(quota.count("alice"), 1u);
   EXPECT_EQ(quota.at("alice").first, 777u);
 }
+
+TEST(StatisticsTest, AtomicUniqueIpDeltasAndReservationClampSafely) {
+  Statistics stats;
+  auto alice = stats.user("alice");
+  ASSERT_NE(alice, nullptr);
+
+  // Reserve up to limit, then refuse until a slot is released.
+  EXPECT_FALSE(alice->try_reserve_unique_ip(0));
+  EXPECT_TRUE(alice->try_reserve_unique_ip(2));
+  EXPECT_TRUE(alice->try_reserve_unique_ip(2));
+  EXPECT_FALSE(alice->try_reserve_unique_ip(2));
+  EXPECT_EQ(alice->active_unique_ips(), 2u);
+
+  alice->add_active_unique_ips(-1);
+  EXPECT_EQ(alice->active_unique_ips(), 1u);
+  EXPECT_TRUE(alice->try_reserve_unique_ip(2));
+  EXPECT_EQ(alice->active_unique_ips(), 2u);
+
+  // Negative deltas past zero (including INT64_MIN) clamp to zero.
+  alice->add_active_unique_ips(-10);
+  EXPECT_EQ(alice->active_unique_ips(), 0u);
+  alice->add_active_unique_ips(std::numeric_limits<int64_t>::min());
+  EXPECT_EQ(alice->active_unique_ips(), 0u);
+
+  alice->add_qualified_unique_ips(3);
+  alice->add_qualified_unique_ips(-1);
+  EXPECT_EQ(alice->qualified_unique_ips(), 2u);
+  alice->add_qualified_unique_ips(-5);
+  EXPECT_EQ(alice->qualified_unique_ips(), 0u);
+
+  stats.add_active_unique_ips(4);
+  stats.add_active_unique_ips(-1);
+  stats.add_qualified_unique_ips(2);
+  stats.add_qualified_unique_ips(-5);
+  const auto snap = stats.snapshot();
+  EXPECT_EQ(snap.active_unique_ips, 3u);
+  EXPECT_EQ(snap.qualified_unique_ips, 0u);
+}
+
+TEST(StatisticsTest, WorkerShardedCountersAggregateWithLegacyCounters) {
+  using mtdd::control::RelayCloseReason;
+  Statistics stats;
+  stats.configure_workers(4);
+
+  // Legacy counters alongside worker-sharded counters.
+  stats.connection_accepted();
+  stats.handshake(HandshakeResult::success);
+  stats.relay_closed(RelayCloseReason::client_eof);
+  stats.hello_hmac_attempts(5);
+
+  // Sharded counters across multiple workers (including cross-worker close and
+  // a slot beyond configured worker_count published lazily via publish_slot).
+  stats.connection_accepted(0);
+  stats.connection_accepted(1);
+  stats.connection_accepted(2);
+  stats.connection_accepted(5);
+  stats.connection_closed(2);  // cross-worker close reduces aggregate active by 1
+  stats.connection_closed(0);
+
+  stats.handshake(0, HandshakeResult::success);
+  stats.handshake(1, HandshakeResult::failure);
+  stats.handshake(5, HandshakeResult::replay);
+
+  stats.relay_closed(0, RelayCloseReason::client_eof);
+  stats.relay_closed(3, RelayCloseReason::idle_timeout);
+  stats.relay_closed(5, RelayCloseReason::max_age);
+
+  stats.hello_hmac_attempts(0, 10);
+  stats.hello_hmac_attempts(1, 0);  // zero-count no-op
+  stats.hello_hmac_attempts(5, 25);
+
+  // Shrinking worker_count must not hide previously published cumulative slots.
+  stats.configure_workers(2);
+
+  const auto snap = stats.snapshot();
+  EXPECT_EQ(snap.connections_accepted_total, 5u);
+  EXPECT_EQ(snap.connections_active, 3u);
+  EXPECT_EQ(snap.handshakes_by_result.at("success"), 2u);
+  EXPECT_EQ(snap.handshakes_by_result.at("failure"), 1u);
+  EXPECT_EQ(snap.handshakes_by_result.at("replay"), 1u);
+  EXPECT_EQ(snap.relay_closes_total[static_cast<size_t>(RelayCloseReason::client_eof)], 2u);
+  EXPECT_EQ(snap.relay_closes_total[static_cast<size_t>(RelayCloseReason::idle_timeout)], 1u);
+  EXPECT_EQ(snap.relay_closes_total[static_cast<size_t>(RelayCloseReason::max_age)], 1u);
+  EXPECT_EQ(snap.hello_hmac_attempts_total, 40u);
+
+  // Extra closes beyond sharded accepts clamp worker delta to zero without
+  // touching the legacy active count.
+  stats.connection_closed(1);
+  stats.connection_closed(1);
+  stats.connection_closed(1);
+  const auto clamped = stats.status_snapshot();
+  EXPECT_EQ(clamped.connections_accepted_total, 5u);
+  EXPECT_EQ(clamped.connections_active, 1u);
+}

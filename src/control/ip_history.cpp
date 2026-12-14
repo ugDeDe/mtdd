@@ -9,8 +9,8 @@
 #include <sys/types.h>
 #include <unistd.h>
 
-#include <openssl/core_names.h>
 #include <openssl/crypto.h>
+#include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 
@@ -48,7 +48,32 @@ constexpr int64_t kSecondsPerDay = 86400;
 constexpr int64_t kSecondsPerWeek = 7 * kSecondsPerDay;
 constexpr std::chrono::seconds kCheckpointInterval{60};
 
-char kDigestName[] = "SHA256";
+int64_t next_hour_start(int64_t hour_start) noexcept {
+  return hour_start <= std::numeric_limits<int64_t>::max() - kSecondsPerHour
+             ? hour_start + kSecondsPerHour
+             : std::numeric_limits<int64_t>::max();
+}
+
+const EVP_MD* sha256_md() noexcept {
+  static const EVP_MD* const md = [] {
+    const EVP_MD* fetched = EVP_MD_fetch(nullptr, "SHA256", nullptr);
+    if (fetched != nullptr) return fetched;
+    ERR_clear_error();
+    return EVP_sha256();
+  }();
+  return md;
+}
+
+EVP_MD_CTX* scratch_md_ctx() noexcept {
+  struct Holder {
+    EVP_MD_CTX* ctx{EVP_MD_CTX_new()};
+    ~Holder() {
+      if (ctx != nullptr) EVP_MD_CTX_free(ctx);
+    }
+  };
+  thread_local Holder holder;
+  return holder.ctx;
+}
 
 int64_t current_unix_seconds() {
   return std::chrono::duration_cast<std::chrono::seconds>(
@@ -407,108 +432,98 @@ bool write_state_file(const std::filesystem::path& path, const StateImage& image
   return synced;
 }
 
-// Reusable HMAC-SHA256 context. After set_key(), ctx_ is an immutable template
-// duplicated once per calling thread so observe() computes HMAC without taking
-// IpHistory's state mutex or rebuilding OSSL_PARAM on every call.
+// Precomputed ipad/opad HMAC-SHA256 using an explicitly fetched SHA256 digest
+// and a thread-local EVP_MD_CTX. After set_key(), ipad_/opad_ are immutable, so
+// compute_next() is lock-free and allocation-free across threads.
 class Mac {
  public:
-  Mac() noexcept : id_(next_id()) {
-    mac_ = EVP_MAC_fetch(nullptr, "HMAC", nullptr);
-    if (mac_ != nullptr) ctx_ = EVP_MAC_CTX_new(mac_);
-  }
+  Mac() noexcept : md_(sha256_md()) {}
   ~Mac() {
-    if (ctx_ != nullptr) EVP_MAC_CTX_free(ctx_);
-    if (mac_ != nullptr) EVP_MAC_free(mac_);
+    OPENSSL_cleanse(ipad_.data(), ipad_.size());
+    OPENSSL_cleanse(opad_.data(), opad_.size());
+    has_key_ = false;
   }
   Mac(const Mac&) = delete;
   Mac& operator=(const Mac&) = delete;
 
-  bool ok() const noexcept { return ctx_ != nullptr; }
+  bool ok() const noexcept { return md_ != nullptr && scratch_md_ctx() != nullptr; }
 
-  // Installs the long-lived HMAC key and digest once during construction.
-  // Every subsequent compute_next() duplicates this template once per thread
-  // and resets with nullptr params.
+  // Installs the HMAC key per RFC 2104 (hashing keys longer than the 64-byte
+  // SHA-256 block size first) and precomputes ipad_/opad_.
   bool set_key(std::span<const uint8_t> key) noexcept {
-    return init_with_params(ctx_, key.data(), key.size());
+    if (md_ == nullptr) return false;
+    std::array<uint8_t, 32> hashed_key{};
+    if (key.size() > 64) {
+      if (!sha256_hash(md_, key, hashed_key)) {
+        OPENSSL_cleanse(hashed_key.data(), hashed_key.size());
+        return false;
+      }
+      key = hashed_key;
+    }
+    ipad_.fill(0x36);
+    opad_.fill(0x5c);
+    for (size_t i = 0; i < key.size(); ++i) {
+      ipad_[i] = static_cast<uint8_t>(ipad_[i] ^ key[i]);
+      opad_[i] = static_cast<uint8_t>(opad_[i] ^ key[i]);
+    }
+    OPENSSL_cleanse(hashed_key.data(), hashed_key.size());
+    has_key_ = true;
+    return true;
   }
 
   // Computes HMAC-SHA256 using the key installed by set_key(). Safe to call
   // concurrently across threads without holding IpHistory::Impl::mutex_.
   bool compute_next(std::span<const uint8_t> data,
                     detail::HistoryDigest& out) const noexcept {
-    EVP_MAC_CTX* local = thread_context();
-    if (local == nullptr) return false;
-    return EVP_MAC_init(local, nullptr, 0, nullptr) == 1 &&
-           finish(local, data, out);
+    if (!has_key_ || md_ == nullptr) return false;
+    EVP_MD_CTX* ctx = scratch_md_ctx();
+    if (ctx == nullptr) return false;
+    std::array<uint8_t, 32> inner{};
+    unsigned int len = 0;
+    out.fill(0);
+    const bool success =
+        EVP_DigestInit_ex(ctx, md_, nullptr) == 1 &&
+        EVP_DigestUpdate(ctx, ipad_.data(), ipad_.size()) == 1 &&
+        (data.empty() || EVP_DigestUpdate(ctx, data.data(), data.size()) == 1) &&
+        EVP_DigestFinal_ex(ctx, inner.data(), &len) == 1 &&
+        len == inner.size() &&
+        EVP_DigestInit_ex(ctx, md_, nullptr) == 1 &&
+        EVP_DigestUpdate(ctx, opad_.data(), opad_.size()) == 1 &&
+        EVP_DigestUpdate(ctx, inner.data(), inner.size()) == 1 &&
+        EVP_DigestFinal_ex(ctx, out.data(), &len) == 1 &&
+        len == out.size();
+    OPENSSL_cleanse(inner.data(), inner.size());
+    if (!success) {
+      EVP_MD_CTX_reset(ctx);
+      out.fill(0);
+    }
+    return success;
   }
 
   bool compute(std::span<const uint8_t> key, std::span<const uint8_t> data,
                detail::HistoryDigest& out) noexcept {
-    return init_with_params(ctx_, key.data(), key.size()) &&
-           finish(ctx_, data, out);
+    return set_key(key) && compute_next(data, out);
   }
 
  private:
-  struct ThreadCache {
-    static constexpr size_t kSlots = 8;
-    struct Slot {
-      uint64_t id{0};
-      EVP_MAC_CTX* ctx{nullptr};
-      ~Slot() {
-        if (ctx != nullptr) EVP_MAC_CTX_free(ctx);
-      }
-    };
-    std::array<Slot, kSlots> slots{};
-    size_t next_evict{0};
-  };
-
-  static uint64_t next_id() noexcept {
-    static std::atomic<uint64_t> counter{1};
-    return counter.fetch_add(1, std::memory_order_relaxed);
+  static bool sha256_hash(const EVP_MD* md, std::span<const uint8_t> data,
+                          std::array<uint8_t, 32>& out) noexcept {
+    EVP_MD_CTX* ctx = scratch_md_ctx();
+    if (ctx == nullptr || md == nullptr) return false;
+    unsigned int len = 0;
+    const bool success =
+        EVP_DigestInit_ex(ctx, md, nullptr) == 1 &&
+        (data.empty() || EVP_DigestUpdate(ctx, data.data(), data.size()) == 1) &&
+        EVP_DigestFinal_ex(ctx, out.data(), &len) == 1 &&
+        len == out.size();
+    if (!success) EVP_MD_CTX_reset(ctx);
+    return success;
   }
 
-  EVP_MAC_CTX* thread_context() const noexcept {
-    if (ctx_ == nullptr) return nullptr;
-    thread_local ThreadCache cache;
-    for (auto& slot : cache.slots) {
-      if (slot.id == id_ && slot.ctx != nullptr) return slot.ctx;
-    }
-    EVP_MAC_CTX* dup = nullptr;
-    {
-      std::lock_guard lock(dup_mutex_);
-      dup = EVP_MAC_CTX_dup(ctx_);
-    }
-    if (dup == nullptr) return nullptr;
-    auto& slot = cache.slots[cache.next_evict];
-    cache.next_evict = (cache.next_evict + 1) % ThreadCache::kSlots;
-    if (slot.ctx != nullptr) EVP_MAC_CTX_free(slot.ctx);
-    slot.id = id_;
-    slot.ctx = dup;
-    return dup;
-  }
-
-  static bool init_with_params(EVP_MAC_CTX* target, const uint8_t* key,
-                               size_t key_size) noexcept {
-    if (target == nullptr) return false;
-    OSSL_PARAM params[2];
-    params[0] = OSSL_PARAM_construct_utf8_string(OSSL_MAC_PARAM_DIGEST, kDigestName, 0);
-    params[1] = OSSL_PARAM_construct_end();
-    return EVP_MAC_init(target, key, key_size, params) == 1;
-  }
-
-  static bool finish(EVP_MAC_CTX* target, std::span<const uint8_t> data,
-                     detail::HistoryDigest& out) noexcept {
-    size_t out_length = 0;
-    out.fill(0);
-    if (EVP_MAC_update(target, data.data(), data.size()) != 1) return false;
-    if (EVP_MAC_final(target, out.data(), &out_length, out.size()) != 1) return false;
-    return out_length == out.size();
-  }
-
-  uint64_t id_{0};
-  mutable std::mutex dup_mutex_;
-  EVP_MAC* mac_{nullptr};
-  EVP_MAC_CTX* ctx_{nullptr};
+  const EVP_MD* md_{nullptr};
+  std::array<uint8_t, 64> ipad_{};
+  std::array<uint8_t, 64> opad_{};
+  bool has_key_{false};
 };
 
 uint64_t estimate_count(const detail::HistoryRegisters& registers) {
@@ -591,9 +606,12 @@ struct IpHistory::Impl {
   bool checkpoint(bool force);
 
   StateImage capture_locked() const;
+  void sync_atomic_registers_locked() noexcept;
   void notify_dirty();
   void checkpoint_loop();
   std::chrono::milliseconds maybe_checkpoint();
+
+  using AtomicRegisters = std::array<std::atomic<uint8_t>, detail::kHistoryRegisterCount>;
 
   mutable std::mutex mutex_;
   std::array<uint8_t, kKeyBytes> key_{};
@@ -603,7 +621,16 @@ struct IpHistory::Impl {
   detail::HistoryRegisters hour_active_{};
   detail::HistoryRegisters day_active_{};
   detail::HistoryRegisters week_active_{};
+  // Atomic mirrors of the plain registers above for lock-free read-only
+  // filtering in observe() when an incoming rank cannot advance any sketch.
+  AtomicRegisters atomic_hour_{};
+  AtomicRegisters atomic_day_{};
+  AtomicRegisters atomic_week_{};
+  AtomicRegisters atomic_hour_active_{};
+  AtomicRegisters atomic_day_active_{};
+  AtomicRegisters atomic_week_active_{};
   detail::CalendarStarts starts_{};
+  std::atomic<int64_t> next_rotation_at_{0};
   int64_t collection_started_at_{};
   int64_t last_timestamp_{};
   uint64_t state_version_{1};
@@ -708,6 +735,8 @@ IpHistory::Impl::Impl(std::filesystem::path path, const std::array<uint8_t, kKey
   if (!mac_.set_key(key_)) {
     throw std::runtime_error("ip history: HMAC key setup failed");
   }
+  sync_atomic_registers_locked();
+  next_rotation_at_.store(next_hour_start(starts_.hour), std::memory_order_release);
   if (persistence_enabled_) {
     background_ = std::thread([this] { checkpoint_loop(); });
   }
@@ -732,7 +761,21 @@ IpHistory::Impl::~Impl() {
   OPENSSL_cleanse(key_.data(), key_.size());
 }
 
+void IpHistory::Impl::sync_atomic_registers_locked() noexcept {
+  for (size_t i = 0; i < detail::kHistoryRegisterCount; ++i) {
+    atomic_hour_[i].store(hour_[i], std::memory_order_relaxed);
+    atomic_day_[i].store(day_[i], std::memory_order_relaxed);
+    atomic_week_[i].store(week_[i], std::memory_order_relaxed);
+    atomic_hour_active_[i].store(hour_active_[i], std::memory_order_relaxed);
+    atomic_day_active_[i].store(day_active_[i], std::memory_order_relaxed);
+    atomic_week_active_[i].store(week_active_[i], std::memory_order_relaxed);
+  }
+}
+
 bool IpHistory::Impl::rotate(int64_t unix_seconds) {
+  if (unix_seconds < next_rotation_at_.load(std::memory_order_acquire)) {
+    return false;
+  }
   bool changed = false;
   {
     std::lock_guard lock(mutex_);
@@ -761,7 +804,11 @@ bool IpHistory::Impl::rotate(int64_t unix_seconds) {
       starts_.week = starts.week;
       changed = true;
     }
-    if (changed) ++state_version_;
+    if (changed) {
+      sync_atomic_registers_locked();
+      next_rotation_at_.store(next_hour_start(starts_.hour), std::memory_order_release);
+      ++state_version_;
+    }
   }
   if (changed) notify_dirty();
   return changed;
@@ -772,6 +819,14 @@ bool IpHistory::Impl::observe(const Ip& ip, bool active) {
   if (!mac_.compute_next(ip, digest)) return false;
   const uint32_t index = detail::hll_index(digest);
   const uint8_t rank = detail::hll_rank(digest);
+  AtomicRegisters& atomic_hour = active ? atomic_hour_active_ : atomic_hour_;
+  AtomicRegisters& atomic_day = active ? atomic_day_active_ : atomic_day_;
+  AtomicRegisters& atomic_week = active ? atomic_week_active_ : atomic_week_;
+  if (rank <= atomic_hour[index].load(std::memory_order_relaxed) &&
+      rank <= atomic_day[index].load(std::memory_order_relaxed) &&
+      rank <= atomic_week[index].load(std::memory_order_relaxed)) {
+    return true;
+  }
   bool changed = false;
   {
     std::lock_guard lock(mutex_);
@@ -780,14 +835,17 @@ bool IpHistory::Impl::observe(const Ip& ip, bool active) {
     detail::HistoryRegisters& week = active ? week_active_ : week_;
     if (rank > hour[index]) {
       hour[index] = rank;
+      atomic_hour[index].store(rank, std::memory_order_relaxed);
       changed = true;
     }
     if (rank > day[index]) {
       day[index] = rank;
+      atomic_day[index].store(rank, std::memory_order_relaxed);
       changed = true;
     }
     if (rank > week[index]) {
       week[index] = rank;
+      atomic_week[index].store(rank, std::memory_order_relaxed);
       changed = true;
     }
     if (changed) ++state_version_;
