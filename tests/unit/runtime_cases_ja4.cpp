@@ -41,8 +41,24 @@ std::string expected_ja4(const Bytes& hello) {
 
 } // namespace
 
-TEST(Ja4Recording, AuthenticatedAndReplayedHellosAreCounted) {
+TEST(Ja4Recording, DisabledByDefaultRecordsNothing) {
     Daemon daemon(1, false, [](mtdd::Config& config) { config.masking = false; });
+    ASSERT_TRUE(daemon.services.add_user("alice", std::string(kSecretHex)));
+    const Bytes hello = make_client_hello(secret_bytes(), current_timestamp(), kDomain, 10);
+    ASSERT_TRUE(send_hello(daemon, hello));
+    EXPECT_TRUE(wait_for([&] {
+        return stat_counter(daemon.services.stats, "handshakes", "success") == 0 &&
+               daemon.services.stats.snapshot().connections_accepted_total >= 1;
+    }, 3000ms));
+    EXPECT_EQ(daemon.services.stats.ja4().size(), 0u);
+    EXPECT_EQ(daemon.services.stats.ja4().unsampled(), 0u);
+}
+
+TEST(Ja4Recording, AuthenticatedAndReplayedHellosAreCounted) {
+    Daemon daemon(1, false, [](mtdd::Config& config) {
+        config.masking = false;
+        config.ja4 = true;
+    });
     ASSERT_TRUE(daemon.services.add_user("alice", std::string(kSecretHex)));
     const Bytes hello = make_client_hello(secret_bytes(), current_timestamp(), kDomain, 11);
     const std::string ja4 = expected_ja4(hello);
@@ -62,6 +78,7 @@ TEST(Ja4Recording, AuthenticatedAndReplayedHellosAreCounted) {
 TEST(Ja4Recording, FailedHelloIsCountedAndStoredOnTheSuspect) {
     Daemon daemon(1, false, [](mtdd::Config& config) {
         config.masking = false;
+        config.ja4 = true;
         config.suspects = true;
     });
     ASSERT_TRUE(daemon.services.add_user("alice", std::string(kSecretHex)));
@@ -94,6 +111,7 @@ TEST(Ja4Recording, FailedHelloIsCountedAndStoredOnTheSuspect) {
 TEST(Ja4Recording, MalformedHelloIsNotFingerprintedAndDoesNotCrash) {
     Daemon daemon(1, false, [](mtdd::Config& config) {
         config.masking = false;
+        config.ja4 = true;
         config.suspects = true;
         config.watch_ips = {"127.0.0.1"};  // watch_hello computes the JA4 too
     });

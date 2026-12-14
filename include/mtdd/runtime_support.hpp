@@ -91,9 +91,7 @@ public:
     Deadlines& operator=(Deadlines&&) = delete;
 
     void set(std::uint64_t token, Time at) {
-        const auto old = pos_.find(token);
-        if (old != pos_.end()) {
-            const std::size_t idx = old->second;
+        if (const std::size_t idx = pos_find(token); idx != kEmpty) {
             const Entry previous = heap_[idx];
             heap_[idx].at = at;
             heap_[idx].seq = next_seq_++;
@@ -104,29 +102,27 @@ public:
             }
             return;
         }
+        // Grow flat position table BEFORE appending to heap_ so bad_alloc
+        // leaves both structures unchanged (strong exception guarantee).
+        if ((pos_size_ + 1) * 2 >= pos_table_.size()) {
+            pos_rehash(pos_table_.empty() ? 16U : pos_table_.size() * 2U);
+        }
         const std::size_t idx = heap_.size();
         const std::uint64_t seq = next_seq_;
         heap_.push_back(Entry{at, seq, token});
-        try {
-            pos_.emplace(token, idx);
-        } catch (...) {
-            heap_.pop_back();
-            throw;
-        }
+        pos_insert_no_grow(token, idx);
         ++next_seq_;
         sift_up(idx);
     }
 
     void erase(std::uint64_t token) noexcept {
-        const auto found = pos_.find(token);
-        if (found == pos_.end()) return;
-        const std::size_t idx = found->second;
-        pos_.erase(found);
+        const std::size_t idx = pos_erase(token);
+        if (idx == kEmpty) return;
         const std::size_t last = heap_.size() - 1;
         if (idx != last) {
             const Entry removed = heap_[idx];
             heap_[idx] = heap_[last];
-            pos_.find(heap_[idx].token)->second = idx;
+            pos_update(heap_[idx].token, idx);
             heap_.pop_back();
             if (less(heap_[idx], removed)) {
                 sift_up(idx);
@@ -160,33 +156,120 @@ public:
     std::size_t size() const noexcept { return heap_.size(); }
 
 private:
+    static constexpr std::size_t kEmpty = ~std::size_t{0};
+
     struct Entry {
         Time at;
         std::uint64_t seq;
         std::uint64_t token;
     };
 
+    struct PosSlot {
+        std::uint64_t token{0};
+        std::size_t idx{kEmpty};
+    };
+
     static bool less(const Entry& a, const Entry& b) noexcept {
         return a.at < b.at || (a.at == b.at && a.seq < b.seq);
     }
 
-    void swap_entries(std::size_t i, std::size_t j) noexcept {
-        std::swap(heap_[i], heap_[j]);
-        pos_.find(heap_[i].token)->second = i;
-        pos_.find(heap_[j].token)->second = j;
+    static std::size_t slot_hash(std::uint64_t token, std::size_t mask) noexcept {
+        return static_cast<std::size_t>((token * 0x9e3779b97f4a7c15ULL) >> 32) & mask;
     }
 
+    std::size_t pos_find(std::uint64_t token) const noexcept {
+        if (pos_table_.empty()) return kEmpty;
+        const std::size_t mask = pos_table_.size() - 1;
+        std::size_t slot = slot_hash(token, mask);
+        while (pos_table_[slot].idx != kEmpty) {
+            if (pos_table_[slot].token == token) return pos_table_[slot].idx;
+            slot = (slot + 1) & mask;
+        }
+        return kEmpty;
+    }
+
+    void pos_update(std::uint64_t token, std::size_t new_idx) noexcept {
+        const std::size_t mask = pos_table_.size() - 1;
+        std::size_t slot = slot_hash(token, mask);
+        while (pos_table_[slot].token != token) {
+            slot = (slot + 1) & mask;
+        }
+        pos_table_[slot].idx = new_idx;
+    }
+
+    void pos_insert_no_grow(std::uint64_t token, std::size_t idx) noexcept {
+        const std::size_t mask = pos_table_.size() - 1;
+        std::size_t slot = slot_hash(token, mask);
+        while (pos_table_[slot].idx != kEmpty) {
+            slot = (slot + 1) & mask;
+        }
+        pos_table_[slot] = PosSlot{token, idx};
+        ++pos_size_;
+    }
+
+    // Backward-shift deletion: zero tombstones ever accumulate over long uptimes.
+    std::size_t pos_erase(std::uint64_t token) noexcept {
+        if (pos_table_.empty()) return kEmpty;
+        const std::size_t mask = pos_table_.size() - 1;
+        std::size_t slot = slot_hash(token, mask);
+        while (pos_table_[slot].idx != kEmpty) {
+            if (pos_table_[slot].token == token) {
+                const std::size_t found_idx = pos_table_[slot].idx;
+                --pos_size_;
+                std::size_t hole = slot;
+                std::size_t cur = (hole + 1) & mask;
+                while (pos_table_[cur].idx != kEmpty) {
+                    const std::size_t home = slot_hash(pos_table_[cur].token, mask);
+                    if (((cur - home) & mask) >= ((cur - hole) & mask)) {
+                        pos_table_[hole] = pos_table_[cur];
+                        hole = cur;
+                    }
+                    cur = (cur + 1) & mask;
+                }
+                pos_table_[hole].idx = kEmpty;
+                return found_idx;
+            }
+            slot = (slot + 1) & mask;
+        }
+        return kEmpty;
+    }
+
+    void pos_rehash(std::size_t new_cap) {
+        std::vector<PosSlot> fresh(new_cap);
+        const std::size_t mask = new_cap - 1;
+        for (const auto& s : pos_table_) {
+            if (s.idx == kEmpty) continue;
+            std::size_t slot = slot_hash(s.token, mask);
+            while (fresh[slot].idx != kEmpty) {
+                slot = (slot + 1) & mask;
+            }
+            fresh[slot] = s;
+        }
+        pos_table_.swap(fresh);
+    }
+
+    // Hole-sifting: halves pos_table_ updates compared to swapping at every level.
     void sift_up(std::size_t idx) noexcept {
+        const Entry moved = heap_[idx];
+        bool shifted = false;
         while (idx > 0) {
             const std::size_t parent = (idx - 1) / 2;
-            if (!less(heap_[idx], heap_[parent])) break;
-            swap_entries(idx, parent);
+            if (!less(moved, heap_[parent])) break;
+            heap_[idx] = heap_[parent];
+            pos_update(heap_[idx].token, idx);
             idx = parent;
+            shifted = true;
+        }
+        if (shifted) {
+            heap_[idx] = moved;
+            pos_update(moved.token, idx);
         }
     }
 
     void sift_down(std::size_t idx) noexcept {
         const std::size_t n = heap_.size();
+        const Entry moved = heap_[idx];
+        bool shifted = false;
         while (true) {
             const std::size_t left = idx * 2 + 1;
             if (left >= n) break;
@@ -195,18 +278,24 @@ private:
             if (right < n && less(heap_[right], heap_[left])) {
                 smallest = right;
             }
-            if (!less(heap_[smallest], heap_[idx])) break;
-            swap_entries(idx, smallest);
+            if (!less(heap_[smallest], moved)) break;
+            heap_[idx] = heap_[smallest];
+            pos_update(heap_[idx].token, idx);
             idx = smallest;
+            shifted = true;
+        }
+        if (shifted) {
+            heap_[idx] = moved;
+            pos_update(moved.token, idx);
         }
     }
 
     void pop_front() noexcept {
         const auto token = heap_.front().token;
-        pos_.erase(token);
+        (void)pos_erase(token);
         if (heap_.size() > 1) {
             heap_.front() = heap_.back();
-            pos_.find(heap_.front().token)->second = 0;
+            pos_update(heap_.front().token, 0);
             heap_.pop_back();
             sift_down(0);
         } else {
@@ -215,7 +304,8 @@ private:
     }
 
     std::vector<Entry> heap_;
-    std::unordered_map<std::uint64_t, std::size_t> pos_;
+    std::vector<PosSlot> pos_table_;
+    std::size_t pos_size_{0};
     std::uint64_t next_seq_{0};
 };
 } // namespace mtdd

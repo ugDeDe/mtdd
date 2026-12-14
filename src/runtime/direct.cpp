@@ -130,6 +130,7 @@ bool Runtime::Impl::start_direct(Client& client, std::int16_t dc, Time now) {
     }
     client.route = Client::Route::direct;
     client.route_dc = dc;
+    ++direct_active_counts_[dc];
     try {
         client.direct().out.emplace(config_.connection_queue_bytes);
     } catch (const std::exception&) {
@@ -399,6 +400,7 @@ void Runtime::Impl::read_direct_backend(Client& client, Time now) {
             // of a queue copy plus an EPOLLOUT round trip per chunk.
             auto plain = std::span<std::uint8_t>(read_buffer_).first(bytes);
             client.direct().decrypt->apply(plain);
+            acquire_s2c_batch(client);
             if (client.tls->send(std::span<const std::uint8_t>(plain), client.s2c_batch,
                                  &client.s2c_open_record) != protocol::Status::Ok) {
                 close_client(token);
@@ -431,7 +433,11 @@ void Runtime::Impl::read_direct_backend(Client& client, Time now) {
     // One direct send for everything read in this event; EPOLLOUT is armed by
     // pump_client_out() only if the client socket would block.
     if (!client.s2c_batch.empty()) {
-        if (!finish_s2c_batch(client, true, now)) return;
+        if (!finish_s2c_batch(client, true, now)) {
+            reaccount_shared();
+            return;
+        }
+        reaccount_shared();
         if (clients_.find(token) == clients_.end()) return;
     } else {
         client.s2c_open_record = protocol::FakeTlsConnection::kNoOpenRecord;

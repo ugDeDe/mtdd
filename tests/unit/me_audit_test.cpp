@@ -1013,7 +1013,7 @@ TEST(MeAudit, ClientAnswerEncodingFailureClosesOnlyThatClient) {
         client->conn_id.fill(id_byte);
         client->conn_registered = true;
         auto* raw = client.get();
-        test.reactor->clients_by_conn_.emplace(client->conn_id, token);
+        test.reactor->clients_by_conn_.emplace(client->conn_id, raw);
         test.reactor->clients_.emplace(token, std::move(client));
         ++me.clients;
         return raw;

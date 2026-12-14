@@ -44,12 +44,10 @@ void Runtime::Impl::attach_to_me(Client& client, MeConn& me) {
         }
     }
     client.conn_id = id;
-    clients_by_conn_.emplace(id, client.token);
+    clients_by_conn_.emplace(id, &client);
     client.conn_registered = true;
     client.me = &me;
     ++me.clients;
-    client.deadline_kind = Client::DeadlineKind::idle;
-    deadlines_.set(client.token, client.last_activity + config_.idle_timeout);
 }
 
 bool Runtime::Impl::client_wants_write(const Client& client) const noexcept {
@@ -241,6 +239,31 @@ void Runtime::Impl::pump_client_out(Client& client, Time now) {
     update_client_interest(client);
 }
 
+void Runtime::Impl::acquire_s2c_batch(Client& client) noexcept {
+    if (client.s2c_batch.capacity() != 0 || s2c_batch_pool_.empty()) return;
+    client.s2c_batch = std::move(s2c_batch_pool_.back());
+    s2c_batch_pool_.pop_back();
+    const std::size_t cap = client.s2c_batch.capacity();
+    s2c_batch_pool_bytes_ = cap > s2c_batch_pool_bytes_ ? 0 : s2c_batch_pool_bytes_ - cap;
+    client.s2c_batch.clear();
+}
+
+void Runtime::Impl::release_s2c_batch(Client& client) noexcept {
+    const std::size_t cap = client.s2c_batch.capacity();
+    if (cap == 0) return;
+    client.s2c_batch.clear();
+    if (cap <= kS2cBatchPoolMaxBuf && s2c_batch_pool_.size() < kS2cBatchPoolMax) {
+        try {
+            s2c_batch_pool_.push_back(std::move(client.s2c_batch));
+            client.s2c_batch = {};
+            s2c_batch_pool_bytes_ += cap;
+            return;
+        } catch (...) {
+        }
+    }
+    std::vector<std::uint8_t>().swap(client.s2c_batch);
+}
+
 bool Runtime::Impl::finish_s2c_batch(Client& client, bool write_now, Time now) {
     // A mid-read hand-off keeps the client listed so the end-of-read flush
     // still writes what was queued here.
@@ -249,16 +272,9 @@ bool Runtime::Impl::finish_s2c_batch(Client& client, bool write_now, Time now) {
     const std::uint64_t token = client.token;
     const Time stamp = now != Time{} ? now : Clock::now();
     bool fast_path_blocked = false;
+    bool fast_path_sent_all = false;
     if (!client.s2c_batch.empty()) {
-        const auto release = [&client] {
-            // Small batches keep their block for the next read; a large media
-            // batch returns its memory instead of pinning it per idle client.
-            if (client.s2c_batch.capacity() > 4096U) {
-                std::vector<std::uint8_t>().swap(client.s2c_batch);
-            } else {
-                client.s2c_batch.clear();
-            }
-        };
+        const auto release = [this, &client] { release_s2c_batch(client); };
         if (client.close_requested || !client.out) {
             release();
             reaccount(client);
@@ -274,7 +290,8 @@ bool Runtime::Impl::finish_s2c_batch(Client& client, bool write_now, Time now) {
                 pending = pending.subspan(take);
                 touch(client, stamp);
             }
-            if (!pending.empty()) fast_path_blocked = true;
+            if (pending.empty()) fast_path_sent_all = true;
+            else fast_path_blocked = true;
         } else if (write_now && client.out->empty() && client.s2c_offset >= client.s2c_wire.size() &&
                    client.chop_left == 0) {
             // Nothing queued ahead: send straight from the batch instead of
@@ -285,7 +302,8 @@ bool Runtime::Impl::finish_s2c_batch(Client& client, bool write_now, Time now) {
             if (sent > 0) {
                 pending = pending.subspan(static_cast<std::size_t>(sent));
                 touch(client, stamp);
-                if (!pending.empty()) fast_path_blocked = true;
+                if (pending.empty()) fast_path_sent_all = true;
+                else fast_path_blocked = true;
             } else if (sent == 0 || errno == EAGAIN || errno == EWOULDBLOCK) {
                 fast_path_blocked = true;
             } else if (errno != EINTR) {
@@ -296,6 +314,12 @@ bool Runtime::Impl::finish_s2c_batch(Client& client, bool write_now, Time now) {
                                         : control::RelayCloseReason::client_error);
                 return false;
             }
+        }
+        if (fast_path_sent_all) {
+            release();
+            reaccount(client);
+            if ((client.armed & EPOLLOUT) != 0) update_client_interest(client);
+            return true;
         }
         const bool queued = pending.empty() || push_client_wire(client, pending, false);
         release();
@@ -379,6 +403,7 @@ void Runtime::Impl::pump_c2s(Client& client, Time now) {
     MeConn& me = *client.me;
     if (me.state != MeConn::State::ready || me.session == nullptr) return;
     const std::uint64_t token = client.token;
+    bool forwarded = false;
     while (!client.c2s.empty()) {
         if (me.state != MeConn::State::ready || me.failure_deferred || !me.frames.empty()) break;
         const auto& message = client.c2s.front();
@@ -399,7 +424,8 @@ void Runtime::Impl::pump_c2s(Client& client, Time now) {
             // reactor iteration instead of one per request).
             me_encode_buffer_.clear();
             const auto status = me.session->encode_client_message(
-                client.conn_id, message.data, client.peer, client.tls->proto_tag(),
+                client.conn_id, message.data,
+                std::span<const std::uint8_t, 20>(client.peer_wire), client.tls->proto_tag(),
                 message.quick_ack, me_encode_buffer_,
                 client.has_ad_tag ? &client.ad_tag : nullptr);
             if (status != protocol::Status::Ok) {
@@ -424,13 +450,15 @@ void Runtime::Impl::pump_c2s(Client& client, Time now) {
         if (me.unanswered_since == Time{}) me.unanswered_since = now;
         client.c2s_capacity -= message.data.capacity();
         client.c2s.pop_front();
-        reaccount(client);
-        reaccount(me);
+        forwarded = true;
         schedule_me_flush(me);
-        if (clients_.find(token) == clients_.end()) return;
         // A media request pre-pays its answer; once that overdraws a shared
         // budget, the rest waits (pause_rate set rate_pause_s2c).
         if (precharge_media_request(client, now)) break;
+    }
+    if (forwarded) {
+        reaccount(client);
+        reaccount(me);
     }
     // A rare large request must not pin a multi-megabyte scratch buffer.
     if (me_encode_buffer_.capacity() > detail::kScratchShrinkBytes) {
@@ -589,7 +617,7 @@ void Runtime::Impl::on_client_deadline(Client& client, Time now) {
 void Runtime::Impl::record_handshake(Client& client, control::HandshakeResult result) {
     if (!client.handshake_pending) return;
     release_handshake_slot(client);
-    stats_.handshake(result);
+    stats_.handshake(worker_index_, result);
 }
 
 void Runtime::Impl::release_handshake_slot(Client& client) {
@@ -618,9 +646,11 @@ void Runtime::Impl::close_client(std::uint64_t token, bool record_pending_handsh
     const auto found = clients_.find(token);
     if (found == clients_.end()) return;
     Client& client = *found->second;
-    suspect_close(client, Clock::now());
+    const Time close_now =
+        (config_.suspects || client.device_registered) ? Clock::now() : Time{};
+    if (config_.suspects) suspect_close(client, close_now);
     if (client.watched) watch_close(client);
-    if (client.phase == Client::Phase::relay) stats_.relay_closed(client.close_reason);
+    if (client.phase == Client::Phase::relay) stats_.relay_closed(worker_index_, client.close_reason);
 
     if (client.handshake_pending) {
         if (record_pending_handshake && client.phase != Client::Phase::tls_front) {
@@ -639,7 +669,7 @@ void Runtime::Impl::close_client(std::uint64_t token, bool record_pending_handsh
             defer_me_failure(*bound_me);  // any post-encode loss desynchronises seq/CBC
         }
     }
-    release_device(client, Clock::now());
+    if (client.device_registered) release_device(client, close_now);
     if (client.conn_registered) {
         clients_by_conn_.erase(client.conn_id);
         client.conn_registered = false;
@@ -704,9 +734,17 @@ void Runtime::Impl::close_client(std::uint64_t token, bool record_pending_handsh
     if (client.policy_tracked) untrack_policy(client);
     if (client.metrics_counted && client.metrics) client.metrics->connection_closed();
     if (client.connection_counted) {
-        stats_.connection_closed();
+        stats_.connection_closed(worker_index_);
         shared_->release_connection();
     }
+    if (client.route == Client::Route::direct) {
+        if (const auto dc_it = direct_active_counts_.find(client.route_dc);
+            dc_it != direct_active_counts_.end() && dc_it->second > 0) {
+            --dc_it->second;
+        }
+    }
+    release_s2c_batch(client);
+    forget_client_gauges(client);
     forget_accounting(client.accounted);
     if (client_count_ > 0) --client_count_;
     // Detach ownership first: the recycle path may delete or pool the object,

@@ -12,20 +12,29 @@
 namespace mtdd {
 namespace detail {
 
-void DeviceTable::erase_key(UserKeys& user, Keys::iterator it) {
+std::size_t DeviceTable::shard_index(std::string_view user) noexcept {
+    std::uint64_t hash = 0xcbf29ce484222325ULL;
+    for (const char c : user) {
+        hash ^= static_cast<std::uint8_t>(c);
+        hash *= 0x100000001b3ULL;
+    }
+    return static_cast<std::size_t>(hash) & (kShards - 1);
+}
+
+void DeviceTable::erase_key(Shard& shard, UserKeys& user, Keys::iterator it) {
     PerDc& dc = user.per_dc[it->first.dc];
     if (dc.count.recent > 0) --dc.count.recent;
     if (it->second.open != 0) {
         if (dc.count.connected > 0) --dc.count.connected;
     } else {
         dc.idle.erase(it->second.idle);
-        global_idle_.erase(it->second.global_idle);
+        shard.global_idle.erase(it->second.global_idle);
     }
     user.keys.erase(it);
-    if (total_keys_ > 0) --total_keys_;
+    total_keys_.fetch_sub(1, std::memory_order_relaxed);
 }
 
-bool DeviceTable::evict_one_user_idle(UserKeys& user, PerDc& preferred_dc) {
+bool DeviceTable::evict_one_user_idle(Shard& shard, UserKeys& user, PerDc& preferred_dc) {
     const auto evict_from = [&](PerDc& dc) {
         while (!dc.idle.empty()) {
             const Key victim = dc.idle.front();
@@ -34,7 +43,7 @@ bool DeviceTable::evict_one_user_idle(UserKeys& user, PerDc& preferred_dc) {
                 dc.idle.pop_front();
                 continue;
             }
-            erase_key(user, it);
+            erase_key(shard, user, it);
             return true;
         }
         return false;
@@ -47,26 +56,36 @@ bool DeviceTable::evict_one_user_idle(UserKeys& user, PerDc& preferred_dc) {
     return false;
 }
 
-bool DeviceTable::evict_one_global_idle() {
-    while (!global_idle_.empty()) {
-        const GlobalIdle victim = global_idle_.front();
-        const auto user_it = users_.find(victim.user);
-        if (user_it == users_.end()) {
-            global_idle_.pop_front();
+bool DeviceTable::evict_one_shard_idle(Shard& shard) {
+    while (!shard.global_idle.empty()) {
+        const GlobalIdle victim = shard.global_idle.front();
+        const auto user_it = victim.user ? shard.users.find(*victim.user) : shard.users.end();
+        if (user_it == shard.users.end()) {
+            shard.global_idle.pop_front();
             continue;
         }
         const auto key_it = user_it->second.keys.find(victim.key);
         if (key_it == user_it->second.keys.end()) {
-            global_idle_.pop_front();
+            shard.global_idle.pop_front();
             continue;
         }
-        erase_key(user_it->second, key_it);
+        erase_key(shard, user_it->second, key_it);
         return true;
     }
     return false;
 }
 
-void DeviceTable::expire(UserKeys& user, PerDc& dc, Clock::time_point now,
+bool DeviceTable::evict_one_other_shard_idle(std::size_t skip_shard) {
+    for (std::size_t i = 0; i < kShards; ++i) {
+        if (i == skip_shard) continue;
+        Shard& other = shards_[i];
+        std::lock_guard<std::mutex> lock(other.mutex);
+        if (evict_one_shard_idle(other)) return true;
+    }
+    return false;
+}
+
+void DeviceTable::expire(Shard& shard, UserKeys& user, PerDc& dc, Clock::time_point now,
                          std::chrono::seconds window) {
     // Oldest first: stop at the first idle key still inside the window. A key
     // released by another reactor a few microseconds "earlier" may sit behind
@@ -78,7 +97,7 @@ void DeviceTable::expire(UserKeys& user, PerDc& dc, Clock::time_point now,
             continue;
         }
         if (now - it->second.last <= window) break;
-        erase_key(user, it);
+        erase_key(shard, user, it);
     }
 }
 
@@ -92,10 +111,10 @@ DeviceTable::Count DeviceTable::total(const UserKeys& user) {
     return devices;
 }
 
-DeviceTable::Count DeviceTable::prune_locked(UserKeys& user, Clock::time_point now,
+DeviceTable::Count DeviceTable::prune_locked(Shard& shard, UserKeys& user, Clock::time_point now,
                                              std::chrono::seconds window) {
     for (auto it = user.per_dc.begin(); it != user.per_dc.end();) {
-        expire(user, it->second, now, window);
+        expire(shard, user, it->second, now, window);
         if (it->second.count.recent == 0) {
             it = user.per_dc.erase(it);
         } else {
@@ -109,76 +128,112 @@ DeviceTable::Admit DeviceTable::admit(const std::string& user_name, std::int16_t
                                       std::uint64_t key, const protocol::Endpoint& peer,
                                       Platform platform, std::uint32_t max_devices,
                                       Clock::time_point now, std::chrono::seconds window,
-                                      Count& devices) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    UserKeys& user = users_[user_name];
-    PerDc& on_dc = user.per_dc[dc];
+                                      Count& devices, bool* changed) {
+    if (changed != nullptr) *changed = true;
+    const std::size_t idx = shard_index(user_name);
+    Shard& shard = shards_[idx];
+    std::unique_lock<std::mutex> lock(shard.mutex);
+    const auto [user_it, inserted_user] = shard.users.try_emplace(user_name);
+    (void)inserted_user;
+    UserKeys* user = &user_it->second;
+    PerDc* on_dc = &user->per_dc[dc];
     const Key id{key, dc};
-    if (const auto found = user.keys.find(id); found != user.keys.end()) {
-        if (found->second.open++ == 0) {
-            on_dc.idle.erase(found->second.idle);
-            global_idle_.erase(found->second.global_idle);
-            ++on_dc.count.connected;
+    if (const auto found = user->keys.find(id); found != user->keys.end()) {
+        const bool was_idle = found->second.open++ == 0;
+        if (was_idle) {
+            on_dc->idle.erase(found->second.idle);
+            shard.global_idle.erase(found->second.global_idle);
+            ++on_dc->count.connected;
         }
         found->second.last = now;
         found->second.peer = peer;
         if (platform != Platform::undefined) found->second.platform = platform;
-        devices = total(user);
+        if (!was_idle) {
+            if (changed != nullptr) *changed = false;
+            else devices = total(*user);
+            return Admit::ok;
+        }
+        devices = total(*user);
         return Admit::ok;
     }
     if (max_devices != 0) {
         // The limit counts keys of this DC within the window: expired idle
         // keys are dropped first, so they never hold a slot.
-        expire(user, on_dc, now, window);
-        while (on_dc.count.recent >= max_devices) {
+        expire(shard, *user, *on_dc, now, window);
+        while (on_dc->count.recent >= max_devices) {
             // Only devices with an open connection hold a slot: the least
             // recently seen idle key gives way (a switched device, or the
             // previous temporary key of the same one).
-            if (on_dc.idle.empty()) {
-                devices = total(user);
+            if (on_dc->idle.empty()) {
+                devices = total(*user);
                 return Admit::limit;
             }
-            const auto it = user.keys.find(on_dc.idle.front());
-            if (it == user.keys.end()) {
-                on_dc.idle.pop_front();
+            const auto it = user->keys.find(on_dc->idle.front());
+            if (it == user->keys.end()) {
+                on_dc->idle.pop_front();
                 continue;
             }
-            erase_key(user, it);
+            erase_key(shard, *user, it);
         }
-    } else if (user.keys.size() >= per_user_cap_) {
-        expire(user, on_dc, now, window);
-        while (user.keys.size() >= per_user_cap_) {
-            if (!evict_one_user_idle(user, on_dc)) {
-                devices = total(user);
+    } else if (user->keys.size() >= per_user_cap_) {
+        expire(shard, *user, *on_dc, now, window);
+        while (user->keys.size() >= per_user_cap_) {
+            if (!evict_one_user_idle(shard, *user, *on_dc)) {
+                devices = total(*user);
                 return Admit::ok;
             }
         }
     }
-    while (total_keys_ >= global_cap_) {
-        if (!evict_one_global_idle()) {
-            devices = total(user);
+    while (total_keys_.load(std::memory_order_relaxed) >= global_cap_) {
+        if (evict_one_shard_idle(shard)) continue;
+        // No idle key in this shard: temporarily release our shard lock to
+        // evict one idle key from another shard (avoids lock-order inversion).
+        lock.unlock();
+        const bool evicted = evict_one_other_shard_idle(idx);
+        lock.lock();
+        const auto refreshed = shard.users.try_emplace(user_name).first;
+        user = &refreshed->second;
+        on_dc = &user->per_dc[dc];
+        // Re-check if another thread inserted this key while unlocked.
+        if (const auto found = user->keys.find(id); found != user->keys.end()) {
+            if (found->second.open++ == 0) {
+                on_dc->idle.erase(found->second.idle);
+                shard.global_idle.erase(found->second.global_idle);
+                ++on_dc->count.connected;
+            }
+            found->second.last = now;
+            found->second.peer = peer;
+            if (platform != Platform::undefined) found->second.platform = platform;
+            devices = total(*user);
+            return Admit::ok;
+        }
+        if (!evicted) {
+            devices = total(*user);
             return max_devices == 0 ? Admit::ok : Admit::limit;
         }
     }
-    user.keys.emplace(id, Entry{1, now, peer, platform, {}, {}});
-    ++total_keys_;
-    ++on_dc.count.recent;
-    ++on_dc.count.connected;
-    devices = total(user);
+    user->keys.emplace(id, Entry{1, now, peer, platform, {}, {}});
+    total_keys_.fetch_add(1, std::memory_order_relaxed);
+    ++on_dc->count.recent;
+    ++on_dc->count.connected;
+    devices = total(*user);
     return Admit::ok;
 }
 
 void DeviceTable::release(const std::string& user_name, std::int16_t dc, std::uint64_t key,
                           Clock::time_point now, std::chrono::seconds window,
-                          Count& devices) {
+                          Count& devices, bool* changed) {
     (void)window; // expiry is the periodic prune's job; release stays O(1)
-    std::lock_guard<std::mutex> lock(mutex_);
-    const auto user_it = users_.find(user_name);
-    if (user_it == users_.end()) {
+    if (changed != nullptr) *changed = true;
+    Shard& shard = shards_[shard_index(user_name)];
+    std::lock_guard<std::mutex> lock(shard.mutex);
+    const auto user_it = shard.users.find(user_name);
+    if (user_it == shard.users.end()) {
         devices = Count{};
         return;
     }
     UserKeys& user = user_it->second;
+    bool count_changed = false;
     if (const auto found = user.keys.find(Key{key, dc}); found != user.keys.end()) {
         Entry& entry = found->second;
         PerDc& on_dc = user.per_dc[dc];
@@ -186,15 +241,20 @@ void DeviceTable::release(const std::string& user_name, std::int16_t dc, std::ui
             if (--entry.open == 0) {
                 if (on_dc.count.connected > 0) --on_dc.count.connected;
                 entry.idle = on_dc.idle.insert(on_dc.idle.end(), found->first);
-                entry.global_idle =
-                    global_idle_.insert(global_idle_.end(), GlobalIdle{user_name, found->first});
+                entry.global_idle = shard.global_idle.insert(
+                    shard.global_idle.end(), GlobalIdle{&user_it->first, found->first});
+                count_changed = true;
             }
         } else {
             // Already idle: seen again now, so it moves to the young end.
             on_dc.idle.splice(on_dc.idle.end(), on_dc.idle, entry.idle);
-            global_idle_.splice(global_idle_.end(), global_idle_, entry.global_idle);
+            shard.global_idle.splice(shard.global_idle.end(), shard.global_idle, entry.global_idle);
         }
         entry.last = now;
+    }
+    if (!count_changed && changed != nullptr) {
+        *changed = false;
+        return;
     }
     devices = total(user);
 }
@@ -213,10 +273,11 @@ std::vector<control::Statistics::DeviceInfo> DeviceTable::list(const std::string
     {
         // Copy under the lock, format after it: a shared user may list tens of
         // thousands of keys, and every reactor's admit/release waits here.
-        std::lock_guard<std::mutex> lock(mutex_);
-        const auto found = users_.find(user);
-        if (found == users_.end()) return {};
-        prune_locked(found->second, now, window);
+        Shard& shard = shards_[shard_index(user)];
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        const auto found = shard.users.find(user);
+        if (found == shard.users.end()) return {};
+        prune_locked(shard, found->second, now, window);
         rows.reserve(found->second.keys.size());
         for (const auto& [id, entry] : found->second.keys) {
             rows.push_back(Row{id, entry.open, entry.last, entry.peer, entry.platform});
@@ -250,15 +311,17 @@ std::vector<control::Statistics::DeviceInfo> DeviceTable::list(const std::string
 
 void DeviceTable::prune(Clock::time_point now, std::chrono::seconds window,
                         std::vector<std::pair<std::string, Count>>& counts) {
-    std::lock_guard<std::mutex> lock(mutex_);
     counts.clear();
-    for (auto it = users_.begin(); it != users_.end();) {
-        const Count devices = prune_locked(it->second, now, window);
-        counts.emplace_back(it->first, devices);
-        if (it->second.keys.empty()) {
-            it = users_.erase(it);
-        } else {
-            ++it;
+    for (Shard& shard : shards_) {
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        for (auto it = shard.users.begin(); it != shard.users.end();) {
+            const Count devices = prune_locked(shard, it->second, now, window);
+            counts.emplace_back(it->first, devices);
+            if (it->second.keys.empty()) {
+                it = shard.users.erase(it);
+            } else {
+                ++it;
+            }
         }
     }
 }
@@ -272,10 +335,11 @@ bool Runtime::Impl::register_device(Client& client, std::uint64_t auth_key_id, T
     // A real key: this address hosts a real client (suspect detection).
     if (config_.suspects) shared_->suspects.mark_real(client.peer, now);
     detail::DeviceTable::Count devices;
+    bool changed = false;
     const auto result = shared_->devices.admit(client.user_name, client.device_dc, auth_key_id,
-                                               client.peer, client.platform, client.max_devices, now, config_.device_window,
-                                               devices);
-    if (client.metrics) client.metrics->set_devices(devices.recent, devices.connected);
+                                               client.peer, client.platform, client.max_devices, now,
+                                               config_.device_window, devices, &changed);
+    if (changed && client.metrics) client.metrics->set_devices(devices.recent, devices.connected);
     if (client.watched) {
         char key[24];
         std::snprintf(key, sizeof(key), "%016llx", static_cast<unsigned long long>(auth_key_id));
@@ -299,9 +363,10 @@ void Runtime::Impl::release_device(Client& client, Time now) noexcept {
     client.device_registered = false;
     try {
         detail::DeviceTable::Count devices;
+        bool changed = false;
         shared_->devices.release(client.user_name, client.device_dc, client.auth_key_id, now,
-                                 config_.device_window, devices);
-        if (client.metrics) client.metrics->set_devices(devices.recent, devices.connected);
+                                 config_.device_window, devices, &changed);
+        if (changed && client.metrics) client.metrics->set_devices(devices.recent, devices.connected);
     } catch (...) {
     }
 }

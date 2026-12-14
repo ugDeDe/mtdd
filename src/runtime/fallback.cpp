@@ -292,6 +292,7 @@ void MaskingResolver::run_probe(std::unique_lock<std::mutex>& lock, const std::s
         for (const auto sample : processing) probe.timing.add(sample);
         profile->timing = probe.timing.summary();
         probe.profile = profile;
+        profiles_version_.fetch_add(1, std::memory_order_release);
         // This process's own TLS front packs its flight into one record; a
         // larger count there (a chain past 16 KiB) is not a choice of domain.
         if (!self && profile->flight_records > 1 && profile->flight_records != probe.warned_records) {
@@ -401,9 +402,10 @@ void MaskingResolver::run() {
             // New domains are probed after the startup delay, not at once.
             const auto& probe = names->probe;
             std::unordered_set<std::string> probe_set(probe.begin(), probe.end());
-            std::erase_if(probes_, [&probe_set](const auto& item) {
+            const auto erased = std::erase_if(probes_, [&probe_set](const auto& item) {
                 return !probe_set.contains(item.first);
             });
+            if (erased != 0) profiles_version_.fetch_add(1, std::memory_order_release);
             for (const auto& name : probe) {
                 if (probes_.contains(name)) continue;
                 const auto delay = probe_delay_ ? *probe_delay_
@@ -822,7 +824,7 @@ void Runtime::Impl::read_fallback_client(Client& client, Time now) {
         } else if (errno == EINTR) {
             continue;
         } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            detail::reactor_syscall_telemetry().recv_eagain.fetch_add(1, std::memory_order_relaxed);
+            detail::reactor_syscall_telemetry().recv_eagain.add(worker_index_, 1);
             break;
         } else {
             close_client(token);
@@ -895,7 +897,7 @@ void Runtime::Impl::read_fallback_backend(Client& client, Time now) {
         } else if (errno == EINTR) {
             continue;
         } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            detail::reactor_syscall_telemetry().recv_eagain.fetch_add(1, std::memory_order_relaxed);
+            detail::reactor_syscall_telemetry().recv_eagain.add(worker_index_, 1);
             break;
         } else {
             close_client(token);

@@ -261,6 +261,7 @@ void Runtime::Impl::publish_me_queue(MeConn& me) {
 
 void Runtime::Impl::pump_me_ready_queue(MeConn& me, Time now) {
     if (me.state != MeConn::State::ready || !me.session) return;
+    if (me.ready_clients.empty()) return;
     std::size_t processed = 0;
     std::size_t scanned = 0;
     constexpr std::size_t kMaxScan = detail::kMeReadyBatch * 8;
@@ -444,7 +445,7 @@ void Runtime::Impl::deliver_payload(MeConn& me, const detail::ConnId& id,
         return;
     }
     const auto found = clients_by_conn_.find(id);
-    if (found == clients_by_conn_.end()) {
+    if (found == clients_by_conn_.end() || found->second == nullptr) {
         ++me.ans_dropped_unknown;
         stats_.me_answer(worker_index_, me.dc, control::MeAnswerResult::dropped_unknown);
         // The conn id is unknown to this proxy, so the remote mapping is
@@ -453,14 +454,7 @@ void Runtime::Impl::deliver_payload(MeConn& me, const detail::ConnId& id,
         queue_remote_close(me, id, now);
         return;
     }
-    const auto client_found = clients_.find(found->second);
-    if (client_found == clients_.end()) {
-        ++me.ans_dropped_unknown;
-        stats_.me_answer(worker_index_, me.dc, control::MeAnswerResult::dropped_unknown);
-        queue_remote_close(me, id, now);
-        return;
-    }
-    Client& client = *client_found->second;
+    Client& client = *found->second;
     if (client.me != &me || client.phase != Client::Phase::relay || !client.tls ||
         client.close_requested) {
         // A live id owned by another writer (or already closing locally) must
@@ -479,6 +473,7 @@ void Runtime::Impl::deliver_payload(MeConn& me, const detail::ConnId& id,
         return;
     }
     try {
+        acquire_s2c_batch(client);
         if (client.pending_quick_ack) {
             // Same open record as the answer below: the ack is never a record
             // of its own (see Client::pending_quick_ack).
@@ -499,7 +494,7 @@ void Runtime::Impl::deliver_payload(MeConn& me, const detail::ConnId& id,
         // Answers decoded in the same ME read are appended to one open TLS
         // record per client and written once by flush_s2c_batches().
         if (client.tls->send_transport_message(client.tls->proto_tag(), payload,
-                                               client.s2c_batch, random_,
+                                               client.s2c_batch, s2c_pad_random_,
                                                &client.s2c_open_record) !=
             protocol::Status::Ok) {
             defer_close(client.token);
@@ -558,16 +553,11 @@ void Runtime::Impl::deliver_quick_ack(MeConn& me, const detail::ConnId& id,
     me.unanswered_since = Time{};
     if (!me.session || !me.session->ready()) return;
     const auto found = clients_by_conn_.find(id);
-    if (found == clients_by_conn_.end()) {
+    if (found == clients_by_conn_.end() || found->second == nullptr) {
         queue_remote_close(me, id, now);
         return;
     }
-    const auto client_found = clients_.find(found->second);
-    if (client_found == clients_.end()) {
-        queue_remote_close(me, id, now);
-        return;
-    }
-    Client& client = *client_found->second;
+    Client& client = *found->second;
     if (client.me != &me || client.phase != Client::Phase::relay || !client.tls ||
         client.close_requested) {
         // Ownership mismatch: never close another writer's logical connection.
@@ -605,12 +595,9 @@ void Runtime::Impl::MeSink::on_quick_ack(const detail::ConnId& id,
 void Runtime::Impl::MeSink::on_remote_close(const detail::ConnId& id) {
     try {
         const auto found = impl->clients_by_conn_.find(id);
-        if (found == impl->clients_by_conn_.end()) return;
-        const auto client = impl->clients_.find(found->second);
-        if (client != impl->clients_.end()) {
-            note_close(*client->second, control::RelayCloseReason::remote_close);
-        }
-        impl->defer_close(found->second);
+        if (found == impl->clients_by_conn_.end() || found->second == nullptr) return;
+        note_close(*found->second, control::RelayCloseReason::remote_close);
+        impl->defer_close(found->second->token);
     } catch (...) {
     }
 }

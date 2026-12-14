@@ -32,8 +32,8 @@ void Runtime::Impl::defer_close(std::uint64_t token) {
 
 void Runtime::Impl::defer_close_conn(const detail::ConnId& id) {
     const auto found = clients_by_conn_.find(id);
-    if (found == clients_by_conn_.end()) return;
-    defer_close(found->second);
+    if (found == clients_by_conn_.end() || found->second == nullptr) return;
+    defer_close(found->second->token);
 }
 
 void Runtime::Impl::latch_fin_pending(Client& client, Time now) {

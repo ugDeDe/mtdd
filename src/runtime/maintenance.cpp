@@ -282,29 +282,70 @@ void Runtime::Impl::log_budget_pressure(Time now) {
 
 std::size_t Runtime::Impl::shared_bytes() const noexcept {
     return read_buffer_.capacity() + plain_buffer_.capacity() + frame_buffer_.capacity() +
-           wire_buffer_.capacity() + to_me_buffer_.capacity() + me_encode_buffer_.capacity();
+           wire_buffer_.capacity() + to_me_buffer_.capacity() + me_encode_buffer_.capacity() +
+           s2c_batch_pool_bytes_;
 }
 
 void Runtime::Impl::reaccount(Client& client) {
     // Queue drains can make a block releasable even without a capacity change.
     client.idle_trimmed = false;
+    mark_untrimmed(client);
     std::size_t next = client.hello.capacity();
-    if (client.tls) next += client.tls->retained_bytes();
-    if (client.decoder) next += client.decoder->retained_bytes();
-    if (client.out) next += client.out->capacity_bytes();
-    if (const auto* c2b = client.c2b()) next += c2b->capacity_bytes();
-    if (client.direct_view().out) next += client.direct_view().out->capacity_bytes();
+    std::size_t queued = client.s2c_wire.size() + client.c2s_capacity;
+    std::size_t pending_write = 0;
+    std::size_t relay = 0;
+    if (client.tls) {
+        const std::size_t r = client.tls->retained_bytes();
+        next += r;
+        relay += r;
+    }
+    if (client.decoder) {
+        const std::size_t r = client.decoder->retained_bytes();
+        next += r;
+        relay += r;
+    }
+    if (client.out) {
+        next += client.out->capacity_bytes();
+        pending_write += client.out->bytes();
+    }
+    if (const auto* c2b = client.c2b()) {
+        next += c2b->capacity_bytes();
+        queued += c2b->bytes();
+    }
+    if (client.direct_view().out) {
+        const std::size_t b = client.direct_view().out->bytes();
+        next += client.direct_view().out->capacity_bytes();
+        queued += b;
+        pending_write += b;
+    }
     next += client.s2c_wire.capacity();
     next += client.held_server_hello.capacity();
     next += client.s2c_batch.capacity();
     next += client.c2s_capacity;
-    if (next >= client.accounted) {
-        budget_used_ += next - client.accounted;
-    } else {
-        const std::size_t drop = client.accounted - next;
-        budget_used_ = drop > budget_used_ ? 0 : budget_used_ - drop;
-    }
-    client.accounted = next;
+
+    const auto update_total = [](auto& total, std::size_t& prev, std::size_t cur) noexcept {
+        if (cur >= prev) {
+            total += cur - prev;
+        } else {
+            const std::size_t drop = prev - cur;
+            total = drop > total ? 0 : total - drop;
+        }
+        prev = cur;
+    };
+    update_total(budget_used_, client.accounted, next);
+    update_total(clients_queued_bytes_, client.accounted_queued, queued);
+    update_total(clients_pending_write_bytes_, client.accounted_pending_write, pending_write);
+    update_total(clients_relay_bytes_, client.accounted_relay, relay);
+}
+
+void Runtime::Impl::forget_client_gauges(Client& client) noexcept {
+    const auto sub = [](std::uint64_t& total, std::size_t& prev) noexcept {
+        total = prev > total ? 0 : total - prev;
+        prev = 0;
+    };
+    sub(clients_queued_bytes_, client.accounted_queued);
+    sub(clients_pending_write_bytes_, client.accounted_pending_write);
+    sub(clients_relay_bytes_, client.accounted_relay);
 }
 
 void Runtime::Impl::reaccount(MeConn& me) {
@@ -586,21 +627,23 @@ void Runtime::Impl::finalize() {
     stats_.set_client_pool(worker_index_, 0,
                            lifecycle.allocations.load(std::memory_order_relaxed),
                            lifecycle.reuses.load(std::memory_order_relaxed));
+    s2c_batch_pool_.clear();
+    s2c_batch_pool_bytes_ = 0;
     release_client_pool();
     // The last reactor to finish clears the process-wide IP gauges. Every
     // reactor closed its clients above, so no decrement can race this clear.
     const std::size_t finished =
         shared_->exited.fetch_add(1, std::memory_order_relaxed) + 1;
     if (finished >= shared_->workers) {
-        {
-            const std::lock_guard lock{shared_->ip_mutex};
-            shared_->unique_ip_counts.clear();
-            shared_->user_unique_ip_counts.clear();
-            shared_->active_ip_counts.clear();
-            shared_->user_active_ip_counts.clear();
-            stats_.set_active_unique_ips(0);
-            stats_.set_qualified_unique_ips(0);
+        for (auto& shard : shared_->ip_shards) {
+            const std::lock_guard lock{shard.mutex};
+            shard.unique_ip_counts.clear();
+            shard.user_unique_ip_counts.clear();
+            shard.active_ip_counts.clear();
+            shard.user_active_ip_counts.clear();
         }
+        stats_.set_active_unique_ips(0);
+        stats_.set_qualified_unique_ips(0);
     }
     barrier_.stop();
     mark_exited();

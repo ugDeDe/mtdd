@@ -269,37 +269,70 @@ struct EofDrainTelemetry {
 
 EofDrainTelemetry& eof_drain_telemetry() noexcept;
 
+// Cache-line-isolated per-worker counter with the same .load()/.store() surface
+// as std::atomic<std::uint64_t> so tests keep working unchanged while reactors
+// never bounce a shared cache line across cores.
+struct ShardedCounter {
+    static constexpr std::size_t kSlots = 64;
+    struct alignas(64) Slot {
+        std::atomic<std::uint64_t> value{0};
+    };
+    std::array<Slot, kSlots> slots{};
+
+    void add(std::size_t worker, std::uint64_t n = 1) noexcept {
+        slots[worker & (kSlots - 1)].value.fetch_add(n, std::memory_order_relaxed);
+    }
+    void sub(std::size_t worker, std::uint64_t n = 1) noexcept {
+        slots[worker & (kSlots - 1)].value.fetch_sub(n, std::memory_order_relaxed);
+    }
+    std::uint64_t fetch_add(std::uint64_t n, std::memory_order = std::memory_order_relaxed) noexcept {
+        return slots[0].value.fetch_add(n, std::memory_order_relaxed);
+    }
+    std::uint64_t fetch_sub(std::uint64_t n, std::memory_order = std::memory_order_relaxed) noexcept {
+        return slots[0].value.fetch_sub(n, std::memory_order_relaxed);
+    }
+    std::uint64_t load(std::memory_order = std::memory_order_seq_cst) const noexcept {
+        std::uint64_t sum = 0;
+        for (const auto& slot : slots) sum += slot.value.load(std::memory_order_relaxed);
+        return sum;
+    }
+    void store(std::uint64_t v, std::memory_order = std::memory_order_seq_cst) noexcept {
+        slots[0].value.store(v, std::memory_order_relaxed);
+        for (std::size_t i = 1; i < kSlots; ++i) {
+            slots[i].value.store(0, std::memory_order_relaxed);
+        }
+    }
+};
+
 // Per-connection syscall counters (tests): epoll_ctl calls made by
-// set_interest() and recv()/accept4() calls that only returned EAGAIN. The
-// reactor is single-threaded; relaxed atomics only make test-side reads
-// well-defined. Each is bumped next to the syscall it counts.
+// set_interest() and recv()/accept4() calls that only returned EAGAIN. Sharded
+// per worker so concurrent reactors never contend on one cache line.
 struct ReactorSyscallTelemetry {
-    std::atomic<std::uint64_t> epoll_ctl{0};
-    std::atomic<std::uint64_t> recv_eagain{0};
-    std::atomic<std::uint64_t> accept_eagain{0};
+    ShardedCounter epoll_ctl;
+    ShardedCounter recv_eagain;
+    ShardedCounter accept_eagain;
 };
 
 ReactorSyscallTelemetry& reactor_syscall_telemetry() noexcept;
 
-// Client object lifecycle counters. The reactor is single-threaded; relaxed
-// atomics only make test-side reads well-defined. These are incremented once
-// per connection, not per packet.
+// Client object lifecycle counters, sharded per worker so concurrent reactors
+// do not bounce a single shared cache line on every accept/close/transition.
 struct ClientLifecycleTelemetry {
     // Object source: fresh heap allocation vs. freelist reuse.
-    std::atomic<std::uint64_t> allocations{0};
-    std::atomic<std::uint64_t> reuses{0};
-    std::atomic<std::uint64_t> releases{0};
-    std::atomic<std::uint64_t> discards{0};
+    ShardedCounter allocations;
+    ShardedCounter reuses;
+    ShardedCounter releases;
+    ShardedCounter discards;
     // Addresses observed by the test seam, to prove identity reuse.
-    std::atomic<std::uintptr_t> last_recycled{0};
-    std::atomic<std::uintptr_t> last_reused{0};
+    alignas(64) std::atomic<std::uintptr_t> last_recycled{0};
+    alignas(64) std::atomic<std::uintptr_t> last_reused{0};
     // Current freelist depth (bounded by config.max_connections and
     // kMaxPooledClients; zero after shutdown).
-    std::atomic<std::uint64_t> pooled{0};
+    ShardedCounter pooled;
     // Post-auth retention guard: every transition into relay, and how many of
     // them still carried ClientHello capacity (must stay zero).
-    std::atomic<std::uint64_t> relay_transitions{0};
-    std::atomic<std::uint64_t> relay_with_hello_capacity{0};
+    ShardedCounter relay_transitions;
+    ShardedCounter relay_with_hello_capacity;
 };
 
 ClientLifecycleTelemetry& client_lifecycle_telemetry() noexcept;
@@ -527,6 +560,11 @@ public:
     std::optional<ServerProfile> server_profile(std::string_view domain);
     // Every probed domain with a measurement, for metrics.
     std::vector<std::pair<std::string, ServerProfile>> server_profiles();
+    // Monotonic version bumped whenever probes_ updates a ServerProfile or
+    // evicts a domain, so reactors can cache profiles locally lock-free.
+    std::uint64_t profiles_version() const noexcept {
+        return profiles_version_.load(std::memory_order_acquire);
+    }
 
 private:
     using Clock = std::chrono::steady_clock;
@@ -584,6 +622,7 @@ private:
     std::condition_variable wake_;
     std::unordered_map<std::string, Entry> entries_;  // guarded by mutex_
     std::unordered_map<std::string, Probe> probes_;   // guarded by mutex_
+    std::atomic<std::uint64_t> profiles_version_{1};
     bool kicked_{false};                              // guarded by mutex_
     bool stop_{false};                                // guarded by mutex_
     std::atomic<bool> cancel_{false};                 // stop_ for a probe in flight
@@ -1085,9 +1124,10 @@ public:
     Admit admit(const std::string& user, std::int16_t dc, std::uint64_t key,
                 const protocol::Endpoint& peer, Platform platform, std::uint32_t max_devices,
                 Clock::time_point now,
-                std::chrono::seconds window, Count& devices);
+                std::chrono::seconds window, Count& devices, bool* changed = nullptr);
     void release(const std::string& user, std::int16_t dc, std::uint64_t key,
-                 Clock::time_point now, std::chrono::seconds window, Count& devices);
+                 Clock::time_point now, std::chrono::seconds window, Count& devices,
+                 bool* changed = nullptr);
     // The keys of one user, for GET /v1/users/{name}/devices.
     std::vector<control::Statistics::DeviceInfo> list(const std::string& user,
                                                       Clock::time_point now,
@@ -1097,6 +1137,7 @@ public:
                std::vector<std::pair<std::string, Count>>& counts);
 
 private:
+    static constexpr std::size_t kShards = 32;
     struct Key {
         std::uint64_t auth_key_id{0};
         std::int16_t dc{0};
@@ -1115,7 +1156,10 @@ private:
     // list is ordered by Entry::last up to the clock skew between reactors.
     using IdleList = std::list<Key>;
     struct GlobalIdle {
-        std::string user;
+        // Points into Shard::users key (std::unordered_map guarantees node/key
+        // pointer stability until that user is erased, which only happens once
+        // all of its keys — and thus its GlobalIdle nodes — are gone).
+        const std::string* user{nullptr};
         Key key;
     };
     using GlobalIdleList = std::list<GlobalIdle>;
@@ -1136,27 +1180,33 @@ private:
     // run on every connection and must not scan all keys of the user (a
     // shared pool user holds tens of thousands of them). Expiry pops only the
     // expired head of each idle list, so prune(), list() and admit() at the
-    // limit cost O(expired keys), never O(keys), under the shared mutex.
+    // limit cost O(expired keys), never O(keys), under the shard mutex.
     // Between prunes the "recent" count may still include keys expired since
     // the last pass.
     struct UserKeys {
         Keys keys;
         std::unordered_map<std::int16_t, PerDc> per_dc;
     };
-    void erase_key(UserKeys& user, Keys::iterator it);
-    void expire(UserKeys& user, PerDc& dc, Clock::time_point now,
+    struct alignas(64) Shard {
+        std::mutex mutex;
+        std::unordered_map<std::string, UserKeys> users;
+        GlobalIdleList global_idle;
+    };
+    static std::size_t shard_index(std::string_view user) noexcept;
+    void erase_key(Shard& shard, UserKeys& user, Keys::iterator it);
+    void expire(Shard& shard, UserKeys& user, PerDc& dc, Clock::time_point now,
                 std::chrono::seconds window);
     static Count total(const UserKeys& user);
-    Count prune_locked(UserKeys& user, Clock::time_point now, std::chrono::seconds window);
-    bool evict_one_user_idle(UserKeys& user, PerDc& preferred_dc);
-    bool evict_one_global_idle();
+    Count prune_locked(Shard& shard, UserKeys& user, Clock::time_point now,
+                       std::chrono::seconds window);
+    bool evict_one_user_idle(Shard& shard, UserKeys& user, PerDc& preferred_dc);
+    bool evict_one_shard_idle(Shard& shard);
+    bool evict_one_other_shard_idle(std::size_t skip_shard);
 
     std::size_t per_user_cap_{kHardCapPerUser};
     std::size_t global_cap_{kHardCapGlobal};
-    std::mutex mutex_;
-    std::unordered_map<std::string, UserKeys> users_;
-    GlobalIdleList global_idle_;
-    std::size_t total_keys_{0};
+    std::array<Shard, kShards> shards_;
+    alignas(64) std::atomic<std::size_t> total_keys_{0};
 };
 
 // State shared by all reactors. Hot-path relay traffic never touches this
@@ -1409,6 +1459,10 @@ struct SharedState {
         }
     };
     std::array<MediaShaping, 2> media;
+    // Read-mostly flag on its own cache line: true iff any media shaping rate
+    // (user_rate or total_rate) is non-zero, letting note_activity() skip
+    // reading MediaShaping atomics on every media packet when shaping is off.
+    alignas(64) std::atomic<bool> media_shaping_active{false};
     void set_shaping(const ShapingConfig& shaping) noexcept {
         const auto apply = [](MediaShaping& target, const MediaShapingRule& rule) {
             std::uint32_t mask = 0;
@@ -1424,6 +1478,11 @@ struct SharedState {
         };
         apply(media[0], shaping.media_upload);
         apply(media[1], shaping.media_download);
+        const bool active = shaping.media_upload.user_kbps != 0 ||
+                            shaping.media_upload.total_kbps != 0 ||
+                            shaping.media_download.user_kbps != 0 ||
+                            shaping.media_download.total_kbps != 0;
+        media_shaping_active.store(active, std::memory_order_relaxed);
     }
     // SIGHUP handler installed before run(); invoked on the signal reactor.
     std::function<void()> reload_hook;
@@ -1444,20 +1503,59 @@ struct SharedState {
     std::mutex wake_mutex;
     std::vector<int> wake_fds;
 
-    // Global unique-IP accounting. Only authenticated admission and close touch
-    // these maps, so a mutex here is not on the relay hot path.
-    std::mutex ip_mutex;
-    std::unordered_map<IpKey, std::uint32_t, IpKeyHash> unique_ip_counts;
-    std::unordered_map<std::string,
-                       std::unordered_map<IpKey, std::uint32_t, IpKeyHash>>
-        user_unique_ip_counts;
-    // Same maps restricted to connections that moved >= unique_ip_min_bytes
-    // ("active"). Written only when a connection first crosses the threshold
-    // and on close, under ip_mutex.
-    std::unordered_map<IpKey, std::uint32_t, IpKeyHash> active_ip_counts;
-    std::unordered_map<std::string,
-                       std::unordered_map<IpKey, std::uint32_t, IpKeyHash>>
-        user_active_ip_counts;
+    // Global unique-IP accounting, 64-way sharded by IpKey hash so concurrent
+    // handshakes/closes across reactors (even for one shared user) never
+    // serialize on a single mutex. Transparent UserIpKeyView avoids allocating
+    // a std::string on lookup.
+    static constexpr std::size_t kIpShards = 64;
+    struct UserIpKey {
+        std::string user;
+        IpKey ip{};
+        bool operator==(const UserIpKey&) const = default;
+    };
+    struct UserIpKeyView {
+        std::string_view user;
+        const IpKey& ip;
+    };
+    struct UserIpKeyHash {
+        using is_transparent = void;
+        std::size_t operator()(const UserIpKey& k) const noexcept {
+            return std::hash<std::string_view>{}(k.user) ^
+                   (IpKeyHash{}(k.ip) * 0x9e3779b97f4a7c15ULL);
+        }
+        std::size_t operator()(const UserIpKeyView& k) const noexcept {
+            return std::hash<std::string_view>{}(k.user) ^
+                   (IpKeyHash{}(k.ip) * 0x9e3779b97f4a7c15ULL);
+        }
+    };
+    struct UserIpKeyEqual {
+        using is_transparent = void;
+        bool operator()(const UserIpKey& a, const UserIpKey& b) const noexcept {
+            return a.ip == b.ip && a.user == b.user;
+        }
+        bool operator()(const UserIpKey& a, const UserIpKeyView& b) const noexcept {
+            return a.ip == b.ip && a.user == b.user;
+        }
+        bool operator()(const UserIpKeyView& a, const UserIpKey& b) const noexcept {
+            return a.ip == b.ip && a.user == b.user;
+        }
+    };
+    struct alignas(64) IpShard {
+        std::mutex mutex;
+        std::unordered_map<IpKey, std::uint32_t, IpKeyHash> unique_ip_counts;
+        std::unordered_map<UserIpKey, std::uint32_t, UserIpKeyHash, UserIpKeyEqual>
+            user_unique_ip_counts;
+        // Same maps restricted to connections that moved >= unique_ip_min_bytes
+        // ("active"). Written only when a connection first crosses the threshold
+        // and on close, under this shard's mutex.
+        std::unordered_map<IpKey, std::uint32_t, IpKeyHash> active_ip_counts;
+        std::unordered_map<UserIpKey, std::uint32_t, UserIpKeyHash, UserIpKeyEqual>
+            user_active_ip_counts;
+    };
+    std::array<IpShard, kIpShards> ip_shards;
+    IpShard& ip_shard_for(const IpKey& key) noexcept {
+        return ip_shards[IpKeyHash{}(key) & (kIpShards - 1)];
+    }
 
     // Number of reactors that have finished finalization. The last one clears
     // shared gauges (unique IPs, replay entries) before the process reports
@@ -1668,6 +1766,7 @@ struct Runtime::Impl {
         std::uint64_t token{};
         io::UniqueFd fd;
         protocol::Endpoint peer;
+        std::array<std::uint8_t, 20> peer_wire{};
         Phase phase{Phase::tls_hello};
         Route route{Route::me};
         std::int16_t route_dc{0};
@@ -1715,7 +1814,13 @@ struct Runtime::Impl {
         Time last_activity{};
         std::uint32_t armed{0};
         std::size_t accounted{0};
+        std::size_t accounted_queued{0};
+        std::size_t accounted_pending_write{0};
+        std::size_t accounted_relay{0};
         bool idle_trimmed{false};
+        bool in_dirty_list{false};
+        bool in_untrimmed_list{false};
+        bool in_rate_tracked{false};
         bool policy_tracked{false};
         bool connection_counted{false};
         bool metrics_counted{false};
@@ -1755,6 +1860,7 @@ struct Runtime::Impl {
         // SharedState::media: bytes/s, 0 = exempt; only when media_policy_set.
         std::array<std::uint64_t, 2> media_policy{};
         std::array<bool, 2> media_policy_set{};
+        bool has_user_rate_limit{false};
         std::int64_t rate_tat_up{0};   // GCRA theoretical arrival time, ns
         std::int64_t rate_tat_down{0};
         // Payload bytes moved since the last 1 Hz pass. A limited connection
@@ -2283,7 +2389,8 @@ struct Runtime::Impl {
     // Admission shared by FakeTLS and WEB streams after the user is known:
     // expiry, data quota, per-user connection slot, rates. False = rejected
     // and closed.
-    bool admit_user(Client& client, const control::UserRecord& user, Time now);
+    bool admit_user(Client& client, const control::UserRecord& user, Time now,
+                    std::shared_ptr<control::UserMetrics> cached_metrics = nullptr);
     // Unique-IP and IP-history accounting once the handshake reply is out.
     bool admit_user_ip(Client& client, const control::UserRecord& user);
     // Client object pool. acquire_client() returns a default-constructed,
@@ -2315,6 +2422,8 @@ struct Runtime::Impl {
     bool authenticate_hello(Client& client, std::span<const std::uint8_t> record,
                             Time now, protocol::ClientHelloInfo& info,
                             const control::UserRecord*& user,
+                            const protocol::crypto::HmacSha256Key*& hmac_key,
+                            std::shared_ptr<control::UserMetrics>& metrics,
                             std::optional<std::int64_t>& clock_skew);
     void rebuild_hello_keys(const std::shared_ptr<const control::UserSnapshot>& snapshot);
     // Plain obfuscated2 (mode dd) on the listener: the 64-byte header of
@@ -2327,8 +2436,13 @@ struct Runtime::Impl {
     bool hello_throttled(const Client& client, Time now);
     void note_hello_failure(const Client& client, Time now);
     void begin_client_tls(Client& client, const control::UserRecord& user,
-                          protocol::ClientHelloInfo&& info, std::span<const std::uint8_t> record,
+                          protocol::ClientHelloInfo&& info,
+                          const protocol::crypto::HmacSha256Key* hmac_key,
+                          std::span<const std::uint8_t> record,
                           Time now);
+    const detail::MaskingResolver::ServerProfile* cached_server_profile(std::string_view domain);
+    void acquire_s2c_batch(Client& client) noexcept;
+    void release_s2c_batch(Client& client) noexcept;
     void feed_client_tls(Client& client, std::span<const std::uint8_t> wire, Time now);
     void client_tls_ready(Client& client, Time now);
     // pick_server_hello_delay() with a fresh random draw (none when no delay
@@ -2443,18 +2557,53 @@ struct Runtime::Impl {
     // Media shaping classes of a connection to signed DC `dc`.
     void assign_media_classes(Client& client, std::int16_t dc) noexcept;
     void set_counted_active(Client& client, bool active) noexcept;
-    // Hot path: one add, plus one shared increment when a limited connection
-    // becomes active.
+    void mark_dirty(Client& client) noexcept {
+        if (client.in_dirty_list || client.token == 0) return;
+        try {
+            dirty_clients_.push_back(client.token);
+            client.in_dirty_list = true;
+        } catch (...) {
+        }
+    }
+    void mark_untrimmed(Client& client) noexcept {
+        if (client.in_untrimmed_list || client.token == 0) return;
+        try {
+            untrimmed_clients_.push_back(client.token);
+            client.in_untrimmed_list = true;
+        } catch (...) {
+        }
+    }
+    void mark_rate_tracked(Client& client) noexcept {
+        if (client.in_rate_tracked || client.token == 0) return;
+        try {
+            rate_tracked_clients_.push_back(client.token);
+            client.in_rate_tracked = true;
+        } catch (...) {
+        }
+    }
+    void forget_client_gauges(Client& client) noexcept;
+
+    // Hot path: one add, plus a read-mostly check before calling rate_limited().
     void note_activity(Client& client, std::size_t bytes) noexcept {
         client.window_bytes += bytes;
-        if (!client.counted_active && rate_limited(client)) set_counted_active(client, true);
+        mark_dirty(client);
+        if (!client.counted_active &&
+            (client.has_user_rate_limit ||
+             ((client.media[0] || client.media[1]) &&
+              shared_->media_shaping_active.load(std::memory_order_relaxed)))) {
+            if (rate_limited(client)) set_counted_active(client, true);
+        }
     }
     // Hot path: per-user payload accounting, batched per connection. Shared
     // UserMetrics counters are written once per kPayloadFlushBytes, by the 1 Hz
-    // client pass (before sweep_user_policy) and by close_client.
-    static void add_payload(Client& client, control::Direction direction,
-                            std::uint64_t bytes) noexcept {
-        if (client.payload_pending.add(direction, bytes)) flush_payload(client);
+    // dirty-client pass (before sweep_user_policy) and by close_client.
+    void add_payload(Client& client, control::Direction direction,
+                     std::uint64_t bytes) noexcept {
+        if (client.payload_pending.add(direction, bytes)) {
+            flush_payload(client);
+        } else if (bytes != 0) {
+            mark_dirty(client);
+        }
     }
     static void flush_payload(Client& client) noexcept {
         client.payload_pending.flush(client.metrics.get());
@@ -2646,6 +2795,22 @@ struct Runtime::Impl {
     bool reuse_port_{false};
     bool signal_owner_{true};
     protocol::RandomFn random_;
+    // Fast CSPRNG-seeded per-reactor PRNG for non-secret S2C transport padding
+    // (0..15 random bytes per MTProto frame). All cryptographic secrets/nonces
+    // continue to use `random_` (OpenSSL CSPRNG).
+    protocol::RandomFn s2c_pad_random_;
+    // Worker-local snapshot of MaskingResolver::server_profiles(), refreshed
+    // only when MaskingResolver::profiles_version() changes (~once per 6 h).
+    std::uint64_t server_profiles_version_{0};
+    std::unordered_map<std::string, detail::MaskingResolver::ServerProfile,
+                       detail::TransparentStringHash, detail::TransparentStringEqual>
+        server_profiles_cache_;
+    // Warm staging buffers reused across finish_s2c_batch() / deliver_payload()
+    // so media answers do not malloc/free per client per read_me().
+    static constexpr std::size_t kS2cBatchPoolMax = 64;
+    static constexpr std::size_t kS2cBatchPoolMaxBuf = 64U * 1024U;
+    std::vector<std::vector<std::uint8_t>> s2c_batch_pool_;
+    std::size_t s2c_batch_pool_bytes_{0};
     // Pre-generated ServerHello X25519 public keys (kX25519PoolSize), topped
     // up by housekeeping; each is used for exactly one handshake.
     std::vector<std::array<std::uint8_t, 32>> x25519_pool_;
@@ -2676,7 +2841,13 @@ struct Runtime::Impl {
     std::vector<WebStreamHandoff> inbox_;
     bool inbox_closed_{false};
 
-    std::unordered_map<std::uint64_t, Target> targets_;
+    struct TargetSlot {
+        Target target{};
+        std::uint32_t generation{1};  // never 0 so packed token is never 0
+        bool occupied{false};
+    };
+    std::vector<TargetSlot> target_slots_;
+    std::vector<std::uint32_t> target_free_;
     std::unordered_map<std::uint64_t, std::unique_ptr<Client>> clients_;
     // Recycled Client objects. Ownership is owned here; entries are deleted by
     // release_client_pool() during finalization.
@@ -2690,7 +2861,7 @@ struct Runtime::Impl {
     // Stable identity for deferred failures and deadline/target lookups. Raw
     // pointers are valid while the owning DcPool holds the connection.
     std::unordered_map<std::uint64_t, MeConn*> me_by_token_;
-    std::unordered_map<detail::ConnId, std::uint64_t, detail::ConnIdHash> clients_by_conn_;
+    std::unordered_map<detail::ConnId, Client*, detail::ConnIdHash> clients_by_conn_;
 
     Deadlines deadlines_;
 
@@ -2724,6 +2895,7 @@ struct Runtime::Impl {
     std::vector<protocol::crypto::HmacSha256Key> hello_keys_;
     std::vector<const protocol::crypto::HmacSha256Key*> hello_key_ptrs_;
     std::vector<const control::UserRecord*> hello_key_users_;
+    std::vector<std::shared_ptr<control::UserMetrics>> hello_key_metrics_;
     // Per key: the expected SNI (lowercase, no trailing dot; empty = any),
     // the user name hash (hints), and the duplicate-secret chain in snapshot
     // order (first key with this secret, next key with it or npos).
@@ -2739,6 +2911,7 @@ struct Runtime::Impl {
     struct RawKey {
         std::array<std::uint8_t, 16> secret{};
         const control::UserRecord* user{nullptr};
+        std::shared_ptr<control::UserMetrics> metrics;
         std::uint64_t name_hash{0};
     };
     std::vector<RawKey> raw_keys_;
@@ -2770,6 +2943,17 @@ struct Runtime::Impl {
 
     std::size_t budget_used_{0};
     std::size_t shared_accounted_{0};
+    std::uint64_t clients_queued_bytes_{0};
+    std::uint64_t clients_pending_write_bytes_{0};
+    std::uint64_t clients_relay_bytes_{0};
+    std::map<std::int16_t, std::uint64_t> direct_active_counts_;
+    std::vector<std::uint64_t> dirty_clients_;
+    std::vector<std::uint64_t> dirty_batch_;
+    std::vector<std::uint64_t> untrimmed_clients_;
+    std::vector<std::uint64_t> untrimmed_remaining_;
+    std::vector<std::uint64_t> rate_tracked_clients_;
+    std::vector<std::uint64_t> rate_tracked_remaining_;
+    bool last_media_shaping_active_{false};
     std::size_t client_count_{0};
     std::size_t handshake_count_{0};
 

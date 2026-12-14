@@ -144,6 +144,10 @@ void Runtime::Impl::load_client_policy(Client& client, const control::UserRecord
         client.media_policy_set[index] = media[index].has_value();
         client.media_policy[index] = media[index].value_or(0);
     }
+    client.has_user_rate_limit = client.policy_up != 0 || client.policy_down != 0 ||
+                                 (client.media_policy_set[0] && client.media_policy[0] != 0) ||
+                                 (client.media_policy_set[1] && client.media_policy[1] != 0);
+    if (client.has_user_rate_limit) mark_rate_tracked(client);
     recompute_rate_share(client);
     load_client_ad_tag(client, user);
 }
@@ -156,6 +160,10 @@ void Runtime::Impl::load_client_ad_tag(Client& client, const control::UserRecord
     // A changed tag list (new generation) or a user moved to another pool
     // draws again on the next reload.
     auto& pool = stats_.pool();
+    if (!pool.active()) {
+        if (client.pool_generation != 0) release_pool_tag(client);
+        return;
+    }
     try {
         const std::uint64_t generation = pool.generation(client.user_name);
         if (client.pool_generation != 0 && client.pool_generation != generation) {
@@ -275,6 +283,7 @@ void Runtime::Impl::recompute_rate_share(Client& client) noexcept {
     client.rate_down = rate[1];
     client.burst_up = burst[0];
     client.burst_down = burst[1];
+    if (client.rate_up != 0 || client.rate_down != 0) mark_rate_tracked(client);
     if (client.metrics && client.counted_active) {
         client.metrics->set_rate_share(control::Direction::client_to_server, heavy_rate[0]);
         client.metrics->set_rate_share(control::Direction::server_to_client, heavy_rate[1]);
@@ -312,7 +321,10 @@ void Runtime::Impl::set_counted_active(Client& client, bool active) noexcept {
     }
     // A newly active connection takes its share right away; the others of
     // the user adjust on the next 1 Hz pass.
-    if (active) recompute_rate_share(client);
+    if (active) {
+        mark_rate_tracked(client);
+        recompute_rate_share(client);
+    }
 }
 
 bool Runtime::Impl::rate_share_stale(const Client& client) const noexcept {
