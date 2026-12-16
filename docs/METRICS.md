@@ -226,6 +226,8 @@ IPv6 считаются по `/64`. «Видели» (`seen`) — адрес п�
 | `mtdd_web_decoy_requests_total` | counter | Запросы, переданные сайту-приманке |
 | `mtdd_web_local_404_total` | counter | Запросы с подлинными учётными данными, получившие локальный 404 |
 | `mtdd_web_local_404_reasons_total{reason}` | counter | Причины локального 404: `session_gone`, `bootstrap_spent`, `ws_taken`, `bad_request`, `leak` |
+| `mtdd_web_ws_errors_total{cause}` | counter | Разбивка завершений `ws_error`: `reset` (ECONNRESET), `timeout` (ETIMEDOUT), `broken_pipe` (EPIPE), `read`, `write`, `hangup` (прочие EPOLLERR/HUP), `h2_stream` (локальный канал HTTP/2), `watch` (ошибка регистрации epoll), `other`. Успешное возобновление не считается завершением |
+| `mtdd_web_session_gone_total{request}` | counter | Разбивка `session_gone` по запросам: `ws_4404` (новый мост, Upgrade и закрытие с кодом 4404), `ws_404`, `up`, `down`, `delete`, `other`. Повторы считаются отдельно |
 
 Подробно о сессиях и причинах — в [web-proxy.md](web-proxy.md#сессия-и-потоки).
 

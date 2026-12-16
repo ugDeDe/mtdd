@@ -2339,6 +2339,14 @@ std::string Statistics::prometheus_text() const {
       append_metric(out, "mtdd_web_session_ends_total",
                     "reason=\"" + escape_label(reason) + "\"", count);
     }
+    for (const auto& [cause, count] : web->ws_errors) {
+      append_metric(out, "mtdd_web_ws_errors_total",
+                    "cause=\"" + escape_label(cause) + "\"", count);
+    }
+    for (const auto& [request, count] : web->session_gone) {
+      append_metric(out, "mtdd_web_session_gone_total",
+                    "request=\"" + escape_label(request) + "\"", count);
+    }
     for (const auto& [reason, count] : web->local_404_reasons) {
       append_metric(out, "mtdd_web_local_404_reasons_total",
                     "reason=\"" + escape_label(reason) + "\"", count);

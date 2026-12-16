@@ -312,6 +312,8 @@ struct AtomicCounters {
     std::atomic<std::uint64_t> stripe_retired{0};
     std::atomic<std::uint64_t> stripe_frozen{0};
     std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(SessionEnd::count)> session_ends{};
+    std::array<std::atomic<std::uint64_t>, kWsErrorNames.size()> ws_errors{};
+    std::array<std::atomic<std::uint64_t>, kGoneRequestNames.size()> session_gone{};
     std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(Miss::count)> misses{};
 };
 
@@ -468,6 +470,7 @@ struct Loop {
         std::size_t handoff{0};
         Miss miss{Miss::bad_request};  // why api_route() refused
         SessionEnd end{SessionEnd::ws_error};  // why a WebSocket drop ends its session
+        WsError ws_error{WsError::other};
         // Parked /down.
         SessionEntry* session{nullptr};
         std::uint64_t cursor{0};
@@ -605,6 +608,7 @@ struct Loop {
         // carrier_end says why the last one went, for the session end count.
         bool resumable{false};
         SessionEnd carrier_end{SessionEnd::ws_error};
+        WsError ws_error{WsError::other};
         // The carrier is HTTPS requests: v1 (X-Up-Seq / X-Down-Cursor) or the
         // v2 messages after a WebSocket (X-Carrier: v2). Never both.
         bool http_v1{false};
@@ -708,6 +712,7 @@ struct Loop {
         const std::error_code error(errno, std::generic_category());
         // drop() can destroy a session still in use by the calling pump.
         conn.watch_failed = true;
+        conn.ws_error = WsError::watch;
         failed_watches.push_back(conn.id);
         std::cerr << "mtdd: web gateway: epoll_ctl rearm fd " << fd << ": " << error.message() << "\n";
     }
@@ -974,6 +979,15 @@ struct Loop {
         drive_h2(conn);
     }
 
+    static WsError socket_error(const Conn& conn, int error, WsError fallback) {
+        // An h2 stream uses a local socket pair, not the peer's TCP socket.
+        if (conn.via_h2) return WsError::h2_stream;
+        if (error == ECONNRESET) return WsError::reset;
+        if (error == ETIMEDOUT) return WsError::timeout;
+        if (error == EPIPE) return WsError::broken_pipe;
+        return fallback;
+    }
+
     void on_conn(Conn& conn, std::uint32_t events, Clock::time_point now) {
         if (conn.state == Conn::State::h2) {
             on_h2(conn, events, now);
@@ -984,6 +998,12 @@ struct Loop {
             return;
         }
         if ((events & (EPOLLERR | EPOLLHUP)) != 0) {
+            if (conn.state == Conn::State::websocket) {
+                int error = 0;
+                socklen_t length = sizeof(error);
+                (void)::getsockopt(conn.fd.get(), SOL_SOCKET, SO_ERROR, &error, &length);
+                conn.ws_error = socket_error(conn, error, WsError::hangup);
+            }
             drop(conn);
             return;
         }
@@ -1016,6 +1036,7 @@ struct Loop {
             }
             if (errno == EINTR) continue;
             if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                conn.ws_error = socket_error(conn, errno, WsError::read);
                 drop(conn);
                 return;
             }
@@ -1411,6 +1432,16 @@ struct Loop {
     }
 
     void local_404(Conn& conn, bool keep_alive, Miss why = Miss::bad_request) {
+        if (why == Miss::session_gone) {
+            const std::string_view path = conn.request.target;
+            GoneRequest kind = GoneRequest::other;
+            if (path.ends_with("/api/v1/ws")) kind = GoneRequest::ws_404;
+            else if (path.ends_with("/api/v1/up")) kind = GoneRequest::up;
+            else if (path.ends_with("/api/v1/down")) kind = GoneRequest::down;
+            else if (conn.request.method == "DELETE" && path.ends_with("/api/v1/session"))
+                kind = GoneRequest::delete_session;
+            counters.session_gone[static_cast<std::size_t>(kind)].fetch_add(1, std::memory_order_relaxed);
+        }
         counters.local_404.fetch_add(1, std::memory_order_relaxed);
         counters.misses[static_cast<std::size_t>(why)].fetch_add(1, std::memory_order_relaxed);
         HttpResponse response;
@@ -2092,6 +2123,7 @@ struct Loop {
         }
         counters.local_404.fetch_add(1, std::memory_order_relaxed);
         counters.misses[static_cast<std::size_t>(Miss::session_gone)].fetch_add(1, std::memory_order_relaxed);
+        counters.session_gone[static_cast<std::size_t>(GoneRequest::ws_4404)].fetch_add(1, std::memory_order_relaxed);
         HttpResponse response;
         response.status = 101;
         response.headers = {{"Upgrade", "websocket"},
@@ -2876,6 +2908,7 @@ struct Loop {
         session.logic->orphan(conn.id);
         if (session.stripes.empty()) {
             session.carrier_end = why;
+            session.ws_error = conn.ws_error;
             session.last_seen = Clock::now();
         }
         queue_pump(session);
@@ -3168,6 +3201,9 @@ struct Loop {
 #endif
         if (session.rtc_bridge >= 0)
             counters.rtc_bridges_live[static_cast<std::size_t>(session.rtc_bridge)].fetch_sub(1, std::memory_order_relaxed);
+        if (why == SessionEnd::ws_error) {
+            counters.ws_errors[static_cast<std::size_t>(session.ws_error)].fetch_add(1, std::memory_order_relaxed);
+        }
         counters.session_ends[static_cast<std::size_t>(why)].fetch_add(1, std::memory_order_relaxed);
         session.logic->close_all();  // drops every stream through the hook
         if (session.parked != nullptr) {
@@ -3397,6 +3433,7 @@ struct Loop {
             }
             if (sent < 0 && errno == EINTR) continue;
             if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+            conn.ws_error = socket_error(conn, sent < 0 ? errno : 0, WsError::write);
             drop(conn);
             return;
         }
@@ -3452,6 +3489,7 @@ struct Loop {
                 stripe_detach(*session, conn, conn.end);
             } else if (session->ws == &conn) {
                 session->ws = nullptr;
+                session->ws_error = conn.ws_error;
                 if (session->resumable) {
                     // v2: the bridge reconnects within web.reconnect_grace.
                     session->carrier_end = conn.end;
@@ -3581,7 +3619,11 @@ struct Loop {
         for (const auto& token : expired) {
             const auto found = sessions.find(token);
             if (found == sessions.end()) continue;
-            close_session(token, found->second->resumable ? found->second->carrier_end : SessionEnd::https_idle);
+            // v2 HTTPS is resumable too. Its inactivity is not a failure of
+            // the WebSocket it replaced (there may never have been one).
+            const auto& session = *found->second;
+            close_session(token, session.resumable && !session.http_v2
+                                     ? session.carrier_end : SessionEnd::https_idle);
         }
         for (auto& [id, conn_ptr] : conns) {
             Conn& conn = *conn_ptr;
@@ -3889,6 +3931,10 @@ GatewayCounters Gateway::counters() const {
         out.session_ends[i] = c.session_ends[i].load(std::memory_order_relaxed);
     }
     for (std::size_t i = 0; i < out.misses.size(); ++i) out.misses[i] = c.misses[i].load(std::memory_order_relaxed);
+    for (std::size_t i = 0; i < out.ws_errors.size(); ++i)
+        out.ws_errors[i] = c.ws_errors[i].load(std::memory_order_relaxed);
+    for (std::size_t i = 0; i < out.session_gone.size(); ++i)
+        out.session_gone[i] = c.session_gone[i].load(std::memory_order_relaxed);
     return out;
 }
 

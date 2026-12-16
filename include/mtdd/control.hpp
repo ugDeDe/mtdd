@@ -1031,6 +1031,8 @@ class Statistics {
     uint64_t stripe_frozen{0};      // striped sockets left with an unacked batch
     // (reason, count): why sessions ended and why a 404 was local.
     std::vector<std::pair<std::string, uint64_t>> session_ends;
+    std::vector<std::pair<std::string, uint64_t>> ws_errors;
+    std::vector<std::pair<std::string, uint64_t>> session_gone;
     std::vector<std::pair<std::string, uint64_t>> local_404_reasons;
   };
   using WebLister = std::function<WebStats()>;

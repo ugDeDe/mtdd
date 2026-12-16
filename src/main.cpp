@@ -440,6 +440,12 @@ int serve(const mtdd::Config& config, const std::filesystem::path& config_path) 
             for (std::size_t i = 0; i < c.session_ends.size(); ++i) {
                 out.session_ends.emplace_back(mtdd::web::kSessionEndNames[i], c.session_ends[i]);
             }
+            for (std::size_t i = 0; i < c.ws_errors.size(); ++i) {
+                out.ws_errors.emplace_back(mtdd::web::kWsErrorNames[i], c.ws_errors[i]);
+            }
+            for (std::size_t i = 0; i < c.session_gone.size(); ++i) {
+                out.session_gone.emplace_back(mtdd::web::kGoneRequestNames[i], c.session_gone[i]);
+            }
             for (std::size_t i = 0; i < c.misses.size(); ++i) {
                 out.local_404_reasons.emplace_back(mtdd::web::kMissNames[i], c.misses[i]);
             }

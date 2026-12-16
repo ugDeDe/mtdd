@@ -57,6 +57,14 @@ inline constexpr std::array<const char*, static_cast<std::size_t>(SessionEnd::co
     "ws_closed", "ws_error", "ws_ping_timeout", "ws_protocol", "deleted",
     "https_idle", "revoked", "protocol_error", "shutdown", "ws_stalled"};
 
+// Terminal session errors, not every socket replaced by a successful resume.
+enum class WsError : std::uint8_t { reset, timeout, broken_pipe, read, write, hangup, h2_stream, watch, other, count };
+inline constexpr std::array<const char*, static_cast<std::size_t>(WsError::count)> kWsErrorNames{
+    "reset", "timeout", "broken_pipe", "read", "write", "hangup", "h2_stream", "watch", "other"};
+enum class GoneRequest : std::uint8_t { ws_4404, ws_404, up, down, delete_session, other, count };
+inline constexpr std::array<const char*, static_cast<std::size_t>(GoneRequest::count)> kGoneRequestNames{
+    "ws_4404", "ws_404", "up", "down", "delete", "other"};
+
 // Why an authentic credential got the local 404.
 enum class Miss : std::uint8_t {
     session_gone,     // a session token whose session has ended
@@ -170,6 +178,8 @@ struct GatewayCounters {
     std::uint64_t stripe_retired{0};  // striped sockets closed at their volume limit
     std::uint64_t stripe_frozen{0};   // striped sockets left with an unacked batch (web.stripe_resend_ms)
     std::array<std::uint64_t, static_cast<std::size_t>(SessionEnd::count)> session_ends{};
+    std::array<std::uint64_t, kWsErrorNames.size()> ws_errors{};
+    std::array<std::uint64_t, kGoneRequestNames.size()> session_gone{};
     std::array<std::uint64_t, static_cast<std::size_t>(Miss::count)> misses{};
 };
 

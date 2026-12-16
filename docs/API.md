@@ -533,6 +533,11 @@ POST /v1/pool
 
 ## Статистика
 
+При включённом WEB `GET /v1/web` возвращает `data.stats.ws_errors`
+с разбивкой завершений `ws_error` по причинам и `data.stats.session_gone`
+с разбивкой обращений к отсутствующим сессиям по типам запросов.
+Значения ключей описаны в [METRICS.md](METRICS.md).
+
 `GET /v1/status` содержит в `data` накопительные счётчики
 `quota_checkpoint_failures`, `metadata_refresh_failures` и `metadata_ipv6_failures`
 ([описание](METRICS.md)).

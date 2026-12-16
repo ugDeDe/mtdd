@@ -600,7 +600,9 @@ struct ControlServer::Impl {
       json ends = json::object();
       for (const auto& [reason, count] : web->session_ends) ends[reason] = count;
       data["stats"]["session_ends"] = std::move(ends);
-      for (const auto& [name, list] : {std::pair{"rtc_bridges", &web->rtc_bridges},
+      for (const auto& [name, list] : {std::pair{"ws_errors", &web->ws_errors},
+                                       std::pair{"session_gone", &web->session_gone},
+                                       std::pair{"rtc_bridges", &web->rtc_bridges},
                                        std::pair{"rtc_bridges_live", &web->rtc_bridges_live},
                                        std::pair{"rtc_channels_live", &web->rtc_channels_live},
                                        std::pair{"rtc_bridge_ends", &web->rtc_bridge_ends},

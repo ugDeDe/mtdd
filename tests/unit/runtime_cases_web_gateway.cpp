@@ -677,6 +677,7 @@ TEST(WebGateway, WebSocketCarrierRelaysAStreamAndEndsWithTheSocket) {
     const auto counters = h.gateway->counters();
     EXPECT_EQ(counters.session_ends[static_cast<std::size_t>(mtdd::web::SessionEnd::ws_closed)], 1U);
     EXPECT_EQ(counters.misses[static_cast<std::size_t>(mtdd::web::Miss::session_gone)], 1U);
+    EXPECT_EQ(counters.session_gone[static_cast<std::size_t>(mtdd::web::GoneRequest::up)], 1U);
 }
 
 namespace {
@@ -1441,6 +1442,49 @@ TEST(WebGateway, WebSocketV2RotationWithAStaleAckKeepsTheSession) {
     ::close(fd);
 }
 
+TEST(WebGateway, IdleHttpsTakeoverDoesNotInheritWebSocketError) {
+    Harness h([](mtdd::WebConfig& web) { web.reconnect_grace = 1s; });
+    Front front(h.gateway->port());
+    Response created;
+    const auto token = h.create(front, h.bridge(front), created);
+    ASSERT_FALSE(token.empty());
+    Bytes carry;
+    mtdd::io::UniqueFd fd(open_v2(h.gateway->port(), token, 0, carry));
+    ASSERT_TRUE(fd.valid());
+    Response up;
+    ASSERT_TRUE(front.request("POST", "/api/v1/up",
+                              {{"Authorization", "Bearer " + token}, {"X-Carrier", "v2.1"},
+                               {"Content-Type", "application/octet-stream"}},
+                              v2_framed({v2_batch(1, 0, frame_bytes(FrameType::open, 5))}), up));
+    ASSERT_EQ(up.status, 200);
+    ASSERT_EQ(h.gateway->counters().https_resumes, 1U);
+    ASSERT_TRUE(wait_for([&] {
+        return h.gateway->counters().session_ends[static_cast<std::size_t>(
+                   mtdd::web::SessionEnd::https_idle)] == 1;
+    }, 5000ms));
+    EXPECT_EQ(h.gateway->counters().session_ends[static_cast<std::size_t>(
+                  mtdd::web::SessionEnd::ws_error)], 0U);
+}
+
+TEST(WebGateway, AbortedWebSocketCountsOneTerminalReset) {
+    Harness h([](mtdd::WebConfig& web) { web.reconnect_grace = 1s; });
+    Front front(h.gateway->port());
+    Response created;
+    const auto token = h.create(front, h.bridge(front), created);
+    Bytes carry;
+    mtdd::io::UniqueFd fd(open_v2(h.gateway->port(), token, 0, carry));
+    ASSERT_TRUE(fd.valid());
+    const linger abortive{1, 0};
+    ASSERT_EQ(::setsockopt(fd.get(), SOL_SOCKET, SO_LINGER, &abortive, sizeof(abortive)), 0);
+    fd.close();
+    ASSERT_TRUE(wait_for([&] {
+        return h.gateway->counters().session_ends[static_cast<std::size_t>(
+                   mtdd::web::SessionEnd::ws_error)] == 1;
+    }, 5000ms));
+    const auto counters = h.gateway->counters();
+    EXPECT_EQ(counters.ws_errors[static_cast<std::size_t>(mtdd::web::WsError::reset)], 1U);
+}
+
 TEST(WebGateway, WebSocketV2SessionEndsWhenNoSocketReturns) {
     Harness h([](mtdd::WebConfig& web) { web.reconnect_grace = 1s; });
     Front front(h.gateway->port());
@@ -1471,6 +1515,8 @@ TEST(WebGateway, WebSocketV2SessionEndsWhenNoSocketReturns) {
     EXPECT_EQ(payload, (Bytes{0x11, 0x34}));
     ::close(gone);
     EXPECT_EQ(h.gateway->counters().misses[static_cast<std::size_t>(mtdd::web::Miss::session_gone)], 1U);
+    EXPECT_EQ(h.gateway->counters().session_gone[static_cast<std::size_t>(
+                  mtdd::web::GoneRequest::ws_4404)], 1U);
     // An older bridge (no "tproxy-gone") gets the plain 404: a 101 would
     // look like a working socket to it and it would retry at once.
     int status = 0;
