@@ -448,9 +448,11 @@ PY
 }
 
 token_read() {
-    local token
-    token=$(sed -n 's/^\(export \)\{0,1\}MTDD_API_TOKEN=\([A-Za-z0-9]\{32,512\}\)$/\2/p' "$MTDD_CREDS" | head -1)
-    [[ -n $token ]] || { err "В $MTDD_CREDS нет корректного MTDD_API_TOKEN"; return 1; }
+    local name token
+    name=$(cfg_get api_token_env MTDD_API_TOKEN) || return 1
+    [[ $name =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]] || return 1
+    token=$(LC_ALL=C sed -nE "s/^(export +)?${name}=([[:graph:]]{32,512})$/\\2/p" "$MTDD_CREDS" | tail -1)
+    [[ -n $token ]] || { err "В $MTDD_CREDS нет корректного $name"; return 1; }
     printf '%s' "$token"
 }
 
@@ -2801,7 +2803,7 @@ run_installer_channel() { # обновление бинарника из мен�
     channel_set=1
     printf '\n'
     set +e
-    (run_install)
+    (set -e; run_install)
     local rc=$?
     set -e
     ((rc == 0)) || warn "Обновление завершилось с ошибкой (код $rc)"
@@ -3131,6 +3133,91 @@ download_and_stage() {
     install -m 0755 "$work/$asset" "$staged"
 }
 
+wait_for_mtdd_health() {
+    local attempt response consecutive=0
+    for attempt in 1 2 3 4 5; do
+        if systemctl is-active --quiet "$MTDD_SERVICE" &&
+            response=$(api GET /v1/health 2>/dev/null) &&
+            python3 -c 'import json, sys
+doc = json.load(sys.stdin)
+sys.exit(not (doc.get("ok", True) is True and doc["data"]["status"] == "ok"))' \
+                <<<"$response" 2>/dev/null; then
+            consecutive=$((consecutive + 1))
+            if ((consecutive >= 2)); then return 0; fi
+        else
+            consecutive=0
+        fi
+        if ((attempt < 5)); then sleep 1; fi
+    done
+    return 1
+}
+
+# Keep only installer-owned files. The running service may still be writing
+# users, quotas and other state; never overwrite those with a stale snapshot.
+begin_update() {
+    local path index
+    update_files=("$MTDD_BIN" "$MTDD_CONF" "$MTDD_CREDS" "$MTDD_UNIT" "$MTDD_CTL")
+    if [[ -n $modes ]]; then
+        update_files+=("$MTDD_CADDY_FILE" "$MTDD_CADDY_SNIPPET"
+            "$MTDD_WEB_TLS"/{key,cert}.pem "$MTDD_OWN_TLS"/{key,cert}.pem
+            "$MTDD_CERT_SYNC" "$MTDD_OWN_CERT_SYNC"
+            "/etc/systemd/system/$MTDD_CERT_UNIT".{service,path,timer}
+            "/etc/systemd/system/$MTDD_OWN_CERT_UNIT".{service,path,timer})
+    fi
+    mkdir -m 0700 "$work/previous"
+    for index in "${!update_files[@]}"; do
+        path=${update_files[index]}
+        if [[ -e $path || -L $path ]]; then
+            cp -a -- "$path" "$work/previous/$index"
+        fi
+    done
+    update_pending=1
+}
+
+restore_update_file() {
+    local path=$1 saved="$work/previous/$2" dir
+    if [[ ! -e $saved && ! -L $saved ]]; then
+        rm -f -- "$path"
+        return
+    fi
+    # Rename on the target filesystem, including for a running executable.
+    dir=$(mktemp -d "${path%/*}/.rollback.XXXXXXXX") || return 1
+    if ! cp -a -- "$saved" "$dir/file" || ! mv -fT -- "$dir/file" "$path"; then
+        rm -rf -- "$dir"
+        return 1
+    fi
+    rmdir "$dir"
+}
+
+finish_install() {
+    local rc=$1 index failed=0
+    rm -f -- "$staged" "${config_candidate:-}" "${modes_candidate:-}" || true
+    if ((update_pending)); then
+        err 'Обновление не удалось. Возвращаю предыдущую версию mtdd…'
+        for index in "${!update_files[@]}"; do
+            restore_update_file "${update_files[index]}" "$index" || failed=1
+        done
+        if ((failed)); then
+            err "Не удалось восстановить все файлы. Резервная копия: $work/previous"
+            exit 1
+        fi
+        if [[ -n $modes ]]; then
+            systemctl daemon-reload || warn 'Не удалось перечитать файлы systemd'
+            systemctl reload caddy 2>/dev/null || true
+        fi
+        if ((restart_pending)); then
+            if systemctl daemon-reload && systemctl restart "$MTDD_SERVICE" && wait_for_mtdd_health; then
+                ok 'Предыдущая версия mtdd восстановлена и работает.'
+            else
+                err 'Файлы восстановлены, но служба не прошла проверку. См. journalctl -u mtdd -n 50'
+            fi
+        fi
+        rc=1
+    fi
+    rm -rf -- "$work"
+    exit "$rc"
+}
+
 run_install() {
     init_base_url
     banner 'установка прокси · MTProto · FakeTLS · WEB'
@@ -3251,6 +3338,12 @@ run_install() {
     step "Публичный адрес для ссылок: $public_host${public_port:+:$public_port}"
 
     download_and_stage
+    update_pending=0
+    restart_pending=0
+    config_candidate=
+    modes_candidate=
+    trap 'finish_install "$?"' EXIT
+    if ((!fresh)); then begin_update; fi
     # Менеджер ставим сразу после проверки бинарника: сбой запуска службы ниже
     # (set -e) не должен оставить сервер без mtdd-ctl.
     install_launcher_copy
@@ -3320,17 +3413,14 @@ PY
     if [[ -n $modes ]]; then
         mode_sites_setup
         if ((!fresh)); then
-            local modes_candidate
             modes_candidate=$(mktemp /etc/mtdd/.config.XXXXXXXX)
             write_mode_config "$MTDD_CONF" "$modes_candidate"
             chown root:mtdd "$modes_candidate"
             chmod 0640 "$modes_candidate"
             mv -f -- "$modes_candidate" "$MTDD_CONF"
-            if [[ $selfsteal_state == 0 ]]; then own_cert_sync_remove; fi
         fi
     fi
     config_candidate=$(mktemp /etc/mtdd/.config.XXXXXXXX)
-    trap 'rm -rf -- "$work"; rm -f -- "$staged" "$config_candidate"' EXIT
     # Отдельные токены read/metrics и файл расхода квот знает только новый бинарник:
     # сначала пробуем конфиг с ними, при отказе (старый канал) — без них.
     local scoped
@@ -3408,10 +3498,16 @@ ReadWritePaths=/var/lib/mtdd
 [Install]
 WantedBy=multi-user.target
 EOF
+    restart_pending=1
     systemctl daemon-reload
     step 'Запускаю службу systemd…'
     systemctl enable --now "$MTDD_SERVICE"
-    if ((!fresh)); then systemctl restart "$MTDD_SERVICE"; fi
+    if ((!fresh)); then
+        systemctl restart "$MTDD_SERVICE" || die 'Не удалось перезапустить службу mtdd'
+        wait_for_mtdd_health || die 'Служба mtdd не прошла проверку /v1/health'
+        update_pending=0
+        if [[ -n $modes && $selfsteal_state == 0 ]]; then own_cert_sync_remove; fi
+    fi
     section 'Готово · ссылки для Telegram'
     ok "Бинарник: $channel · служба: mtdd"
     warn 'Ссылки содержат секреты. Передавайте их только своим пользователям.'

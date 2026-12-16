@@ -332,7 +332,13 @@ printf 'dev\nee\nexample.org\n00112233445566778899aabbccddeeff\n14443\nalice\n' 
         systemctl.write_text("#!/bin/sh\nexit 0\n")
         systemctl.chmod(0o755)
         curl = sandbox / "commands/curl"
-        curl.write_text("#!/bin/sh\ncase \"$*\" in *api.ipify.org*) printf '8.8.8.8';; *) exec /usr/bin/curl \"$@\";; esac\n")
+        curl.write_text("""#!/bin/sh
+case "$*" in
+    */v1/health) echo '{"ok":true,"data":{"status":"ok"}}';;
+    *api.ipify.org*) printf '8.8.8.8';;
+    *) exec /usr/bin/curl "$@";;
+esac
+""")
         curl.chmod(0o755)
         env = os.environ.copy()
         env["MTDD_TEST_SANDBOX"] = str(sandbox)
@@ -479,7 +485,13 @@ printf '0\n' | script -q -e -c 'bash "$MTDD_TEST_INSTALLER" menu' /dev/null
         (sandbox / "etc/group").write_text("root:x:0:\nmtdd:x:0:\n")
         commands = {
             "systemctl": "#!/bin/sh\nexit 0\n",
-            "curl": "#!/bin/sh\ncase \"$*\" in *api.ipify.org*) printf '8.8.8.8';; *) exec /usr/bin/curl \"$@\";; esac\n",
+            "curl": """#!/bin/sh
+case "$*" in
+    *api.ipify.org*) printf '8.8.8.8';;
+    */v1/health) echo '{"ok":true,"data":{"status":"ok"}}';;
+    *) exec /usr/bin/curl "$@";;
+esac
+""",
         }
         commands.update(extra_commands or {})
         for command_name, content in commands.items():
@@ -716,6 +728,133 @@ bash "$MTDD_TEST_INSTALLER" --repo example/mtdd --branch dev --base-url "$MTDD_T
                        "RTT", "Уникальные IP", "Динамика"):
             self.assertIn(marker, result.stdout)
         self.assertNotIn("\x1b[", result.stdout)
+
+
+class UpdateRollbackTest(unittest.TestCase):
+    """Run the update path with private paths and a simulated service."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = pathlib.Path(tmp.name)
+        script = INSTALLER.read_text().replace("((EUID == 0))", "true")
+        for path in ("/usr/local/bin", "/etc", "/var/lib", "/run/systemd/system"):
+            (self.root / path[1:]).mkdir(parents=True)
+            script = script.replace(path, str(self.root) + path)
+        (self.root / "install.sh").write_text(script)
+        self.files = {
+            "usr/local/bin/mtdd": "old",
+            "usr/local/bin/mtdd-ctl": "old launcher",
+            "etc/mtdd/config.json": '{"public_host":"old.example.org"}',
+            "etc/mtdd/credentials.env": "MTDD_API_TOKEN=" + "a" * 64 + "\n",
+            "etc/systemd/system/mtdd.service": "old unit",
+            "var/lib/mtdd/users.json": "existing users",
+        }
+        for name, contents in self.files.items():
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(contents)
+            path.chmod(0o755 if name.startswith("usr/") else 0o600)
+
+    def update(self, failure):
+        return subprocess.run(["bash", "-c", r'''
+MTDD_INSTALLER_SOURCE_ONLY=1 source ./install.sh
+public_host=new.example.org
+if [[ $FAIL == certificates ]]; then
+    modes=ee
+    mode_inputs_from_config() { selfsteal_state=0; }
+    mode_sites_setup() {
+        echo replaced > "$MTDD_WEB_TLS/cert.pem"
+        echo replaced > "$MTDD_OWN_TLS/cert.pem"
+    }
+    write_mode_config() { cp "$1" "$2"; }
+fi
+download_and_stage() {
+    work=$(mktemp -d ./work.XXXXXXXX)
+    staged=$work/staged
+    printf '#!/bin/sh\nexit 0\n' > "$staged"
+    chmod +x "$staged"
+}
+install_launcher_copy() { echo new > "$MTDD_CTL"; }
+getent() { return 0; }
+chown() { :; }
+install() { if [[ $1 != -d ]]; then command install "$@"; fi; }
+tune_kernel() { :; }
+tune_network() { :; }
+print_links_from_files() { :; }
+sleep() { :; }
+systemctl() {
+    if [[ $1 == restart ]]; then
+        if [[ $(cat "$MTDD_BIN") == old ]]; then
+            echo old >> restarts
+            [[ $FAIL != both ]]
+        else
+            echo new >> restarts
+            echo 'live usage' > "$MTDD_STATE/usage.json"
+            [[ $FAIL != restart && $FAIL != both && $FAIL != certificates ]]
+        fi
+    fi
+}
+curl() {
+    [[ ${!#} == */v1/health ]] || return 1
+    if [[ $FAIL == transient && $(cat "$MTDD_BIN") != old ]]; then
+        [[ ! -e first-probe ]] || return 1
+        touch first-probe
+    fi
+    if [[ $FAIL == health && $(cat "$MTDD_BIN") != old ]]; then
+        echo '{"ok":false}'
+    else
+        echo '{"ok":true,"data":{"status":"ok"}}'
+    fi
+}
+run_install
+'''], cwd=self.root, env=dict(os.environ, FAIL=failure), text=True,
+                              capture_output=True, timeout=15)
+
+    def check_rollback(self, failure):
+        result = self.update(failure)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual((self.root / "restarts").read_text(), "new\nold\n", result.stderr)
+        for name, contents in self.files.items():
+            self.assertEqual((self.root / name).read_text(), contents)
+        self.assertEqual((self.root / "etc/mtdd/credentials.env").stat().st_mode & 0o777, 0o600)
+        self.assertEqual((self.root / "var/lib/mtdd/usage.json").read_text(), "live usage\n")
+        return result
+
+    def test_restart_failure_restores_previous_installation(self):
+        self.check_rollback("restart")
+
+    def test_unhealthy_update_restores_previous_installation(self):
+        self.check_rollback("health")
+
+    def test_one_success_before_startup_failure_is_not_healthy(self):
+        self.check_rollback("transient")
+
+    def test_mode_rollback_preserves_both_certificate_copies(self):
+        for name in ("own-tls", "web-tls"):
+            path = f"etc/mtdd/{name}/cert.pem"
+            self.files[path] = name
+            (self.root / path).parent.mkdir()
+            (self.root / path).write_text(name)
+        self.check_rollback("certificates")
+
+    def test_custom_admin_token_with_punctuation_passes_health_check(self):
+        (self.root / "etc/mtdd/config.json").write_text('{"api_token_env":"CUSTOM_ADMIN"}')
+        (self.root / "etc/mtdd/credentials.env").write_text("CUSTOM_ADMIN=" + "a.b-" * 12)
+        result = self.update("")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_failed_recovery_is_reported(self):
+        result = self.check_rollback("both")
+        self.assertIn("journalctl", result.stderr)
+
+    def test_healthy_update_keeps_new_installation(self):
+        result = self.update("")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.root / "restarts").read_text(), "new\n")
+        self.assertFalse(list(self.root.glob("work.*")))
+        config = json.loads((self.root / "etc/mtdd/config.json").read_text())
+        self.assertEqual(config["public_host"], "new.example.org")
 
 
 class LauncherTest(unittest.TestCase):
