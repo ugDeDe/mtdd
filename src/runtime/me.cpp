@@ -638,15 +638,17 @@ bool Runtime::Impl::restore_me_serving_generation() {
     };
     bool restored = false;
     for (auto& [dc, pool] : me_pool_) {
-        std::vector<MeEndpoint> candidates;
-        if (!me_candidates(dc, candidates)) {
-            // The DC was dropped from the metadata: no successor can arrive, so
-            // the draining connections must expire on their hard deadline.
-            continue;
-        }
+        if (!pool.endpoint_only) continue;
         bool found = false;
         std::uint64_t generation = 0;
         for (const auto& connection : pool.conns) {
+            // A ready sibling still serves this signed DC, even if a different
+            // writer in the successor generation failed.
+            if (connection && !connection->draining &&
+                connection->state == MeConn::State::ready) {
+                found = false;
+                break;
+            }
             if (!restorable(connection)) continue;
             if (!found || connection->generation > generation) {
                 generation = connection->generation;
@@ -654,6 +656,10 @@ bool Runtime::Impl::restore_me_serving_generation() {
             }
         }
         if (!found) continue;
+        // Only look up endpoints for an actual rollback. A removed route
+        // must stay draining even before poll_metadata advances this pool.
+        std::vector<MeEndpoint> candidates;
+        if (!me_candidates(dc, candidates)) continue;
         bool promoted = false;
         for (auto& connection : pool.conns) {
             if (!restorable(connection) || connection->generation != generation) continue;

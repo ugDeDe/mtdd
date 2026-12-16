@@ -333,6 +333,13 @@ writer. `sampled` — запрос попал в выборку, `skipped` — �
 | `mtdd_worker_active_clients` | gauge | Клиенты реактора |
 | `mtdd_worker_handshakes_pending` | gauge | Рукопожатия в работе |
 | `mtdd_worker_heartbeat_age_ms` | gauge | Возраст последнего сигнала жизни реактора; растущее значение — реактор завис |
+| `mtdd_worker_epoll_wait_total` | counter | Вызовы `epoll_wait` основного реактора, включая прерванные сигналом |
+| `mtdd_worker_epoll_zero_timeout_total` | counter | Вызовы с нулевым таймаутом. Возможны при отложенной работе и при обработке очереди истёкших таймеров |
+| `mtdd_worker_epoll_no_progress_total` | counter | События только `EPOLLOUT`, после которых запись по-прежнему включена, но объём очереди клиентского сокета не изменился или готовый ME не записал ни байта. Не включает отдельные сокеты backend и внутренний epoll WEB |
+| `mtdd_worker_epoll_ctl_errors_total` | counter | Неудачные системные вызовы при смене маски основного реактора, включая исправленные повторной регистрацией |
+| `mtdd_worker_loop_lag_seconds` | gauge | Опоздание последнего 150-мс тика обслуживания, в секундах (`mtdd_worker_housekeeping_lateness_ms` / 1000) |
+| `mtdd_worker_rate_paused_clients` | gauge | Число клиентов с паузой по скорости хотя бы в одном направлении |
+| `mtdd_worker_rate_resume_scanned_total` | counter | Сколько клиентских таймеров проверено для возобновления передачи, включая проверки после возврата предоплаты |
 | `mtdd_worker_housekeeping_lateness_ms`, `mtdd_worker_housekeeping_lateness_max_ms` | gauge | Опоздание обслуживающего тика (150 мс): последнее и максимальное с запуска |
 
 С меткой `worker` и `dc`:

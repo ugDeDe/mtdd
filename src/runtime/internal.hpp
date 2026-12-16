@@ -1922,7 +1922,6 @@ struct Runtime::Impl {
         // (EPOLLIN removed); process_rate_resumes() re-arms it.
         bool rate_pause_c2s{false};
         bool rate_pause_s2c{false};
-        bool rate_listed{false};
         // Upstream (client->server) backpressure: direct_out (Direct) or the
         // undelivered c2s backlog (ME) passed its high watermark, so client
         // reads stop (EPOLLIN removed) until flush_direct()/pump_c2s() drains
@@ -2419,7 +2418,7 @@ struct Runtime::Impl {
     std::uint64_t add_target(const Target& target);
     Target* find_target(std::uint64_t token);
     void remove_target(std::uint64_t token);
-    void set_interest(std::uint64_t token, int fd, std::uint32_t& armed,
+    bool set_interest(std::uint64_t token, int fd, std::uint32_t& armed,
                       std::uint32_t desired);
     void update_client_interest(Client& client);
     void update_fallback_client_interest(Client& client);
@@ -3129,7 +3128,8 @@ struct Runtime::Impl {
     std::vector<std::uint64_t> untrimmed_remaining_;
     std::vector<std::uint64_t> rate_tracked_clients_;
     std::vector<std::uint64_t> rate_tracked_remaining_;
-    bool last_media_shaping_active_{false};
+    std::uint64_t shaping_revision_{1};
+    control::ReactorCounters loop_stats_;
     std::size_t client_count_{0};
     std::size_t handshake_count_{0};
 
@@ -3155,9 +3155,8 @@ struct Runtime::Impl {
     std::vector<std::uint64_t> deferred_closes_;
     std::vector<std::uint64_t> deferred_me_failures_;
     std::vector<std::uint64_t> paused_clients_;
-    std::vector<std::uint64_t> rate_clients_;  // tokens with a rate pause flag set
-    std::vector<std::uint64_t> rate_batch_;
-    Time next_rate_resume_{Time::max()};
+    Deadlines rate_clients_;  // Earliest pause per client, independent of idle/handshake timers.
+    bool rate_refund_pending_{false};
     std::vector<std::uint64_t> eof_clients_;
     // Scratch storage for the sweep's survivor list: swapped with eof_clients_
     // so a steady-state sweep allocates nothing.

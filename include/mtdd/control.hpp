@@ -646,10 +646,20 @@ struct MeWorkerSnapshot {
   uint64_t slow_evictions_total{0};
 };
 
+struct ReactorCounters {
+  uint64_t epoll_wait{0};
+  uint64_t epoll_zero_timeout{0};
+  uint64_t epoll_no_progress{0};
+  uint64_t epoll_ctl_errors{0};
+  uint64_t rate_resume_scanned{0};
+  uint64_t rate_paused_clients{0};
+};
+
 // Fixed per-worker diagnostics. `heartbeat_age_ms` is computed by snapshot()
 // from a monotonic timestamp the reactor publishes, so a stalled worker cannot
 // appear current just because the control thread read an old value.
 struct WorkerSnapshot {
+  ReactorCounters loop;
   uint64_t budget_used_bytes{0};
   uint64_t budget_limit_bytes{0};
   uint64_t active_clients{0};
@@ -1148,6 +1158,7 @@ class Statistics {
   // Stamps the reactor's liveness with the current monotonic clock. snapshot()
   // derives the age, so the value cannot go stale simply by being re-read.
   void set_worker_heartbeat(std::size_t worker) noexcept;
+  void set_reactor_counters(std::size_t worker, const ReactorCounters& loop) noexcept;
   // Test seam / explicit timestamp form of the same monotonic nanosecond value.
   void set_worker_heartbeat_at(std::size_t worker, uint64_t monotonic_ns) noexcept;
   // Housekeeping lateness vs. the scheduled 150 ms deadline (milliseconds).

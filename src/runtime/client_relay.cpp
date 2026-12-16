@@ -1074,6 +1074,7 @@ void Runtime::Impl::close_client(std::uint64_t token, bool record_pending_handsh
     }
     if (client.ip_counted) decrement_client_unique_ip(client);
     release_pool_tag(client);
+    if (client.rate_pause_c2s || client.rate_pause_s2c) rate_clients_.erase(token);
     refund_precharge(client);
     set_counted_active(client, false);
     // Every close (reject, policy sweep, error, shutdown via finalize()) runs

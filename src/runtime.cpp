@@ -633,9 +633,8 @@ void Runtime::Impl::run() {
 
                 // 1. Flush per-user batched payload only for clients that moved
                 //    bytes since the last tick (never touches idle clients).
-                const bool shaping_on =
-                    shared_->media_shaping_active.load(std::memory_order_relaxed);
-                const bool scan_shaping = shaping_on || last_media_shaping_active_;
+                const auto revision = shared_->media_shaping_revision.load(std::memory_order_acquire);
+                const bool scan_shaping = revision != shaping_revision_;
                 dirty_batch_.clear();
                 dirty_batch_.swap(dirty_clients_);
                 for (const std::uint64_t token : dirty_batch_) {
@@ -651,11 +650,10 @@ void Runtime::Impl::run() {
                     }
                 }
 
-                // 2. Fair-share rate limits: scan all clients only when global
-                //    media shaping is active (or just turned off); otherwise
-                //    only the small set of rate-limited clients.
+                // A live rule change can affect previously unlimited clients.
+                // Otherwise note_activity() enrolls media clients on demand.
                 if (scan_shaping) {
-                    last_media_shaping_active_ = shaping_on;
+                    shaping_revision_ = revision;
                     for (auto& [token, client] : clients_) {
                         (void)token;
                         if (client->counted_active && client->window_bytes == 0 &&
@@ -681,10 +679,8 @@ void Runtime::Impl::run() {
                         }
                         client.window_bytes = 0;
                         update_rate_demand(client);
-                        const bool still_limited = client.counted_active || client.rate_up != 0 ||
-                                                   client.rate_down != 0 ||
-                                                   client.has_user_rate_limit;
-                        if (still_limited) {
+                        if (client.counted_active || client.rate_pause_c2s || client.rate_pause_s2c ||
+                            client.precharge_down != 0 || client.has_user_rate_limit) {
                             recompute_rate_share(client);
                             rate_tracked_remaining_.push_back(token);
                         } else {
@@ -791,6 +787,8 @@ void Runtime::Impl::run() {
                     worker_index_, budget_used_, config_.global_buffer_bytes,
                     clients_.size(), handshake_count_);
                 stats_.set_worker_heartbeat(worker_index_);
+                loop_stats_.rate_paused_clients = rate_clients_.size();
+                stats_.set_reactor_counters(worker_index_, loop_stats_);
                 stats_.set_worker_housekeeping_lateness(
                     worker_index_, housekeeping_lateness_ms_,
                     housekeeping_lateness_max_ms_);
@@ -812,6 +810,8 @@ void Runtime::Impl::run() {
             process_deferred();
             const int timeout = wait_timeout_ms(now);
             const Time wait_from = ran_periodic ? Clock::now() : now;
+            ++loop_stats_.epoll_wait;
+            if (timeout == 0) ++loop_stats_.epoll_zero_timeout;
             const int count = ::epoll_wait(epoll_.get(), events.data(),
                                            static_cast<int>(events.size()), timeout);
             if (count < 0) {
@@ -927,9 +927,9 @@ void Runtime::Impl::remove_target(std::uint64_t token) {
     }
 }
 
-void Runtime::Impl::set_interest(std::uint64_t token, int fd, std::uint32_t& armed,
+bool Runtime::Impl::set_interest(std::uint64_t token, int fd, std::uint32_t& armed,
                                  std::uint32_t desired) {
-    if (desired == armed) return;
+    if (desired == armed) return true;
     epoll_event event{};
     event.events = desired;
     event.data.u64 = token;
@@ -939,10 +939,23 @@ void Runtime::Impl::set_interest(std::uint64_t token, int fd, std::uint32_t& arm
     } else if (armed == 0) {
         operation = EPOLL_CTL_ADD;
     }
-    detail::reactor_syscall_telemetry().epoll_ctl.add(worker_index_, 1);
-    if (::epoll_ctl(epoll_.get(), operation, fd, &event) == 0 || desired == 0) {
-        armed = desired;
+    const auto apply = [&](int op) {
+        detail::reactor_syscall_telemetry().epoll_ctl.add(worker_index_, 1);
+        if (::epoll_ctl(epoll_.get(), op, fd, &event) == 0) return 0;
+        ++loop_stats_.epoll_ctl_errors;
+        return errno;
+    };
+    int error = apply(operation);
+    if (error == ENOENT && operation == EPOLL_CTL_MOD) {
+        error = apply(EPOLL_CTL_ADD);
+    } else if (error == EEXIST && operation == EPOLL_CTL_ADD) {
+        error = apply(EPOLL_CTL_MOD);
+    } else if (error == ENOENT && operation == EPOLL_CTL_DEL) {
+        error = 0;
     }
+    if (error != 0) return false;
+    armed = desired;
+    return true;
 }
 
 void Runtime::Impl::update_client_interest(Client& client) {
@@ -1001,7 +1014,7 @@ void Runtime::Impl::update_client_interest(Client& client) {
         client.armed = desired;
         return;
     }
-    set_interest(client.token, client.fd.get(), client.armed, desired);
+    if (!set_interest(client.token, client.fd.get(), client.armed, desired)) defer_close(client.token);
 }
 
 void Runtime::Impl::update_me_interest(MeConn& me) {
@@ -1028,7 +1041,7 @@ void Runtime::Impl::update_me_interest(MeConn& me) {
         if (!me.budget_paused) desired |= EPOLLIN | EPOLLRDHUP;
         if (me.has_pending_out()) desired |= EPOLLOUT;
     }
-    set_interest(me.token, me.fd.get(), me.armed, desired);
+    if (!set_interest(me.token, me.fd.get(), me.armed, desired)) defer_me_failure(me);
 }
 
 void Runtime::Impl::update_listener_interest() {
@@ -1051,7 +1064,9 @@ void Runtime::Impl::update_listener_interest() {
               config_.max_connections));
     const std::uint32_t desired = accept ? EPOLLIN : std::uint32_t{0};
     if (listener_.valid()) {
-        set_interest(listener_token_, listener_.get(), listener_events_, desired);
+        if (!set_interest(listener_token_, listener_.get(), listener_events_, desired)) {
+            throw syscall_error("epoll_ctl listener");
+        }
     }
 }
 
@@ -1076,9 +1091,10 @@ int Runtime::Impl::wait_timeout_ms(Time now) const {
         const Time eof_wake = std::max(next_eof_deadline_, next_eof_sweep_);
         if (eof_wake < limit) limit = eof_wake;
     }
-    // Match the dispatch guard: an orphaned recheck cannot run and would
-    // otherwise force every subsequent epoll_wait to poll with timeout 0.
-    if (!rate_clients_.empty() && next_rate_resume_ < limit) limit = next_rate_resume_;
+    if (const auto next = rate_clients_.next()) {
+        if (rate_refund_pending_) return 0;
+        limit = std::min(limit, *next);
+    }
     if (stopping_ && shutdown_deadline_ < limit) limit = shutdown_deadline_;
     if (limit <= now) return 0;
     // Round a positive sub-millisecond delay up: truncating it to 0 would turn
@@ -1147,13 +1163,28 @@ void Runtime::Impl::handle_event(const Target& target, std::uint32_t events, Tim
     case Kind::client: {
         auto* client = static_cast<Client*>(target.object);
         if (client == nullptr) break;
+        // Only count pure writable wakes that leave the same queue blocked.
+        // A handler may close and recycle the client, so revalidate its token.
+        const bool check = events == EPOLLOUT && client->out.has_value();
+        const auto token = client->token;
+        const auto pending = check ? client->out->bytes() + client->s2c_wire.size() - client->s2c_offset : 0;
         handle_client(*client, events, now);
+        if (check && find_target(token) && (client->armed & EPOLLOUT) != 0 && client->out &&
+            client->out->bytes() + client->s2c_wire.size() - client->s2c_offset == pending) {
+            ++loop_stats_.epoll_no_progress;
+        }
         break;
     }
     case Kind::me: {
         auto* me = static_cast<MeConn*>(target.object);
         if (me == nullptr) break;
+        const auto sent = me->tx_bytes;
+        const auto token = me->token;
+        const bool check = events == EPOLLOUT && me->state == MeConn::State::ready;
         handle_me(*me, events, now);
+        if (check && find_target(token) && (me->armed & EPOLLOUT) != 0 && sent == me->tx_bytes) {
+            ++loop_stats_.epoll_no_progress;
+        }
         break;
     }
     case Kind::me_ping:

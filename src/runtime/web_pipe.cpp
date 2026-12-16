@@ -22,6 +22,7 @@ void Runtime::Impl::register_web_loop() {
     event.events = EPOLLIN;
     event.data.u64 = web_loop_token_;
     if (::epoll_ctl(epoll_.get(), EPOLL_CTL_ADD, fd, &event) != 0) {
+        ++loop_stats_.epoll_ctl_errors;
         remove_target(web_loop_token_);
         web_loop_token_ = 0;
         throw std::system_error(errno, std::generic_category(), "epoll_ctl add web loop");

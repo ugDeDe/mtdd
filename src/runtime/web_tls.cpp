@@ -11,7 +11,6 @@
 #include "internal.hpp"
 
 #include <arpa/inet.h>
-#include <sys/epoll.h>
 
 #include <algorithm>
 #include <cctype>
@@ -237,9 +236,11 @@ void Runtime::Impl::finish_tls_front(Client& client, Time now) {
         start_own_site(client, now);
         return;
     }
-    // Leave the reactor without closing the socket.
-    (void)::epoll_ctl(epoll_.get(), EPOLL_CTL_DEL, client.fd.get(), nullptr);
-    client.armed = 0;
+    // Never hand the gateway a socket still watched by this reactor.
+    if (!set_interest(token, client.fd.get(), client.armed, 0)) {
+        close_client(token, false);
+        return;
+    }
     io::UniqueFd fd = std::move(client.fd);
     const io::Endpoint peer{address_text(client.peer), client.peer.port};
     const bool h2 = client.tls_front->negotiated_h2();

@@ -1,5 +1,10 @@
 #include "../support/runtime_fixture.hpp"
 
+#include <charconv>
+#include <cstdlib>
+#include <ctime>
+#include <iostream>
+
 namespace {
 
 TEST(Runtime, UniqueIpsSameIpMultiplePortsAndGenerationClose) {
@@ -1763,6 +1768,113 @@ TEST(Runtime, MediaTotalHoldsUnderConnectionChurnAndPipelinedRequests) {
     EXPECT_GE(completed, 3U);
     // ... but the total holds despite the churn.
     EXPECT_LT(rate, kTotal * 1.3) << rate << " B/s over " << completed << " sessions";
+}
+
+TEST(Runtime, MediaShapingBenchmark) {
+    const char* setting = std::getenv("MTDD_SHAPING_BENCH_CLIENTS");
+    if (!setting) GTEST_SKIP() << "set MTDD_SHAPING_BENCH_CLIENTS=1..64 to run";
+    const std::string_view text{setting};
+    std::size_t clients = 0;
+    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), clients);
+    ASSERT_TRUE(parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size() &&
+                clients >= 1 && clients <= 64) << "expected 1..64 download clients";
+
+    constexpr std::size_t kFrames = 256;
+    constexpr std::size_t kAnswer = 128U * 1024U;
+    constexpr std::size_t kRequest = 64;
+    constexpr unsigned kKbps = 32000;
+    FakeMe me{me_secret(), kFrames, 0ms, 1, 0ms, 0ms, true, kAnswer, 30000, kRequest};
+    Daemon daemon(me.port(), true, [&](mtdd::Config& config) {
+        std::ofstream file{config.me_config_path, std::ios::binary};
+        file << "proxy_for -2 127.0.0.1:" << me.port() << ";\n";
+        config.shaping.media_download.total_kbps = kKbps;
+        config.max_connections = 256;
+        config.max_handshakes = 128;
+    });
+    ASSERT_TRUE(daemon.services.add_user("alice", std::string(kSecretHex)));
+    ASSERT_TRUE(wait_for([&] { return daemon.services.stats.ready(); }, 4s));
+    ASSERT_EQ(daemon.workers(), 1U);
+
+    Bytes expected(kAnswer, 0x5a);
+    const Bytes prefix{0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x33, 0x44};
+    std::copy(prefix.begin(), prefix.end(), expected.begin());
+    const Bytes request(kRequest, 0x11);
+    std::vector<std::unique_ptr<TestClient>> downloads;
+    for (std::size_t i = 0; i < clients; ++i) {
+        auto client = std::make_unique<TestClient>(daemon.port(), secret_bytes());
+        ASSERT_TRUE(client->valid());
+        ASSERT_TRUE(client->send_hello(0, static_cast<std::uint8_t>(i)));
+        ASSERT_TRUE(client->start_obfuscation(-2));
+        downloads.push_back(std::move(client));
+    }
+
+    using Clock = std::chrono::steady_clock;
+    std::vector<double> hello_ms;
+    const auto cpu_start = std::clock();
+    ASSERT_NE(cpu_start, static_cast<std::clock_t>(-1));
+    const double reactor_start = thread_cpu_seconds(daemon.worker_tid());
+    ASSERT_GE(reactor_start, 0.0);
+    const auto start = Clock::now();
+    std::vector<std::jthread> workers;
+    for (std::size_t i = 0; i < clients; ++i) {
+        workers.emplace_back([&, i] {
+            for (std::size_t frame = i; frame < kFrames; frame += clients) {
+                SCOPED_TRACE(frame);
+                ASSERT_TRUE(downloads[i]->send_message(request));
+                Bytes answer;
+                ASSERT_TRUE(downloads[i]->read_message(answer, 15000));
+                ASSERT_EQ(answer.size(), kAnswer);
+                ASSERT_TRUE(answer == expected) << "corrupt ME response";
+            }
+        });
+    }
+    // Reserve disjoint hello variants for probes so even same-second hellos are unique.
+    std::jthread probes([&](std::stop_token stop) {
+        for (unsigned variant = 64; variant < 256; ++variant) {
+            std::this_thread::sleep_for(50ms);
+            if (stop.stop_requested()) return;
+            const auto sent = Clock::now();
+            TestClient probe(daemon.port(), secret_bytes());
+            ASSERT_TRUE(probe.valid());
+            ASSERT_TRUE(probe.send_hello(0, static_cast<std::uint8_t>(variant)));
+            hello_ms.push_back(std::chrono::duration<double, std::milli>(Clock::now() - sent).count());
+        }
+    });
+    for (auto& worker : workers) worker.join();
+    const double wall = std::chrono::duration<double>(Clock::now() - start).count();
+    const auto cpu_end = std::clock();
+    const double reactor_end = thread_cpu_seconds(daemon.worker_tid());
+    probes.request_stop();
+    probes.join();
+    ASSERT_FALSE(HasFailure());
+    ASSERT_GE(cpu_end, cpu_start);
+    ASSERT_GE(reactor_end, reactor_start);
+    ASSERT_EQ(me.future().wait_for(2s), std::future_status::ready);
+    ASSERT_TRUE(me.future().get().ok);
+    ASSERT_EQ(me.future().get().frames, kFrames);
+    const auto snapshot = daemon.services.stats.snapshot();
+    ASSERT_EQ(snapshot.workers.size(), 1U);
+    const auto& loop = snapshot.workers.front().loop;
+    const auto throttles = snapshot.media_throttled_total;
+    EXPECT_GT(loop.epoll_wait, 0U);
+    EXPECT_GT(loop.rate_resume_scanned, 0U);
+    EXPECT_EQ(loop.epoll_ctl_errors, 0U);
+    ASSERT_GT(throttles, 0U);
+    ASSERT_FALSE(hello_ms.empty());
+    std::sort(hello_ms.begin(), hello_ms.end());
+    std::cout << "media_shaping clients=" << clients << " limit_kbps=" << kKbps
+              << " verified_bytes=" << kFrames * kAnswer << " wall_s=" << wall
+              << " process_cpu_s=" << static_cast<double>(cpu_end - cpu_start) / CLOCKS_PER_SEC
+              << " reactor_cpu_s=" << reactor_end - reactor_start
+              << " payload_mbps=" << kFrames * kAnswer * 8.0 / wall / 1e6
+              << " epoll_wait=" << loop.epoll_wait
+              << " zero_timeout=" << loop.epoll_zero_timeout
+              << " no_progress=" << loop.epoll_no_progress
+              << " resume_scanned=" << loop.rate_resume_scanned
+              << " throttles=" << throttles << " hellos=" << hello_ms.size()
+              << " hello_p50_ms=" << hello_ms[(hello_ms.size() - 1) / 2]
+              << " hello_p95_ms=" << hello_ms[(95 * hello_ms.size() - 1) / 100]
+              << " hello_max_ms=" << hello_ms.back() << '\n';
 }
 
 TEST(Runtime, DeviceLimitClosesNewAuthKeyOnTheMiddleEndPath) {

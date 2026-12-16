@@ -6,6 +6,7 @@
 #include "mtdd/web_gateway.hpp"
 
 #include <poll.h>
+#include <sys/epoll.h>
 #include <sys/resource.h>
 
 #include <regex>
@@ -291,6 +292,51 @@ TEST(WebGateway, BridgePageForAnAuthenticCapabilityOnly) {
     EXPECT_NE(html.find("TelegramWebProxy"), std::string::npos);
     EXPECT_EQ(h.site.accepted(), 0U);
     EXPECT_EQ(h.gateway->counters().bridge_pages, 1U);
+}
+
+TEST(WebGateway, MissingClientWatchIsRestoredForPartialWrite) {
+    Daemon daemon(1, true);
+    ASSERT_TRUE(daemon.services.add_user("alice", std::string(kSecretHex)));
+    auto config = daemon.services.config;
+    config.web.enabled = true;
+    config.web.listen_port = 0;
+    config.web.hosts = {kHost};
+    config.web.token_key_path = daemon.services.dir.path() / "web-token.key";
+
+    int sockets[2];
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sockets), 0);
+    mtdd::io::UniqueFd server(sockets[0]), client(sockets[1]);
+    const int small = 1024;
+    ASSERT_EQ(::setsockopt(server.get(), SOL_SOCKET, SO_SNDBUF, &small, sizeof(small)), 0);
+
+    // Drive the loop synchronously. Bootstrap generation runs after EPOLLIN
+    // dispatch but before the partial response needs EPOLLOUT.
+    int epoll_fd = -1;
+    bool removed = false;
+    mtdd::web::GatewayDeps deps;
+    deps.loops = 1;
+    deps.users = daemon.services.store.get();
+    deps.random = [&](std::span<std::uint8_t> bytes) {
+        std::fill(bytes.begin(), bytes.end(), 1);
+        if (epoll_fd >= 0 && !removed) {
+            removed = ::epoll_ctl(epoll_fd, EPOLL_CTL_DEL, sockets[0], nullptr) == 0;
+        }
+    };
+    mtdd::web::Gateway gateway(config, std::move(deps));
+    const auto driver = gateway.driver();
+    epoll_fd = driver.fd(0);
+    gateway.adopt(std::move(server), {"127.0.0.1", 443}, false);
+    driver.ready(0);
+    ASSERT_TRUE(send_all(client.get(), text_of(std::string("GET /?bridge=") + kCapPlain +
+                                               " HTTP/1.1\r\nHost: " + kHost + "\r\n\r\n")));
+    driver.ready(0);
+    driver.flush(0);
+    ASSERT_TRUE(removed);
+    std::array<char, 65536> chunk{};
+    ASSERT_GT(::recv(client.get(), chunk.data(), chunk.size(), 0), 0);
+    driver.ready(0);
+    EXPECT_GT(::recv(client.get(), chunk.data(), chunk.size(), 0), 0);
+    driver.stop(0);
 }
 
 TEST(WebGateway, PartialWritesKeepOnlyABoundedSentPrefix) {

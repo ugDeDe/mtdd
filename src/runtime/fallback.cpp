@@ -695,7 +695,7 @@ void Runtime::Impl::update_fallback_client_interest(Client& client) {
     }
     if (!client.fin_pending && !client.read_eof) desired |= EPOLLRDHUP;
     if (client.out && !client.out->empty()) desired |= EPOLLOUT;
-    set_interest(client.token, client.fd.get(), client.armed, desired);
+    if (!set_interest(client.token, client.fd.get(), client.armed, desired)) defer_close(client.token);
 }
 
 void Runtime::Impl::update_fallback_backend_interest(Client& client) {
@@ -714,8 +714,10 @@ void Runtime::Impl::update_fallback_backend_interest(Client& client) {
         if (!client.fb().backend_fin_pending && !client.fb().backend_eof) desired |= EPOLLRDHUP;
         if (client.fb().c2b && !client.fb().c2b->empty()) desired |= EPOLLOUT;
     }
-    set_interest(client.fb().backend_token, client.fb().backend.get(), client.fb().backend_armed,
-                 desired);
+    if (!set_interest(client.fb().backend_token, client.fb().backend.get(), client.fb().backend_armed,
+                      desired)) {
+        defer_close(client.token);
+    }
 }
 
 void Runtime::Impl::on_fallback_connected(Client& client, Time now) {

@@ -1543,7 +1543,7 @@ TEST(MeAudit, LargeMeFlushKeepsOtherRoutesPausesAndLiveShapingAtTheRegularBudget
     mtdd::ShapingConfig shaping;
     shaping.media_download.total_kbps = 1000;
     r.shared_->set_shaping(shaping);
-    ASSERT_FALSE(r.last_media_shaping_active_);
+    ASSERT_NE(r.shaping_revision_, r.shared_->media_shaping_revision.load());
     ASSERT_NO_FATAL_FAILURE(regular_flush(kLargeMeWrite));
     EXPECT_EQ(r.large_me_flushes_, 0U);
 }
@@ -1879,6 +1879,22 @@ TEST(MeAudit, RefundingUnusedMediaCreditWithoutWaitersDoesNotBusyPoll) {
     EXPECT_GT(reactor.wait_timeout_ms(now), 0);
 }
 
+TEST(MeAudit, PrechargeOfPreviouslyIdleMediaRejoinsPeriodicRefunds) {
+    using Impl = mtdd::Runtime::Impl;
+    AuditReactor test("idle-refund");
+    auto& reactor = *test.reactor;
+    auto& client = *(reactor.clients_[12345] = std::make_unique<Impl::Client>());
+    client.token = 12345;
+    client.media[1] = true;
+    client.rate_down = 1024 * 1024;
+    reactor.shared_->media[1].total_rate = client.rate_down;
+    ASSERT_FALSE(reactor.precharge_media_request(client, Impl::Clock::now()));
+    ASSERT_TRUE(client.in_rate_tracked);
+    ASSERT_EQ(reactor.rate_tracked_clients_.size(), 1U);
+    reactor.update_rate_demand(client);
+    EXPECT_EQ(client.precharge_down, 0U);
+}
+
 TEST(MeAudit, PausedMediaDrainsPaidOutputThenSleepsUntilResume) {
     using Impl = mtdd::Runtime::Impl;
     using namespace std::chrono_literals;
@@ -1915,7 +1931,7 @@ TEST(MeAudit, PausedMediaDrainsPaidOutputThenSleepsUntilResume) {
     EXPECT_EQ(event.events, EPOLLIN);
     // A stale timer without a waiter cannot be serviced by the event loop.
     ASSERT_TRUE(r.rate_clients_.empty());
-    r.next_rate_resume_ = now;
+    r.rate_refund_pending_ = true;
     EXPECT_GT(r.wait_timeout_ms(now), 0);
 }
 
@@ -1943,10 +1959,60 @@ TEST(MeAudit, ResumingHeldMediaRequestPreservesItsNextPauseDeadline) {
     ASSERT_TRUE(reactor.clients_.contains(12345));
     ASSERT_TRUE(client.c2s.empty());
     ASSERT_TRUE(client.rate_pause_s2c);
-    EXPECT_LT(reactor.next_rate_resume_, Impl::Time::max());
+    EXPECT_TRUE(reactor.rate_clients_.next().has_value());
     reactor.process_rate_resumes(now + std::chrono::seconds(3));
     EXPECT_FALSE(client.rate_pause_s2c);
     EXPECT_TRUE(reactor.rate_clients_.empty());
+}
+
+TEST(MeAudit, RateTimersOnlyVisitDueClientsAndBoundEachPass) {
+    using Impl = mtdd::Runtime::Impl;
+    using namespace std::chrono_literals;
+    AuditReactor test("rate-timers");
+    auto& r = *test.reactor;
+    const auto now = Impl::Clock::now();
+    const auto later = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        (now + 200ms).time_since_epoch()).count();
+    for (std::uint64_t token = 1; token <= 600; ++token) {
+        auto& c = *(r.clients_[token] = std::make_unique<Impl::Client>());
+        c.token = token;
+        r.pause_rate(c, true, later, true);
+        if (token <= 300) r.pause_rate(c, false, 0, true);
+    }
+    r.process_rate_resumes(now);
+    EXPECT_EQ(r.rate_clients_.size(), 344U);
+    EXPECT_EQ(r.loop_stats_.rate_resume_scanned, 256U);
+    r.process_rate_resumes(now);
+    EXPECT_EQ(r.rate_clients_.size(), 300U);
+    EXPECT_EQ(r.loop_stats_.rate_resume_scanned, 300U);
+    r.process_rate_resumes(now + 201ms);
+    EXPECT_EQ(r.rate_clients_.size(), 44U);
+    EXPECT_EQ(r.loop_stats_.rate_resume_scanned, 556U);
+    r.process_rate_resumes(now + 201ms);
+    EXPECT_TRUE(r.rate_clients_.empty());
+    EXPECT_EQ(r.loop_stats_.rate_resume_scanned, 600U);
+}
+
+TEST(MeAudit, EpollInterestRepairsMissingAndDuplicateRegistrations) {
+    AuditReactor test("epoll-repair");
+    auto& r = *test.reactor;
+    r.epoll_.reset(::epoll_create1(EPOLL_CLOEXEC));
+    ASSERT_TRUE(r.epoll_.valid());
+    int pair[2];
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pair), 0);
+    mtdd::io::UniqueFd fd(pair[0]), peer(pair[1]);
+    std::uint32_t armed = EPOLLIN;
+    r.set_interest(42, fd.get(), armed, EPOLLOUT);
+    epoll_event event{};
+    ASSERT_EQ(::epoll_wait(r.epoll_.get(), &event, 1, 0), 1);
+    EXPECT_EQ(event.data.u64, 42U);
+    armed = 0;
+    r.set_interest(43, fd.get(), armed, EPOLLIN);
+    EXPECT_EQ(::epoll_wait(r.epoll_.get(), &event, 1, 0), 0);
+    EXPECT_EQ(r.loop_stats_.epoll_ctl_errors, 2U);
+    r.set_interest(43, -1, armed, EPOLLOUT);
+    EXPECT_EQ(armed, EPOLLIN);
+    EXPECT_EQ(r.loop_stats_.epoll_ctl_errors, 3U);
 }
 
 TEST(MeAudit, StagedFrameCapacityStaysChargedUntilTheLastByteMoves) {
@@ -4356,6 +4422,46 @@ TEST(MeAudit, PerDcSocketBytesStayMonotoneAcrossTwoPoolReplacements) {
     (void)add(50, 60);
     EXPECT_EQ(publish("a rebuilt generation"),
               (std::pair<std::uint64_t, std::uint64_t>{1'850, 3'160}));
+}
+
+TEST(MeAudit, FailedSuccessorRollsBackOnlyItsSignedDc) {
+    using Impl = mtdd::Runtime::Impl;
+    AuditReactor test("signed-dc-rollback");
+    auto& reactor = *test.reactor;
+    reactor.enabled_users_ = 1;
+    auto snapshot = me_metadata(1);
+    auto media = snapshot->endpoints.front();
+    media.dc = -2;
+    snapshot->endpoints.push_back(media);
+    reactor.metadata_snapshot_ = snapshot;
+
+    const auto now = Impl::Clock::now();
+    for (const auto dc : std::array<std::int16_t, 2>{2, -2}) {
+        auto& pool = reactor.me_pool_[dc];
+        pool.serving_generation = pool.desired_generation = 2;
+        pool.endpoint_only = true;
+        for (std::uint64_t generation : {1U, 2U}) {
+            auto& writer = *pool.conns.emplace_back(std::make_unique<Impl::MeConn>());
+            writer.dc = dc;
+            writer.generation = generation;
+            writer.meta = snapshot;
+            writer.state = Impl::MeConn::State::ready;
+        }
+        reactor.drain_me_generations_below(pool, 2, now);
+        ASSERT_TRUE(pool.conns.front()->endpoint_drain);
+    }
+
+    auto& primary = reactor.me_pool_.at(2);
+    auto& media_pool = reactor.me_pool_.at(-2);
+    media_pool.conns.back()->state = Impl::MeConn::State::backoff;
+    reactor.recompute_ready();
+
+    EXPECT_TRUE(test.stats.ready());
+    EXPECT_EQ(media_pool.serving_generation, 1U);
+    EXPECT_EQ(media_pool.desired_generation, 2U);
+    EXPECT_FALSE(media_pool.conns.front()->draining);
+    EXPECT_EQ(primary.serving_generation, 2U);
+    EXPECT_TRUE(primary.conns.front()->draining);
 }
 
 TEST(MeAudit, FailedSuccessorRollsBackToTheDrainingGeneration) {

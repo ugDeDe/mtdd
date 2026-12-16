@@ -739,6 +739,12 @@ struct Statistics::Impl {
     // Monotonic liveness. heartbeat_ns is a steady_clock epoch timestamp
     // (0 = never published); snapshot() derives the age against its own clock.
     std::atomic<uint64_t> heartbeat_ns{0};
+    std::atomic<uint64_t> epoll_wait{0};
+    std::atomic<uint64_t> epoll_zero_timeout{0};
+    std::atomic<uint64_t> epoll_no_progress{0};
+    std::atomic<uint64_t> epoll_ctl_errors{0};
+    std::atomic<uint64_t> rate_resume_scanned{0};
+    std::atomic<uint64_t> rate_paused_clients{0};
     std::atomic<uint64_t> housekeeping_lateness_ms{0};
     std::atomic<uint64_t> housekeeping_lateness_max_ms{0};
     std::atomic<uint64_t> accepted{0};
@@ -1273,6 +1279,16 @@ void Statistics::set_worker_diagnostics(std::size_t worker,
   gauges.active_clients.store(active_clients, std::memory_order_relaxed);
   gauges.handshakes_pending.store(handshakes_pending,
                                   std::memory_order_relaxed);
+}
+
+void Statistics::set_reactor_counters(std::size_t worker, const ReactorCounters& loop) noexcept {
+  auto& g = impl_->gauges[worker % impl_->worker_count.load(std::memory_order_relaxed)];
+  g.epoll_wait.store(loop.epoll_wait, std::memory_order_relaxed);
+  g.epoll_zero_timeout.store(loop.epoll_zero_timeout, std::memory_order_relaxed);
+  g.epoll_no_progress.store(loop.epoll_no_progress, std::memory_order_relaxed);
+  g.epoll_ctl_errors.store(loop.epoll_ctl_errors, std::memory_order_relaxed);
+  g.rate_resume_scanned.store(loop.rate_resume_scanned, std::memory_order_relaxed);
+  g.rate_paused_clients.store(loop.rate_paused_clients, std::memory_order_relaxed);
 }
 
 void Statistics::set_worker_heartbeat(std::size_t worker) noexcept {
@@ -1901,6 +1917,12 @@ StatisticsSnapshot Statistics::status_snapshot() const {
         replay_entries, gauges.replay_cache.load(std::memory_order_relaxed));
 
     WorkerSnapshot& worker_out = out.workers[worker];
+    worker_out.loop.epoll_wait = gauges.epoll_wait.load(std::memory_order_relaxed);
+    worker_out.loop.epoll_zero_timeout = gauges.epoll_zero_timeout.load(std::memory_order_relaxed);
+    worker_out.loop.epoll_no_progress = gauges.epoll_no_progress.load(std::memory_order_relaxed);
+    worker_out.loop.epoll_ctl_errors = gauges.epoll_ctl_errors.load(std::memory_order_relaxed);
+    worker_out.loop.rate_resume_scanned = gauges.rate_resume_scanned.load(std::memory_order_relaxed);
+    worker_out.loop.rate_paused_clients = gauges.rate_paused_clients.load(std::memory_order_relaxed);
     worker_out.budget_used_bytes = worker_budget_used;
     worker_out.budget_limit_bytes =
         gauges.budget_limit_bytes.load(std::memory_order_relaxed);
@@ -2601,6 +2623,14 @@ std::string Statistics::prometheus_text() const {
   for (size_t w = 0; w < snapshot.workers.size(); ++w) {
     const WorkerSnapshot& worker = snapshot.workers[w];
     const std::string label = worker_label(w);
+    append_metric(out, "mtdd_worker_epoll_wait_total", label, worker.loop.epoll_wait);
+    append_metric(out, "mtdd_worker_epoll_zero_timeout_total", label, worker.loop.epoll_zero_timeout);
+    append_metric(out, "mtdd_worker_epoll_no_progress_total", label, worker.loop.epoll_no_progress);
+    append_metric(out, "mtdd_worker_epoll_ctl_errors_total", label, worker.loop.epoll_ctl_errors);
+    append_metric(out, "mtdd_worker_rate_resume_scanned_total", label, worker.loop.rate_resume_scanned);
+    append_metric(out, "mtdd_worker_rate_paused_clients", label, worker.loop.rate_paused_clients);
+    out << "mtdd_worker_loop_lag_seconds{" << label << "} "
+        << static_cast<double>(worker.housekeeping_lateness_ms) / 1000.0 << '\n';
     append_metric(out, "mtdd_worker_budget_used_bytes", label,
                   worker.budget_used_bytes);
     append_metric(out, "mtdd_worker_budget_limit_bytes", label,

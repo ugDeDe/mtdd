@@ -59,7 +59,7 @@ void Runtime::Impl::apply_user_snapshot(bool initial) {
             // Live PATCH updates rate, expiry and quota on open sessions too.
             load_client_policy(*client, *user);
             if (client->rate_pause_c2s || client->rate_pause_s2c) {
-                next_rate_resume_ = Clock::now();  // re-evaluate against the new rate
+                rate_clients_.set(token, Time{});  // re-evaluate against the new rate
             }
         }
         for (const std::uint64_t token : obsolete) {
@@ -188,7 +188,9 @@ void Runtime::Impl::recompute_ready() {
          (config_.me_ipv6 != Config::MeIpv6::off &&
           !metadata_snapshot_->endpoints_v6.empty()));
     const bool meta_ok = has_endpoints && !metadata_snapshot_->secret.empty();
-    bool any_ready = false;
+    // A healthy route keeps the node ready but cannot serve another signed DC.
+    // Restore failed pools before short-circuiting the node-wide check.
+    bool any_ready = meta_ok && restore_me_serving_generation();
     for (const auto& [dc, pool] : me_pool_) {
         if (any_ready) break;
         (void)dc;
@@ -199,13 +201,6 @@ void Runtime::Impl::recompute_ready() {
                 break;
             }
         }
-    }
-    if (!any_ready) {
-        // The successor may die after it took over. The previous generation is
-        // still draining with live clients, and it is then the only working
-        // route: promote it back instead of reporting not-ready while it still
-        // relays. Readiness itself still never counts a draining connection.
-        any_ready = restore_me_serving_generation();
     }
     // R1: readiness means a usable (authenticated, ready) ME session exists.
     // Connecting/handshaking/warming are attempt state, not usability. Warming

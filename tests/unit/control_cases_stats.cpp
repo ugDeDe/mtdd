@@ -770,6 +770,14 @@ TEST(StatisticsTest, WorkerHeartbeatAndHousekeepingLatenessExposeStaleness) {
   stats.set_worker_heartbeat_at(1, now_ns);
   stats.set_worker_housekeeping_lateness(0, 12, 34);
   stats.set_worker_housekeeping_lateness(1, 0, 3);
+  mtdd::control::ReactorCounters loop{};
+  loop.epoll_wait = 1500;
+  loop.epoll_zero_timeout = 90;
+  loop.epoll_no_progress = 37;
+  loop.epoll_ctl_errors = 3;
+  loop.rate_resume_scanned = 900;
+  loop.rate_paused_clients = 25;
+  stats.set_reactor_counters(1, loop);
 
   const auto snapshot = stats.snapshot();
   ASSERT_EQ(snapshot.workers.size(), 2u);
@@ -784,6 +792,15 @@ TEST(StatisticsTest, WorkerHeartbeatAndHousekeepingLatenessExposeStaleness) {
   const std::string text = stats.prometheus_text();
   EXPECT_NE(text.find("mtdd_worker_heartbeat_age_ms{worker=\"0\"} "),
             std::string::npos);
+  for (const auto* metric : {"epoll_wait_total{worker=\"1\"} 1500",
+                             "epoll_zero_timeout_total{worker=\"1\"} 90",
+                             "epoll_no_progress_total{worker=\"1\"} 37",
+                             "epoll_ctl_errors_total{worker=\"1\"} 3",
+                             "rate_resume_scanned_total{worker=\"1\"} 900",
+                             "rate_paused_clients{worker=\"1\"} 25",
+                             "rate_paused_clients{worker=\"0\"} 0"}) {
+    EXPECT_NE(text.find(std::string("mtdd_worker_") + metric + "\n"), std::string::npos);
+  }
   EXPECT_NE(text.find("mtdd_worker_housekeeping_lateness_ms{worker=\"0\"} 12\n"),
             std::string::npos);
   EXPECT_NE(

@@ -159,6 +159,7 @@ public:
     }
 
     std::size_t size() const noexcept { return heap_.size(); }
+    bool empty() const noexcept { return heap_.empty(); }
 
 private:
     static constexpr std::size_t kEmpty = ~std::size_t{0};

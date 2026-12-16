@@ -239,7 +239,9 @@ void Runtime::Impl::update_direct_interest(Client& client) {
         }
         if (client.direct().out && !client.direct().out->empty()) desired |= EPOLLOUT;
     }
-    set_interest(client.direct().token, client.direct().fd.get(), client.direct().armed, desired);
+    if (!set_interest(client.direct().token, client.direct().fd.get(), client.direct().armed, desired)) {
+        defer_close(client.token);
+    }
 }
 
 void Runtime::Impl::on_direct_connected(Client& client, Time now) {

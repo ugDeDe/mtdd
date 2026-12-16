@@ -47,6 +47,7 @@
 #include <set>
 #include <shared_mutex>
 #include <stdexcept>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -455,6 +456,7 @@ struct Loop {
         bool ws_h2_live{false};  // counted in websockets_h2_live
         std::unique_ptr<H2> h2;
         std::uint32_t armed{0};
+        bool watch_failed{false};
         Clock::time_point started{};
         // Current request.
         HttpRequest request;
@@ -693,13 +695,21 @@ struct Loop {
         }
     }
 
-    void set(int fd, std::uint64_t tag, std::uint32_t& armed, std::uint32_t desired) {
-        if (armed == desired) return;
+    void set(Conn& conn, int fd, std::uint64_t tag, std::uint32_t& armed, std::uint32_t desired) {
+        if (conn.watch_failed || armed == desired) return;
         epoll_event event{};
         event.events = desired;
         event.data.u64 = tag;
-        (void)::epoll_ctl(epoll.get(), EPOLL_CTL_MOD, fd, &event);
-        armed = desired;
+        if (::epoll_ctl(epoll.get(), EPOLL_CTL_MOD, fd, &event) == 0 ||
+            (errno == ENOENT && ::epoll_ctl(epoll.get(), EPOLL_CTL_ADD, fd, &event) == 0)) {
+            armed = desired;
+            return;
+        }
+        const std::error_code error(errno, std::generic_category());
+        // drop() can destroy a session still in use by the calling pump.
+        conn.watch_failed = true;
+        failed_watches.push_back(conn.id);
+        std::cerr << "mtdd: web gateway: epoll_ctl rearm fd " << fd << ": " << error.message() << "\n";
     }
 
     static std::uint64_t tag(std::uint64_t kind, std::uint64_t id) { return (kind << kKindShift) | id; }
@@ -747,6 +757,7 @@ struct Loop {
         for (auto& [id, conn] : conns) {
             if (conn->state != Conn::State::closing) drop(*conn);
         }
+        failed_watches.clear();
         dead.clear();
         conns.clear();
         publish_queue_bytes(0);
@@ -791,6 +802,7 @@ struct Loop {
         const auto found = conns.find(id);
         if (found == conns.end()) return;
         Conn& conn = *found->second;
+        if (conn.watch_failed) return;
         if (kind == kH2Kind) {
             if (conn.state == Conn::State::h2) drive_h2(conn);
         } else if (kind == kDecoyKind) {
@@ -3359,7 +3371,7 @@ struct Loop {
         if (conn.out_offset < conn.out.size()) client |= EPOLLOUT;
         // A fully shut socket reports level-triggered HUP even with no interests.
         if (client == 0) client = EPOLLET;
-        set(conn.fd.get(), tag(kConnKind, conn.id), conn.armed, client);
+        set(conn, conn.fd.get(), tag(kConnKind, conn.id), conn.armed, client);
         std::uint32_t site = 0;
         if (conn.decoy_connecting) {
             site = EPOLLOUT;
@@ -3368,7 +3380,7 @@ struct Loop {
             if (conn.to_decoy_offset < conn.to_decoy.size()) site |= EPOLLOUT;
         }
         if (site == 0) site = EPOLLET;
-        set(conn.decoy.get(), tag(kDecoyKind, conn.id), conn.decoy_armed, site);
+        set(conn, conn.decoy.get(), tag(kDecoyKind, conn.id), conn.decoy_armed, site);
     }
 
     // --- output and lifetime ---------------------------------------------------
@@ -3414,7 +3426,7 @@ struct Loop {
                              (conn.state == Conn::State::websocket && !conn.ws_has_pending);
         if (reading && !conn.read_eof && conn.in.size() < kMaxConnBuffer) desired |= EPOLLIN | EPOLLRDHUP;
         if (conn.out_offset < conn.out.size() || conn.h2_more) desired |= EPOLLOUT;
-        set(conn.fd.get(), tag(kConnKind, conn.id), conn.armed, desired);
+        set(conn, conn.fd.get(), tag(kConnKind, conn.id), conn.armed, desired);
     }
 
     void drop(Conn& conn) {
@@ -3485,6 +3497,13 @@ struct Loop {
                 found->second->pump_queued = false;
                 pump(*found->second);
             }
+        }
+        // Dropping one carrier can flush another, so consume by value.
+        while (!failed_watches.empty()) {
+            const auto id = failed_watches.back();
+            failed_watches.pop_back();
+            const auto found = conns.find(id);
+            if (found != conns.end() && found->second->fd.valid()) drop(*found->second);
         }
         for (const auto id : dead) conns.erase(id);
         dead.clear();
@@ -3727,6 +3746,7 @@ struct Loop {
     std::uint64_t next_id{16};
     std::unordered_map<std::uint64_t, std::unique_ptr<Conn>> conns;
     std::vector<std::uint64_t> dead;
+    std::vector<std::uint64_t> failed_watches;
     std::vector<std::string> pending_pumps;
     std::unordered_map<std::string, std::unique_ptr<SessionEntry>> sessions;
     std::vector<std::pair<std::string, std::uint32_t>> ended_streams;
