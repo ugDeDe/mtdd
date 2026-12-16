@@ -223,6 +223,18 @@ TEST(UsageStateTest, KeeperFailsClosedOnCorruptFile) {
   EXPECT_THROW(keeper.load(), std::runtime_error);
 }
 
+TEST(UsageStateTest, CheckpointFailureIsVisibleInStatistics) {
+  TempDir dir;
+  auto store = open_store_or_throw(dir.file("users.json"));
+  Statistics stats;
+  std::ofstream(dir.file("blocked")) << "not a directory";
+  UsageStateKeeper keeper(dir.file("blocked/usage.json"), stats, store);
+  EXPECT_FALSE(keeper.flush());
+  EXPECT_EQ(stats.status_snapshot().quota_checkpoint_failures, 1U);
+  EXPECT_NE(stats.prometheus_text().find("mtdd_quota_checkpoint_failures_total 1\n"),
+            std::string::npos);
+}
+
 TEST(UsageStateTest, EmptyPathKeeperIsInert) {
   TempDir dir;
   auto store = open_store_or_throw(dir.file("users.json"));

@@ -123,6 +123,10 @@ RouteInfo classify_route(evhttp_request* request) {
     info.route = ApiRoute::ready;
     return info;
   }
+  if (path == "/v1/ready/dns") {
+    info.route = ApiRoute::dns_ready;
+    return info;
+  }
   if (path == "/v1/status") {
     info.route = ApiRoute::status;
     return info;
@@ -189,6 +193,7 @@ bool method_allowed(ApiRoute route, ApiMethod method) {
   switch (route) {
     case ApiRoute::health:
     case ApiRoute::ready:
+    case ApiRoute::dns_ready:
     case ApiRoute::status:
     case ApiRoute::metrics:
     case ApiRoute::user_links:

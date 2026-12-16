@@ -1163,6 +1163,21 @@ TEST_F(ConfigFiles, CancelledMetadataLoadDoesNotStartIO) {
     EXPECT_THROW(mtdd::load_me_metadata(metadata_config(), stop.get_token()), std::runtime_error);
 }
 
+TEST_F(ConfigFiles, MissingOptionalIpv6ListCountsOnlyPartialFailure) {
+    auto config = metadata_config();
+    config.me_ipv6 = mtdd::Config::MeIpv6::on;
+    config.me_config_v6_path = directory / "missing-v6.conf";
+    write("me.conf", "default 2; proxy_for 2 127.0.0.1:8888;");
+    write("me.secret", std::string(128, '\x42'));
+    mtdd::MetadataProvider provider(config);
+    for (int i = 0; i < 200 && !provider.snapshot(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ASSERT_TRUE(provider.snapshot());
+    EXPECT_EQ(provider.failures(), 0U);
+    EXPECT_EQ(provider.ipv6_failures(), 1U);
+}
+
 TEST_F(ConfigFiles, Ipv6MetadataIsOptionalAndNeverCostsIpv4Routes) {
     auto config = metadata_config();
     write("me.conf", "default 2; proxy_for 2 127.0.0.1:8888;");

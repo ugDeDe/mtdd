@@ -368,6 +368,7 @@ bool UsageStateKeeper::flush() noexcept {
     if (have_written_ && current == last_written_) return true;
     std::string error;
     if (!save_usage_state(path_, current, error)) {
+      stats_.quota_checkpoint_failed();
       failures_.fetch_add(1, std::memory_order_relaxed);
       return false;
     }
@@ -375,6 +376,7 @@ bool UsageStateKeeper::flush() noexcept {
     have_written_ = true;
     return true;
   } catch (...) {
+    stats_.quota_checkpoint_failed();
     failures_.fetch_add(1, std::memory_order_relaxed);
     return false;
   }

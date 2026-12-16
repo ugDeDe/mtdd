@@ -5,7 +5,7 @@ namespace {
 TEST(HttpAuthTest, AllRoutesRequireBearerTokenAndDoNotMutate) {
   Harness h;
   const std::vector<std::string> routes = {
-      "/v1/health", "/v1/ready", "/v1/status", "/v1/users",
+      "/v1/health", "/v1/ready", "/v1/ready/dns", "/v1/status", "/v1/users",
       "/v1/users/alice", "/v1/users/alice/links", "/metrics"};
   for (const auto& route : routes) {
     auto missing = h.req("GET", route, {}, "");
@@ -173,6 +173,7 @@ TEST(HttpHealthTest, HealthAndReadiness) {
   EXPECT_EQ(health_json["data"]["status"], "ok");
   EXPECT_EQ(health_json["data"]["revision"], 0);
 
+  EXPECT_EQ(h.req("GET", "/v1/ready/dns").status, 503);
   auto ready_initial = h.req("GET", "/v1/ready");
   EXPECT_EQ(ready_initial.status, 503);
   EXPECT_EQ(parse_json(ready_initial)["data"]["ready"], false);
@@ -181,6 +182,31 @@ TEST(HttpHealthTest, HealthAndReadiness) {
   auto ready = h.req("GET", "/v1/ready");
   EXPECT_EQ(ready.status, 200);
   EXPECT_EQ(parse_json(ready)["data"]["ready"], true);
+}
+
+TEST(HttpHealthTest, DnsRequiresFreshWorkersAndExactRequestedRoute) {
+  Harness h;
+  auto& stats = h.stats();
+  stats.configure_workers(2);
+  stats.set_ready(0, true);
+  stats.set_ready(1, true);
+  const auto probe = [&] { return h.req("GET", "/v1/ready/dns?dc=-2"); };
+  EXPECT_EQ(probe().status, 503);
+  stats.set_worker_heartbeat(0);
+  stats.set_worker_heartbeat(1);
+  EXPECT_EQ(h.req("GET", "/v1/ready/dns").status, 200);
+  mtdd::control::MeWorkerSnapshot route;
+  route.ready_connections = 1;
+  stats.me_worker(0, -2, route);
+  stats.me_worker(1, 2, route);
+  EXPECT_EQ(probe().status, 503);
+  stats.me_worker(1, -2, route);
+  EXPECT_EQ(probe().status, 200);
+  stats.set_worker_heartbeat_at(1, 1);
+  EXPECT_EQ(probe().status, 503);
+  EXPECT_EQ(h.req("GET", "/v1/ready").status, 200);
+  EXPECT_EQ(h.req("GET", "/v1/ready/dns?dc=other").status, 400);
+  EXPECT_EQ(h.req("POST", "/v1/ready/dns").status, 405);
 }
 
 TEST(HttpStatusTest, StatusReportsActualRuntimeStatistics) {

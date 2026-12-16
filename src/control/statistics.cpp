@@ -1,6 +1,7 @@
 // Thread-safe runtime statistics with bounded label sets and Prometheus text
 // rendering. No per-packet locks: connection-lifetime handles use atomics.
 #include <mtdd/control.hpp>
+#include "me_labels.hpp"
 
 #include <algorithm>
 #include <array>
@@ -23,7 +24,7 @@ namespace {
 constexpr size_t kRejectReasonCount = 13;
 constexpr size_t kHandshakeResultCount = 4;
 constexpr size_t kBufferStateCount = 3;
-constexpr size_t kApiRouteCount = 26;
+constexpr size_t kApiRouteCount = 27;
 constexpr size_t kApiMethodCount = 5;
 constexpr size_t kApiStatusCount = 14;
 constexpr size_t kMeSlotCount = 13;  // -203, -5..-1, 1..5, 203, other
@@ -63,7 +64,8 @@ constexpr std::array<const char*, kApiRouteCount> kApiRouteLabels = {
     "/v1/stats/summary", "/v1/stats/me", "/v1/stats/users", "/v1/events",
     "/v1/users/{name}/enable", "/v1/users/{name}/disable",
     "/v1/users/{name}/reset-quota", "/v1/users/{name}/devices", "/v1/suspects",
-    "/v1/ad-tag", "/v1/ja4", "/v1/shaping", "/v1/pool", "/v1/pool/hll", "/v1/web"};
+    "/v1/ad-tag", "/v1/ja4", "/v1/shaping", "/v1/pool", "/v1/pool/hll", "/v1/web",
+    "/v1/ready/dns"};
 
 constexpr std::array<const char*, kApiMethodCount> kApiMethodLabels = {
     "GET", "POST", "PATCH", "DELETE", "OTHER"};
@@ -78,25 +80,12 @@ constexpr std::array<const char*, kApiStatusCount> kApiStatusLabels = {
 constexpr std::array<const char*, kMeSlotCount> kMeLabels = {
     "-203", "-5", "-4", "-3", "-2", "-1", "1",
     "2",    "3",  "4",  "5",  "203", "other"};
-constexpr std::array<const char*, kMeLostCauses> kMeLostLabels = {
-    "endpoint_idle", "endpoint_deadline", "connection_failure", "other_retirement"};
-constexpr std::array<const char*, kMeOutputEvents> kMeOutputLabels = {
-    "burst_entered", "burst_drained", "budget_rejected", "limit_rejected", "allocation_rejected"};
 constexpr auto kLimitRejectedEvent = MeOutputEvent::limit_rejected;
 constexpr auto kUnspecifiedLimitReason = static_cast<std::size_t>(MeOutputLimitReason::unspecified);
-constexpr auto kMeOutputLimitLabels = std::to_array<const char*>({
-    "admission_ineligible", "rate_paused", "answer_too_large", "no_progress", "staging_headroom",
-    "staging_limit", "shaping_busy", "progress_ineligible", "progress_expired", "shaping_revision",
-    "users_revision", "compaction", "unspecified"});
 static_assert(kMeOutputLimitLabels.size() == kMeOutputLimitReasons);
 static_assert(kUnspecifiedLimitReason + 1 == kMeOutputLimitReasons);
-constexpr std::array<const char*, kMeOutputExtensionEvents> kMeOutputExtensionLabels = {
-    "entered", "drained"};
 constexpr std::array<const char*, kUserMeOutputEvents> kUserMeOutputLabels = {
     "limit_rejected", "rate_paused_rejected", "large_write"};
-constexpr std::array<const char*, kMeFirstReplyEvents> kMeFirstReplyLabels = {
-    "sampled", "skipped", "sent", "reply_lt_1s", "reply_1_to_3s",
-    "reply_3_to_7s", "reply_ge_7s", "censored", "preferred_sibling"};
 
 bool me_output_present(const MeDcSnapshot& me) {
   return me.connections != 0 || me.proxy_ans_received_total != 0 ||
@@ -169,6 +158,7 @@ size_t route_index(ApiRoute route) {
     case ApiRoute::pool: return 23;
     case ApiRoute::pool_hll: return 24;
     case ApiRoute::web: return 25;
+    case ApiRoute::dns_ready: return 26;
   }
   return 7;
 }
@@ -855,6 +845,9 @@ struct Statistics::Impl {
   std::unique_ptr<IpHistory> ip_history;
   PoolProfiles pool;
   std::atomic<uint64_t> ip_history_failures{0};
+  std::atomic<uint64_t> quota_checkpoint_failures{0};
+  std::atomic<uint64_t> metadata_refresh_failures{0};
+  std::atomic<uint64_t> metadata_ipv6_failures{0};
   // Keep the rejection-only counters off the existing hot statistics layout.
   // The legacy output_events cell already holds the unspecified reason.
   struct alignas(64) MeOutputLimitShard {
@@ -899,6 +892,32 @@ bool Statistics::ready() const noexcept {
   }
   return true;
 }
+std::optional<DnsReadiness> Statistics::dns_readiness(
+    std::optional<std::string_view> dc) const noexcept {
+  // Skip "other": an aggregate cannot establish readiness for an exact route.
+  std::size_t slot = 0;
+  if (dc) {
+    while (slot < kMeSlotCount - 1 && *dc != kMeLabels[slot]) ++slot;
+    if (slot == kMeSlotCount - 1) return std::nullopt;
+  }
+  DnsReadiness result;
+  result.workers = impl_->worker_count.load(std::memory_order_relaxed);
+  result.runtime_ready = result.workers != 0;
+  const auto now = monotonic_ns();
+  for (std::size_t i = 0; i < result.workers; ++i) {
+    const auto& g = impl_->gauges[i];
+    if (!g.ready.load(std::memory_order_relaxed)) result.runtime_ready = false;
+    const auto last = g.heartbeat_ns.load(std::memory_order_relaxed);
+    if (!last || (now > last && now - last > DnsReadiness::max_heartbeat_age_ms * 1'000'000)) {
+      ++result.stale_workers;
+    }
+    if (dc && !g.me_worker[slot].ready_connections.load(std::memory_order_relaxed)) {
+      ++result.workers_without_dc;
+    }
+  }
+  return result;
+}
+
 void Statistics::set_build_info(std::string version) {
   std::lock_guard<std::mutex> lock(impl_->build_mutex);
   impl_->build_version = std::move(version);
@@ -1289,6 +1308,15 @@ void Statistics::set_reactor_counters(std::size_t worker, const ReactorCounters&
   g.epoll_ctl_errors.store(loop.epoll_ctl_errors, std::memory_order_relaxed);
   g.rate_resume_scanned.store(loop.rate_resume_scanned, std::memory_order_relaxed);
   g.rate_paused_clients.store(loop.rate_paused_clients, std::memory_order_relaxed);
+}
+
+void Statistics::quota_checkpoint_failed() noexcept {
+  impl_->quota_checkpoint_failures.fetch_add(1, std::memory_order_relaxed);
+}
+
+void Statistics::set_metadata_failures(uint64_t refresh, uint64_t ipv6) noexcept {
+  impl_->metadata_refresh_failures.store(refresh, std::memory_order_relaxed);
+  impl_->metadata_ipv6_failures.store(ipv6, std::memory_order_relaxed);
 }
 
 void Statistics::set_worker_heartbeat(std::size_t worker) noexcept {
@@ -2007,6 +2035,9 @@ StatisticsSnapshot Statistics::status_snapshot() const {
   if (impl_->ip_history) out.unique_ip_history = impl_->ip_history->snapshot();
   out.ip_history_observation_failures =
       impl_->ip_history_failures.load(std::memory_order_relaxed);
+  out.quota_checkpoint_failures = impl_->quota_checkpoint_failures.load(std::memory_order_relaxed);
+  out.metadata_refresh_failures = impl_->metadata_refresh_failures.load(std::memory_order_relaxed);
+  out.metadata_ipv6_failures = impl_->metadata_ipv6_failures.load(std::memory_order_relaxed);
   MeSnapshot me = me_snapshot();
   out.me_pending_buffer_bytes = me.me_pending_buffer_bytes;
   out.me_dcs = std::move(me.me_dcs);
@@ -2090,6 +2121,9 @@ std::string Statistics::prometheus_text() const {
                 history.persistence_failures);
   append_metric(out, "mtdd_unique_ips_observation_failures_total", "",
                 snapshot.ip_history_observation_failures);
+  append_metric(out, "mtdd_quota_checkpoint_failures_total", "", snapshot.quota_checkpoint_failures);
+  append_metric(out, "mtdd_metadata_refresh_failures_total", "", snapshot.metadata_refresh_failures);
+  append_metric(out, "mtdd_metadata_ipv6_failures_total", "", snapshot.metadata_ipv6_failures);
   append_metric(out, "mtdd_connections_accepted_total", "",
                 snapshot.connections_accepted_total);
   for (const auto& [reason, value] : snapshot.rejected_by_reason) {
@@ -2460,10 +2494,7 @@ std::string Statistics::prometheus_text() const {
     append_metric(out, "mtdd_me_pool_target", dc_label, me.pool_target);
     append_metric(out, "mtdd_me_bound_clients", dc_label, me.bound_clients);
     append_metric(out, "mtdd_me_waiting_clients", dc_label, me.waiting_clients);
-    static constexpr std::array names{
-        "connect_error", "connect_timeout", "handshake_error", "handshake_timeout",
-        "peer_eof", "socket_error", "protocol_error", "ping_timeout", "deferred_failure",
-        "internal_error", "wait_full", "wait_timeout", "clients_lost"};
+    constexpr auto& names = kMeEventLabels;
     static_assert(names.size() == kMeEventCount);
     for (size_t j = 0; j < names.size(); ++j) {
       if (me.events[j] != 0)

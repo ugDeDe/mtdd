@@ -98,6 +98,7 @@
 | --- | --- | --- |
 | `GET /v1/health` | read | Процесс API жив |
 | `GET /v1/ready` | read | Есть включённый пользователь и готов ME |
+| `GET /v1/ready/dns` | read | Готовность для DNS-балансировки; необязательный `?dc=-2` проверяет конкретный маршрут |
 | `GET /v1/status` | read | Сводные счётчики и пулы ME |
 | `GET /v1/system/info` | read | Версия, uptime, `started_at`, pid, потоки, ревизия, профиль безопасности |
 | `GET /v1/config` | read | Действующая конфигурация без секретов |
@@ -144,6 +145,20 @@ allowlist, включены ли маскировка и FakeTLS, глобаль
 на верхнем уровне. Это настройки запуска: `worker_cpus: ""` означает отсутствие
 явного списка, а не фактическую маску CPU. Для изменения этих полей нужен
 перезапуск с новым [конфигом](CONFIG.md).
+
+### Проверка для DNS-балансировки
+
+`GET /v1/ready/dns` возвращает `200`, если `/v1/ready` готов и каждый
+реактор публиковал heartbeat за последние 5 секунд. До первого heartbeat
+или при сбое проверок ответ — `503`. В `data` доступны `ready`, `runtime_ready`,
+`workers`, `stale_workers`, `max_heartbeat_age_ms` (порог) и `revision`.
+
+При `?dc=-2` дополнительно требуется хотя бы одно готовое, не дренируемое
+соединение ME **на каждом реакторе именно для −2**. В ответ добавляются
+`dc` (строка) и `workers_without_dc`. Допустимы `1`–`5`, `203` и их
+отрицательные значения; неизвестная метка даёт `400`. Без `dc` доступность
+отдельного маршрута не проверяется. Проверка читает локальные показатели,
+не выполняет сетевых запросов и не измеряет задержку ответа Telegram.
 
 ### Параметры списков
 
@@ -517,6 +532,17 @@ POST /v1/pool
 как `pool.set` и `pool.clear`.
 
 ## Статистика
+
+`GET /v1/status` содержит в `data` накопительные счётчики
+`quota_checkpoint_failures`, `metadata_refresh_failures` и `metadata_ipv6_failures`
+([описание](METRICS.md)).
+
+В `GET /v1/stats/me` (`data.dcs`) и `GET /v1/status` (`data.me.dcs`) для каждого
+DC доступны `waiting_clients`, `writer_slots`, `writer_cap_refusals_total`,
+`family_fallbacks_total`, `ping_rtt_valid`, `proxy_ans_seen` и разбивки
+`requests_by_result`, `events`, `relay_closes_by_cause`, `output_events`,
+`output_limit_reasons`, `output_extension_events`, `first_reply_events`.
+Ключи разбивок совпадают с метками Prometheus, включая варианты с нулевым счётчиком.
 
 Уникальные IP считаются двумя счётчиками:
 

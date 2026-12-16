@@ -470,6 +470,7 @@ unsigned suspect_signal_weight(SuspectSignal signal) noexcept;
 enum class ApiRoute {
   health,
   ready,
+  dns_ready,
   status,
   users,
   user,
@@ -646,6 +647,14 @@ struct MeWorkerSnapshot {
   uint64_t slow_evictions_total{0};
 };
 
+struct DnsReadiness {
+  static constexpr uint64_t max_heartbeat_age_ms = 5000;
+  bool runtime_ready{false};
+  std::size_t workers{0};
+  std::size_t stale_workers{0};
+  std::size_t workers_without_dc{0};
+};
+
 struct ReactorCounters {
   uint64_t epoll_wait{0};
   uint64_t epoll_zero_timeout{0};
@@ -727,6 +736,9 @@ struct StatisticsSnapshot {
   std::vector<WorkerSnapshot> workers;
   IpHistorySnapshot unique_ip_history;
   uint64_t ip_history_observation_failures{0};
+  uint64_t quota_checkpoint_failures{0};
+  uint64_t metadata_refresh_failures{0};
+  uint64_t metadata_ipv6_failures{0};
 };
 
 // Connection-lifetime handle. All operations are lock-free atomics; workers may
@@ -948,6 +960,9 @@ class Statistics {
   void set_ready(bool ready) noexcept;
   void set_ready(std::size_t worker, bool ready) noexcept;
   bool ready() const noexcept;
+  std::optional<DnsReadiness> dns_readiness(std::optional<std::string_view> dc) const noexcept;
+  void quota_checkpoint_failed() noexcept;
+  void set_metadata_failures(uint64_t refresh, uint64_t ipv6) noexcept;
   void set_build_info(std::string version);
 
   // Per-user device list (max_devices accounting), provided by the runtime.

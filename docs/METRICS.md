@@ -115,6 +115,9 @@ IPv6 считаются по `/64`. «Видели» (`seen`) — адрес п�
 | `mtdd_unique_ips_collection_started_seconds` | gauge | Когда начат сбор истории, Unix-время |
 | `mtdd_unique_ips_checkpoint_failures_total` | counter | Неудачные записи истории в `unique_ip_stats_path` |
 | `mtdd_unique_ips_observation_failures_total` | counter | Наблюдения адресов, которые не удалось учесть |
+| `mtdd_quota_checkpoint_failures_total` | counter | Ошибки сохранения расхода квот. В памяти расход сохраняется, после перезапуска возможна потеря изменений с последней удачной записи |
+| `mtdd_metadata_refresh_failures_total` | counter | Неудачные обновления обязательных метаданных ME. Последняя рабочая версия сохраняется, отмена при остановке не учитывается |
+| `mtdd_metadata_ipv6_failures_total` | counter | Ошибки загрузки или разбора необязательного списка IPv6. Продолжают работать IPv4 и ранее загруженный список IPv6 |
 
 ## Пользователи
 

@@ -225,8 +225,9 @@ static std::string fetch_metadata(const Config& config, const char* url, std::st
     throw std::runtime_error("ME metadata download failed");
 }
 
-MeMetadata load_me_metadata(const Config& config, std::stop_token stop,
-                            const std::vector<MeEndpoint>* previous_v6) {
+static MeMetadata load_metadata(const Config& config, std::stop_token stop,
+                                const std::vector<MeEndpoint>* previous_v6,
+                                std::atomic<std::uint64_t>* ipv6_failures) {
     if (stop.stop_requested()) throw std::runtime_error("metadata refresh stopped");
     const auto config_text = config.me_config_path.empty() ? fetch_metadata(config, "https://core.telegram.org/getProxyConfig", stop) : read_file(config.me_config_path);
     if (stop.stop_requested()) throw std::runtime_error("metadata refresh stopped");
@@ -248,9 +249,15 @@ MeMetadata load_me_metadata(const Config& config, std::stop_token stop,
         result.endpoints_v6 = parse_me_config(v6_text);
     } catch (const std::exception&) {
         if (stop.stop_requested()) throw;
+        if (ipv6_failures) ipv6_failures->fetch_add(1, std::memory_order_relaxed);
         if (previous_v6 != nullptr) result.endpoints_v6 = *previous_v6;
     }
     return result;
+}
+
+MeMetadata load_me_metadata(const Config& config, std::stop_token stop,
+                            const std::vector<MeEndpoint>* previous_v6) {
+    return load_metadata(config, stop, previous_v6, nullptr);
 }
 
 MetadataProvider::MetadataProvider(Config config) : config_(std::move(config)) {
@@ -273,7 +280,8 @@ void MetadataProvider::run(std::stop_token stop) {
         try {
             const auto previous = current_.load();
             auto next = std::make_shared<MeMetadata>(
-                load_me_metadata(config_, stop, previous ? &previous->endpoints_v6 : nullptr));
+                load_metadata(config_, stop, previous ? &previous->endpoints_v6 : nullptr,
+                              &ipv6_failures_));
             if (!previous || previous->endpoints != next->endpoints ||
                 previous->endpoints_v6 != next->endpoints_v6 || previous->secret != next->secret) {
                 next->generation = previous ? previous->generation + 1 : 1;
@@ -281,6 +289,7 @@ void MetadataProvider::run(std::stop_token stop) {
             }
             success = true;
         } catch (const std::exception&) {
+            if (stop.stop_requested()) break;
             failures_.fetch_add(1, std::memory_order_relaxed);
         }
         std::unique_lock lock{mutex};

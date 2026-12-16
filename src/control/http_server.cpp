@@ -6,6 +6,7 @@
 
 #include "connection_gate.hpp"
 #include "http_internal.hpp"
+#include "me_labels.hpp"
 
 #include <event2/buffer.h>
 #include <event2/bufferevent.h>
@@ -347,6 +348,7 @@ struct ControlServer::Impl {
     switch (route.route) {
       case ApiRoute::health: handle_health(request, status); break;
       case ApiRoute::ready: handle_ready(request, status); break;
+      case ApiRoute::dns_ready: handle_dns_ready(request, status); break;
       case ApiRoute::status: handle_status(request, status); break;
       case ApiRoute::users: handle_users(request, method, status); break;
       case ApiRoute::user: handle_user(request, method, route.name, status); break;
@@ -764,6 +766,14 @@ struct ControlServer::Impl {
                 {"refusals_total", snapshot.budget_refusals}};
   }
 
+  template <size_t N>
+  static json me_counts(const std::array<uint64_t, N>& counts,
+                        const std::array<const char*, N>& labels) {
+    json values = json::object();
+    for (size_t i = 0; i < N; ++i) values[labels[i]] = counts[i];
+    return values;
+  }
+
   static json me_json(uint64_t me_pending_buffer_bytes,
                       const std::map<std::string, MeDcSnapshot>& me_dcs_map) {
     uint64_t me_requests = 0;
@@ -785,10 +795,20 @@ struct ControlServer::Impl {
            {"ready_connections", dc.ready_connections},
            {"pool_target", dc.pool_target},
            {"bound_clients", dc.bound_clients},
+           {"waiting_clients", dc.waiting_clients},
+           {"writer_slots", dc.writer_slots},
+           {"writer_cap_refusals_total", dc.writer_cap_refusals_total},
+           {"family_fallbacks_total", dc.family_fallbacks_total},
+           {"requests_by_result", {{"success", dc.requests_success},
+                                   {"failure", dc.requests_failure},
+                                   {"timeout", dc.requests_timeout}}},
+           {"events", me_counts(dc.events, kMeEventLabels)},
+           {"relay_closes_by_cause", me_counts(dc.relay_closes_by_cause, kMeLostLabels)},
            {"scale_up_total", dc.scale_up_total},
            {"scale_down_total", dc.scale_down_total},
            {"creation_failures_total", dc.creation_failures_total},
            {"ping_rtt_us", dc.ping_rtt_us},
+           {"ping_rtt_valid", dc.ping_rtt_valid},
            {"pings_sent_total", dc.pings_sent_total},
            {"pongs_received_total", dc.pongs_received_total},
            {"ping_timeouts_total", dc.ping_timeouts_total},
@@ -807,6 +827,11 @@ struct ControlServer::Impl {
             dc.proxy_ans_dropped_unknown_total},
            {"proxy_ans_dropped_other_total",
             dc.proxy_ans_dropped_other_total},
+           {"output_events", me_counts(dc.output_events, kMeOutputLabels)},
+           {"output_limit_reasons", me_counts(dc.output_limit_reasons, kMeOutputLimitLabels)},
+           {"output_extension_events", me_counts(dc.output_extension_events, kMeOutputExtensionLabels)},
+           {"first_reply_events", me_counts(dc.first_reply_events, kMeFirstReplyLabels)},
+           {"proxy_ans_seen", dc.proxy_ans_seen},
            {"last_proxy_ans_age_seconds", dc.last_proxy_ans_age_seconds},
            {"direct_active", dc.direct_active},
            {"direct_accepted_total", dc.direct_accepted_total},
@@ -1281,6 +1306,31 @@ struct ControlServer::Impl {
               snapshot->revision);
   }
 
+  void handle_dns_ready(evhttp_request* request, int& status) {
+    Query query;
+    if (reply_query_error(request, parse_query(request, {"dc"}, query), status)) return;
+    const auto* dc = query_value(query, "dc");
+    const auto snapshot = stats.dns_readiness(dc ? std::optional<std::string_view>(*dc) : std::nullopt);
+    if (!snapshot) {
+      status = 400;
+      send_error(request, status, "invalid_query", "dc must be a tracked signed ME DC");
+      return;
+    }
+    const bool ready = snapshot->runtime_ready && snapshot->stale_workers == 0 &&
+                       snapshot->workers_without_dc == 0;
+    json data{{"ready", ready}, {"runtime_ready", snapshot->runtime_ready},
+              {"workers", snapshot->workers}, {"stale_workers", snapshot->stale_workers},
+              {"max_heartbeat_age_ms", DnsReadiness::max_heartbeat_age_ms}};
+    if (dc) {
+      data["dc"] = *dc;
+      data["workers_without_dc"] = snapshot->workers_without_dc;
+    }
+    const auto revision = store.snapshot()->revision;
+    data["revision"] = revision;
+    status = ready ? 200 : 503;
+    send_json(request, status, json{{"data", data}}, revision);
+  }
+
   void handle_status(evhttp_request* request, int& status) {
     const auto users = store.snapshot();
     const StatisticsSnapshot snapshot = stats.status_snapshot();
@@ -1299,6 +1349,9 @@ struct ControlServer::Impl {
     data["uptime_seconds"] = snapshot.uptime_seconds;
     data["users_total"] = users->users.size();
     data["users_enabled"] = enabled;
+    data["quota_checkpoint_failures"] = snapshot.quota_checkpoint_failures;
+    data["metadata_refresh_failures"] = snapshot.metadata_refresh_failures;
+    data["metadata_ipv6_failures"] = snapshot.metadata_ipv6_failures;
     data["connections_active"] = snapshot.connections_active;
     // "active" = past unique_ip_min_bytes; "seen" = counted at handshake.
     data["unique_ips_active"] = snapshot.qualified_unique_ips;

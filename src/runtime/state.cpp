@@ -71,6 +71,10 @@ void Runtime::Impl::apply_user_snapshot(bool initial) {
 }
 
 void Runtime::Impl::poll_metadata(Time now) {
+    // A failed refresh keeps the same snapshot. Publish before the identity check.
+    if (worker_index_ == 0) {
+        stats_.set_metadata_failures(metadata_.failures(), metadata_.ipv6_failures());
+    }
     auto snapshot = metadata_.snapshot();
     if (snapshot.get() == metadata_snapshot_.get()) return;
     const auto previous = metadata_snapshot_;

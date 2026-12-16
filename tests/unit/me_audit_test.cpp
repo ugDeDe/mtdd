@@ -269,6 +269,18 @@ public:
     std::unique_ptr<mtdd::Runtime::Impl> reactor;
 };
 
+TEST(MeAudit, FailedMetadataRefreshIsPublishedEvenWithoutSnapshotChange) {
+    AuditReactor test("metadata-error");
+    for (int i = 0; i < 200 && test.metadata->failures() == 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ASSERT_GT(test.metadata->failures(), 0U);
+    test.reactor->poll_metadata(mtdd::Runtime::Impl::Clock::now());
+    EXPECT_EQ(test.stats.status_snapshot().metadata_refresh_failures, 1U);
+    EXPECT_NE(test.stats.prometheus_text().find("mtdd_metadata_refresh_failures_total 1\n"),
+              std::string::npos);
+}
+
 TEST(MeAudit, NormalCloseMustNotLoseAdvancedCbcFrame) {
     AuditReactor test("close");
     auto ready = make_ready();
