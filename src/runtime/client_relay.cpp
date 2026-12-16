@@ -21,6 +21,17 @@
 
 namespace mtdd {
 
+namespace {
+
+constexpr auto kMeOutputProgressAge = std::chrono::milliseconds{50};
+constexpr std::size_t kMeOutputProgressBytes = 32U << 10;
+
+constexpr std::size_t me_output_compact_prefix(std::size_t capacity) noexcept {
+    return (capacity + 3) / 4;
+}
+
+} // namespace
+
 void Runtime::Impl::attach_to_me(Client& client, MeConn& me) {
     detail::ConnId id{};
     bool unique = false;
@@ -54,10 +65,225 @@ bool Runtime::Impl::client_wants_write(const Client& client) const noexcept {
     return client.out && !client.out->empty();
 }
 
+bool Runtime::Impl::me_output_progress_allowed(const Client& client) const noexcept {
+    return config_.me_output_progress && client.me_output_burst && client.route == Client::Route::me &&
+           client.phase == Client::Phase::relay && client.chop_left == 0 &&
+           client.fd.valid() && !client.pipe && !client.web_stream && client.me &&
+           client.me->dc < 0 && client.me->state == MeConn::State::ready &&
+           !client.me->draining && !client.me->failure_deferred && !client.me->budget_paused &&
+           !stopping_ && !client.close_requested && !client.draining && !client.fin_pending &&
+           !client.read_eof && !client.budget_paused && !client.rate_pause_c2s &&
+           !client.rate_pause_s2c && !client.me_output_policy_changed &&
+           !client.has_user_rate_limit && client.rate_up == 0 && client.rate_down == 0 &&
+           client.policy_up == 0 && client.policy_down == 0 && !client.policy_tracked &&
+           !client.canary && !client.me_flush_policy_canary &&
+           !shared_->media_shaping_active.load(std::memory_order_relaxed);
+}
+
+void Runtime::Impl::note_me_output_progress(Client& client, std::size_t written, Time now) noexcept {
+    const auto shaping_revision = shared_->media_shaping_revision.load(std::memory_order_acquire);
+    const auto users_revision = users_snapshot_->revision;
+    if (shaping_revision != client.me_output_progress_shaping_revision ||
+        users_revision != client.me_output_progress_users_revision) {
+        client.me_output_progress_at = Time{};
+        client.me_output_progress_started_at = Time{};
+        client.me_output_progress_bytes = 0;
+        client.me_output_progress_shaping_revision = shaping_revision;
+        client.me_output_progress_users_revision = users_revision;
+    }
+
+    // A single qualifying write starts a fresh window. For small writes the
+    // evidence stays valid only while the whole group is inside the window.
+    if (written >= kMeOutputProgressBytes) {
+        client.me_output_progress_at = now;
+        client.me_output_progress_started_at = Time{};
+        client.me_output_progress_bytes = 0;
+        return;
+    }
+    if (client.me_output_progress_bytes == 0 ||
+        now - client.me_output_progress_started_at > kMeOutputProgressAge) {
+        client.me_output_progress_started_at = now;
+        client.me_output_progress_bytes = 0;
+    }
+    client.me_output_progress_bytes += written;
+    if (client.me_output_progress_bytes >= kMeOutputProgressBytes) {
+        client.me_output_progress_at = client.me_output_progress_started_at;
+        client.me_output_progress_started_at = Time{};
+        client.me_output_progress_bytes = 0;
+    }
+}
+
+void Runtime::Impl::release_me_output_extra_staging(Client& client) noexcept {
+    client.me_output_progress_at = Time{};
+    client.me_output_progress_started_at = Time{};
+    client.me_output_progress_bytes = 0;
+    me_output_extra_staging_bytes_ -= std::exchange(client.me_output_extra_staging, 0);
+}
+
+void Runtime::Impl::note_me_output_burst_drained(Client& client) noexcept {
+    client.me_output_burst = false;
+    const bool extended = std::exchange(client.me_output_extended_burst, false);
+    if (!client.me) return;
+    stats_.me_output(worker_index_, client.me->dc, control::MeOutputEvent::burst_drained);
+    if (extended) {
+        stats_.me_output_extension(worker_index_, client.me->dc, control::MeOutputExtensionEvent::drained);
+    }
+}
+
+bool Runtime::Impl::reject_me_output_limit(Client& client, control::MeOutputLimitReason reason) noexcept {
+    using UserEvent = control::UserMeOutputEvent;
+    if (client.me) {
+        stats_.me_output_limit_rejected(worker_index_, client.me->dc, reason);
+        if (client.metrics) {
+            client.metrics->add_me_output(client.rate_pause_s2c
+                ? UserEvent::rate_paused_rejected : UserEvent::limit_rejected);
+        }
+    }
+    return false;
+}
+
+// Only the unsent tail of a live ME relay may use the burst allowance.
+// The ordinary queue, protocol frame bound and admission budgets stay independent.
+bool Runtime::Impl::queue_me_tail(Client& client, std::span<const std::uint8_t> wire) {
+    using Event = control::MeOutputEvent;
+    using Reason = control::MeOutputLimitReason;
+    const auto reject = [&](Event event) {
+        if (client.me) stats_.me_output(worker_index_, client.me->dc, event);
+        return false;
+    };
+    const std::size_t staged = client.s2c_wire.size() - client.s2c_offset;
+    const std::size_t normal =
+        std::max(config_.connection_queue_bytes, config_.max_frame_bytes + 4096);
+    const bool fits_normal = staged <= normal && wire.size() <= normal - staged;
+    const bool has_extended_buffer = client.me_output_extra_staging != 0;
+    if (fits_normal && (!has_extended_buffer || staged == 0)) {
+        return push_client_wire(client, wire, false) || reject(Event::allocation_rejected);
+    }
+    // A burst can cover three extra queue lengths, up to 768 KiB and at
+    // most half the regular staging limit. Never enlarge a single answer.
+    const std::size_t extra = std::min<std::size_t>(
+        {config_.connection_queue_bytes * 3, 768U << 10, normal / 2});
+    const std::size_t burst_limit = normal + extra;
+    // Attribute the first failed check in the existing short-circuit order.
+    if (!fits_normal) {
+        if (!client.me || !client.out || client.pipe || client.phase != Client::Phase::relay ||
+            client.close_requested || client.budget_paused) {
+            return reject_me_output_limit(client, Reason::admission_ineligible);
+        }
+        if (client.rate_pause_s2c) return reject_me_output_limit(client, Reason::rate_paused);
+        if (client.chop_left != 0) return reject_me_output_limit(client, Reason::admission_ineligible);
+        if (staged == 0 || wire.size() > normal) {
+            return reject_me_output_limit(client, Reason::answer_too_large);
+        }
+    }
+    std::size_t limit = burst_limit;
+    std::size_t extra_staging = 0;
+    const bool needs_extended_limit = staged > limit || wire.size() > limit - staged;
+    if (needs_extended_limit) {
+        // A scheduled socket flush must have moved bytes while the burst
+        // still had a staged tail. A blocked or empty pump cannot renew it.
+        constexpr std::size_t kMaxStaging = (5U << 20) + (16U << 10);
+        const auto queue = client.out->max_bytes();
+        if (client.me_output_progress_at == Time{}) {
+            return reject_me_output_limit(client, Reason::no_progress);
+        }
+        if (queue >= kMaxStaging || burst_limit >= kMaxStaging - queue) {
+            return reject_me_output_limit(client, Reason::staging_headroom);
+        }
+        limit = kMaxStaging - queue;
+        // Leave at least a quarter of the vector as headroom above the old
+        // limit. Then an append that fits the old limit can always compact
+        // at physical exhaustion without violating the same copy bound.
+        if (limit - burst_limit < me_output_compact_prefix(limit)) {
+            return reject_me_output_limit(client, Reason::staging_headroom);
+        }
+        if (staged > limit || wire.size() > limit - staged || client.s2c_wire.capacity() > limit) {
+            return reject_me_output_limit(client, Reason::staging_limit);
+        }
+        const std::shared_lock shaping{shared_->media_shaping_mutex, std::try_to_lock};
+        if (!shaping) return reject_me_output_limit(client, Reason::shaping_busy);
+        if (!me_output_progress_allowed(client)) {
+            return reject_me_output_limit(client, Reason::progress_ineligible);
+        }
+        if (Clock::now() - client.me_output_progress_at > kMeOutputProgressAge) {
+            return reject_me_output_limit(client, Reason::progress_expired);
+        }
+        if (client.me_output_progress_shaping_revision !=
+            shared_->media_shaping_revision.load(std::memory_order_acquire)) {
+            return reject_me_output_limit(client, Reason::shaping_revision);
+        }
+        if (!users_snapshot_ ||
+            client.me_output_progress_users_revision != users_snapshot_->revision ||
+            users_.snapshot().get() != users_snapshot_.get()) {
+            return reject_me_output_limit(client, Reason::users_revision);
+        }
+        if (!has_extended_buffer) {
+            // Charge the whole incremental allowance, including any growth
+            // needed when the existing vector is smaller than the burst cap.
+            extra_staging = limit - std::min(burst_limit, client.s2c_wire.capacity());
+            const auto quota = config_.global_buffer_bytes / 16;
+            if (extra_staging > quota || me_output_extra_staging_bytes_ > quota - extra_staging) {
+                return reject(Event::budget_rejected);
+            }
+        }
+    }
+    // Budget the full replacement while the old vector is still alive.
+    // Avoid geometric growth at this boundary. Retire the vector on drain
+    // via the usual pump, without a new timer, copy queue or retry.
+    auto& buffer = client.s2c_wire;
+    const bool grow = buffer.capacity() < (needs_extended_limit ? limit : staged + wire.size());
+    if (!fits_normal) {
+        reaccount_shared();
+        reaccount(client);
+        const auto ceiling = config_.global_buffer_bytes / 2;
+        if (budget_used_ >= ceiling || (grow && limit > ceiling - budget_used_)) {
+            return reject(Event::budget_rejected);
+        }
+    }
+    try {
+        if (grow) buffer.reserve(limit);
+    } catch (const std::bad_alloc&) {
+        return reject(Event::allocation_rejected);
+    }
+    // Keep using the reserved capacity when the backlog drops below either
+    // old limit. In the expanded buffer, erase at most once per quarter of
+    // capacity drained. At that boundary the remaining copy is at most
+    // three times the drained prefix.
+    if (client.s2c_offset != 0 &&
+        ((!has_extended_buffer && (!client.me_output_burst || buffer.size() > limit - wire.size())) ||
+         wire.size() > buffer.capacity() - buffer.size())) {
+        if (has_extended_buffer && needs_extended_limit &&
+            client.s2c_offset < me_output_compact_prefix(buffer.capacity())) {
+            return reject_me_output_limit(client, Reason::compaction);
+        }
+        buffer.erase(buffer.begin(), buffer.begin() + static_cast<std::ptrdiff_t>(client.s2c_offset));
+        client.s2c_offset = 0;
+    }
+    if (fits_normal) client.me_output_shaping_revision = 0;
+    buffer.insert(buffer.end(), wire.begin(), wire.end());
+    if (extra_staging != 0) {
+        client.me_output_extra_staging = extra_staging;
+        me_output_extra_staging_bytes_ += extra_staging;
+        if (!client.me_output_extended_burst) {
+            client.me_output_extended_burst = true;
+            stats_.me_output_extension(worker_index_, client.me->dc, control::MeOutputExtensionEvent::entered);
+        }
+    }
+    if (!client.me_output_burst) {
+        client.me_output_burst = true;
+        stats_.me_output(worker_index_, client.me->dc, Event::burst_entered);
+    }
+    reaccount(client);
+    return true;
+}
+
 bool Runtime::Impl::push_client_wire(Client& client, std::span<const std::uint8_t> wire,
                                      bool rearm_interest) {
     if (wire.empty()) return true;
     if (!client.out) return false;
+    // Generic output can include a hello or other control bytes. Only the
+    // ME batch hand-off can certify the contents of the resulting queue.
+    client.me_output_shaping_revision = 0;
     const std::size_t staged = client.s2c_wire.size() - client.s2c_offset;
     const std::size_t cap_limit =
         std::max(config_.connection_queue_bytes, config_.max_frame_bytes + 4096);
@@ -98,6 +324,40 @@ io::FlushResult Runtime::Impl::flush_client_out(Client& client) {
     const int fd = client.fd.get();
     const bool split = config_.server_hello_split != Config::ServerHelloSplit::off;
     if (client.chop_left == 0 || (!split && config_.server_hello_chop_bytes == 0)) {
+        // A non-WEB ME relay owns a TCP socket accepted by the proxy listener.
+        // Handshake and shutdown keep the regular write size.
+        if (client.out->bytes() >= 2 * detail::kWriteBatch &&
+            client.last_large_me_flush_round != wait_round_ && client.chop_left == 0 &&
+            client.phase == Client::Phase::relay && client.route == Client::Route::me &&
+            fd >= 0 && !client.pipe && !client.web_stream && client.me && client.me->dc < 0 &&
+            client.me->state == MeConn::State::ready && !client.me->failure_deferred &&
+            !client.me->budget_paused && !stopping_ && !client.draining &&
+            !client.read_eof && !client.fin_pending && !client.close_requested &&
+            !client.budget_paused && !client.c2s_backpressured && !client.rate_pause_c2s &&
+            !client.rate_pause_s2c && !client.me_output_policy_changed) {
+            // Count attempts before writing. Even with EAGAIN or a short write,
+            // each socket gets one larger flush and the worker at most four.
+            constexpr std::size_t kMaxLargeFlushes = 4;
+            constexpr std::size_t kLargeWrite = 256U << 10;
+            // Check live shaping only for the rare write that would use a slot.
+            if ((large_me_flush_round_ != wait_round_ || large_me_flushes_ < kMaxLargeFlushes) &&
+                ((!client.has_user_rate_limit && client.rate_up == 0 &&
+                  client.rate_down == 0 && !rate_limited(client)) ||
+                 (!client.canary && !client.me->draining &&
+                  profiled_me_flush_allowed(client, kLargeWrite)))) {
+                if (large_me_flush_round_ != wait_round_) {
+                    large_me_flush_round_ = wait_round_;
+                    large_me_flushes_ = 0;
+                }
+                ++large_me_flushes_;
+                client.last_large_me_flush_round = wait_round_;
+                const auto result = client.out->flush_to(fd, kLargeWrite);
+                if (result.bytes_written > detail::kWriteBatch && client.metrics) {
+                    client.metrics->add_me_output(control::UserMeOutputEvent::large_write);
+                }
+                return result;
+            }
+        }
         return client.out->flush_to(fd, detail::kWriteBatch);
     }
     if (split && client.chop_left == detail::kChopUndecided) {
@@ -211,6 +471,7 @@ void Runtime::Impl::pump_client_out(Client& client, Time now) {
             }
         }
         client.s2c_offset = 0;
+        if (client.me_output_burst) release_me_output_extra_staging(client);
     }
     if (!client.out->empty() && client.pipe) {
         // A socketless WEB stream: as much as the client's credit allows
@@ -232,7 +493,17 @@ void Runtime::Impl::pump_client_out(Client& client, Time now) {
                                            : control::RelayCloseReason::client_error);
             return;
         }
-        if (result.bytes_written > 0) touch(client, now != Time{} ? now : Clock::now());
+        if (result.bytes_written > 0) {
+            const bool progress = client.s2c_offset < client.s2c_wire.size() &&
+                me_output_progress_allowed(client) && users_snapshot_;
+            const Time stamp = progress || now == Time{} ? Clock::now() : now;
+            touch(client, now != Time{} ? now : stamp);
+            if (progress) note_me_output_progress(client, result.bytes_written, stamp);
+        }
+    }
+    if (!client_wants_write(client)) {
+        client.me_output_policy_changed = false;
+        if (client.me_output_burst) note_me_output_burst_drained(client);
     }
     reaccount(client);
     update_client_interest(client);
@@ -270,11 +541,65 @@ bool Runtime::Impl::finish_s2c_batch(Client& client, bool write_now, Time now) {
     client.s2c_open_record = protocol::FakeTlsConnection::kNoOpenRecord;
     const std::uint64_t token = client.token;
     const Time stamp = now != Time{} ? now : Clock::now();
+    const bool flush_remote_tail = write_now && client.close_requested &&
+        client.close_reason == control::RelayCloseReason::remote_close;
+    if (flush_remote_tail && !client.pipe && client.out && client.chop_left == 0) {
+        // A reassembled ME frame can exceed one ME read. Drain only the bytes
+        // already buffered for this client, in order, and stop on a short
+        // write or EAGAIN. The queue bounds the work and deferred close never
+        // waits for a new writable event.
+        const int fd = client.fd.get();
+        auto result = client.out->flush_to(fd);
+        auto staged = std::span(client.s2c_wire).subspan(client.s2c_offset);
+        bool flushed = result.drained() && staged.empty() && client.s2c_batch.empty();
+        if (result.drained() && (!staged.empty() || !client.s2c_batch.empty())) {
+            std::array<iovec, 2> pieces{{
+                {staged.data(), staged.size()},
+                {client.s2c_batch.data(), client.s2c_batch.size()},
+            }};
+            msghdr message{};
+            message.msg_iov = pieces.data();
+            message.msg_iovlen = pieces.size();
+            const ssize_t sent = ::sendmsg(fd, &message, MSG_NOSIGNAL | MSG_DONTWAIT);
+            if (sent > 0) {
+                const auto bytes = static_cast<std::size_t>(sent);
+                flushed = bytes == staged.size() + client.s2c_batch.size();
+                client.s2c_offset += std::min(staged.size(), bytes);
+                result.bytes_written += bytes;
+            } else if (sent < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                result.status = io::FlushStatus::error;
+                result.error = errno;
+            }
+        }
+        // A pending EPOLLOUT can still drain the retained output before the
+        // deferred close. It cannot deliver any batch bytes discarded here.
+        if (!flushed && !client.s2c_batch.empty()) {
+            client.me_output_extended_burst = false;
+        }
+        release_s2c_batch(client);
+        if (result.status == io::FlushStatus::error) {
+            close_client(token, result.error == ETIMEDOUT
+                                    ? control::RelayCloseReason::client_timeout
+                                    : control::RelayCloseReason::client_error);
+            return false;
+        }
+        if (flushed && client.me_output_burst) {
+            if (client.me_output_extra_staging != 0) {
+                std::vector<std::uint8_t>().swap(client.s2c_wire);
+                client.s2c_offset = 0;
+            }
+            release_me_output_extra_staging(client);
+            note_me_output_burst_drained(client);
+        }
+        if (result.bytes_written != 0) touch(client, stamp);
+        reaccount(client);
+        return true;
+    }
     bool fast_path_blocked = false;
     bool fast_path_sent_all = false;
     if (!client.s2c_batch.empty()) {
         const auto release = [this, &client] { release_s2c_batch(client); };
-        if (client.close_requested || !client.out) {
+        if ((client.close_requested && !flush_remote_tail) || !client.out) {
             release();
             reaccount(client);
             return false;
@@ -314,15 +639,34 @@ bool Runtime::Impl::finish_s2c_batch(Client& client, bool write_now, Time now) {
                 return false;
             }
         }
-        if (fast_path_sent_all) {
+        // A logical remote close permits the last nonblocking write but does
+        // not extend the socket lifetime when a delayed write would be needed.
+        if (fast_path_sent_all || (flush_remote_tail && fast_path_blocked)) {
             release();
             reaccount(client);
-            if ((client.armed & EPOLLOUT) != 0) update_client_interest(client);
-            return true;
+            if (fast_path_sent_all && (client.armed & EPOLLOUT) != 0) {
+                update_client_interest(client);
+            }
+            return fast_path_sent_all;
         }
-        const bool queued = pending.empty() || push_client_wire(client, pending, false);
+        const bool had_output = client_wants_write(client);
+        auto shaping_revision = client.me_output_shaping_revision;
+        if (!had_output) {
+            shaping_revision = client.has_user_rate_limit
+                ? shared_->media_shaping_revision.load(std::memory_order_acquire) : 0;
+        }
+        const bool queued = pending.empty() || queue_me_tail(client, pending);
+        if (queued && !pending.empty()) {
+            // The decoder can queue before accounting its last answer, but
+            // it cannot write until that callback has returned.
+            if (!had_output) client.me_output_policy_changed = false;
+            client.me_output_shaping_revision = shaping_revision;
+        }
         release();
         if (!queued) {
+            // A pending EPOLLOUT can drain older bytes before deferred close.
+            // The rejected batch was discarded and cannot count as drained.
+            client.me_output_extended_burst = false;
             stats_.add_backpressure(control::Direction::server_to_client);
             note_close(client, control::RelayCloseReason::backpressure);
             defer_close(token);
@@ -330,7 +674,7 @@ bool Runtime::Impl::finish_s2c_batch(Client& client, bool write_now, Time now) {
             return false;
         }
     }
-    if (!write_now || client.close_requested) {
+    if (!write_now || (client.close_requested && !flush_remote_tail)) {
         reaccount(client);
         return !client.close_requested;
     }
@@ -380,6 +724,11 @@ void Runtime::Impl::enqueue_ready(Client& client) {
     // next retry; only a deferred failure means this DC is about to be torn
     // down and no membership should be created.
     if (me.failure_deferred) return;
+    // Dead tokens are normally dropped by the ready pump. During a long
+    // outage that pump is asleep, so bound stale entries as well as clients.
+    if (me.state != MeConn::State::ready && me.ready_clients.size() >= 2U * config_.me_wait_limit) {
+        std::erase_if(me.ready_clients, [this](auto token) { return !clients_.contains(token); });
+    }
     client.in_me_queue = true;
     ++me.queued_clients;
     me.ready_clients.push_back(client.token);
@@ -441,10 +790,7 @@ void Runtime::Impl::pump_c2s(Client& client, Time now) {
             defer_me_failure(me);
             return;
         }
-        stats_.me_request(worker_index_, me.dc, control::MeResult::success);
-        client.awaiting_reply = true;
-        client.last_forward_at = now;
-        if (me.unanswered_since == Time{}) me.unanswered_since = now;
+        note_staged_me_request(me, client, now);
         client.c2s_capacity -= message.data.capacity();
         client.c2s.pop_front();
         forwarded = true;
@@ -594,6 +940,7 @@ void Runtime::Impl::on_client_deadline(Client& client, Time now) {
             client.deadline_kind = Client::DeadlineKind::idle;
             deadlines_.set(token, client.last_activity + config_.idle_timeout);
         } else {
+            if (client.me) stats_.me_event(client.me->dc, control::MeEvent::wait_timeout);
             reject_close(client, control::RejectReason::me_unavailable, std::nullopt);
         }
         return;
@@ -632,14 +979,16 @@ void Runtime::Impl::reject_close(Client& client, control::RejectReason reason,
     close_client(client.token);
 }
 
-void Runtime::Impl::close_client(std::uint64_t token, control::RelayCloseReason reason) {
+void Runtime::Impl::close_client(std::uint64_t token, control::RelayCloseReason reason,
+                                 control::MeLostCause me_lost_cause) {
     const auto found = clients_.find(token);
     if (found == clients_.end()) return;
     note_close(*found->second, reason);
-    close_client(token);
+    close_client(token, true, me_lost_cause);
 }
 
-void Runtime::Impl::close_client(std::uint64_t token, bool record_pending_handshake) {
+void Runtime::Impl::close_client(std::uint64_t token, bool record_pending_handshake,
+                                 control::MeLostCause me_lost_cause) {
     const auto found = clients_.find(token);
     if (found == clients_.end()) return;
     Client& client = *found->second;
@@ -647,7 +996,13 @@ void Runtime::Impl::close_client(std::uint64_t token, bool record_pending_handsh
         (config_.suspects || client.device_registered) ? Clock::now() : Time{};
     if (config_.suspects) suspect_close(client, close_now);
     if (client.watched) watch_close(client);
-    if (client.phase == Client::Phase::relay) stats_.relay_closed(worker_index_, client.close_reason);
+    if (client.phase == Client::Phase::relay) {
+        if (client.close_reason == control::RelayCloseReason::me_lost) {
+            stats_.relay_closed_me_lost(client.me ? client.me->dc : client.route_dc, me_lost_cause);
+        } else {
+            stats_.relay_closed(worker_index_, client.close_reason);
+        }
+    }
 
     if (client.handshake_pending) {
         if (record_pending_handshake && client.phase != Client::Phase::tls_front) {
@@ -658,6 +1013,9 @@ void Runtime::Impl::close_client(std::uint64_t token, bool record_pending_handsh
     }
 
     MeConn* const bound_me = client.me;
+    if (bound_me && client.first_reply_slot < detail::kMeFirstReplySlots) {
+        finish_me_first_reply(*bound_me, client, Time{});
+    }
     if (bound_me != nullptr && bound_me->session &&
         bound_me->state == MeConn::State::ready && !bound_me->failure_deferred) {
         // Best-effort per-logical close. It must not close the shared transport;
@@ -736,6 +1094,7 @@ void Runtime::Impl::close_client(std::uint64_t token, bool record_pending_handsh
         }
     }
     release_s2c_batch(client);
+    release_me_output_extra_staging(client);
     forget_client_gauges(client);
     forget_accounting(client.accounted);
     if (client_count_ > 0) --client_count_;

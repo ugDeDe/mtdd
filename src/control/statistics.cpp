@@ -9,6 +9,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <numeric>
 #include <shared_mutex>
 #include <sstream>
 #include <string>
@@ -77,6 +78,30 @@ constexpr std::array<const char*, kApiStatusCount> kApiStatusLabels = {
 constexpr std::array<const char*, kMeSlotCount> kMeLabels = {
     "-203", "-5", "-4", "-3", "-2", "-1", "1",
     "2",    "3",  "4",  "5",  "203", "other"};
+constexpr std::array<const char*, kMeLostCauses> kMeLostLabels = {
+    "endpoint_idle", "endpoint_deadline", "connection_failure", "other_retirement"};
+constexpr std::array<const char*, kMeOutputEvents> kMeOutputLabels = {
+    "burst_entered", "burst_drained", "budget_rejected", "limit_rejected", "allocation_rejected"};
+constexpr auto kLimitRejectedEvent = MeOutputEvent::limit_rejected;
+constexpr auto kUnspecifiedLimitReason = static_cast<std::size_t>(MeOutputLimitReason::unspecified);
+constexpr auto kMeOutputLimitLabels = std::to_array<const char*>({
+    "admission_ineligible", "rate_paused", "answer_too_large", "no_progress", "staging_headroom",
+    "staging_limit", "shaping_busy", "progress_ineligible", "progress_expired", "shaping_revision",
+    "users_revision", "compaction", "unspecified"});
+static_assert(kMeOutputLimitLabels.size() == kMeOutputLimitReasons);
+static_assert(kUnspecifiedLimitReason + 1 == kMeOutputLimitReasons);
+constexpr std::array<const char*, kMeOutputExtensionEvents> kMeOutputExtensionLabels = {
+    "entered", "drained"};
+constexpr std::array<const char*, kUserMeOutputEvents> kUserMeOutputLabels = {
+    "limit_rejected", "rate_paused_rejected", "large_write"};
+constexpr std::array<const char*, kMeFirstReplyEvents> kMeFirstReplyLabels = {
+    "sampled", "skipped", "sent", "reply_lt_1s", "reply_1_to_3s",
+    "reply_3_to_7s", "reply_ge_7s", "censored", "preferred_sibling"};
+
+bool me_output_present(const MeDcSnapshot& me) {
+  return me.connections != 0 || me.proxy_ans_received_total != 0 ||
+         std::ranges::any_of(me.output_events, [](uint64_t total) { return total != 0; });
+}
 
 size_t reject_index(RejectReason reason) {
   switch (reason) {
@@ -332,6 +357,7 @@ UserMetricsSnapshot capture_user_metrics(const UserMetrics& metrics) noexcept {
   entry.rate_share_bytes_per_sec = {
       metrics.rate_share(Direction::client_to_server),
       metrics.rate_share(Direction::server_to_client)};
+  entry.me_output_events = metrics.me_output_events();
   return entry;
 }
 }  // namespace
@@ -598,12 +624,31 @@ uint64_t UserMetrics::payload_s2c_bytes() const noexcept {
   return payload_s2c_.load(std::memory_order_relaxed);
 }
 
+void UserMetrics::add_me_output(UserMeOutputEvent event) noexcept {
+  const auto index = static_cast<std::size_t>(event);
+  if (index < kUserMeOutputEvents) {
+    me_output_events_[index].fetch_add(1, std::memory_order_relaxed);
+  }
+}
+
+std::array<uint64_t, kUserMeOutputEvents> UserMetrics::me_output_events() const noexcept {
+  std::array<uint64_t, kUserMeOutputEvents> out{};
+  for (std::size_t event = 0; event < out.size(); ++event) {
+    out[event] = me_output_events_[event].load(std::memory_order_relaxed);
+  }
+  out[static_cast<std::size_t>(UserMeOutputEvent::limit_rejected)] +=
+      out[static_cast<std::size_t>(UserMeOutputEvent::rate_paused_rejected)];
+  return out;
+}
+
 struct Statistics::Impl {
   static constexpr size_t kMaxWorkers = 256;
 
   struct MeSlot {
     std::atomic<bool> connected{false};
     std::atomic<uint64_t> reconnects{0};
+    std::atomic<uint64_t> waiting_clients{0};
+    std::array<std::atomic<uint64_t>, kMeEventCount> events{};
     std::atomic<uint64_t> requests_success{0};
     std::atomic<uint64_t> requests_failure{0};
     std::atomic<uint64_t> requests_timeout{0};
@@ -615,6 +660,9 @@ struct Statistics::Impl {
     std::atomic<uint64_t> ans_delivered{0};
     std::atomic<uint64_t> ans_dropped_unknown{0};
     std::atomic<uint64_t> ans_dropped_other{0};
+    std::array<std::atomic<uint64_t>, kMeOutputEvents> output_events{};
+    std::array<std::atomic<uint64_t>, kMeOutputExtensionEvents> output_extension_events{};
+    std::array<std::atomic<uint64_t>, kMeFirstReplyEvents> first_reply_events{};
     // Packed (seen, age): 0 = unseen, age + 1 = seen (saturating at UINT64_MAX).
     std::atomic<uint64_t> last_ans_encoded{0};
     std::atomic<uint64_t> control_close_conn{0};
@@ -782,6 +830,8 @@ struct Statistics::Impl {
   std::atomic<uint64_t> hello_paced{0};
   std::atomic<uint64_t> hello_paced_dropped{0};
   std::array<std::atomic<uint64_t>, kRelayCloseReasons> relay_closes{};
+  std::array<std::array<std::atomic<uint64_t>, kMeLostCauses>, kMeSlotCount>
+      relay_me_lost{};
   std::atomic<uint64_t> media_throttled{0};
   std::atomic<uint64_t> media_upload_throttled{0};
   mutable std::mutex shaping_mutex;
@@ -799,6 +849,12 @@ struct Statistics::Impl {
   std::unique_ptr<IpHistory> ip_history;
   PoolProfiles pool;
   std::atomic<uint64_t> ip_history_failures{0};
+  // Keep the rejection-only counters off the existing hot statistics layout.
+  // The legacy output_events cell already holds the unspecified reason.
+  struct alignas(64) MeOutputLimitShard {
+    std::array<std::array<std::atomic<uint64_t>, kUnspecifiedLimitReason>, kMeSlotCount> dcs{};
+  };
+  std::array<MeOutputLimitShard, kMaxWorkers> me_output_limits{};
 };
 
 
@@ -1130,15 +1186,29 @@ void Statistics::replay_cache_evicted() noexcept {
 }
 
 void Statistics::relay_closed(RelayCloseReason reason) noexcept {
+  if (reason == RelayCloseReason::me_lost) {
+    relay_closed_me_lost(0, MeLostCause::other_retirement);
+    return;
+  }
   const auto index = static_cast<std::size_t>(reason);
   if (index < kRelayCloseReasons) impl_->relay_closes[index].fetch_add(1, std::memory_order_relaxed);
 }
 void Statistics::relay_closed(std::size_t worker, RelayCloseReason reason) noexcept {
+  if (reason == RelayCloseReason::me_lost) {
+    relay_closed_me_lost(0, MeLostCause::other_retirement);
+    return;
+  }
   const auto index = static_cast<std::size_t>(reason);
   if (index >= kRelayCloseReasons) return;
   const std::size_t slot = worker % Impl::kMaxWorkers;
   impl_->gauges[slot].relay_closes[index].fetch_add(1, std::memory_order_relaxed);
   impl_->publish_slot(slot);
+}
+
+void Statistics::relay_closed_me_lost(int dc, MeLostCause cause) noexcept {
+  auto index = static_cast<std::size_t>(cause);
+  if (index >= kMeLostCauses) index = static_cast<std::size_t>(MeLostCause::other_retirement);
+  impl_->relay_me_lost[me_slot(dc)][index].fetch_add(1, std::memory_order_relaxed);
 }
 
 void Statistics::add_backpressure(Direction direction) noexcept {
@@ -1254,6 +1324,11 @@ void Statistics::me_reconnect(int dc) noexcept {
   impl_->gauges[0].me[me_slot(dc)].reconnects.fetch_add(
       1, std::memory_order_relaxed);
 }
+void Statistics::me_event(int dc, MeEvent event, uint64_t amount) noexcept {
+  const auto index = static_cast<std::size_t>(event);
+  if (index < kMeEventCount)
+    impl_->gauges[0].me[me_slot(dc)].events[index].fetch_add(amount, std::memory_order_relaxed);
+}
 void Statistics::me_request(int dc, MeResult result) noexcept {
   me_request(0, dc, result);
 }
@@ -1300,6 +1375,43 @@ void Statistics::me_answer(std::size_t worker, int dc,
       slot.ans_dropped_other.fetch_add(1, std::memory_order_relaxed);
       break;
   }
+  impl_->publish_slot(shard);
+}
+void Statistics::me_output(std::size_t worker, int dc, MeOutputEvent event) noexcept {
+  const auto index = static_cast<std::size_t>(event);
+  if (index >= kMeOutputEvents) return;
+  const auto shard = worker % Impl::kMaxWorkers;
+  auto& slot = impl_->gauges[shard].me[me_slot(dc)];
+  slot.output_events[index].fetch_add(1, std::memory_order_relaxed);
+  impl_->publish_slot(shard);
+}
+void Statistics::me_output_limit_rejected(std::size_t worker, int dc,
+                                          MeOutputLimitReason reason) noexcept {
+  const auto index = static_cast<std::size_t>(reason);
+  if (index >= kUnspecifiedLimitReason) {
+    if (index == kUnspecifiedLimitReason) me_output(worker, dc, kLimitRejectedEvent);
+    return;
+  }
+  const auto shard = worker % Impl::kMaxWorkers;
+  impl_->me_output_limits[shard].dcs[me_slot(dc)][index].fetch_add(1, std::memory_order_relaxed);
+  impl_->publish_slot(shard);
+}
+void Statistics::me_output_extension(std::size_t worker, int dc,
+                                     MeOutputExtensionEvent event) noexcept {
+  const auto index = static_cast<std::size_t>(event);
+  if (index >= kMeOutputExtensionEvents) return;
+  const auto shard = worker % Impl::kMaxWorkers;
+  auto& slot = impl_->gauges[shard].me[me_slot(dc)];
+  slot.output_extension_events[index].fetch_add(1, std::memory_order_relaxed);
+  impl_->publish_slot(shard);
+}
+void Statistics::me_first_reply(std::size_t worker, int dc, MeFirstReplyEvent event,
+                                uint64_t count) noexcept {
+  const auto index = static_cast<std::size_t>(event);
+  if (dc >= 0 || index >= kMeFirstReplyEvents || count == 0) return;
+  const std::size_t shard = worker % Impl::kMaxWorkers;
+  auto& slot = impl_->gauges[shard].me[me_slot(dc)];
+  slot.first_reply_events[index].fetch_add(count, std::memory_order_relaxed);
   impl_->publish_slot(shard);
 }
 void Statistics::me_control(int dc, uint64_t close_conn, uint64_t close_ext,
@@ -1392,12 +1504,13 @@ void Statistics::me_pool(int dc, uint64_t connections, uint64_t ready) noexcept 
   me_pool(0, dc, connections, ready);
 }
 void Statistics::me_pool(std::size_t worker, int dc, uint64_t connections,
-                         uint64_t ready) noexcept {
+                         uint64_t ready, uint64_t waiting) noexcept {
   const std::size_t count =
       impl_->worker_count.load(std::memory_order_relaxed);
   auto& slot = impl_->gauges[worker % count].me[me_slot(dc)];
   slot.pool_connections.store(connections, std::memory_order_relaxed);
   slot.pool_ready.store(ready, std::memory_order_relaxed);
+  slot.waiting_clients.store(waiting, std::memory_order_relaxed);
 }
 void Statistics::me_worker(std::size_t worker, int dc,
                            const MeWorkerSnapshot& values) noexcept {
@@ -1478,6 +1591,12 @@ void Statistics::me_ping_rtt(std::size_t worker, int dc, uint64_t rtt_us) noexce
   slot.ping_rtt_us.store(rtt_us, std::memory_order_relaxed);
   slot.ping_rtt_valid.store(true, std::memory_order_relaxed);
 }
+void Statistics::clear_me_ping_rtt(std::size_t worker, int dc) noexcept {
+  const std::size_t count =
+      impl_->worker_count.load(std::memory_order_relaxed);
+  auto& slot = impl_->gauges[worker % count].me[me_slot(dc)];
+  slot.ping_rtt_valid.store(false, std::memory_order_relaxed);
+}
 void Statistics::me_ping_stall(int dc) noexcept {
   impl_->gauges[0].me[me_slot(dc)].ping_stall.fetch_add(1, std::memory_order_relaxed);
 }
@@ -1538,6 +1657,10 @@ Statistics::MeSnapshot Statistics::me_snapshot() const {
   }
   for (size_t i = 0; i < kMeSlotCount; ++i) {
     MeDcSnapshot entry;
+    for (std::size_t cause = 0; cause < kMeLostCauses; ++cause) {
+      entry.relay_closes_by_cause[cause] =
+          impl_->relay_me_lost[i][cause].load(std::memory_order_relaxed);
+    }
     bool answer_seen = false;
     uint64_t min_answer_age = 0;
     uint64_t rtt_sum = 0;
@@ -1553,6 +1676,11 @@ Statistics::MeSnapshot Statistics::me_snapshot() const {
           slot.pool_ready.load(std::memory_order_relaxed);
       entry.pool_target += slot.pool_target.load(std::memory_order_relaxed);
       entry.bound_clients += slot.bound_clients.load(std::memory_order_relaxed);
+      entry.waiting_clients += slot.waiting_clients.load(std::memory_order_relaxed);
+      if (worker == 0) {
+        for (size_t j = 0; j < kMeEventCount; ++j)
+          entry.events[j] = slot.events[j].load(std::memory_order_relaxed);
+      }
       entry.scale_up_total += slot.scale_up.load(std::memory_order_relaxed);
       entry.scale_down_total += slot.scale_down.load(std::memory_order_relaxed);
       entry.creation_failures_total +=
@@ -1633,7 +1761,30 @@ Statistics::MeSnapshot Statistics::me_snapshot() const {
           cumulative.ans_dropped_unknown.load(std::memory_order_relaxed);
       entry.proxy_ans_dropped_other_total +=
           cumulative.ans_dropped_other.load(std::memory_order_relaxed);
+      for (std::size_t event = 0; event < kMeOutputEvents; ++event) {
+        entry.output_events[event] +=
+            cumulative.output_events[event].load(std::memory_order_relaxed);
+      }
+      const auto& limits = impl_->me_output_limits[worker].dcs[i];
+      for (std::size_t reason = 0; reason < limits.size(); ++reason) {
+        entry.output_limit_reasons[reason] += limits[reason].load(std::memory_order_relaxed);
+      }
+      for (std::size_t event = 0; event < kMeOutputExtensionEvents; ++event) {
+        entry.output_extension_events[event] +=
+            cumulative.output_extension_events[event].load(std::memory_order_relaxed);
+      }
+      for (std::size_t event = 0; event < kMeFirstReplyEvents; ++event) {
+        entry.first_reply_events[event] +=
+            cumulative.first_reply_events[event].load(std::memory_order_relaxed);
+      }
     }
+    // Both metric families use these same atomic samples, so concurrent writes
+    // cannot make the legacy total disagree with the reason breakdown.
+    auto& limit_total = entry.output_events[static_cast<std::size_t>(kLimitRejectedEvent)];
+    entry.output_limit_reasons[kUnspecifiedLimitReason] = limit_total;
+    limit_total = std::accumulate(entry.output_limit_reasons.begin(), entry.output_limit_reasons.end(),
+                                  uint64_t{0});
+    entry.ping_rtt_valid = rtt_samples != 0;
     entry.ping_rtt_us = rtt_samples == 0 ? 0 : rtt_sum / rtt_samples;
     entry.proxy_ans_seen = answer_seen;
     entry.last_proxy_ans_age_seconds = answer_seen ? min_answer_age : 0;
@@ -1837,6 +1988,11 @@ StatisticsSnapshot Statistics::status_snapshot() const {
   MeSnapshot me = me_snapshot();
   out.me_pending_buffer_bytes = me.me_pending_buffer_bytes;
   out.me_dcs = std::move(me.me_dcs);
+  // Both Prometheus views use the same samples even when closes race the scrape.
+  auto& me_lost = out.relay_closes_total[static_cast<std::size_t>(RelayCloseReason::me_lost)];
+  for (const auto& [dc, counters] : out.me_dcs) {
+    for (const auto count : counters.relay_closes_by_cause) me_lost += count;
+  }
   return out;
 }
 
@@ -1967,6 +2123,17 @@ std::string Statistics::prometheus_text() const {
     const std::string label = "user=\"" + escape_label(name) + "\"";
     append_metric(out, "mtdd_user_quota_used_bytes", label,
                   metrics.quota_used_bytes);
+  }
+  out << "# HELP mtdd_user_me_output_total ME output queue-limit rejections, the subset "
+         "while rate-paused downstream, and boosted scheduled writes accepting more than 64 KiB.\n";
+  out << "# TYPE mtdd_user_me_output_total counter\n";
+  for (const auto& [name, metrics] : snapshot.users) {
+    const std::string label = "user=\"" + escape_label(name) + "\"";
+    for (std::size_t event = 0; event < kUserMeOutputEvents; ++event) {
+      append_metric(out, "mtdd_user_me_output_total",
+                    label + ",event=\"" + kUserMeOutputLabels[event] + "\"",
+                    metrics.me_output_events[event]);
+    }
   }
   for (const auto& [name, metrics] : snapshot.users) {
     const std::string label = "user=\"" + escape_label(name) + "\"";
@@ -2223,11 +2390,37 @@ std::string Statistics::prometheus_text() const {
     }
   }
 
+  out << "# HELP mtdd_me_output_limit_rejected_total ME relay staging limit rejections by first "
+         "failed check and signed DC.\n";
+  out << "# TYPE mtdd_me_output_limit_rejected_total counter\n";
+  for (const char* dc : kMeLabels) {
+    const auto found = snapshot.me_dcs.find(dc);
+    if (found == snapshot.me_dcs.end()) continue;
+    const auto& me = found->second;
+    if (!me_output_present(me)) continue;
+    const std::string dc_label = std::string("dc=\"") + dc + "\"";
+    for (std::size_t reason = 0; reason < kMeOutputLimitReasons; ++reason) {
+      append_metric(out, "mtdd_me_output_limit_rejected_total",
+                    dc_label + ",reason=\"" + kMeOutputLimitLabels[reason] + "\"",
+                    me.output_limit_reasons[reason]);
+    }
+  }
+
+  out << "# HELP mtdd_me_output_extension_total ME relay bursts granted extra staging and "
+         "extended bursts fully written to the socket.\n";
+  out << "# TYPE mtdd_me_output_extension_total counter\n";
+  out << "# HELP mtdd_me_lost_relay_closes_total Relay sessions closed after ME loss.\n";
+  out << "# TYPE mtdd_me_lost_relay_closes_total counter\n";
   for (size_t i = 0; i < kMeSlotCount; ++i) {
     const auto found = snapshot.me_dcs.find(kMeLabels[i]);
     if (found == snapshot.me_dcs.end()) continue;
     const MeDcSnapshot& me = found->second;
     const std::string dc_label = std::string("dc=\"") + kMeLabels[i] + "\"";
+    for (std::size_t cause = 0; cause < kMeLostCauses; ++cause) {
+      append_metric(out, "mtdd_me_lost_relay_closes_total",
+                    dc_label + ",cause=\"" + kMeLostLabels[cause] + "\"",
+                    me.relay_closes_by_cause[cause]);
+    }
     append_metric(out, "mtdd_me_connected", dc_label, me.connected ? 1 : 0);
     // ME sockets across every reactor's pool: the historical meaning of this
     // series (under `workers` it counted ME connections, not reactors). With N
@@ -2244,6 +2437,17 @@ std::string Statistics::prometheus_text() const {
     append_metric(out, "mtdd_me_pool_ready", dc_label, me.ready_connections);
     append_metric(out, "mtdd_me_pool_target", dc_label, me.pool_target);
     append_metric(out, "mtdd_me_bound_clients", dc_label, me.bound_clients);
+    append_metric(out, "mtdd_me_waiting_clients", dc_label, me.waiting_clients);
+    static constexpr std::array names{
+        "connect_error", "connect_timeout", "handshake_error", "handshake_timeout",
+        "peer_eof", "socket_error", "protocol_error", "ping_timeout", "deferred_failure",
+        "internal_error", "wait_full", "wait_timeout", "clients_lost"};
+    static_assert(names.size() == kMeEventCount);
+    for (size_t j = 0; j < names.size(); ++j) {
+      if (me.events[j] != 0)
+        append_metric(out, "mtdd_me_events_total", dc_label + ",event=\"" + names[j] + "\"",
+                      me.events[j]);
+    }
     append_metric(out, "mtdd_me_scale_up_total", dc_label, me.scale_up_total);
     append_metric(out, "mtdd_me_scale_down_total", dc_label, me.scale_down_total);
     append_metric(out, "mtdd_me_creation_failures_total", dc_label, me.creation_failures_total);
@@ -2272,7 +2476,7 @@ std::string Statistics::prometheus_text() const {
       append_metric(out, "mtdd_me_pings_total",
                     dc_label + ",result=\"stalled\"", me.ping_stalls_total);
     }
-    if (me.pongs_received_total != 0) {
+    if (me.pongs_received_total != 0 && me.ping_rtt_valid) {
       append_metric(out, "mtdd_me_ping_rtt_us", dc_label, me.ping_rtt_us);
     }
     if (me.reconnects_total != 0) {
@@ -2298,21 +2502,49 @@ std::string Statistics::prometheus_text() const {
     append_metric(out, "mtdd_me_out_queued_bytes", dc_label,
                   me.out_queued_bytes);
     // Answer counters are the only delivery claim; queue gauges are not.
+    // Export a baseline on active DCs before the first event. A sparse
+    // counter loses its first increment and can hide a zero-delivery DC.
+    const bool answer_baseline = me.connections != 0 || me.proxy_ans_received_total != 0;
     const std::pair<const char*, uint64_t> answers[] = {
         {"received", me.proxy_ans_received_total},
         {"delivered", me.proxy_ans_delivered_total},
     };
     for (const auto& [result, value] : answers) {
-      if (value == 0) continue;
+      if (!answer_baseline && value == 0) continue;
       append_metric(out, "mtdd_me_proxy_ans_total",
                     dc_label + ",result=\"" + result + "\"", value);
+    }
+    if (me_output_present(me)) {
+      for (std::size_t event = 0; event < kMeOutputEvents; ++event) {
+        append_metric(out, "mtdd_me_output_total",
+                      dc_label + ",event=\"" + kMeOutputLabels[event] + "\"",
+                      me.output_events[event]);
+      }
+    }
+    if ((kMeLabels[i][0] == '-' && me.connections != 0) ||
+        std::ranges::any_of(me.output_extension_events, [](uint64_t total) { return total != 0; })) {
+      for (std::size_t event = 0; event < kMeOutputExtensionEvents; ++event) {
+        append_metric(out, "mtdd_me_output_extension_total",
+                      dc_label + ",event=\"" + kMeOutputExtensionLabels[event] + "\"",
+                      me.output_extension_events[event]);
+      }
+    }
+    const bool first_reply_baseline =
+        (kMeLabels[i][0] == '-' && me.connections != 0) ||
+        std::ranges::any_of(me.first_reply_events, [](uint64_t total) { return total != 0; });
+    if (first_reply_baseline) {
+      for (std::size_t event = 0; event < kMeFirstReplyEvents; ++event) {
+        append_metric(out, "mtdd_me_first_reply_total",
+                      dc_label + ",event=\"" + kMeFirstReplyLabels[event] + "\"",
+                      me.first_reply_events[event]);
+      }
     }
     const std::pair<const char*, uint64_t> dropped[] = {
         {"unknown_client", me.proxy_ans_dropped_unknown_total},
         {"other", me.proxy_ans_dropped_other_total},
     };
     for (const auto& [reason, value] : dropped) {
-      if (value == 0) continue;
+      if (!answer_baseline && value == 0) continue;
       append_metric(out, "mtdd_me_proxy_ans_dropped_total",
                     dc_label + ",reason=\"" + reason + "\"", value);
     }

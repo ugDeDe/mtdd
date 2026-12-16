@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -24,6 +25,16 @@ namespace mtdd {
 
 void Runtime::Impl::on_me_ready(MeConn& me, Time now) {
     if (me.state == MeConn::State::ready) return;
+    // Socket events run before deadline dispatch. Never promote a waiter
+    // whose budget expired in the same round, or send its queued requests.
+    for (auto* client = me.first_client; client;) {
+        auto* next = client->me_next;
+        if (client->deadline_kind == Client::DeadlineKind::wait_me &&
+            deadlines_.expired(client->token, now)) {
+            on_client_deadline(*client, now);
+        }
+        client = next;
+    }
     me.state = MeConn::State::ready;
     me.candidate = 0;
     me.attempt = 0;
@@ -41,6 +52,7 @@ void Runtime::Impl::on_me_ready(MeConn& me, Time now) {
             }
             if (me.generation < pool.serving_generation) {
                 // A superseded generation must never become the serving one.
+                me.revoke_endpoint_drain();
                 me.draining = true;
                 me.draining_deadline = now + detail::me_drain_deadline();
             } else {
@@ -62,7 +74,11 @@ void Runtime::Impl::on_me_ready(MeConn& me, Time now) {
     // Start a fresh keepalive window for this TCP connection.
     me.pending_pings.clear();
     me.unanswered_pings = 0;
-    schedule_me_ping(me, now);
+    if (me.stall_probe_until == Time{}) {
+        schedule_me_ping(me, now);
+    } else if (now < me.stall_probe_until) {
+        send_me_ping(me, now);
+    }
 }
 
 bool Runtime::Impl::push_me_bytes(MeConn& me, std::span<const std::uint8_t> bytes) {
@@ -105,6 +121,7 @@ void Runtime::Impl::pump_me_out(MeConn& me) {
             if (sent > 0) {
                 me.fast_offset += static_cast<std::size_t>(sent);
                 me.tx_bytes += static_cast<std::size_t>(sent);
+                if (me.first_reply_writes != 0) note_me_first_writes(me);
             } else if (sent < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
                 defer_me_failure(me);
                 return;
@@ -149,9 +166,87 @@ void Runtime::Impl::pump_me_out(MeConn& me) {
             return;
         }
         me.tx_bytes += result.bytes_written;
+        if (result.bytes_written != 0 && me.first_reply_writes != 0) {
+            note_me_first_writes(me);
+        }
     }
     reaccount(me);
     update_me_interest(me);
+}
+
+void Runtime::Impl::sample_me_first_reply(MeConn& me, Client& client, Time now) noexcept {
+    using Event = control::MeFirstReplyEvent;
+    client.first_reply_slot = detail::kMeFirstReplyUnsampled;
+    if (!me.budget_paused && client.last_me_payload == Time{} && !client.close_requested) {
+        for (std::uint8_t index = 0; index < detail::kMeFirstReplySlots; ++index) {
+            auto& sample = me.first_replies[index];
+            if (sample.token != 0) {
+                if (now - sample.since < detail::kMeFirstReplyMaxAge) continue;
+                stats_.me_first_reply(worker_index_, me.dc, Event::censored);
+            }
+            // Both paths start with an empty overflow queue. Any
+            // newly staged overflow therefore has offset zero in that queue.
+            sample = {client.token, me.tx_bytes + me.pending_out_bytes() + me.frame_bytes, now};
+            me.first_reply_writes |= 1U << index;
+            client.first_reply_slot = index;
+            stats_.me_first_reply(worker_index_, me.dc, Event::sampled);
+            return;
+        }
+    }
+    stats_.me_first_reply(worker_index_, me.dc, Event::skipped);
+}
+
+void Runtime::Impl::note_me_first_writes(MeConn& me) noexcept {
+    using Event = control::MeFirstReplyEvent;
+    Time now{};
+    for (auto pending = me.first_reply_writes; pending != 0; pending &= pending - 1) {
+        const auto index = static_cast<std::size_t>(std::countr_zero(pending));
+        auto& sample = me.first_replies[index];
+        if (sample.write_end > me.tx_bytes) continue;
+        if (now == Time{}) now = Clock::now();
+        me.first_reply_writes &= ~(1U << index);
+        if (now - sample.since >= detail::kMeFirstReplyMaxAge) {
+            sample = {};
+            stats_.me_first_reply(worker_index_, me.dc, Event::censored);
+            continue;
+        }
+        sample.write_end = 0;
+        sample.since = now;
+        stats_.me_first_reply(worker_index_, me.dc, Event::sent);
+    }
+}
+
+void Runtime::Impl::finish_me_first_reply(MeConn& me, Client& client, Time reply_at) noexcept {
+    using Event = control::MeFirstReplyEvent;
+    const auto index = client.first_reply_slot;
+    client.first_reply_slot = detail::kMeFirstReplyUnsampled;
+    auto& sample = me.first_replies[index];
+    if (sample.token != client.token) return;  // forgotten or reused slot
+    me.first_reply_writes &= ~(1U << index);
+    auto event = Event::censored;
+    const auto elapsed = reply_at - sample.since;
+    if (reply_at != Time{} && sample.write_end == 0 &&
+        elapsed < detail::kMeFirstReplyMaxAge && elapsed >= Clock::duration::zero()) {
+        if (elapsed < std::chrono::seconds{1}) {
+            event = Event::reply_lt_1s;
+            me.last_fast_first_reply = reply_at;
+        } else if (elapsed < std::chrono::seconds{3}) event = Event::reply_1_to_3s;
+        else if (elapsed < std::chrono::seconds{7}) event = Event::reply_3_to_7s;
+        else event = Event::reply_ge_7s;
+    }
+    sample = {};
+    stats_.me_first_reply(worker_index_, me.dc, event);
+}
+
+void Runtime::Impl::clear_me_first_replies(MeConn& me) noexcept {
+    if (me.dc >= 0) return;
+    const auto count = std::ranges::count_if(me.first_replies,
+                                            [](const auto& sample) { return sample.token != 0; });
+    me.first_replies = {};
+    me.first_reply_writes = 0;
+    me.last_fast_first_reply = Time{};
+    stats_.me_first_reply(worker_index_, me.dc, control::MeFirstReplyEvent::censored,
+                          static_cast<std::uint64_t>(count));
 }
 
 bool Runtime::Impl::stage_me_bytes(MeConn& me, std::span<const std::uint8_t> bytes) {
@@ -351,6 +446,7 @@ void Runtime::Impl::schedule_me_ping(MeConn& me, Time now) {
 }
 
 void Runtime::Impl::on_me_ping_deadline(MeConn& me, Time now) {
+    if (me.stall_probe_until != Time{} && now >= me.stall_probe_until) return;
     if (me.state != MeConn::State::ready || !me.session || !me.session->ready()) {
         // L1: the deadline token is single-shot. Re-arming (instead of dropping
         // the wake) keeps keepalive alive for a connection whose session is
@@ -388,7 +484,7 @@ void Runtime::Impl::on_me_ping_deadline(MeConn& me, Time now) {
         // dead. Its clients cannot receive anything either, so failing it is the
         // honest outcome; the reason is visible as ping_timeouts_total.
         stats_.me_ping_timeout(me.dc);
-        fail_me(me, now);
+        fail_me(me, now, control::MeEvent::ping_timeout);
         return;
     }
     send_me_ping(me, now);
@@ -433,7 +529,7 @@ void Runtime::Impl::send_me_ping(MeConn& me, Time now) {
     ++me.next_ping_id;
     ++me.unanswered_pings;
     stats_.me_ping_sent(me.dc);
-    schedule_me_ping(me, now);
+    if (me.stall_probe_until == Time{}) schedule_me_ping(me, now);
 }
 
 void Runtime::Impl::handle_me_pong(MeConn& me, std::int64_t ping_id, Time now) {
@@ -464,7 +560,6 @@ void Runtime::Impl::handle_me_pong(MeConn& me, std::int64_t ping_id, Time now) {
 void Runtime::Impl::deliver_payload(MeConn& me, const detail::ConnId& id,
                                     std::span<const std::uint8_t> payload, Time now) {
     ++me.ans_received;
-    me.unanswered_since = Time{};
     me.last_answer_at = now;
     me.answer_seen = true;
     stats_.me_answer(worker_index_, me.dc, control::MeAnswerResult::received);
@@ -496,6 +591,7 @@ void Runtime::Impl::deliver_payload(MeConn& me, const detail::ConnId& id,
     // Cheap admission check before allocating the transient framed wire copy.
     const std::size_t required = payload.size() * 2 + 64U * 1024U;
     if (!budget_allows(required)) {
+        stats_.me_output(worker_index_, me.dc, control::MeOutputEvent::budget_rejected);
         stats_.add_backpressure(control::Direction::server_to_client);
         note_close(client, control::RelayCloseReason::backpressure);
         defer_close(client.token);
@@ -557,9 +653,13 @@ void Runtime::Impl::deliver_payload(MeConn& me, const detail::ConnId& id,
         reaccount_shared();
         return;
     }
+    // Only a payload successfully staged for a live client is progress.
+    // Unknown, closing and unencodable replies still count as wire traffic.
+    me.note_staged_reply(now);
     add_payload(client, control::Direction::server_to_client, payload.size());
     note_activity(client, payload.size());
     note_ip_payload(client, payload.size());
+    me.last_staged_answer = now;
     // ME shares one socket across users, so s2c cannot be gated at the source.
     // Charge the bucket anyway: an overdrawn bucket pauses this client's c2s
     // reads (see update_client_interest), which throttles request-driven
@@ -573,13 +673,17 @@ void Runtime::Impl::deliver_payload(MeConn& me, const detail::ConnId& id,
         refund_precharge(client);
     }
     client.awaiting_reply = false;
+    if (client.first_reply_slot < detail::kMeFirstReplySlots) {
+        finish_me_first_reply(me, client, Clock::now());
+    }
+    client.last_me_payload = now;
     ++me.ans_delivered;
     stats_.me_answer(worker_index_, me.dc, control::MeAnswerResult::delivered);
 }
 
 void Runtime::Impl::deliver_quick_ack(MeConn& me, const detail::ConnId& id,
                                       std::array<std::uint8_t, 4> confirm, Time now) {
-    me.unanswered_since = Time{};
+    // This ACK is only buffered. Its matching payload will mark progress.
     if (!me.session || !me.session->ready()) return;
     const auto found = clients_by_conn_.find(id);
     if (found == clients_by_conn_.end() || found->second == nullptr) {
@@ -625,8 +729,20 @@ void Runtime::Impl::MeSink::on_remote_close(const detail::ConnId& id) {
     try {
         const auto found = impl->clients_by_conn_.find(id);
         if (found == impl->clients_by_conn_.end() || found->second == nullptr) return;
-        note_close(*found->second, control::RelayCloseReason::remote_close);
-        impl->defer_close(found->second->token);
+        Client& client = *found->second;
+        if (client.me != me || client.phase != Client::Phase::relay || client.close_requested) {
+            return;
+        }
+        // Stop accepting answers for this id. The end-of-read flush can still
+        // write answers decoded before this close, outside the ME decoder.
+        note_close(client, control::RelayCloseReason::remote_close);
+        impl->defer_close(client.token);
+        if (!client.in_s2c_batch && impl->client_wants_write(client)) {
+            // A close can arrive on its own after an earlier read left bytes
+            // queued. This client still needs the end-of-read flush.
+            impl->s2c_batch_tokens_.push_back(client.token);
+            client.in_s2c_batch = true;
+        }
     } catch (...) {
     }
 }

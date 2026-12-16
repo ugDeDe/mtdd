@@ -158,6 +158,27 @@ TEST(Config, CpuAffinityIsOnByDefaultAndCanBeDisabled) {
     EXPECT_FALSE(mtdd::Config::parse(off, "/work").cpu_affinity);
 }
 
+TEST(Config, WorkerCpusPreservesOrderAndRejectsAmbiguousPlacement) {
+    auto value = minimal_config();
+    value["worker_cpus"] = "";
+    EXPECT_TRUE(mtdd::Config::parse(value, "/work").worker_cpu_ids().empty());
+    value["worker_cpus"] = "0";
+    EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+    value["workers"] = 3;
+    value["worker_cpus"] = "16,4-5";
+    const auto config = mtdd::Config::parse(value, "/work");
+    EXPECT_EQ(config.worker_cpu_ids(), (std::vector<int>{16, 4, 5}));
+    EXPECT_EQ(config.public_view().at("worker_cpus"), "16,4-5");
+    for (const auto* bad : {"1-2", "1-4", "1-2,2", "-1,0,1", "3-1", "1,2,3,", "1,,2,3",
+                            "1-3x", "0,1,99999999999999"}) {
+        value["worker_cpus"] = bad;
+        EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument) << bad;
+    }
+    value["worker_cpus"] = "1-3";
+    value["cpu_affinity"] = false;
+    EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+}
+
 TEST(Config, MetricsListenerDefaultsToLoopbackWithoutToken) {
     const auto config = mtdd::Config::parse(minimal_config(), "/work");
     EXPECT_EQ(config.metrics_host, "127.0.0.1");
@@ -1183,6 +1204,33 @@ TEST_F(ConfigFiles, Ipv6MetadataIsOptionalAndNeverCostsIpv4Routes) {
     EXPECT_THROW(mtdd::load_me_metadata(config), std::invalid_argument);
 }
 } // namespace
+
+TEST(Config, MeWaitLimitIsPositiveAndBounded) {
+    auto value = minimal_config();
+    EXPECT_EQ(mtdd::Config::parse(value, "/work").me_wait_limit, 128U);
+    for (const int limit : {1, 1000000}) {
+        value["me_wait_limit"] = limit;
+        EXPECT_EQ(mtdd::Config::parse(value, "/work").public_view().at("me_wait_limit"), limit);
+    }
+    for (const int limit : {0, 1000001}) {
+        value["me_wait_limit"] = limit;
+        EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+    }
+}
+
+TEST(Config, MeHighLoadOptionsAreIndependentAndOptIn) {
+    for (const char* key : {"me_stall_reserve", "me_media_spare", "me_output_progress"}) {
+        auto value = minimal_config();
+        EXPECT_EQ(mtdd::Config::parse(value, "/work").public_view().at(key), false);
+        value[key] = true;
+        const auto config = mtdd::Config::parse(value, "/work");
+        EXPECT_EQ(config.me_stall_reserve, std::string_view(key) == "me_stall_reserve");
+        EXPECT_EQ(config.me_media_spare, std::string_view(key) == "me_media_spare");
+        EXPECT_EQ(config.me_output_progress, std::string_view(key) == "me_output_progress");
+        value[key] = 1;
+        EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+    }
+}
 
 TEST(Config, MeWriterCapDefaultsOffAndIsBounded) {
     auto value = minimal_config();

@@ -10,11 +10,17 @@
   "masking": true,
   "users_path": "runtime/users.json",
   "workers": 0,
+  "cpu_affinity": true,
+  "worker_cpus": "",
   "max_frame_bytes": 2097152,
   "connection_queue_bytes": 262144,
   "handshake_timeout_seconds": 15,
   "idle_timeout_seconds": 1800,
   "me_connections_per_dc": 16,
+  "me_wait_limit": 128,
+  "me_stall_reserve": false,
+  "me_media_spare": false,
+  "me_output_progress": false,
   "me_clients_per_writer": 400,
   "metadata_refresh_seconds": 3600
 }

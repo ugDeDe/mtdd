@@ -62,13 +62,12 @@ void name_current_thread(const std::string& name) noexcept {
     (void)::pthread_setname_np(::pthread_self(), name.substr(0, 15).c_str());
 }
 
-// Best effort: a refused pin (container policy, CPU hot-unplug) only loses
-// the locality gain.
-void pin_current_thread(int cpu) noexcept {
+void pin_current_thread(int cpu, bool required) {
     cpu_set_t set;
     CPU_ZERO(&set);
     CPU_SET(cpu, &set);
-    (void)::pthread_setaffinity_np(::pthread_self(), sizeof(set), &set);
+    if (::pthread_setaffinity_np(::pthread_self(), sizeof(set), &set) != 0 && required)
+        throw std::runtime_error("cannot pin reactor to CPU " + std::to_string(cpu));
 }
 
 }  // namespace
@@ -108,6 +107,14 @@ Runtime::RuntimeState::RuntimeState(const Config& config,
     }
     workers = requested;
     cpu_affinity = config.cpu_affinity;
+    worker_cpus = config.worker_cpu_ids();
+    if (!worker_cpus.empty()) {
+        const auto allowed = allowed_cpus();
+        for (const int cpu : worker_cpus) {
+            if (std::find(allowed.begin(), allowed.end(), cpu) == allowed.end())
+                throw std::invalid_argument("worker_cpus outside process affinity: " + std::to_string(cpu));
+        }
+    }
     // A corrupt usage file throws here (fail closed): silently starting from
     // zero would hand every user a fresh quota.
     usage_keeper = std::make_unique<control::UsageStateKeeper>(
@@ -320,8 +327,8 @@ void Runtime::RuntimeState::run_impl() {
     // Prefer distinct physical cores, only with one reactor per CPU at
     // most. Every helper thread already exists, so pinning the calling thread
     // (reactor 0) below cannot leak into threads created later.
-    std::vector<int> cpus;
-    if (cpu_affinity && workers > 1) {
+    auto cpus = worker_cpus;
+    if (cpus.empty() && cpu_affinity && workers > 1) {
         cpus = allowed_cpus();
         if (cpus.size() < workers) cpus.clear();
         if (cpus.size() > workers) {
@@ -339,9 +346,9 @@ void Runtime::RuntimeState::run_impl() {
         for (std::size_t index = 1; index < workers; ++index) {
             const int cpu = cpus.empty() ? -1 : cpus[index];
             threads.emplace_back([this, index, cpu, &record] {
-                if (cpu >= 0) pin_current_thread(cpu);
-                name_current_thread("mtdd-r" + std::to_string(index));
                 try {
+                    if (cpu >= 0) pin_current_thread(cpu, !worker_cpus.empty());
+                    name_current_thread("mtdd-r" + std::to_string(index));
                     reactors[index]->run();
                 } catch (...) {
                     record(std::current_exception());
@@ -358,10 +365,10 @@ void Runtime::RuntimeState::run_impl() {
         threads.clear();
         throw;
     }
-    if (!cpus.empty()) pin_current_thread(cpus.front());
     // Reactor 0 runs on the caller's thread (the main thread in production):
     // it keeps the process name, so pidof and ps still find "mtdd".
     try {
+        if (!cpus.empty()) pin_current_thread(cpus.front(), !worker_cpus.empty());
         reactors.front()->run();
     } catch (...) {
         record(std::current_exception());

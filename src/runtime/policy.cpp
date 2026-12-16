@@ -125,6 +125,7 @@ void Runtime::Impl::untrack_policy(Client& client) noexcept {
 }
 
 void Runtime::Impl::load_client_policy(Client& client, const control::UserRecord& user) {
+    const bool was_rate_limited = client.has_user_rate_limit;
     if (client.metrics && (user.policy.expires_at || user.policy.data_quota_bytes)) {
         auto& policy = live_policies_[client.metrics];
         policy.expires_at = user.policy.expires_at;
@@ -136,6 +137,7 @@ void Runtime::Impl::load_client_policy(Client& client, const control::UserRecord
     }
     client.policy_up = user.policy.rate_limit_up_bytes_per_sec.value_or(0);
     client.policy_down = user.policy.rate_limit_down_bytes_per_sec.value_or(0);
+    client.me_flush_policy_canary = user.policy.canary;
     client.max_devices = user.policy.max_devices.value_or(0);
     const std::array<std::optional<std::uint64_t>, 2> media{
         user.policy.media_rate_limit_up_bytes_per_sec,
@@ -147,6 +149,10 @@ void Runtime::Impl::load_client_policy(Client& client, const control::UserRecord
     client.has_user_rate_limit = client.policy_up != 0 || client.policy_down != 0 ||
                                  (client.media_policy_set[0] && client.media_policy[0] != 0) ||
                                  (client.media_policy_set[1] && client.media_policy[1] != 0);
+    if ((was_rate_limited || client.has_user_rate_limit) &&
+        (client_wants_write(client) || !client.s2c_batch.empty())) {
+        client.me_output_policy_changed = true;
+    }
     if (client.has_user_rate_limit) mark_rate_tracked(client);
     recompute_rate_share(client);
     load_client_ad_tag(client, user);
@@ -339,6 +345,51 @@ bool Runtime::Impl::rate_share_stale(const Client& client) const noexcept {
         }
     }
     return false;
+}
+
+bool Runtime::Impl::profiled_me_flush_allowed(Client& client, std::size_t bytes) noexcept {
+    if (client.me_output_shaping_revision == 0 ||
+        (client.policy_up == 0 && client.policy_down == 0) ||
+        !client.metrics || !client.metrics_counted || !client.counted_active ||
+        client.me_flush_policy_canary || client.policy_tracked ||
+        !users_snapshot_ || client.user_name.empty() ||
+        client.media_policy[0] != 0 || client.media_policy[1] != 0 ||
+        client.burst_up != 0 || client.burst_down != 0 ||
+        shared_->media_shaping_active.load(std::memory_order_relaxed) ||
+        rate_share_stale(client)) {
+        return false;
+    }
+    // The optimization covers ordinary profile rates only. A media class
+    // can publish new rates and a new DC mask independently of user reloads.
+    const std::shared_lock shaping{shared_->media_shaping_mutex, std::try_to_lock};
+    if (!shaping || shared_->media_shaping_active.load(std::memory_order_relaxed) ||
+        client.me_output_shaping_revision !=
+            shared_->media_shaping_revision.load(std::memory_order_relaxed)) {
+        return false;
+    }
+
+    const std::int64_t now_ns = steady_ns(Clock::now());
+    const std::array<std::uint64_t, 2> configured{client.policy_up, client.policy_down};
+    const std::array<std::uint64_t, 2> rate{client.rate_up, client.rate_down};
+    const std::array<std::int64_t, 2> tat{client.rate_tat_up, client.rate_tat_down};
+    for (std::size_t i = 0; i < rate.size(); ++i) {
+        if (configured[i] == 0 && rate[i] == 0) continue;
+        if (rate[i] < bytes || rate[i] > configured[i]) return false;
+
+        // Test the existing GCRA limits with a smaller tolerance, so both the
+        // connection and everyone sharing its budget have a full write's
+        // worth of headroom. The answer has already been accounted for.
+        const auto own_tolerance = std::max(rate[i], kRateMinBurstBytes) - bytes;
+        if (tat[i] - rate_ns_for(own_tolerance, rate[i]) > now_ns) return false;
+        std::array<SharedLimit, 3> limits;
+        if (shared_limits(client, i, limits) != 1 || limits[0].tolerance < bytes ||
+            limits[0].bucket->resume_at(limits[0].rate, limits[0].tolerance - bytes, now_ns) != 0) {
+            return false;
+        }
+    }
+    // A published PATCH can precede this worker's normal poll. Keep the
+    // ordinary write size until the recorded policy has been applied.
+    return !rate_share_stale(client) && users_.snapshot().get() == users_snapshot_.get();
 }
 
 std::size_t Runtime::Impl::shared_limits(Client& client, std::size_t direction,

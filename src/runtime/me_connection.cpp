@@ -36,9 +36,12 @@ void Runtime::Impl::connect_me(MeConn& me, Time now) {
     me.budget_paused = false;
     me.budget_paused_at = Time{};
     me.slow_since = Time{};
+    me.last_stall_probe = Time{};
     me.unanswered_since = Time{};
     me.answer_seen = false;
     me.last_answer_at = Time{};
+    me.last_staged_answer = Time{};
+    clear_me_first_replies(me);
     if (me.fd.valid()) {
         if (me.armed != 0) set_interest(me.token, me.fd.get(), me.armed, 0);
         me.fd.close();
@@ -67,6 +70,7 @@ void Runtime::Impl::connect_me(MeConn& me, Time now) {
     auto connected = std::move(dialed.connected);
     me.socks = std::move(dialed.socks);
     if (!connected.ok()) {
+        stats_.me_event(me.dc, control::MeEvent::connect_error);
         if (const auto found = me_pool_.find(me.dc); found != me_pool_.end()) {
             ++found->second.creation_failures_total;
         }
@@ -197,7 +201,9 @@ void Runtime::Impl::on_me_connected(MeConn& me, Time now) {
         return;
     }
     me.state = MeConn::State::handshaking;
-    deadlines_.set(me.token, now + config_.handshake_timeout);
+    if (me.stall_probe_until == Time{}) {
+        deadlines_.set(me.token, now + config_.handshake_timeout);
+    }
     update_me_interest(me);
     reaccount(me);
 }
@@ -218,14 +224,21 @@ void Runtime::Impl::defer_me_failure(MeConn& me) {
     deferred_me_failures_.push_back(me.token);
 }
 
-void Runtime::Impl::fail_me(MeConn& me, Time now) {
+void Runtime::Impl::fail_me(MeConn& me, Time now, control::MeEvent reason) {
     if (me.state == MeConn::State::backoff) return; // already waiting to retry
-    if (me.state == MeConn::State::connecting || me.state == MeConn::State::handshaking) {
+    const bool opening = me.state == MeConn::State::connecting ||
+                         me.state == MeConn::State::handshaking;
+    if (opening) {
+        if (reason == control::MeEvent::internal_error || reason == control::MeEvent::socket_error) {
+            reason = me.state == MeConn::State::connecting ? control::MeEvent::connect_error
+                                                           : control::MeEvent::handshake_error;
+        }
         if (const auto found = me_pool_.find(me.dc); found != me_pool_.end()) {
             ++found->second.creation_failures_total;
         }
         note_me_dial_result(me, false, now);
     }
+    stats_.me_event(me.dc, reason);
     me.state = MeConn::State::backoff;
     // The socket is gone, so its budget pause can never resume: keep the
     // elapsed time in the maximum. The relay flag stays for housekeeping.
@@ -238,11 +251,14 @@ void Runtime::Impl::fail_me(MeConn& me, Time now) {
     // republish them). Socket bytes stay on the object: it keeps its pool slot
     // across retries, so they are folded once, when the connection is retired.
     fold_me_control(me);
-    close_me_clients(me);
-    // Every client attached to this connection is gone; drop their queue tokens
-    // now instead of walking potentially thousands of stale entries later.
-    me.ready_clients.clear();
-    me.queued_clients = 0;
+    // Before ready, only handshake bytes can have entered the ME stream.
+    // Keep unsent client queues and their original deadlines across retries.
+    // A formerly ready stream is never replayable, even with an empty outbox.
+    if (!opening || me.draining || stopping_) {
+        close_me_clients(me, control::MeLostCause::connection_failure);
+        me.ready_clients.clear();
+        me.queued_clients = 0;
+    }
     publish_me_queue(me);
 
     if (me.fd.valid()) {
@@ -271,9 +287,10 @@ void Runtime::Impl::fail_me(MeConn& me, Time now) {
     reaccount(me);
 }
 
-void Runtime::Impl::close_me_clients(MeConn& me) {
+void Runtime::Impl::close_me_clients(MeConn& me, control::MeLostCause cause) {
     while (me.first_client) {
-        close_client(me.first_client->token, control::RelayCloseReason::me_lost);
+        stats_.me_event(me.dc, control::MeEvent::clients_lost);
+        close_client(me.first_client->token, control::RelayCloseReason::me_lost, cause);
     }
 }
 
@@ -311,7 +328,7 @@ void Runtime::Impl::shutdown_me(MeConn& me) {
 
 void Runtime::Impl::handle_me(MeConn& me, std::uint32_t events, Time now) {
     if ((events & EPOLLERR) != 0) {
-        fail_me(me, now);
+        fail_me(me, now, control::MeEvent::socket_error);
         return;
     }
     if (me.state == MeConn::State::connecting) {
@@ -349,7 +366,7 @@ void Runtime::Impl::handle_me(MeConn& me, std::uint32_t events, Time now) {
                 const bool batch_exhausted =
                     (me.rx_bytes - rx_before) >= detail::kReadBatch;  // incl. a budget-reduced batch
                 if (batch_exhausted && !me.budget_paused && (events & EPOLLHUP) == 0) return;
-                fail_me(me, now);
+                fail_me(me, now, control::MeEvent::peer_eof);
             }
         }
         return;
@@ -362,6 +379,15 @@ void Runtime::Impl::handle_me(MeConn& me, std::uint32_t events, Time now) {
     if ((events & EPOLLOUT) != 0) {
         pump_me_out(me);
         if (me.state == MeConn::State::ready) pump_me_ready_queue(me, now);
+    }
+    // The PONG callback records the sample inside feed(). Verify the whole
+    // read completed without FIN or failure before admitting clients.
+    if (me.stall_probe_until != Time{} && me.state == MeConn::State::ready &&
+        me.rtt_valid && !me.failure_deferred && !promote_me_stall_probe(me, now)) {
+        // A proved connection is no longer needed. Close the socket now and
+        // leave the object owned by the pool until the reaper runs.
+        me.state = MeConn::State::backoff;
+        shutdown_me(me);
     }
 }
 
@@ -402,7 +428,11 @@ void Runtime::Impl::read_me(MeConn& me, Time now) {
             // never reach here while paused, and a per-read counter would turn
             // an exhausted worker into a high-rate counter stream.
             if (!me.budget_paused) {
+                // A local pause stops the reactor reading even healthy PONGs.
+                // Require a fresh slow window after resuming this writer.
+                me.slow_since = Time{};
                 me.budget_paused = true;
+                clear_me_first_replies(me);
                 me_resume_needed_ = true;
                 me.budget_paused_at = now;
                 ++me.budget_pauses;
@@ -427,7 +457,7 @@ void Runtime::Impl::read_me(MeConn& me, Time now) {
             }
             if (status == protocol::Status::ProtocolError || status == protocol::Status::Closed) {
                 stats_.me_request(worker_index_, me.dc, control::MeResult::failure);
-                fail_me(me, now);
+                fail_me(me, now, control::MeEvent::protocol_error);
                 return;
             }
             if (me.state == MeConn::State::handshaking &&
@@ -438,14 +468,14 @@ void Runtime::Impl::read_me(MeConn& me, Time now) {
             // reports further data, so skip the EAGAIN-only recv.
             if (static_cast<std::size_t>(received) < limit) break;
         } else if (received == 0) {
-            fail_me(me, now);
+            fail_me(me, now, control::MeEvent::peer_eof);
             return;
         } else if (errno == EINTR) {
             continue;
         } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
             break;
         } else {
-            fail_me(me, now);
+            fail_me(me, now, control::MeEvent::socket_error);
             return;
         }
     }

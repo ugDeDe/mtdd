@@ -90,6 +90,11 @@ public:
     Deadlines(Deadlines&&) = delete;
     Deadlines& operator=(Deadlines&&) = delete;
 
+    bool expired(std::uint64_t token, Time now) const noexcept {
+        const auto idx = pos_find(token);
+        return idx != kEmpty && heap_[idx].at <= now;
+    }
+
     void set(std::uint64_t token, Time at) {
         if (const std::size_t idx = pos_find(token); idx != kEmpty) {
             const Entry previous = heap_[idx];

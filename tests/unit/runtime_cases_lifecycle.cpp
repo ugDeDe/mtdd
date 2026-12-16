@@ -419,6 +419,54 @@ TEST(Runtime, MeMetadataSecretChangeUsesNewSecretAndDrainsOld) {
     EXPECT_TRUE(exchange(new_client, 0x64));
 }
 
+TEST(Runtime, MeEndpointDrainLetsActiveClientsFinishOnTheirOriginalWriter) {
+    DrainDeadlineScope deadline(2s);
+    PoolMe old_me(me_secret());
+    PoolMe new_me(me_secret());
+    Daemon daemon(old_me.port(), true, [](mtdd::Config& config) {
+        config.me_connections_per_dc = 1;
+        config.metadata_refresh = 1s;
+    });
+    ASSERT_TRUE(daemon.services.add_user("alice", std::string(kSecretHex)));
+    ASSERT_TRUE(wait_for([&] { return old_me.ready() >= 1; }, 5s));
+
+    TestClient old_client(daemon.port(), secret_bytes());
+    ASSERT_TRUE(old_client.valid());
+    ASSERT_TRUE(old_client.send_hello());
+    ASSERT_TRUE(old_client.start_obfuscation(2));
+    ASSERT_TRUE(exchange(old_client, 0x71));
+
+    TestClient idle(daemon.port(), secret_bytes());
+    ASSERT_TRUE(idle.valid());
+    ASSERT_TRUE(idle.send_hello(0, 2));
+    ASSERT_TRUE(idle.start_obfuscation(2));
+    ASSERT_TRUE(exchange(idle, 0x70));
+
+    write_me_config(daemon.services, new_me.port());
+    ASSERT_TRUE(wait_for([&] {
+        return new_me.ready() >= 1 && me_dc(daemon.services.stats, "2").connections == 2;
+    }, 6s));
+    TestClient new_client(daemon.port(), secret_bytes());
+    ASSERT_TRUE(new_client.valid());
+    ASSERT_TRUE(new_client.send_hello(0, 1));
+    ASSERT_TRUE(new_client.start_obfuscation(2));
+    ASSERT_TRUE(exchange(new_client, 0x72));
+    ASSERT_GE(new_me.messages(0), 1U);
+
+    const auto until = std::chrono::steady_clock::now() + 2500ms;
+    while (std::chrono::steady_clock::now() < until) {
+        ASSERT_TRUE(exchange(old_client, 0x73));
+        std::this_thread::sleep_for(100ms);
+    }
+    // Idle and active clients share the same old writer.
+    EXPECT_TRUE(wait_closed(idle.fd(), 1000));
+    EXPECT_TRUE(exchange(old_client, 0x74));
+    EXPECT_TRUE(exchange(new_client, 0x75));
+    old_client.close();
+    EXPECT_TRUE(wait_for([&] { return old_me.active() == 0; }, 3s));
+    EXPECT_TRUE(exchange(new_client, 0x76));
+}
+
 TEST(Runtime, MeDrainingConnectionIsClosedAtHardDeadline) {
     DrainDeadlineScope deadline(std::chrono::seconds{1});
     PoolMe old_me(me_secret());

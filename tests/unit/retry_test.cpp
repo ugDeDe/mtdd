@@ -23,7 +23,13 @@ TEST(MeRetry, ExponentialGrowthCapsWithoutOverflow) {
     EXPECT_EQ(mtdd::detail::me_retry_delay(2, 250), 1000ms);
     EXPECT_EQ(mtdd::detail::me_retry_delay(3, 250), 2000ms);
     EXPECT_EQ(mtdd::detail::me_retry_delay(7, 0), 22500ms);
-    EXPECT_EQ(mtdd::detail::me_retry_delay(7, 500), 30000ms);
+    // At the cap the jitter only goes down, so retries never pile up at 30 s.
+    EXPECT_EQ(mtdd::detail::me_retry_delay(7, 250), 30000ms);
+    EXPECT_EQ(mtdd::detail::me_retry_delay(7, 500), 29970ms);
+    for (std::uint32_t sample = 0; sample <= 1000; ++sample) {
+        ASSERT_LE(mtdd::detail::me_retry_delay(7, sample), 30000ms);
+        ASSERT_GE(mtdd::detail::me_retry_delay(7, sample), 22500ms);
+    }
     EXPECT_EQ(mtdd::detail::next_me_retry_attempt(0), 1U);
     EXPECT_EQ(mtdd::detail::next_me_retry_attempt(7), 7U);
     const auto largest = std::numeric_limits<std::size_t>::max();

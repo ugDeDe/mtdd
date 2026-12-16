@@ -286,6 +286,12 @@ struct Config {
     // connection's packets on the CPU of the reactor that owns it, and
     // reactors keep their caches instead of migrating.
     bool cpu_affinity{true};
+    std::string worker_cpus;
+    std::vector<int> worker_cpu_ids() const;
+    std::uint32_t me_wait_limit{128}; // per unready writer
+    bool me_stall_reserve{false};
+    bool me_media_spare{false};
+    bool me_output_progress{false};
     // Maximum active ME connections per signed DC and reactor, range 1..24.
     std::uint32_t me_connections_per_dc{16};
     // Process-wide ME writers per signed DC across all reactors, 1..1024;

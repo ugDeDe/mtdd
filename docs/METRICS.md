@@ -251,33 +251,63 @@ IPv6 считаются по `/64`. «Видели» (`seen`) — адрес п�
 | Метрика | Тип | Смысл |
 | --- | --- | --- |
 | `mtdd_me_connected` | gauge | `1`, если есть хотя бы одно готовое соединение |
+| `mtdd_me_first_reply_total{event}` | counter | Выборка первых ответов медиа-DC. Отсчёт от записи запроса в сокет (`sent`); интервалы `reply_lt_1s`, `reply_1_to_3s`, `reply_3_to_7s`, `reply_ge_7s`. `preferred_sibling` — выбор другого writer для новой сессии |
+| `mtdd_me_lost_relay_closes_total{cause}` | counter | Закрытые сессии при потере ME: `endpoint_idle`, `endpoint_deadline`, `connection_failure`, `other_retirement` |
+| `mtdd_me_output_total{event}` | counter | Переход на увеличенную очередь (`burst_entered`), её опустошение (`burst_drained`) и отказы по бюджету, лимиту или выделению памяти |
+| `mtdd_me_output_limit_rejected_total{reason}` | counter | Первая причина отказа по лимиту очереди; сумма по причинам равна `limit_rejected` |
+| `mtdd_me_output_extension_total{event}` | counter | Дополнительное расширение при `me_output_progress`: `entered` и `drained`. Запись в сокет не подтверждает чтение клиентом |
+| `mtdd_user_me_output_total{user,event}` | counter | По профилю, без метки DC: `limit_rejected`, его подмножество `rate_paused_rejected`, а также `large_write` |
 | `mtdd_me_connections` | gauge | ME-сокеты по всем реакторам |
 | `mtdd_me_ready_reactors` | gauge | Реакторы, у которых есть готовое соединение с DC |
 | `mtdd_me_pool_ready` | gauge | Готовые соединения пула |
 | `mtdd_me_pool_target` | gauge | Целевой размер пула |
 | `mtdd_me_pool_connections` | gauge | Устаревший синоним `mtdd_me_connections` |
 | `mtdd_me_bound_clients` | gauge | Клиенты, привязанные к соединениям DC |
+| `mtdd_me_waiting_clients` | gauge | Клиенты, ждущие ещё не готовое соединение DC |
+| `mtdd_me_events_total{event}` | counter | События ME, если не 0: `connect_error`, `connect_timeout`, `handshake_error`, `handshake_timeout`, `peer_eof`, `socket_error`, `protocol_error`, `ping_timeout`, `deferred_failure`, `internal_error`, `wait_full` (клиент отклонён по `me_wait_limit`), `wait_timeout` (клиент не дождался готовности), `clients_lost` (клиент закрыт из-за падения writer'а) |
 | `mtdd_me_scale_up_total`, `mtdd_me_scale_down_total` | counter | Расширения и сокращения пула |
 | `mtdd_me_creation_failures_total` | counter | Неудачные открытия соединений (в том числе по бюджету) |
 | `mtdd_me_writer_slots` | gauge | Слоты соединений DC на весь процесс — то, что ограничивает `me_connections_per_dc_total` |
 | `mtdd_me_writer_cap_refusals_total` | counter | Соединения, не открытые из-за `me_connections_per_dc_total` |
 | `mtdd_me_family_fallbacks_total` | counter | Переключения на другое семейство адресов (`me_ipv6`); если не 0 |
 | `mtdd_me_pings_total{result}` | counter | Keepalive: `sent`, `pong`, `timeout`, `stalled` (нет PONG, но данные идут); если не 0 |
-| `mtdd_me_ping_rtt_us` | gauge | Средний RTT keepalive по готовым соединениям; после первого PONG |
+| `mtdd_me_ping_rtt_us` | gauge | Средний RTT keepalive по готовым соединениям с замером. После замены старый RTT сбрасывается; измеренный ноль отличается от отсутствия серии |
 | `mtdd_me_reconnects_total` | counter | Переподключения; если не 0 |
 | `mtdd_me_requests_total{result}` | counter | Запросы к ME: `success`, `failure`, `timeout`; если не 0 |
 | `mtdd_me_ready_queue_depth` | gauge | Глубина очереди готовых к отправке клиентов |
 | `mtdd_me_ready_queue_clients` | gauge | Клиенты в этой очереди |
 | `mtdd_me_frames_queued_bytes` | gauge | Байты кадров в очереди на отправку |
 | `mtdd_me_out_queued_bytes` | gauge | Байты в исходящем буфере сокетов |
-| `mtdd_me_proxy_ans_total{result}` | counter | Ответы `RPC_PROXY_ANS`: `received`, `delivered` клиенту; если не 0 |
-| `mtdd_me_proxy_ans_dropped_total{reason}` | counter | Отброшенные ответы: `unknown_client`, `other`; если не 0 |
+| `mtdd_me_proxy_ans_total{result}` | counter | Ответы `RPC_PROXY_ANS`: `received` и принятые на отправку клиенту `delivered`. На активном DC публикуются и нули |
+| `mtdd_me_proxy_ans_dropped_total{reason}` | counter | Отброшенные ответы: `unknown_client`, `other`. На активном DC публикуются и нули |
 | `mtdd_me_last_proxy_ans_age_seconds` | gauge | Сколько секунд назад пришёл последний ответ; после первого ответа |
 | `mtdd_me_control_frames{type}` | counter | Управляющие кадры от ME: `close_conn`, `close_ext`, `unknown`, `malformed`; если не 0 |
 | `mtdd_me_rx_bytes_total`, `mtdd_me_tx_bytes_total` | counter | Байты сокетов ME; если не 0 |
 
-Очереди (`*_queue_*`, `*_queued_bytes`) показывают поставленную работу, а не
-доставку; доставку подтверждает только `mtdd_me_proxy_ans_total`.
+`delivered` означает, что прокси обработал ответ для клиента, а не то,
+что клиент прочитал данные. Разницу `received − delivered` сверяйте с
+`mtdd_me_proxy_ans_dropped_total` за тот же интервал и по тому же signed DC.
+При потере одного writer могут закрыться сразу многие сессии. Сумма
+`mtdd_me_lost_relay_closes_total` по причинам и DC даёт число закрытий
+`mtdd_relay_closes_total{reason="me_lost"}` в том же снимке.
+
+`mtdd_me_first_reply_total` учитывает до восьми одновременных замеров на
+writer. `sampled` — запрос попал в выборку, `skipped` — пропущен, `sent` —
+записан в сокет ME, `censored` — замер завершён без пригодного результата.
+`preferred_sibling` считает решения о выборе writer, а не ответы.
+
+Для `mtdd_me_output_total` различайте нехватку бюджета (`budget_rejected`),
+ошибку выделения памяти (`allocation_rejected`) и превышение лимита
+(`limit_rejected`). Только последний счётчик разбивается по `reason`:
+
+- `admission_ineligible`, `rate_paused`, `answer_too_large` — состояние
+  соединения, пауза по скорости или размер ответа не допускают расширения;
+- `no_progress`, `progress_ineligible`, `progress_expired` — нет подтверждения
+  записи в сокет, условия не выполнены или замер устарел;
+- `staging_headroom`, `staging_limit`, `compaction` — не хватает запаса,
+  превышен предел или пока нельзя уплотнить буфер;
+- `shaping_busy`, `shaping_revision`, `users_revision` — правила обновляются
+  или изменились после замера; `unspecified` — причина не уточнена.
 
 ## Прямое подключение к DC
 

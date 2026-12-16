@@ -1112,6 +1112,8 @@ TEST(Runtime, MeReadyQueueSelfWakesBeyondBatch) {
         c.global_buffer_bytes = 64U * 1024U * 1024U;
         c.handshake_timeout = 30s;
         c.idle_timeout = 60s;
+        // Every client waits on the one unready writer; keep them all admitted.
+        c.me_wait_limit = 256;
     });
     ASSERT_TRUE(daemon.services.add_user("alice", std::string(kSecretHex)));
     ASSERT_TRUE(wait_for([&] { return daemon.services.metadata->snapshot() != nullptr; }, 3s));

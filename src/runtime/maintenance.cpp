@@ -35,6 +35,7 @@ void Runtime::Impl::apply_shared_tunables() {
     // each writer closes after its own clients leave, so nobody is dropped.
     const std::size_t cap = config_.me_connections_per_dc;
     for (auto& [dc, pool] : me_pool_) {
+        pool.media_demand_samples = 0;
         if (pool.scale_target > cap) pool.scale_target = cap;
         std::vector<MeConn*> active;
         for (auto& connection : pool.conns) {

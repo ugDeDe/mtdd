@@ -2,11 +2,13 @@
 
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <cstring>
 #include <fstream>
 #include <nlohmann/json.hpp>
@@ -729,8 +731,9 @@ Config Config::parse(const nlohmann::json& value, const std::filesystem::path& b
     if (!value.is_object()) throw std::invalid_argument("configuration must be a JSON object");
     const std::set<std::string> allowed{
         "proxy_host", "proxy_port", "public_host", "public_port", "control_host", "control_port", "allow_remote_control",
+        "me_stall_reserve", "me_media_spare", "me_output_progress",
         "api_token_env", "tls_domain", "ad_tag", "users_path", "me_config_path", "me_secret_path",
-        "workers", "max_connections", "max_handshakes", "max_frame_bytes", "connection_queue_bytes",
+        "workers", "worker_cpus", "me_wait_limit", "max_connections", "max_handshakes", "max_frame_bytes", "connection_queue_bytes",
         "global_buffer_bytes", "handshake_timeout_seconds", "client_clock_skew_seconds", "idle_timeout_seconds", "shutdown_timeout_seconds",
         "server_hello_delay_min_ms", "server_hello_delay_max_ms", "server_hello_delay_auto",
         "s2c_padding_max_bytes", "server_hello_chop_bytes", "server_hello_chop_limit_bytes", "server_hello_split", "hello_masking_timeout_ms", "hello_hold_min_ms", "hello_hold_max_ms", "hello_pace_burst", "hello_pace_refill_ms", "hello_pace_wait_max_ms", "relay_max_age_min_seconds",
@@ -896,6 +899,16 @@ Config Config::parse(const nlohmann::json& value, const std::filesystem::path& b
             throw std::invalid_argument("usage state must use a separate file");
     }
     config.workers = static_cast<std::uint32_t>(number(value, "workers", 0, 0, 256));
+    // An explicit empty list selects the same automatic placement as omission.
+    if (value.contains("worker_cpus") && value.at("worker_cpus") != "") {
+        config.worker_cpus = text(value, "worker_cpus", "");
+    }
+    (void)config.worker_cpu_ids();
+    config.me_wait_limit = static_cast<std::uint32_t>(
+        number(value, "me_wait_limit", config.me_wait_limit, 1, 1000000));
+    config.me_stall_reserve = boolean(value, "me_stall_reserve", false);
+    config.me_media_spare = boolean(value, "me_media_spare", false);
+    config.me_output_progress = boolean(value, "me_output_progress", false);
     config.me_connections_per_dc = static_cast<std::uint32_t>(
         number(value, "me_connections_per_dc", config.me_connections_per_dc, 1, 24));
     // 0 (the default) keeps the per-reactor limit as the only bound.
@@ -1114,6 +1127,43 @@ nlohmann::json shaping_view(const ShapingConfig& shaping) {
             {"media_upload", shaping_rule_view(shaping.media_upload)}};
 }
 
+std::vector<int> Config::worker_cpu_ids() const {
+    if (worker_cpus.empty()) return {};
+    if (!cpu_affinity || workers == 0)
+        throw std::invalid_argument("worker_cpus requires cpu_affinity=true and explicit workers");
+    const char* cursor = worker_cpus.data();
+    const char* end = cursor + worker_cpus.size();
+    auto read_id = [&]() {
+        int id = 0;
+        const auto result = std::from_chars(cursor, end, id);
+        if (result.ec != std::errc{} || *cursor == '-' || id >= CPU_SETSIZE)
+            throw std::invalid_argument("invalid CPU in worker_cpus");
+        cursor = result.ptr;
+        return id;
+    };
+    std::vector<int> ids;
+    std::array<bool, CPU_SETSIZE> seen{};
+    for (;;) {
+        const int first = read_id();
+        int last = first;
+        if (cursor != end && *cursor == '-') {
+            ++cursor;
+            last = read_id();
+        }
+        if (last < first) throw std::invalid_argument("descending worker_cpus range");
+        for (int id = first; id <= last; ++id) {
+            if (seen[id]) throw std::invalid_argument("duplicate CPU in worker_cpus");
+            seen[id] = true;
+            ids.push_back(id);
+        }
+        if (cursor == end) break;
+        if (*cursor++ != ',') throw std::invalid_argument("invalid worker_cpus separator");
+    }
+    if (ids.size() != workers)
+        throw std::invalid_argument("worker_cpus must contain one CPU per worker");
+    return ids;
+}
+
 nlohmann::json Config::public_view() const {
     nlohmann::json dcs = nlohmann::json::array();
     for (const auto dc : direct_fallback_dcs) dcs.push_back(dc);
@@ -1166,6 +1216,12 @@ nlohmann::json Config::public_view() const {
         {"me_ipv6", me_ipv6 == MeIpv6::off ? "off" : me_ipv6 == MeIpv6::on ? "on" : "auto"},
         {"me_config_v6_path", me_config_v6_path.string()},
         {"workers", workers},
+        {"cpu_affinity", cpu_affinity},
+        {"worker_cpus", worker_cpus},
+        {"me_wait_limit", me_wait_limit},
+        {"me_stall_reserve", me_stall_reserve},
+        {"me_media_spare", me_media_spare},
+        {"me_output_progress", me_output_progress},
         {"max_connections", max_connections},
         {"me_connections_per_dc", me_connections_per_dc},
         {"me_connections_per_dc_total", me_connections_per_dc_total},

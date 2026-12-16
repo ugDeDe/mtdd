@@ -24,9 +24,13 @@ ReactorSyscallTelemetry& reactor_syscall_telemetry() noexcept {
 void Runtime::Impl::defer_close(std::uint64_t token) {
     const auto found = clients_.find(token);
     if (found == clients_.end()) return;
-    found->second->close_requested = true;
-    if (found->second->deferred) return;
-    found->second->deferred = true;
+    Client& client = *found->second;
+    client.close_requested = true;
+    if (client.deferred) return;
+    if (client.me && client.first_reply_slot < detail::kMeFirstReplySlots) {
+        finish_me_first_reply(*client.me, client, Time{});
+    }
+    client.deferred = true;
     deferred_closes_.push_back(token);
 }
 
@@ -229,7 +233,7 @@ void Runtime::Impl::process_deferred() {
             if (found == me_by_token_.end() || found->second == nullptr) continue;
             MeConn& me = *found->second;
             me.failure_deferred = false;
-            fail_me(me, now);
+            fail_me(me, now, control::MeEvent::deferred_failure);
         }
     }
 }

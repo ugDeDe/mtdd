@@ -105,7 +105,7 @@ void Runtime::Impl::poll_metadata(Time now) {
         // clients and keeps counting for readiness until the new one is ready.
         // A DC that disappeared from the metadata has no successor; only then
         // are its connections drained against the hard deadline.
-        advance_me_generation(dc, now);
+        advance_me_generation(dc, now, secret_changed);
     }
     start_warming(now);
     recompute_ready();

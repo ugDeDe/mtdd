@@ -1076,7 +1076,9 @@ int Runtime::Impl::wait_timeout_ms(Time now) const {
         const Time eof_wake = std::max(next_eof_deadline_, next_eof_sweep_);
         if (eof_wake < limit) limit = eof_wake;
     }
-    if (next_rate_resume_ < limit) limit = next_rate_resume_;
+    // Match the dispatch guard: an orphaned recheck cannot run and would
+    // otherwise force every subsequent epoll_wait to poll with timeout 0.
+    if (!rate_clients_.empty() && next_rate_resume_ < limit) limit = next_rate_resume_;
     if (stopping_ && shutdown_deadline_ < limit) limit = shutdown_deadline_;
     if (limit <= now) return 0;
     // Round a positive sub-millisecond delay up: truncating it to 0 would turn
@@ -1197,7 +1199,9 @@ void Runtime::Impl::process_deadlines(Time now) {
                 } else if (me.state == MeConn::State::connecting ||
                            me.state == MeConn::State::handshaking) {
                     stats_.me_request(worker_index_, me.dc, control::MeResult::timeout);
-                    fail_me(me, now);
+                    fail_me(me, now, me.state == MeConn::State::connecting
+                                         ? control::MeEvent::connect_timeout
+                                         : control::MeEvent::handshake_timeout);
                 } else if (me.state == MeConn::State::ready) {
                     // Bounded self-wake for a ready queue that still has work
                     // but no readiness event left to fire.

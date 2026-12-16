@@ -1733,8 +1733,7 @@ void Runtime::Impl::feed_client_tls(Client& client, std::span<const std::uint8_t
                             plain_buffer_.size(), now);
             }
         }
-        client.awaiting_reply = true;
-        client.last_forward_at = now;
+        client.note_forward(now);
         reaccount(client);
         update_c2s_backpressure(client);
         detail::trim_scratch(plain_buffer_);
@@ -1851,10 +1850,7 @@ void Runtime::Impl::feed_client_tls(Client& client, std::span<const std::uint8_t
                         aborted = true;
                         return;
                     }
-                    stats_.me_request(worker_index_, me->dc, control::MeResult::success);
-                    client.awaiting_reply = true;
-                    client.last_forward_at = now;
-                    if (me->unanswered_since == Time{}) me->unanswered_since = now;
+                    note_staged_me_request(*me, client, now);
                     direct_forwarded = true;
                     forwarded_me = me;
                     schedule_me_flush(*me);
@@ -1985,13 +1981,20 @@ void Runtime::Impl::client_tls_ready(Client& client, Time now) {
                                               : std::nullopt);
         return;
     }
-    MeConn* me = ensure_me(dc, now);
+    MeConn* me = ensure_me(dc, now, nullptr, true);
     if (me == nullptr) {
         // No exact signed-DC route in the current metadata snapshot. There is no
         // direct fallback and no silent DC substitution.
         reject_close(client, control::RejectReason::other,
                      client.handshake_pending ? std::optional{control::HandshakeResult::failure}
                                               : std::nullopt);
+        return;
+    }
+    if (me->failure_deferred ||
+        (me->state != MeConn::State::ready && me->clients >= config_.me_wait_limit)) {
+        stats_.me_event(dc, control::MeEvent::wait_full);
+        reject_close(client, control::RejectReason::me_unavailable,
+                     control::HandshakeResult::failure);
         return;
     }
     record_handshake(client, control::HandshakeResult::success);

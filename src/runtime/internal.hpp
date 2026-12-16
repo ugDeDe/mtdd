@@ -30,6 +30,7 @@
 #include <mtdd/usage_state.hpp>
 
 #include <optional>
+#include <shared_mutex>
 #include <span>
 #include <string>
 #include <string_view>
@@ -700,6 +701,14 @@ inline constexpr std::size_t kEncodedPingFrameBytes = 32;
 // zero, so at most max_unanswered ids can ever be pending.
 inline constexpr std::chrono::milliseconds kPingBusyRetry{200};
 inline constexpr std::size_t kDecoderHeadroom = 128;
+inline constexpr std::uint8_t kMeFirstReplySlots = 8;
+inline constexpr std::uint8_t kMeFirstReplyUnsampled = kMeFirstReplySlots;
+inline constexpr std::uint8_t kMeFirstReplyUnseen = kMeFirstReplySlots + 1;
+inline constexpr std::chrono::seconds kMeFirstReplyMaxAge{10};
+// A short, soft new-client preference, independent of the ME PING and
+// destructive stall timers. One delayed client is insufficient evidence.
+inline constexpr std::chrono::seconds kMeFirstReplySlowAge{3};
+inline constexpr std::chrono::seconds kMeFirstReplyFastProofAge{3};
 
 // Test-only override for the ME keepalive cadence. Production startup leaves it
 // empty, so the compiled 25 s +/- 5 s policy is used unchanged. Tests must not
@@ -722,12 +731,9 @@ struct MePingTuning {
 void set_me_ping_tuning_for_test(std::optional<MePingTuning> value);
 MePingTuning me_ping_tuning();
 
-// Metadata replacement grace period. A draining ME connection keeps serving
-// only the clients already bound to it and is retired at zero clients or at
-// this hard deadline, whichever comes first. Draining starts only after a
-// successor connection of the same DC has reached ready, so readiness never
-// depends on the draining connection. Tests shorten it so the forced close path
-// is exercised without waiting five minutes.
+// Metadata replacement grace period. Endpoint-only changes may keep clients
+// receiving replies for a bounded extra interval. A secret change or DC removal
+// always uses the hard deadline. Tests shorten this period.
 inline constexpr std::chrono::seconds kMeDrainDeadline{300};
 void set_me_drain_deadline_for_test(std::optional<std::chrono::seconds> value);
 std::chrono::seconds me_drain_deadline();
@@ -1464,7 +1470,12 @@ struct SharedState {
     // (user_rate or total_rate) is non-zero, letting note_activity() skip
     // reading MediaShaping atomics on every media packet when shaping is off.
     alignas(64) std::atomic<bool> media_shaping_active{false};
+    // Let the optional larger socket write decline while the class rules
+    // are changing. Ordinary shaping and accounting still use the atomics.
+    std::shared_mutex media_shaping_mutex;
+    std::atomic<std::uint64_t> media_shaping_revision{1};
     void set_shaping(const ShapingConfig& shaping) noexcept {
+        const std::lock_guard lock{media_shaping_mutex};
         const auto apply = [](MediaShaping& target, const MediaShapingRule& rule) {
             std::uint32_t mask = 0;
             for (const auto dc : rule.dcs) {
@@ -1484,6 +1495,7 @@ struct SharedState {
                             shaping.media_download.user_kbps != 0 ||
                             shaping.media_download.total_kbps != 0;
         media_shaping_active.store(active, std::memory_order_relaxed);
+        media_shaping_revision.fetch_add(1, std::memory_order_release);
     }
     // SIGHUP handler installed before run(); invoked on the signal reactor.
     std::function<void()> reload_hook;
@@ -1789,7 +1801,16 @@ struct Runtime::Impl {
         // flush_s2c_batches(). Empty outside read_me().
         protocol::UninitBytes s2c_batch;
         std::size_t s2c_open_record{protocol::FakeTlsConnection::kNoOpenRecord};
+        bool me_output_burst{false};
+        bool me_output_extended_burst{false};
         bool in_s2c_batch{false};
+        bool me_output_policy_changed{false};
+        Time me_output_progress_at{};  // oldest write in the most recent qualifying group
+        Time me_output_progress_started_at{};
+        std::uint64_t me_output_progress_shaping_revision{0};
+        std::uint64_t me_output_progress_users_revision{0};
+        std::size_t me_output_progress_bytes{0};
+        std::size_t me_output_extra_staging{0};
         // Latest RPC_SIMPLE_ACK confirm not yet sent. A quick ack is never
         // written on its own: alone it would be a TLS record with a 4-byte
         // body, which real TLS (>= 17 bytes of AEAD overhead) never sends. It
@@ -1798,6 +1819,10 @@ struct Runtime::Impl {
         // client, so a late or dropped one costs nothing.
         std::optional<std::array<std::uint8_t, 4>> pending_quick_ack;
         std::size_t s2c_offset{0};
+        std::uint64_t last_large_me_flush_round{0};
+        // Media class revision when this backlog of profiled ME output
+        // began to fill. Later queued answers retain that revision until drain.
+        std::uint64_t me_output_shaping_revision{0};
         RequestQueue c2s;
         std::size_t c2s_capacity{0}; // allocated bytes of c2s message vectors
         std::string user_name;
@@ -1815,6 +1840,8 @@ struct Runtime::Impl {
         Client* me_next{nullptr};
         DeadlineKind deadline_kind{DeadlineKind::handshake};
         Time last_activity{};
+        Time last_me_payload{};  // matched reply admitted to this client's relay
+        std::uint8_t first_reply_slot{detail::kMeFirstReplyUnseen};
         std::uint32_t armed{0};
         std::size_t accounted{0};
         std::size_t accounted_queued{0};
@@ -1864,6 +1891,7 @@ struct Runtime::Impl {
         std::array<std::uint64_t, 2> media_policy{};
         std::array<bool, 2> media_policy_set{};
         bool has_user_rate_limit{false};
+        bool me_flush_policy_canary{false};
         std::int64_t rate_tat_up{0};   // GCRA theoretical arrival time, ns
         std::int64_t rate_tat_down{0};
         // Payload bytes moved since the last 1 Hz pass. A limited connection
@@ -2008,7 +2036,11 @@ struct Runtime::Impl {
         // No ME request correlation exists. This is a conservative heuristic:
         // true between forwarding any C2S message and the next S2C response.
         bool awaiting_reply{false};
-        Time last_forward_at{};
+        Time reply_wait_since{};
+        void note_forward(Time now) noexcept {
+            if (!awaiting_reply) reply_wait_since = now;
+            awaiting_reply = true;
+        }
         // First recorded reason this relay session is being closed for;
         // published once by close_client() for authenticated sessions.
         control::RelayCloseReason close_reason{control::RelayCloseReason::other};
@@ -2142,6 +2174,17 @@ struct Runtime::Impl {
         std::size_t queued_clients{0};
         std::uint64_t rx_bytes{0};
         std::uint64_t tx_bytes{0};
+        struct FirstReply {
+            std::uint64_t token{0};
+            // End of the first frame in the cumulative socket-write stream.
+            // Zero means the final byte has already been accepted by send().
+            std::uint64_t write_end{0};
+            Time since{};  // when staged, then replaced by the socket-write time
+        };
+        std::array<FirstReply, detail::kMeFirstReplySlots> first_replies{};
+        std::uint32_t first_reply_writes{0};  // one bit per sample waiting for send()
+        Time last_fast_first_reply{};
+        bool first_reply_stalled(Time now) const noexcept;
         // RPC_PROXY_ANS callbacks observed for this signed DC. "received" is
         // counted even when the conn id is unknown; only "delivered" means a
         // client actually got the answer.
@@ -2160,6 +2203,8 @@ struct Runtime::Impl {
         // Queued from the decoder callback, flushed after feed() returns.
         detail::RemoteCloseControl remote_close;
         Time last_answer_at{};
+        // Most recent payload successfully staged for a client of this writer.
+        Time last_staged_answer{};
         bool answer_seen{false};
         std::uint32_t armed{0};
         std::size_t accounted{0};
@@ -2201,11 +2246,25 @@ struct Runtime::Impl {
         std::uint64_t rtt_last_us{0};
         // First moment the writer was observed slow, Time{} while healthy.
         Time slow_since{};
-        // First client request forwarded since the last answer (payload or
-        // quick-ack) came back; Time{} once anything is answered. A missing PONG
-        // alone does not mean clients are stalled (some ME hosts never PONG
-        // while relaying fine), so retirement also requires this to be old.
+        // At most one extra dial for the same uninterrupted slow period.
+        Time last_stall_probe{};
+        // A probe is marked draining until its control PING is answered, so no
+        // client can attach. It has one bounded attempt and no extra target yet.
+        Time stall_probe_until{};
+        // A stall reserve must prove each TCP connection before it can justify
+        // eviction of a slow sibling.
+        bool stall_reserve{false};
+        // Earliest possible start of an uninterrupted wait without useful
+        // progress. Only check the bound clients when this hint expires.
         Time unanswered_since{};
+        void note_staged_reply(Time now) noexcept {
+            // A reply to B buys the whole writer a fresh window, but cannot
+            // erase a wait on A forever if no new requests follow. With a
+            // single bound client this reply accounts for the only waiter.
+            if (unanswered_since != Time{}) {
+                unanswered_since = clients > 1 ? now : Time{};
+            }
+        }
         // Pool bookkeeping: live clients bound to this exact ME connection.
         // A connection failure closes only these clients; conn ids are
         // protocol-bound and cannot migrate to another ME socket.
@@ -2227,13 +2286,45 @@ struct Runtime::Impl {
             if (client.me_next) client.me_next->me_prev = client.me_prev;
             client.me_prev = client.me_next = nullptr;
             client.me = nullptr;
-            --clients;
+            if (--clients == 0) unanswered_since = Time{};
+        }
+
+        // Cold path: called only after both slow-writer windows have elapsed.
+        // An expired request must never lend its age to a new client. Rebase
+        // the cheap writer timer if all the original waiters have gone away.
+        bool has_stalled_client(Time cutoff) noexcept {
+            Time oldest{};
+            for (auto* c = first_client; c; c = c->me_next) {
+                if (!c->awaiting_reply || c->close_requested ||
+                    c->phase != Client::Phase::relay || c->reply_wait_since == Time{}) {
+                    continue;
+                }
+                if (c->reply_wait_since <= cutoff) return true;
+                if (oldest == Time{} || c->reply_wait_since < oldest) {
+                    oldest = c->reply_wait_since;
+                }
+            }
+            unanswered_since = oldest;
+            return false;
         }
         // Metadata replacement: no new client attaches once draining is set.
-        // The connection is retired at zero clients or at the hard deadline.
+        // Retire at zero clients or at the next deadline unless active clients
+        // qualify for an extension. Only an endpoint change sets a limit.
         bool draining{false};
         bool scale_draining{false};
         Time draining_deadline{};
+        struct EndpointDrain {
+            Time original_deadline;
+            Time limit;
+        };
+        // Retained across temporary promotion if the successor fails.
+        std::optional<EndpointDrain> endpoint_drain;
+        void revoke_endpoint_drain() {
+            if (endpoint_drain && draining && !scale_draining) {
+                draining_deadline = std::min(draining_deadline, endpoint_drain->original_deadline);
+            }
+            endpoint_drain.reset();
+        }
         // Address family of the current/last dial attempt (me_ipv6 failover).
         bool dialed_v6{false};
         // Process-wide writer slot (me_connections_per_dc_total). Released
@@ -2244,6 +2335,8 @@ struct Runtime::Impl {
     struct DcPool {
         // Newest metadata generation this pool has been asked to build.
         std::uint64_t desired_generation{0};
+        // A rekey remains a rekey even if the previous dialled secret matches.
+        bool endpoint_only{false};
         // Newest generation that reached ready and is not draining: the working
         // set new clients attach to. Older generations drain after a newer one
         // becomes ready, so at most one successor generation is built at a
@@ -2253,6 +2346,7 @@ struct Runtime::Impl {
         Time next_scale{};
         Time low_load_since{};
         unsigned pressure_samples{0};
+        unsigned media_demand_samples{0};
         std::uint64_t scale_up_total{0};
         std::uint64_t scale_down_total{0};
         std::uint64_t creation_failures_total{0};
@@ -2514,6 +2608,12 @@ struct Runtime::Impl {
     // Writes client.out to the client socket: the first answer chopped
     // (server_hello_chop_*), then batches as usual.
     io::FlushResult flush_client_out(Client& client);
+    bool reject_me_output_limit(Client& client, control::MeOutputLimitReason reason) noexcept;
+    bool queue_me_tail(Client& client, std::span<const std::uint8_t> wire);
+    bool me_output_progress_allowed(const Client& client) const noexcept;
+    void note_me_output_progress(Client& client, std::size_t written, Time now) noexcept;
+    void release_me_output_extra_staging(Client& client) noexcept;
+    void note_me_output_burst_drained(Client& client) noexcept;
     bool push_client_wire(Client& client, std::span<const std::uint8_t> wire,
                           bool rearm_interest = true);
     bool client_wants_write(const Client& client) const noexcept;
@@ -2572,6 +2672,7 @@ struct Runtime::Impl {
     void recompute_rate_share(Client& client) noexcept;
     bool rate_limited(const Client& client) const noexcept;
     bool rate_share_stale(const Client& client) const noexcept;
+    bool profiled_me_flush_allowed(Client& client, std::size_t bytes) noexcept;
     // Shared budgets a direction of this connection is charged to: the
     // user's own (rate_limit_*), the user's media class and the class total.
     struct SharedLimit {
@@ -2656,7 +2757,8 @@ struct Runtime::Impl {
     }
     void reject_close(Client& client, control::RejectReason reason,
                       std::optional<control::HandshakeResult> handshake);
-    void close_client(std::uint64_t token, bool record_pending_handshake = true);
+    void close_client(std::uint64_t token, bool record_pending_handshake = true,
+                      control::MeLostCause me_lost_cause = control::MeLostCause::other_retirement);
     // Appends the current ME read's coalesced answers to every touched client
     // and writes them with one direct flush each (EPOLLOUT only on EAGAIN).
     void flush_s2c_batches(Time now = Time{});
@@ -2668,7 +2770,8 @@ struct Runtime::Impl {
         client.close_reason_set = true;
         client.close_reason = reason;
     }
-    void close_client(std::uint64_t token, control::RelayCloseReason reason);
+    void close_client(std::uint64_t token, control::RelayCloseReason reason,
+                      control::MeLostCause me_lost_cause = control::MeLostCause::other_retirement);
     void close_fallback_backend(Client& client);
     enum class IpCountResult { ok, failure, limit };
     IpCountResult count_client_unique_ip(Client& client,
@@ -2718,8 +2821,11 @@ struct Runtime::Impl {
     // ------------------------------------------------------------------
     // Middle-End pool
     // ------------------------------------------------------------------
-    MeConn* ensure_me(std::int16_t dc, Time now);
-    MeConn* pick_me(std::int16_t dc) noexcept;
+    MeConn* ensure_me(std::int16_t dc, Time now, MeConn* stalled_writer = nullptr,
+                      bool new_client = false, bool media_spare = false);
+    bool persistent_me_stall(MeConn& me, Time now);
+    bool promote_me_stall_probe(MeConn& me, Time now);
+    MeConn* pick_me(std::int16_t dc, bool new_client = true) noexcept;
     std::size_t me_generation_count(const DcPool& pool,
                                     std::uint64_t generation) const noexcept;
     void erase_me_from_pool(DcPool& pool, MeConn* me) noexcept;
@@ -2742,6 +2848,7 @@ struct Runtime::Impl {
     // the same socket (counted in budget_resumes); otherwise the socket failed
     // or retired. budget_paused itself is left to the caller.
     void end_me_budget_pause(MeConn& me, Time now, bool resumed) noexcept;
+    void close_idle_me_drains(Time now);
     void reap_me_pool(Time now);
     void evict_slow_me_writers(Time now);
     void scale_me_pool(std::int16_t dc, Time now);
@@ -2749,7 +2856,7 @@ struct Runtime::Impl {
     // Successor-first metadata replacement: build the new generation, keep the
     // working generation serving until the successor is ready, and only then
     // drain the older one.
-    void advance_me_generation(std::int16_t dc, Time now);
+    void advance_me_generation(std::int16_t dc, Time now, bool secret_changed = false);
     void drain_me_generations_below(DcPool& pool, std::uint64_t keep, Time now);
     void drain_me_pool(std::int16_t dc, Time now);
     // Rollback when the successor dies after taking over: the previous
@@ -2764,7 +2871,7 @@ struct Runtime::Impl {
     void note_me_dial_result(MeConn& me, bool success, Time now);
     void connect_me(MeConn& me, Time now);
     void on_me_connected(MeConn& me, Time now);
-    void fail_me(MeConn& me, Time now);
+    void fail_me(MeConn& me, Time now, control::MeEvent reason = control::MeEvent::internal_error);
     void defer_me_failure(MeConn& me);
     std::size_t me_frame_capacity() const noexcept;
     void handle_me(MeConn& me, std::uint32_t events, Time now);
@@ -2774,6 +2881,21 @@ struct Runtime::Impl {
     bool push_me_bytes(MeConn& me, std::span<const std::uint8_t> bytes);
     bool push_me_frame(MeConn& me, std::vector<std::uint8_t>&& frame);
     void pump_me_out(MeConn& me);
+    void sample_me_first_reply(MeConn& me, Client& client, Time now) noexcept;
+    // Both request paths call this once, after successful staging but before
+    // schedule_me_flush can write. A subsequent queued request must not
+    // replace the first request's byte watermark.
+    void note_staged_me_request(MeConn& me, Client& client, Time now) noexcept {
+        stats_.me_request(worker_index_, me.dc, control::MeResult::success);
+        if (me.dc < 0 && client.first_reply_slot == detail::kMeFirstReplyUnseen) {
+            sample_me_first_reply(me, client, now);
+        }
+        client.note_forward(now);
+        if (me.unanswered_since == Time{}) me.unanswered_since = now;
+    }
+    void note_me_first_writes(MeConn& me) noexcept;
+    void finish_me_first_reply(MeConn& me, Client& client, Time reply_at) noexcept;
+    void clear_me_first_replies(MeConn& me) noexcept;
     // Encoded client request bytes into `out` (overflow into `frames`)
     // without a socket write; false on an allocation failure.
     bool stage_me_bytes(MeConn& me, std::span<const std::uint8_t> bytes);
@@ -2800,7 +2922,8 @@ struct Runtime::Impl {
                            std::array<std::uint8_t, 4> confirm, Time now);
     void queue_remote_close(MeConn& me, const detail::ConnId& id, Time now = Time{});
     void flush_remote_closes(MeConn& me);
-    void close_me_clients(MeConn& me);
+    void close_me_clients(MeConn& me,
+                          control::MeLostCause cause = control::MeLostCause::other_retirement);
     void shutdown_me(MeConn& me);
     void schedule_me_ping(MeConn& me, Time now);
     void on_me_ping_deadline(MeConn& me, Time now);
@@ -2860,6 +2983,7 @@ struct Runtime::Impl {
     static constexpr std::size_t kS2cBatchPoolMaxBuf = 64U * 1024U;
     std::vector<protocol::UninitBytes> s2c_batch_pool_;
     std::size_t s2c_batch_pool_bytes_{0};
+    std::size_t me_output_extra_staging_bytes_{0};
     // Pre-generated ServerHello X25519 public keys (kX25519PoolSize), topped
     // up by housekeeping; each is used for exactly one handshake.
     std::vector<std::array<std::uint8_t, 32>> x25519_pool_;
@@ -2922,6 +3046,8 @@ struct Runtime::Impl {
     // for its events, and the round in which the last listener event
     // accepted a full burst (accept_clients()).
     std::uint64_t wait_round_{0};
+    std::uint64_t large_me_flush_round_{0};
+    std::size_t large_me_flushes_{0};
     bool wait_slept_{true};
     std::uint64_t accept_full_round_{0};
     Time next_device_prune_{};
@@ -3158,6 +3284,7 @@ public:
     std::size_t workers{1};
     // Config::cpu_affinity: reactors pin themselves at run() (run_impl).
     bool cpu_affinity{false};
+    std::vector<int> worker_cpus;
     std::shared_ptr<detail::SharedState> shared;
     // Declared before `reactors` so it outlives them (they hold raw pointers).
     std::unique_ptr<detail::MaskingResolver> masking_dns;

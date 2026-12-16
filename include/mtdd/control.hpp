@@ -393,12 +393,48 @@ enum class RelayCloseReason : uint8_t {
   max_age,         // relay_max_age_*: an idle session past its drawn lifetime
 };
 inline constexpr std::size_t kRelayCloseReasons = 12;
+enum class MeLostCause : uint8_t {
+  endpoint_idle,
+  endpoint_deadline,
+  connection_failure,
+  other_retirement,
+  count,
+};
+inline constexpr std::size_t kMeLostCauses = static_cast<std::size_t>(MeLostCause::count);
 enum class Direction { client_to_server, server_to_client };
 enum class BufferState { queued, pending_write, relay };
 enum class MeResult { success, failure, timeout };
+enum class MeEvent : std::size_t {
+  connect_error, connect_timeout, handshake_error, handshake_timeout,
+  peer_eof, socket_error, protocol_error, ping_timeout, deferred_failure,
+  internal_error, wait_full, wait_timeout, clients_lost, count
+};
+inline constexpr std::size_t kMeEventCount = static_cast<std::size_t>(MeEvent::count);
 // Outcome of one RPC_PROXY_ANS received from the signed-DC peer. "received" is
 // counted at the callback, so it stays distinct from delivery to a client.
 enum class MeAnswerResult { received, delivered, dropped_unknown, dropped_other };
+// Only ME answers. A drained relay queue means the socket accepted the bytes.
+enum class MeOutputEvent : uint8_t {
+  burst_entered, burst_drained, budget_rejected, limit_rejected, allocation_rejected, count
+};
+inline constexpr std::size_t kMeOutputEvents = static_cast<std::size_t>(MeOutputEvent::count);
+enum class MeOutputLimitReason : uint8_t {
+  admission_ineligible, rate_paused, answer_too_large, no_progress, staging_headroom,
+  staging_limit, shaping_busy, progress_ineligible, progress_expired, shaping_revision,
+  users_revision, compaction, unspecified, count
+};
+inline constexpr std::size_t kMeOutputLimitReasons =
+    static_cast<std::size_t>(MeOutputLimitReason::count);
+enum class MeOutputExtensionEvent : uint8_t { entered, drained, count };
+inline constexpr std::size_t kMeOutputExtensionEvents =
+    static_cast<std::size_t>(MeOutputExtensionEvent::count);
+enum class UserMeOutputEvent : uint8_t { limit_rejected, rate_paused_rejected, large_write, count };
+inline constexpr std::size_t kUserMeOutputEvents = static_cast<std::size_t>(UserMeOutputEvent::count);
+enum class MeFirstReplyEvent : uint8_t {
+  sampled, skipped, sent, reply_lt_1s, reply_1_to_3s, reply_3_to_7s, reply_ge_7s,
+  censored, preferred_sibling, count
+};
+inline constexpr std::size_t kMeFirstReplyEvents = static_cast<std::size_t>(MeFirstReplyEvent::count);
 // Suspicious-behaviour signals (runtime suspect table, GET /v1/suspects).
 // Order is the wire/metric order; names are stable API strings.
 // Real iOS clients open a burst of connections, send req_pq on each, get
@@ -492,6 +528,7 @@ struct UserMetricsSnapshot {
   int64_t rate_active_connections{0};
   std::array<int64_t, 2> rate_heavy_connections{};
   std::array<uint64_t, 2> rate_share_bytes_per_sec{};
+  std::array<uint64_t, kUserMeOutputEvents> me_output_events{};
 };
 
 // One media shaping class as published by the runtime (index 0 =
@@ -506,6 +543,7 @@ struct ShapingClassSnapshot {
 };
 
 struct MeDcSnapshot {
+  std::array<uint64_t, kMeLostCauses> relay_closes_by_cause{};  // me_lost only
   bool connected{false};
   // How many reactors currently hold a ready ME connection for this DC. With
   // `workers` > 1 each reactor opens its own pooled ME connection, so this is
@@ -513,6 +551,8 @@ struct MeDcSnapshot {
   // boolean convenience and `connections` is the socket count.
   uint64_t reactors_connected{0};
   uint64_t reconnects_total{0};
+  uint64_t waiting_clients{0};
+  std::array<uint64_t, kMeEventCount> events{};
   uint64_t requests_success{0};
   uint64_t requests_failure{0};
   uint64_t requests_timeout{0};
@@ -526,6 +566,10 @@ struct MeDcSnapshot {
   uint64_t proxy_ans_delivered_total{0};
   uint64_t proxy_ans_dropped_unknown_total{0};
   uint64_t proxy_ans_dropped_other_total{0};
+  std::array<uint64_t, kMeOutputEvents> output_events{};
+  std::array<uint64_t, kMeOutputLimitReasons> output_limit_reasons{};
+  std::array<uint64_t, kMeOutputExtensionEvents> output_extension_events{};
+  std::array<uint64_t, kMeFirstReplyEvents> first_reply_events{};
   bool proxy_ans_seen{false};
   uint64_t last_proxy_ans_age_seconds{0};
   // Inbound RPC control constructors observed per DC. Cumulative gauges: a
@@ -556,6 +600,7 @@ struct MeDcSnapshot {
   uint64_t family_fallbacks_total{0};
   // Keepalive: mean EMA RTT of the ready pool members and lifetime counters.
   uint64_t ping_rtt_us{0};
+  bool ping_rtt_valid{false};
   uint64_t pings_sent_total{0};
   uint64_t pongs_received_total{0};
   uint64_t ping_timeouts_total{0};
@@ -712,6 +757,10 @@ class UserMetrics {
   // Also adds `bytes` to the quota counter, so every payload call site is
   // quota-accounted without a second call.
   void add_payload(Direction direction, uint64_t bytes) noexcept;
+  // Record each queue rejection once, choosing the paused outcome when
+  // applicable. Snapshots include paused rejections in the limit total.
+  void add_me_output(UserMeOutputEvent event) noexcept;
+  std::array<uint64_t, kUserMeOutputEvents> me_output_events() const noexcept;
 
   // Quota counter (c2s + s2c payload). Not reset by connection churn.
   uint64_t quota_used_bytes() const noexcept;
@@ -779,6 +828,7 @@ class UserMetrics {
   std::atomic<uint64_t> qualified_ips_{0};
   std::atomic<uint64_t> devices_{0};
   std::atomic<uint64_t> devices_connected_{0};
+  std::array<std::atomic<uint64_t>, kUserMeOutputEvents> me_output_events_{};
   // Own cache line: payload flushes from every reactor serving the user write
   // here, and must not invalidate the connection/IP gauges above (nor the
   // rate buckets below).
@@ -1076,6 +1126,7 @@ class Statistics {
   void budget_refusal(BudgetRefusal kind) noexcept;
   void relay_closed(RelayCloseReason reason) noexcept;
   void relay_closed(std::size_t worker, RelayCloseReason reason) noexcept;
+  void relay_closed_me_lost(int dc, MeLostCause cause) noexcept;
   // Media shaping held a client (one count per throttle episode).
   // A media connection paused by its rate share: download (s2c) or upload.
   void media_throttled() noexcept;
@@ -1110,6 +1161,7 @@ class Statistics {
   void me_connected(int dc, bool connected) noexcept;
   void me_connected(std::size_t worker, int dc, bool connected) noexcept;
   void me_reconnect(int dc) noexcept;
+  void me_event(int dc, MeEvent event, uint64_t amount = 1) noexcept;
   void me_request(int dc, MeResult result) noexcept;
   // Per-reactor variants: the cumulative request counter is accumulated in the
   // reactor's fixed statistics slot (worker % 256) so independent reactors do
@@ -1123,6 +1175,12 @@ class Statistics {
   // RPC_PROXY_ANS, never per payload byte.
   void me_answer(int dc, MeAnswerResult result) noexcept;
   void me_answer(std::size_t worker, int dc, MeAnswerResult result) noexcept;
+  void me_output(std::size_t worker, int dc, MeOutputEvent event) noexcept;
+  // Records one reason for a limit rejection. The legacy event uses unspecified.
+  void me_output_limit_rejected(std::size_t worker, int dc, MeOutputLimitReason reason) noexcept;
+  void me_output_extension(std::size_t worker, int dc, MeOutputExtensionEvent event) noexcept;
+  void me_first_reply(std::size_t worker, int dc, MeFirstReplyEvent event,
+                      uint64_t count = 1) noexcept;
   // Inbound control-constructor counts for one signed DC. Absolute values
   // (gauges) accumulated by the reactor across replacements: a replaced
   // connection folds its counters into the DC base, so the series never moves
@@ -1162,7 +1220,7 @@ class Statistics {
   // so `connections` is the process-wide ME socket count for the DC.
   void me_pool(int dc, uint64_t connections, uint64_t ready) noexcept;
   void me_pool(std::size_t worker, int dc, uint64_t connections,
-               uint64_t ready) noexcept;
+               uint64_t ready, uint64_t waiting = 0) noexcept;
   // One reactor's ME budget/read diagnostics for one signed DC. Same fixed
   // label set and `values` shape as MeWorkerSnapshot; never summed with peers.
   void me_worker(std::size_t worker, int dc,
@@ -1186,6 +1244,7 @@ class Statistics {
   void me_ping_pong(int dc, uint64_t rtt_us) noexcept;
   void me_ping_rtt(int dc, uint64_t rtt_us) noexcept;
   void me_ping_rtt(std::size_t worker, int dc, uint64_t rtt_us) noexcept;
+  void clear_me_ping_rtt(std::size_t worker, int dc) noexcept;
   // Liveness windows that expired without PONG but were rescued by inbound
   // traffic, i.e. the peer is alive but ignores/delays RPC_PING.
   void me_ping_stall(int dc) noexcept;
