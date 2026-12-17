@@ -261,12 +261,15 @@ TEST(Runtime, BurstIsChunkedThroughSharedMiddleEndWriter) {
 
 
 TEST(Runtime, ReadinessRequiresActualMiddleEnd) {
-    FakeMe me{me_secret(), 1, std::chrono::milliseconds{0}, 1, 400ms};
+    FakeMe me{me_secret()};
+    me.hold_handshake();
     Daemon daemon(me.port(), true);
     ASSERT_TRUE(daemon.services.add_user("alice", std::string(kSecretHex)));
-    ASSERT_TRUE(wait_for([&] { return daemon.services.metadata->snapshot() != nullptr; }, 3s));
-    std::this_thread::sleep_for(150ms);
+    // The ME has received the nonce, but cannot reply until we release it.
+    ASSERT_TRUE(wait_for([&] { return me.handshake_waiting(); }, 3s));
+    ASSERT_NE(daemon.services.metadata->snapshot(), nullptr);
     EXPECT_FALSE(daemon.services.stats.ready());
+    me.release_handshake();
     ASSERT_TRUE(wait_for([&] { return daemon.services.stats.ready(); }, 3s));
     const auto snapshot = daemon.services.stats.snapshot();
     const auto found = snapshot.me_dcs.find("2");

@@ -73,7 +73,14 @@ public:
     }
     ~FakeMe() {
         stop_.store(true);
+        release_handshake();
         if (thread_.joinable()) thread_.join();
+    }
+    void hold_handshake() { hold_handshake_.store(true); }
+    bool handshake_waiting() const { return handshake_waiting_.load(); }
+    void release_handshake() {
+        hold_handshake_.store(false);
+        hold_handshake_.notify_all();
     }
     std::uint16_t port() const { return port_; }
     std::shared_future<FakeMeObservation>& future() { return future_; }
@@ -220,6 +227,12 @@ private:
         input.secret = secret_;
         auto keys = mtdd::protocol::derive_middle_proxy_keys(input);
 
+        if (hold_handshake_.load()) {
+            handshake_waiting_.store(true);
+            hold_handshake_.wait(true);
+            handshake_waiting_.store(false);
+            if (stop_.load()) return false;
+        }
         if (handshake_delay_.count() > 0) sleep_wait(handshake_delay_);
 
         Bytes answer;
@@ -403,6 +416,8 @@ private:
     std::chrono::milliseconds delay_{0};
     std::size_t connections_{1};
     std::chrono::milliseconds handshake_delay_{0};
+    std::atomic<bool> hold_handshake_{false};
+    std::atomic<bool> handshake_waiting_{false};
     std::chrono::milliseconds drop_delay_{0};
     bool respond_each_{false};
     std::size_t response_bytes_{0};
