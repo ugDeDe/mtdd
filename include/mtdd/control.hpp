@@ -220,9 +220,43 @@ struct UserRecord {
   UserPolicy policy;
 };
 
+// Why a secret stopped authenticating. A device that keeps using it is told
+// apart from a guess: its hellos are masked like any failed one, but they do
+// not count toward the failed-probe throttle of its address, and the operator
+// can see who still knocks (/v1/stats/revoked).
+enum class RevokedReason : uint8_t { deleted, rotated, disabled };
+inline constexpr size_t kRevokedReasons = 3;
+const char* to_string(RevokedReason reason) noexcept;
+
+// The secret of a deleted user, or a user's secret before a rotation. Kept in
+// "<users file>.revoked" (see StoreOptions::revoked_retention). A disabled
+// user keeps its record in the users file and needs no entry here.
+struct RevokedSecret {
+  std::string name;
+  std::string secret_hex;  // sensitive, like UserRecord::secret_hex
+  std::string tls_domain;  // the user's own SNI then ("" = the global one)
+  uint8_t modes{0};        // the user's modes then (0 = every server mode)
+  RevokedReason reason{RevokedReason::deleted};
+  uint64_t revision{0};    // store revision of the deletion or rotation
+  int64_t revoked_at{0};   // unix seconds
+
+  bool operator==(const RevokedSecret&) const = default;
+};
+
+// Hellos signed with one revoked secret (Statistics::revoked_attempts).
+struct RevokedAttempts {
+  std::string name;
+  RevokedReason reason{RevokedReason::deleted};
+  uint64_t revision{0};  // RevokedSecret::revision; a disabled user's generation
+  uint64_t attempts{0};
+  int64_t last_at{0};    // unix seconds of the latest one
+};
+
 struct UserSnapshot {
   uint64_t revision{0};
   std::vector<UserRecord> users;  // sorted by name
+  // Deleted users' and rotated secrets, newest revision first.
+  std::vector<RevokedSecret> revoked;
 
   const UserRecord* find(std::string_view name) const noexcept {
     const auto found = std::lower_bound(
@@ -248,6 +282,13 @@ struct StoreOptions {
   // runtime typically waits on a condition variable for its worker loop.
   AckHook ack_hook;
   std::chrono::milliseconds ack_timeout{1000};
+  // Deleted and rotated secrets stay known for this long, newest first and
+  // at most max_revoked of them, in "<users file>.revoked" (owner-only, like
+  // the users file; a missing or unreadable one starts empty). 0 keeps none.
+  std::chrono::seconds revoked_retention{std::chrono::hours(24 * 30)};
+  size_t max_revoked{1024};
+  // Unix seconds for revoked_at and the retention; tests inject a clock.
+  std::function<int64_t()> clock;
 };
 
 struct CreateUserRequest {
@@ -304,6 +345,8 @@ class UserStore {
   UserStore& operator=(const UserStore&) = delete;
 
   std::shared_ptr<const UserSnapshot> snapshot() const noexcept;
+  // Background maintenance only: may write the sidecar, never changes user revision.
+  void expire_revoked();
   const std::string& path() const noexcept;
 
   Result<MutationOutcome> create_user(const CreateUserRequest& request);
@@ -355,8 +398,9 @@ enum class BudgetRefusal : uint8_t {
   client_read,  // a client read was paused (also counted as c2s backpressure)
   accept,       // the listener stopped accepting new connections
   me_dial,      // a new ME connection to Telegram was not opened
+  web_session,  // a new WEB proxy session (or WebRTC channel) was refused
 };
-inline constexpr std::size_t kBudgetRefusalKinds = 3;
+inline constexpr std::size_t kBudgetRefusalKinds = 4;
 
 enum class HandshakeResult { success, failure, timeout, replay };
 
@@ -495,6 +539,7 @@ enum class ApiRoute {
   pool,
   pool_hll,
   web,
+  stats_revoked,
 };
 enum class ApiMethod { get, post, patch, delete_, other };
 
@@ -726,6 +771,10 @@ struct StatisticsSnapshot {
   // ClientHellos from a throttled address (many failed authentications)
   // that were tried against hinted keys only.
   uint64_t hello_throttled_total{0};
+  // ... and those that got every key tried (hello_throttle_scan_interval).
+  uint64_t hello_throttled_scans_total{0};
+  // ClientHellos and dd headers signed with a revoked secret, by reason.
+  std::array<uint64_t, kRevokedReasons> hello_revoked_total{};
   // ClientHello HMAC computations (one per candidate key tried).
   uint64_t hello_hmac_attempts_total{0};
   uint64_t api_requests_total{0};
@@ -1105,6 +1154,15 @@ class Statistics {
   void hello_paced(bool dropped) noexcept;
   // A ClientHello from a throttled address (see hello_throttled_total).
   void hello_throttled() noexcept;
+  // A throttled address got every key tried once more.
+  void hello_throttled_scan() noexcept;
+  // A ClientHello or dd header signed with a revoked secret of `name`.
+  void hello_revoked(RevokedReason reason, std::string_view name, uint64_t revision,
+                     int64_t now_unix) noexcept;
+  // Per revoked secret that was used, the latest attempt first. At most
+  // kMaxRevokedAttempts secrets are tracked; the least recent goes first.
+  static constexpr size_t kMaxRevokedAttempts = 4096;
+  std::vector<RevokedAttempts> revoked_attempts() const;
   // `count` HMACs were computed to authenticate one ClientHello.
   void hello_hmac_attempts(uint64_t count) noexcept;
   void hello_hmac_attempts(std::size_t worker, uint64_t count) noexcept;

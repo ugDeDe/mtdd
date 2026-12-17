@@ -14,6 +14,7 @@
 // reactor reads its cache and never calls getaddrinfo.
 #include "internal.hpp"
 
+#include <openssl/ssl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -230,20 +231,39 @@ std::optional<MaskingResolver::ServerProfile> MaskingResolver::probe_profile(
     const std::string& address, std::uint16_t port, const std::string& name,
     std::vector<std::chrono::microseconds>& processing,
     const io::ConnectOptions& connect_options) {
-    ServerProfile profile{protocol::kServerFlightMax, 0, 0, false, false, 0, std::nullopt};
+    using protocol::CertCompression;
+    ServerProfile profile;
+    // Share the existing five connections between profiles. Finish with a
+    // baseline sample, and never mix compressed and plain lengths.
+    std::array<CertCompression, kServerFlightSamples> offers{};
+#if defined(SSL_OP_NO_RX_CERTIFICATE_COMPRESSION) && !defined(OPENSSL_NO_COMP)
+#ifndef OPENSSL_NO_BROTLI
+    offers[0] = offers[2] = CertCompression::brotli;
+#endif
+#ifndef OPENSSL_NO_ZLIB
+    offers[1] = offers[3] = CertCompression::zlib;
+#endif
+#endif
     for (std::size_t i = 0; i < kServerFlightSamples; ++i) {
         const auto sample = probe_server(address, port, name, kServerFlightProbeTimeout,
-                                         [this] { return cancel_.load(); }, true, connect_options);
-        if (!sample) return std::nullopt;
-        if (sample->processing) processing.push_back(*sample->processing);
-        profile.min = std::min(profile.min, sample->flight);
-        profile.max = std::max(profile.max, sample->flight);
-        profile.flight_records = std::max(profile.flight_records, sample->records);
-        if (i == 0) {
-            profile.cipher = sample->cipher;
-            profile.key_share_first = sample->key_share_first;
-            profile.decline_pq = sample->pq == PqAnswer::classical;
+                                         [this] { return cancel_.load(); }, true, connect_options,
+                                         offers[i]);
+        if (!sample) {
+            if (offers[i] == CertCompression::none || cancel_.load()) return std::nullopt;
+            continue;
         }
+        if (sample->processing) processing.push_back(*sample->processing);
+        ServerShape& shape = offers[i] == CertCompression::brotli ? profile.chrome :
+                             offers[i] == CertCompression::zlib ? profile.safari : profile;
+        profile.flight_records = std::max(profile.flight_records, sample->records);
+        if (shape.min == 0) {
+            shape.min = sample->flight;
+            shape.cipher = sample->cipher;
+            shape.key_share_first = sample->key_share_first;
+            shape.decline_pq = sample->pq == PqAnswer::classical;
+        }
+        shape.min = std::min(shape.min, sample->flight);
+        shape.max = std::max(shape.max, sample->flight);
     }
     return profile;
 }

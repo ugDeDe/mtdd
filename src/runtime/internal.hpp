@@ -500,7 +500,8 @@ std::optional<ServerProbe> probe_server(const std::string& address, std::uint16_
                                         std::chrono::milliseconds timeout,
                                         const std::function<bool()>& cancelled = {},
                                         bool offer_pq = true,
-                                        const io::ConnectOptions& connect_options = {});
+                                        const io::ConnectOptions& connect_options = {},
+                                        protocol::CertCompression compression = protocol::CertCompression::none);
 // probe_server(...)->flight.
 std::optional<std::size_t> measure_server_flight(const std::string& address, std::uint16_t port,
                                                  const std::string& server_name,
@@ -545,7 +546,7 @@ public:
     // its samples, and the ServerHello choices of its first sample (a
     // load-balanced origin may mix stacks; any one observed answer is a real
     // one). A short locked lookup; never blocks on I/O.
-    struct ServerProfile {
+    struct ServerShape {
         std::size_t min{0};
         std::size_t max{0};
         std::uint16_t cipher{0};  // 0: not measured
@@ -553,6 +554,15 @@ public:
         // Answers a classical group although X25519MLKEM768 is offered
         // (FakeTLS then answers X25519, its only classical shape).
         bool decline_pq{false};
+    };
+    struct ServerProfile : ServerShape {
+        ServerShape chrome;
+        ServerShape safari;
+        const ServerShape& for_client(protocol::CertCompression compression) const {
+            if (compression == protocol::CertCompression::brotli && chrome.min) return chrome;
+            if (compression == protocol::CertCompression::zlib && safari.min) return safari;
+            return *this;
+        }
         // Most ApplicationData records any sample's flight came in (0: unknown).
         std::size_t flight_records{0};
         // Processing time over the domain's last ServerTimingHistory samples
@@ -592,7 +602,7 @@ private:
     void run();
     // Thread only: the configured names, or nullopt when unchanged.
     std::optional<Names> configured_names();
-    // Thread only: kServerFlightSamples handshakes; nullopt if any fails.
+    // Thread only: failed optional compression probes fall back to the baseline.
     // `processing` receives the processing time of each handshake.
     std::optional<ServerProfile> probe_profile(const std::string& address, std::uint16_t port,
                                                const std::string& name,
@@ -782,9 +792,15 @@ inline constexpr std::size_t kHelloHintEntries = 4096;
 inline constexpr std::size_t kHelloFailureEntries = 4096;
 // An address with this many failed authentications (every candidate key
 // missed) in the sliding window is throttled: its hellos are tried against the
-// keys hinted for that address and prefix only.
+// keys hinted for that address and prefix only, and against every key once per
+// Config::hello_throttle_scan_interval.
 inline constexpr std::uint32_t kHelloThrottleFailures = 16;
 inline constexpr std::chrono::seconds kHelloThrottleWindow{60};
+// At most this many such full scans per second and reactor, however many
+// addresses are throttled: a scanner with many addresses gets no more CPU.
+inline constexpr std::uint32_t kHelloThrottledScansPerSecond = 8;
+// Revoked secrets tried after every active key missed (newest first).
+inline constexpr std::size_t kMaxRevokedKeys = 256;
 
 // Hint keys: the address itself, and its /24 (IPv4) or /56 (IPv6) prefix.
 IpKey hello_ip_key(const protocol::Endpoint& peer) noexcept;
@@ -861,17 +877,35 @@ private:
     std::vector<Slot> slots_;
 };
 
-// The user that last authenticated from an address (hash of its name: user
-// indices change with every snapshot, and a collision only reorders keys).
+// The users that last authenticated from an address, most recent first
+// (hashes of their names: user indices change with every snapshot, and a
+// collision only reorders keys; 0 = empty). Several users share one address
+// behind a CGNAT or a home router, and each of them stays hinted.
+inline constexpr std::size_t kHelloHintUsers = 4;
 struct HelloHint {
-    std::uint64_t user{0};
+    std::array<std::uint64_t, kHelloHintUsers> users{};
+
+    // Moves `user` to the front; a new one pushes out the least recent.
+    void note(std::uint64_t user) noexcept {
+        std::size_t at = users.size() - 1;
+        for (std::size_t i = 0; i < users.size(); ++i) {
+            if (users[i] == user || users[i] == 0) {
+                at = i;
+                break;
+            }
+        }
+        for (std::size_t i = at; i > 0; --i) users[i] = users[i - 1];
+        users[0] = user;
+    }
 };
 // Failed authentications of one address, in fixed windows of
-// kHelloThrottleWindow; the previous window decays linearly.
+// kHelloThrottleWindow; the previous window decays linearly. `scanned_ms`:
+// when every key was last tried for it (steady clock, ms; 0 = never).
 struct HelloFailures {
     std::uint64_t window{0};
     std::uint32_t current{0};
     std::uint32_t previous{0};
+    std::int64_t scanned_ms{0};
 };
 
 // FNV-1a over a 32-byte digest (SkewSeenCache).
@@ -1922,6 +1956,10 @@ struct Runtime::Impl {
         // (EPOLLIN removed); process_rate_resumes() re-arms it.
         bool rate_pause_c2s{false};
         bool rate_pause_s2c{false};
+        // When the current pause began (Impl::rate_wait_seq_). Connections due
+        // together resume oldest first: a budget a shared limit frees goes to
+        // the connections waiting for it before newer ones.
+        std::uint64_t rate_wait_seq{0};
         // Upstream (client->server) backpressure: direct_out (Direct) or the
         // undelivered c2s backlog (ME) passed its high watermark, so client
         // reads stop (EPOLLIN removed) until flush_direct()/pump_c2s() drains
@@ -2430,6 +2468,16 @@ struct Runtime::Impl {
     // Budget
     // ------------------------------------------------------------------
     bool budget_allows(std::size_t extra) const;
+    // budget_allows() less this reactor's WEB queues: the gate of a WEB
+    // stream's input. That input already waits in its session's queue and is
+    // counted there; taking it into the relay adds nothing, and a budget full
+    // of WEB queues must not stop the very streams that drain them.
+    bool budget_allows_without_web(std::size_t extra) const;
+    // The WEB queues of this reactor's gateway loop into budget_used_, at
+    // each housekeeping tick (after the loop's own sample).
+    void account_web_queues();
+    // A new WEB session would not fit (counted as a web_session refusal).
+    bool web_budget_full();
     // Counts one budget refusal locally (for the periodic log line) and in the
     // process-wide statistics.
     void note_budget_refusal(control::BudgetRefusal kind);
@@ -2565,6 +2613,7 @@ struct Runtime::Impl {
                             std::shared_ptr<control::UserMetrics>& metrics,
                             std::optional<std::int64_t>& clock_skew);
     void rebuild_hello_keys(const std::shared_ptr<const control::UserSnapshot>& snapshot);
+    void rebuild_revoked_keys(const control::UserSnapshot& snapshot);
     // Plain obfuscated2 (mode dd) on the listener: the 64-byte header of
     // client.hello against every user allowed dd. True when the connection
     // was taken (accepted, or refused as a replay); false: not ours.
@@ -2573,7 +2622,12 @@ struct Runtime::Impl {
     void note_hello_success(const Client& client, const control::UserRecord& user);
     // True when the client's address is over the failed-probe threshold.
     bool hello_throttled(const Client& client, Time now);
-    void note_hello_failure(const Client& client, Time now);
+    // True when this hello may be tried against the hinted keys only: the
+    // address is throttled and its occasional full scan is not due (or the
+    // reactor's budget for them is spent).
+    bool hello_limited_to_hints(const Client& client, Time now);
+    // A hello that every candidate key missed; `scanned`: all keys were tried.
+    void note_hello_failure(const Client& client, Time now, bool scanned);
     void begin_client_tls(Client& client, const control::UserRecord& user,
                           protocol::ClientHelloInfo&& info,
                           const protocol::crypto::HmacSha256Key* hmac_key,
@@ -3091,6 +3145,34 @@ struct Runtime::Impl {
     };
     std::vector<RawKey> raw_keys_;
     std::unordered_map<std::uint64_t, std::size_t> raw_key_by_name_;
+    // Revoked secrets of the same snapshot: disabled users' and the store's
+    // deleted and rotated ones, newest first, at most kMaxRevokedKeys. Tried
+    // only after every active key missed (and never for a throttled
+    // address): a former user's device is told apart from a guess, so it does
+    // not throttle its address. Its hello is still masked like any failure.
+    struct RevokedKey {
+        std::string name;
+        control::RevokedReason reason{control::RevokedReason::deleted};
+        std::uint64_t revision{0};
+    };
+    std::vector<RevokedKey> revoked_keys_;
+    // Mode ee: pre-keyed HMAC, its RevokedKey and expected SNI ("" = any).
+    std::vector<protocol::crypto::HmacSha256Key> revoked_hello_keys_;
+    std::vector<std::uint32_t> revoked_hello_owner_;
+    std::vector<std::string> revoked_hello_domain_;
+    // Mode dd.
+    struct RevokedRawKey {
+        std::array<std::uint8_t, 16> secret{};
+        std::uint32_t owner{0};
+    };
+    std::vector<RevokedRawKey> revoked_raw_keys_;
+    // revoked_hello_keys_ indices among the current hello's candidates.
+    std::vector<std::uint32_t> hello_revoked_candidates_;
+    // The RevokedKey the last authenticated hello or dd header matched
+    // (kNoRevoked: none).
+    static constexpr std::uint32_t kNoRevoked = UINT32_MAX;
+    std::uint32_t hello_last_revoked_{kNoRevoked};
+    void note_revoked_hello(const Client& client, std::uint32_t owner);
     // Candidates of the hello being authenticated (reused, no allocation).
     std::vector<const protocol::crypto::HmacSha256Key*> hello_candidates_;
     std::vector<std::uint32_t> hello_candidate_index_;
@@ -3099,6 +3181,9 @@ struct Runtime::Impl {
     std::string hello_sni_;
     // The last authenticate_hello() ran for a throttled address.
     bool hello_last_throttled_{false};
+    // Full scans granted to throttled addresses in the current second.
+    std::int64_t hello_scan_second_{-1};
+    std::uint32_t hello_scans_{0};
     // Admission hints and failed-probe throttle (see kHelloHintEntries).
     detail::BoundedIpMap<detail::HelloHint> hello_ip_hints_{detail::kHelloHintEntries};
     detail::BoundedIpMap<detail::HelloHint> hello_prefix_hints_{detail::kHelloHintEntries};
@@ -3118,6 +3203,7 @@ struct Runtime::Impl {
 
     std::size_t budget_used_{0};
     std::size_t shared_accounted_{0};
+    std::size_t web_accounted_{0};  // this reactor's gateway loop (account_web_queues)
     std::uint64_t clients_queued_bytes_{0};
     std::uint64_t clients_pending_write_bytes_{0};
     std::uint64_t clients_relay_bytes_{0};
@@ -3157,6 +3243,7 @@ struct Runtime::Impl {
     std::vector<std::uint64_t> paused_clients_;
     Deadlines rate_clients_;  // Earliest pause per client, independent of idle/handshake timers.
     bool rate_refund_pending_{false};
+    std::uint64_t rate_wait_seq_{0};
     std::vector<std::uint64_t> eof_clients_;
     // Scratch storage for the sweep's survivor list: swapped with eof_clients_
     // so a steady-state sweep allocates nothing.

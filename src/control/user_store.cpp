@@ -16,6 +16,8 @@
 #include <sys/types.h>
 #include <unistd.h>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 
 #include <nlohmann/json.hpp>
@@ -54,6 +56,15 @@ std::optional<Error> check_if_match(const std::optional<uint64_t>& if_match,
 }
 
 }  // namespace
+
+const char* to_string(RevokedReason reason) noexcept {
+  switch (reason) {
+    case RevokedReason::deleted: return "deleted";
+    case RevokedReason::rotated: return "rotated";
+    case RevokedReason::disabled: return "disabled";
+  }
+  return "deleted";
+}
 
 const char* to_string(ErrorCode code) noexcept {
   switch (code) {
@@ -128,13 +139,34 @@ struct UserStore::Impl {
                    "serialized users file exceeds max_file_bytes (" +
                        std::to_string(options.max_file_bytes) + ")"};
     }
+    // A deleted user's secret and a secret replaced by a rotation stay
+    // known for a while: a device still using one is not a guess.
+    const auto previous = published();
+    std::vector<RevokedSecret> revoked = previous->revoked;
+    const int64_t now = store_clock(options);
+    std::unordered_map<std::string_view, const UserRecord*> by_name;
+    by_name.reserve(users.size());
+    for (const auto& user : users) by_name.emplace(user.name, &user);
+    for (const auto& before : previous->users) {
+      const auto found = by_name.find(before.name);
+      const UserRecord* after = found == by_name.end() ? nullptr : found->second;
+      if (after != nullptr && after->secret_hex == before.secret_hex) continue;
+      revoked.push_back(RevokedSecret{before.name, before.secret_hex, before.policy.tls_domain,
+                                      before.policy.modes,
+                                      after == nullptr ? RevokedReason::deleted
+                                                       : RevokedReason::rotated,
+                                      new_revision, now});
+    }
+    prune_revoked(revoked, users, now, options);
+    const bool revoked_changed = revoked != previous->revoked;
     auto next = std::make_shared<const UserSnapshot>(
-        UserSnapshot{new_revision, std::move(users)});
+        UserSnapshot{new_revision, std::move(users), std::move(revoked)});
 
     if (auto error = persist_atomic(path, text, options)) {
       if (error->uncertain) uncertain = true;
       return *error;
     }
+    if (revoked_changed) persist_revoked(path, next->revoked, options);
     // Durable success only: publish the complete immutable snapshot. Existing
     // readers keep their old shared_ptr; new readers see either old or new.
     {
@@ -325,9 +357,10 @@ Result<UserStore> UserStore::open(std::string path, StoreOptions options) {
       ::open(impl->path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
   if (fd < 0) {
     if (errno == ENOENT) {
+      // Nothing to vouch for a sidecar without its users file.
+      persist_revoked(impl->path, {}, impl->options);
       // Not yet shared with any reader: no publication lock needed.
-      impl->snapshot = std::make_shared<const UserSnapshot>(
-          UserSnapshot{0, {}});
+      impl->snapshot = std::make_shared<const UserSnapshot>(UserSnapshot{0, {}, {}});
       return UserStore(std::move(impl));
     }
     return errno_error(errno, "open users file");
@@ -385,9 +418,13 @@ Result<UserStore> UserStore::open(std::string path, StoreOptions options) {
                                     users)) {
     return *error;
   }
+  auto revoked = load_revoked(impl->path, impl->options);
+  const auto loaded = revoked;
+  prune_revoked(revoked, users, store_clock(impl->options), impl->options);
+  if (revoked != loaded) persist_revoked(impl->path, revoked, impl->options);
   // Not yet shared with any reader: no publication lock needed.
-  impl->snapshot =
-      std::make_shared<const UserSnapshot>(UserSnapshot{revision, std::move(users)});
+  impl->snapshot = std::make_shared<const UserSnapshot>(
+      UserSnapshot{revision, std::move(users), std::move(revoked)});
   return UserStore(std::move(impl));
 }
 
@@ -401,6 +438,19 @@ std::shared_ptr<const UserSnapshot> UserStore::snapshot() const noexcept {
   // Only the publication pointer is touched: never the mutation mutex that
   // commit() holds across persist_atomic() (fsync/rename).
   return impl_->published();
+}
+
+void UserStore::expire_revoked() {
+  std::lock_guard lock(impl_->mutex);
+  const auto current = impl_->published();
+  const auto oldest = store_clock(impl_->options) - impl_->options.revoked_retention.count();
+  const auto expired = [oldest](const auto& entry) { return entry.revoked_at < oldest; };
+  if (std::none_of(current->revoked.begin(), current->revoked.end(), expired)) return;
+  auto next = std::make_shared<UserSnapshot>(*current);
+  std::erase_if(next->revoked, expired);
+  persist_revoked(impl_->path, next->revoked, impl_->options);
+  std::lock_guard publish_lock(impl_->snapshot_mutex);
+  impl_->snapshot = std::move(next);
 }
 
 const std::string& UserStore::path() const noexcept {

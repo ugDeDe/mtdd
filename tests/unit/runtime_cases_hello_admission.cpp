@@ -84,6 +84,51 @@ Answer hello_from(Daemon& daemon, const char* source, const A16& secret,
     return answer;
 }
 
+// A plain dd (obfuscated2) header signed with `secret`; `variant` makes it
+// unique, so the replay cache never interferes.
+Bytes dd_header(const A16& secret, std::uint8_t variant) {
+    Bytes raw(64);
+    for (std::size_t i = 0; i < raw.size(); ++i) {
+        raw[i] = static_cast<std::uint8_t>(0x41 + i * 3 + variant * 5);
+    }
+    raw[0] = 0x42;  // none of the first bytes a client redraws
+    for (std::size_t i = 56; i < 60; ++i) raw[i] = 0xdd;
+    raw[60] = 2;
+    raw[61] = 0;
+    Bytes material(raw.begin() + 8, raw.begin() + 40);
+    material.insert(material.end(), secret.begin(), secret.end());
+    const auto key = mtdd::protocol::crypto::sha256(material);
+    Bytes encrypted = raw;
+    std::array<std::uint8_t, 16> iv{};
+    std::copy_n(raw.begin() + 40, iv.size(), iv.begin());
+    mtdd::protocol::crypto::AesCtr(key, iv).apply(encrypted);
+    Bytes wire(raw.begin(), raw.begin() + 56);
+    wire.insert(wire.end(), encrypted.begin() + 56, encrypted.end());
+    return wire;
+}
+
+// One dd header from `source`: echoed (masked) or anything else.
+Answer dd_from(Daemon& daemon, const char* source, const A16& secret) {
+    const int fd = connect_loopback_from(daemon.port(), source);
+    if (fd < 0) return Answer::other;
+    const Bytes header = dd_header(secret, next_variant());
+    Answer answer = Answer::other;
+    if (send_all(fd, header)) {
+        Bytes echoed(header.size());
+        if (recv_exact(fd, echoed.data(), echoed.size(), 3000)) {
+            answer = echoed == header ? Answer::echoed : Answer::other;
+        } else {
+            answer = wait_closed(fd, 1000) ? Answer::closed : Answer::other;
+        }
+    }
+    ::close(fd);
+    return answer;
+}
+
+std::uint64_t revoked(Daemon& daemon, mtdd::control::RevokedReason reason) {
+    return daemon.services.stats.snapshot().hello_revoked_total[static_cast<std::size_t>(reason)];
+}
+
 void set_personal_domain(Daemon& daemon, const std::string& name, std::string_view domain) {
     mtdd::control::UpdateUserRequest update;
     update.name = name;
@@ -181,6 +226,8 @@ TEST(HelloAdmission, ThrottledAddressGetsOnlyHintedKeysAndStaysIndistinguishable
     Daemon daemon(1, false, [](mtdd::Config& config) {
         config.masking = true;
         config.suspects = false;
+        // No full scan while throttled here (see ...ScanAgainNowAndThen).
+        config.hello_throttle_scan_interval = std::chrono::hours(1);
     });
     constexpr std::uint8_t kUsers = 6;
     for (std::uint8_t i = 0; i < kUsers; ++i) {
@@ -227,6 +274,177 @@ TEST(HelloAdmission, ThrottledAddressGetsOnlyHintedKeysAndStaysIndistinguishable
                            "\n"),
               std::string::npos);
     EXPECT_NE(metrics.find("mtdd_handshake_hmac_attempts_total "), std::string::npos);
+}
+
+TEST(HelloAdmission, ThrottledAddressKeepsTheLastFewUsers) {
+    EchoBackend echo;
+    AdmissionMaskingScope scope(echo.port());
+    Daemon daemon(1, false, [](mtdd::Config& config) {
+        config.masking = true;
+        config.suspects = false;
+        config.hello_throttle_scan_interval = std::chrono::hours(1);
+    });
+    constexpr std::uint8_t kUsers = 8;
+    for (std::uint8_t i = 0; i < kUsers; ++i) {
+        ASSERT_TRUE(daemon.services.add_user("u" + std::to_string(i), user_secret_hex(i)));
+    }
+    // Four users behind one address (a CGNAT, a family router), then a scanner.
+    constexpr const char* kShared = "127.0.0.9";
+    constexpr std::array<std::uint8_t, mtdd::detail::kHelloHintUsers> kFamily{1, 2, 3, 4};
+    for (const auto user : kFamily) {
+        ASSERT_EQ(hello_from(daemon, kShared, user_secret(user)), Answer::server_hello);
+    }
+    A16 wrong{};
+    wrong.fill(0x5a);
+    for (std::uint32_t i = 0; i < mtdd::detail::kHelloThrottleFailures + 4; ++i) {
+        ASSERT_EQ(hello_from(daemon, kShared, wrong), Answer::echoed) << i;
+    }
+    ASSERT_GE(throttled(daemon), 1U);
+    // Each of them still gets in, on a hint: at most one HMAC per hinted user.
+    for (const auto user : kFamily) {
+        const auto before = hmac_attempts(daemon);
+        EXPECT_EQ(hello_from(daemon, kShared, user_secret(user)), Answer::server_hello) << +user;
+        EXPECT_LE(hmac_attempts(daemon) - before, kFamily.size()) << +user;
+    }
+    // A fifth user never seen there is not tried while the address is throttled.
+    EXPECT_EQ(hello_from(daemon, kShared, user_secret(6)), Answer::echoed);
+    EXPECT_EQ(daemon.services.stats.snapshot().hello_throttled_scans_total, 0U);
+}
+
+TEST(HelloAdmission, ThrottledAddressGetsEveryKeyTriedAgainNowAndThen) {
+    EchoBackend echo;
+    AdmissionMaskingScope scope(echo.port());
+    constexpr auto kInterval = 300ms;
+    Daemon daemon(1, false, [&](mtdd::Config& config) {
+        config.masking = true;
+        config.suspects = false;
+        config.hello_throttle_scan_interval = kInterval;
+    });
+    constexpr std::uint8_t kUsers = 6;
+    for (std::uint8_t i = 0; i < kUsers; ++i) {
+        ASSERT_TRUE(daemon.services.add_user("u" + std::to_string(i), user_secret_hex(i)));
+    }
+    constexpr const char* kShared = "127.0.0.10";
+    A16 wrong{};
+    wrong.fill(0x5a);
+    for (std::uint32_t i = 0; i < mtdd::detail::kHelloThrottleFailures + 4; ++i) {
+        ASSERT_EQ(hello_from(daemon, kShared, wrong), Answer::echoed) << i;
+    }
+    ASSERT_GE(throttled(daemon), 1U);
+    // A user new to the address is let in on a retry once the interval since
+    // the last full scan has passed, with every key tried.
+    std::this_thread::sleep_for(kInterval + 100ms);
+    const auto scans = daemon.services.stats.snapshot().hello_throttled_scans_total;
+    EXPECT_EQ(hello_from(daemon, kShared, user_secret(5)), Answer::server_hello);
+    EXPECT_EQ(daemon.services.stats.snapshot().hello_throttled_scans_total, scans + 1);
+    // The scan was spent: a guess right after it gets the hints only again.
+    const auto before = hmac_attempts(daemon);
+    EXPECT_EQ(hello_from(daemon, kShared, wrong), Answer::echoed);
+    EXPECT_EQ(hmac_attempts(daemon) - before, 1U) << "u5, now hinted";
+    EXPECT_NE(daemon.services.stats.prometheus_text().find(
+                  "mtdd_handshake_throttled_scans_total " + std::to_string(scans + 1) + "\n"),
+              std::string::npos);
+}
+
+TEST(HelloAdmission, RevokedSecretsAreMaskedAndDoNotThrottleTheAddress) {
+    using mtdd::control::RevokedReason;
+    EchoBackend echo;
+    AdmissionMaskingScope scope(echo.port());
+    Daemon daemon(1, false, [](mtdd::Config& config) {
+        config.masking = true;
+        config.suspects = false;
+        config.hello_throttle_scan_interval = std::chrono::hours(1);
+    });
+    for (std::uint8_t i = 0; i < 4; ++i) {
+        ASSERT_TRUE(daemon.services.add_user("u" + std::to_string(i), user_secret_hex(i)));
+    }
+    auto& store = *daemon.services.store;
+    // u1 deleted, u2's secret rotated, u3 disabled.
+    mtdd::control::DeleteUserRequest remove;
+    remove.name = "u1";
+    ASSERT_TRUE(store.delete_user(remove).ok());
+    mtdd::control::RotateSecretRequest rotate;
+    rotate.name = "u2";
+    rotate.secret = user_secret_hex(9);
+    ASSERT_TRUE(store.rotate_secret(rotate).ok());
+    mtdd::control::UpdateUserRequest disable;
+    disable.name = "u3";
+    disable.enabled = false;
+    ASSERT_TRUE(store.update_user(disable).ok());
+    ASSERT_EQ(store.snapshot()->revoked.size(), 2U);
+
+    // Their devices keep retrying from one address, well past the threshold.
+    constexpr const char* kPhone = "127.0.0.11";
+    const std::uint32_t retries = mtdd::detail::kHelloThrottleFailures + 4;
+    for (std::uint32_t i = 0; i < retries; ++i) {
+        ASSERT_EQ(hello_from(daemon, kPhone, user_secret(1)), Answer::echoed) << i;
+        ASSERT_EQ(hello_from(daemon, kPhone, user_secret(2)), Answer::echoed) << i;
+        ASSERT_EQ(hello_from(daemon, kPhone, user_secret(3)), Answer::echoed) << i;
+    }
+    EXPECT_EQ(throttled(daemon), 0U) << "former users are not guesses";
+    EXPECT_EQ(revoked(daemon, RevokedReason::deleted), retries);
+    EXPECT_EQ(revoked(daemon, RevokedReason::rotated), retries);
+    EXPECT_EQ(revoked(daemon, RevokedReason::disabled), retries);
+    // So any other user of that address still gets every key tried.
+    EXPECT_EQ(hello_from(daemon, kPhone, user_secret(0)), Answer::server_hello);
+    EXPECT_EQ(hello_from(daemon, kPhone, user_secret(9)), Answer::server_hello);
+
+    // Who keeps knocking, per secret.
+    const auto attempts = daemon.services.stats.revoked_attempts();
+    ASSERT_EQ(attempts.size(), 3U);
+    std::map<std::string, RevokedReason> seen;
+    for (const auto& row : attempts) {
+        EXPECT_EQ(row.attempts, retries) << row.name;
+        EXPECT_GT(row.last_at, 0) << row.name;
+        seen.emplace(row.name, row.reason);
+    }
+    EXPECT_EQ(seen, (std::map<std::string, RevokedReason>{{"u1", RevokedReason::deleted},
+                                                          {"u2", RevokedReason::rotated},
+                                                          {"u3", RevokedReason::disabled}}));
+    const auto metrics = daemon.services.stats.prometheus_text();
+    EXPECT_NE(metrics.find("mtdd_handshake_revoked_total{reason=\"deleted\"} " +
+                           std::to_string(retries) + "\n"),
+              std::string::npos);
+
+    // A wrong secret is still a guess.
+    A16 wrong{};
+    wrong.fill(0x5a);
+    for (std::uint32_t i = 0; i < mtdd::detail::kHelloThrottleFailures + 4; ++i) {
+        ASSERT_EQ(hello_from(daemon, kPhone, wrong), Answer::echoed) << i;
+    }
+    EXPECT_GE(throttled(daemon), 1U);
+}
+
+TEST(HelloAdmission, RevokedDdSecretIsMaskedAndDoesNotThrottleTheAddress) {
+    using mtdd::control::RevokedReason;
+    EchoBackend echo;
+    AdmissionMaskingScope scope(echo.port());
+    Daemon daemon(1, false, [](mtdd::Config& config) {
+        config.masking = true;
+        config.suspects = false;
+        config.modes = mtdd::kModeEe | mtdd::kModeDd;
+        config.hello_throttle_scan_interval = std::chrono::hours(1);
+    });
+    // The last active dd key can also be revoked.
+    ASSERT_TRUE(daemon.services.add_user("u1", user_secret_hex(1)));
+    mtdd::control::DeleteUserRequest remove;
+    remove.name = "u1";
+    ASSERT_TRUE(daemon.services.store->delete_user(remove).ok());
+
+    constexpr const char* kPhone = "127.0.0.12";
+    const std::uint32_t retries = mtdd::detail::kHelloThrottleFailures + 4;
+    for (std::uint32_t i = 0; i < retries; ++i) {
+        ASSERT_EQ(dd_from(daemon, kPhone, user_secret(1)), Answer::echoed) << i;
+    }
+    EXPECT_EQ(throttled(daemon), 0U);
+    EXPECT_EQ(revoked(daemon, RevokedReason::deleted), retries);
+    // Headers no key opens are guesses, as before.
+    A16 wrong{};
+    wrong.fill(0x5a);
+    for (std::uint32_t i = 0; i < mtdd::detail::kHelloThrottleFailures + 4; ++i) {
+        ASSERT_EQ(dd_from(daemon, kPhone, wrong), Answer::echoed) << i;
+    }
+    EXPECT_GE(throttled(daemon), 1U);
 }
 
 TEST(HelloAdmission, ClientClockSkewWindowFollowsTheConfig) {
@@ -283,9 +501,9 @@ TEST(HelloAdmissionMaps, StayBoundedAndKeepTheNewestEntry) {
     for (std::uint32_t i = 0; i < 100000; ++i) {
         mtdd::detail::IpKey key{};
         std::memcpy(key.data() + 12, &i, sizeof(i));
-        map.upsert(key).user = i + 1;
+        map.upsert(key).note(i + 1);
         ASSERT_NE(map.find(key), nullptr);
-        EXPECT_EQ(map.find(key)->user, i + 1);
+        EXPECT_EQ(map.find(key)->users[0], i + 1);
         ASSERT_LE(map.size(), map.capacity());
     }
     EXPECT_EQ(map.size(), map.capacity());
@@ -293,9 +511,24 @@ TEST(HelloAdmissionMaps, StayBoundedAndKeepTheNewestEntry) {
     mtdd::detail::IpKey last{};
     const std::uint32_t last_index = 99999;
     std::memcpy(last.data() + 12, &last_index, sizeof(last_index));
-    map.upsert(last).user = 7;
+    map.upsert(last).note(7);
     EXPECT_EQ(map.size(), map.capacity());
-    EXPECT_EQ(map.find(last)->user, 7U);
+    EXPECT_EQ(map.find(last)->users[0], 7U);
+}
+
+TEST(HelloAdmissionMaps, HintKeepsTheLastUsersMostRecentFirst) {
+    using Users = std::array<std::uint64_t, mtdd::detail::kHelloHintUsers>;
+    static_assert(mtdd::detail::kHelloHintUsers == 4);
+    mtdd::detail::HelloHint hint;
+    for (const std::uint64_t user : {1U, 2U, 3U}) hint.note(user);
+    EXPECT_EQ(hint.users, (Users{3, 2, 1, 0}));
+    hint.note(1);  // seen again: to the front, not twice
+    EXPECT_EQ(hint.users, (Users{1, 3, 2, 0}));
+    hint.note(4);
+    hint.note(5);  // full: the least recent goes
+    EXPECT_EQ(hint.users, (Users{5, 4, 1, 3}));
+    hint.note(3);
+    EXPECT_EQ(hint.users, (Users{3, 5, 4, 1}));
 }
 
 TEST(HelloAdmissionMaps, PrefixKeysAreSlash24AndSlash56) {

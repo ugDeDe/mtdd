@@ -358,9 +358,9 @@ struct Shared {
             token_count.fetch_sub(1, std::memory_order_acq_rel);
         }
     }
-    // One more session for `user` if the limits allow it.
-    bool reserve_session(const std::string& user) {
-        if (queue_pressure()) return false;
+    // One more session for `user` on loop `index` if the limits allow it.
+    bool reserve_session(const std::string& user, std::size_t index) {
+        if (queue_pressure() || budget_full(index)) return false;
         const std::lock_guard lock{sessions_mutex};
         auto& mine = user_sessions[user];
         if ((web.max_sessions != 0 && total_sessions >= web.max_sessions) ||
@@ -401,6 +401,8 @@ struct Shared {
         return web.queue_high_water_bytes != 0 &&
                queue_bytes.load(std::memory_order_relaxed) >= web.queue_high_water_bytes;
     }
+    // Loop `index`'s reactor has no buffer budget left (WEB queues included).
+    bool budget_full(std::size_t index) const { return deps.budget_full && deps.budget_full(index); }
 #ifdef MTDD_WEBRTC
     std::unique_ptr<rtc::Context> rtc_context;
     std::vector<std::unique_ptr<rtc::Udp>> rtc_udp;  // one per web.rtc_listen entry
@@ -1601,7 +1603,7 @@ struct Loop {
                 local_404(conn, true);
                 return;
             }
-            if (!shared.reserve_session(bootstrap.who.user)) {
+            if (!shared.reserve_session(bootstrap.who.user, index)) {
                 HttpResponse busy;
                 busy.status = 503;
                 busy.headers.emplace_back("Retry-After", "1");
@@ -2171,7 +2173,7 @@ struct Loop {
             return;
         }
         // A temporary backlog must not spend an RTC attempt on either side.
-        if (shared.queue_pressure()) {
+        if (shared.queue_pressure() || shared.budget_full(index)) {
             HttpResponse busy;
             busy.status = 429;
             busy.headers.emplace_back("Retry-After", "1");
@@ -3843,6 +3845,10 @@ WebLoopDriver Gateway::driver() {
     };
     driver.stop = [impl](std::size_t index) {
         if (Loop* loop = impl->loop(index)) loop->shutdown();
+    };
+    driver.queued = [impl](std::size_t index) -> std::uint64_t {
+        const Loop* loop = impl->loop(index);
+        return loop != nullptr ? loop->sampled_bytes : 0;
     };
     return driver;
 }

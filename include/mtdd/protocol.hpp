@@ -305,6 +305,9 @@ MiddleProxyKeys derive_middle_proxy_keys(const MiddleProxyKdfInput& input);
 // FakeTLS ClientHello / ServerHello
 // ---------------------------------------------------------------------------
 
+// RFC 8879 CertificateCompressionAlgorithm identifiers.
+enum class CertCompression : std::uint8_t { none = 0, zlib = 1, brotli = 2 };
+
 struct ClientHelloInfo {
   std::array<std::uint8_t, 32> digest{};  // masked field from the wire
   // HMAC before timestamp XOR masking; use this for replay-cache insertion.
@@ -315,6 +318,7 @@ struct ClientHelloInfo {
   std::uint32_t timestamp{0};
   std::string server_name;  // first host_name SNI entry, empty when absent
   bool offers_pq{false};
+  CertCompression cert_compression{CertCompression::none};
   // A 32-byte X25519 key share is offered (Telegram and browsers send one
   // next to the X25519MLKEM768 share).
   bool offers_x25519{false};
@@ -618,6 +622,15 @@ ObfuscationStatus parse_obfuscation_handshake(std::span<const std::uint8_t> hand
 
 // SHA-256 of handshake bytes 8..56, suitable as a replay-cache key.
 std::array<std::uint8_t, 32> obfuscation_replay_key(std::span<const std::uint8_t> handshake);
+
+// False when the first bytes of a connection rule out an obfuscated2 header
+// from a Telegram client, which draws its 64 random bytes again when they
+// start with 0xef, HEAD, POST, "GET ", OPTI, 0xdddddddd, 0xeeeeeeee or
+// 16 03 01 02, or when bytes 4..7 are zero (tdlib TcpTransport, tgnet
+// Connection). The other HTTP request methods and the HTTP/2 preface are ruled
+// out too: a random header starts with one of them about once in 2^30. Each
+// check needs its bytes; with fewer of them the answer is true.
+bool may_be_obfuscation_handshake(std::span<const std::uint8_t> prefix) noexcept;
 
 // ---------------------------------------------------------------------------
 // FakeTLS connection (client side of the proxy)

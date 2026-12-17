@@ -5234,6 +5234,57 @@ TEST(MeAudit, GatewayCloseOfALiveStreamAlsoForgetsThePort) {
     EXPECT_EQ(port.closes, 0);
 }
 
+// The WEB queues count in the reactor's budget, but a WEB stream's input
+// already waits (and is counted) in its session: taking it into the relay
+// adds nothing. A budget full of WEB queues must still let the streams that
+// drain them read, or neither the queues nor the budget ever empty.
+TEST(MeAudit, WebQueuesInTheBudgetDoNotStopTheStreamsThatDrainThem) {
+    using Impl = mtdd::Runtime::Impl;
+    CountingPort port;  // outlives the reactor, which ends the stream
+    AuditReactor test("web-budget");
+    Impl& reactor = *test.reactor;
+    const auto now = Impl::Clock::now();
+    const std::size_t limit = test.config.global_buffer_bytes;
+
+    auto web = std::make_unique<Impl::Client>();
+    web->token = 4301;
+    web->pipe = std::make_unique<Impl::PipeStream>(reactor, web->token, port);
+    Impl::Client& stream = *reactor.clients_.emplace(web->token, std::move(web)).first->second;
+    int sockets[2];
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets), 0);
+    mtdd::io::UniqueFd peer(sockets[1]);
+    auto tcp = std::make_unique<Impl::Client>();
+    tcp->token = 4302;
+    tcp->fd.reset(sockets[0]);
+    Impl::Client& socket_client =
+        *reactor.clients_.emplace(tcp->token, std::move(tcp)).first->second;
+
+    // Every byte in use is WEB queues.
+    reactor.web_accounted_ = limit;
+    reactor.budget_used_ = limit;
+    EXPECT_TRUE(reactor.client_may_read(stream, now));
+    EXPECT_FALSE(stream.budget_paused);
+    EXPECT_FALSE(reactor.client_may_read(socket_client, now)) << "a socket read is new memory";
+    EXPECT_TRUE(socket_client.budget_paused);
+
+    // The relay's own buffers fill as well: the stream waits too...
+    reactor.budget_used_ = 2 * limit;
+    EXPECT_FALSE(reactor.client_may_read(stream, now));
+    EXPECT_TRUE(stream.budget_paused);
+    // ...and resumes once they drain, with the WEB queues still in place.
+    reactor.budget_used_ = limit;
+    reactor.unpause_clients_if_possible(now);
+    EXPECT_FALSE(stream.budget_paused);
+    EXPECT_TRUE(socket_client.budget_paused) << "the socket waits for the WEB queues";
+    EXPECT_EQ(reactor.paused_clients_.size(), 1U);
+
+    reactor.web_accounted_ = 0;
+    reactor.budget_used_ = 0;
+    reactor.unpause_clients_if_possible(now);
+    EXPECT_FALSE(socket_client.budget_paused);
+    EXPECT_TRUE(reactor.paused_clients_.empty());
+}
+
 namespace {
 
 class MeWriterChoice : public testing::Test {

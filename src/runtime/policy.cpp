@@ -46,6 +46,7 @@
 #include <chrono>
 #include <cstdint>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace mtdd {
@@ -438,6 +439,7 @@ void Runtime::Impl::pause_rate(Client& client, bool up, std::int64_t resume_ns,
         client.rate_window_paused[index] = true;
     }
     if (flag) return;
+    if (!client.rate_pause_c2s && !client.rate_pause_s2c) client.rate_wait_seq = ++rate_wait_seq_;
     flag = true;
     if (up && client.media[0]) stats_.media_upload_throttled();
     if (!up && client.media[1]) stats_.media_throttled();
@@ -609,9 +611,30 @@ void Runtime::Impl::process_rate_resumes(Time now) {
     constexpr std::size_t kResumeBatch = 256;
     const auto cutoff = std::exchange(rate_refund_pending_, false) ? Time::max() : now;
     const auto due = rate_clients_.due(cutoff, kResumeBatch);
+    if (due.empty()) return;
     loop_stats_.rate_resume_scanned += due.size();
-    const std::int64_t now_ns = steady_ns(now);
+    // Offer the budgets in the order the connections began waiting, not in
+    // timer order. A shared budget admits the first connection that looks and
+    // pauses the rest again; in timer order that first one was often a
+    // connection that had just started, and connections already halfway
+    // through a download kept losing to new ones until their reads timed out.
+    // A connection that resumes and pauses again moves to the back.
+    struct Waiter {
+        std::uint64_t sequence;
+        std::uint64_t token;
+    };
+    std::array<Waiter, kResumeBatch> order;
+    auto end = order.begin();
     for (const std::uint64_t token : due) {
+        const auto found = clients_.find(token);
+        if (found != clients_.end()) *end++ = Waiter{found->second->rate_wait_seq, token};
+    }
+    std::sort(order.begin(), end, [](const Waiter& a, const Waiter& b) {
+        return a.sequence < b.sequence;
+    });
+    const std::int64_t now_ns = steady_ns(now);
+    for (auto it = order.begin(); it != end; ++it) {
+        const auto token = it->token;
         const auto found = clients_.find(token);
         if (found == clients_.end()) continue;
         Client& client = *found->second;

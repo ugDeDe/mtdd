@@ -145,6 +145,7 @@ RouteInfo classify_route(evhttp_request* request) {
       {"/v1/stats/summary", ApiRoute::stats_summary},
       {"/v1/stats/me", ApiRoute::stats_me},
       {"/v1/stats/users", ApiRoute::stats_users},
+      {"/v1/stats/revoked", ApiRoute::stats_revoked},
       {"/v1/events", ApiRoute::events},
       {"/v1/suspects", ApiRoute::suspects},
       {"/v1/ad-tag", ApiRoute::ad_tag},
@@ -203,6 +204,7 @@ bool method_allowed(ApiRoute route, ApiMethod method) {
     case ApiRoute::stats_summary:
     case ApiRoute::stats_me:
     case ApiRoute::stats_users:
+    case ApiRoute::stats_revoked:
     case ApiRoute::events:
     case ApiRoute::suspects:
     case ApiRoute::ja4:

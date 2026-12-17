@@ -35,6 +35,10 @@ struct GatewayDeps {
     control::UserStore* users{nullptr};
     // CSPRNG for tokens and page nonces; protocol::system_random() when empty.
     RandomBytes random;
+    // Runtime::web_budget_full, called on loop `index`'s reactor: a new
+    // session (or WebRTC channel) is refused while it returns true. Empty =
+    // only web.queue_high_water_bytes limits them.
+    std::function<bool(std::size_t index)> budget_full;
 };
 
 // Why a session ended.

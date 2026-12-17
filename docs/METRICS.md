@@ -87,6 +87,8 @@ rate(mtdd_connections_accepted_total[5m])`.
 | `mtdd_own_tls_handshakes_total{result}` | counter | TLS-рукопожатия своего сайта `tls_domain` (`own_tls`, не FakeTLS, в `mtdd_handshakes_total` не входят): `done` (сессия под kTLS релеится на `own_tls.site`), `tls_failed`, `ktls_failed` — как у WEB-входа |
 | `mtdd_handshake_clock_skew_total{client_clock,skew}` | counter | ClientHello с отклонением часов клиента: `client_clock` — `behind`/`ahead`, `skew` — `le_300s`, `le_600s`, `le_1200s`, `gt_1200s`. Окно — `client_clock_skew_seconds` ([CONFIG.md](CONFIG.md)) |
 | `mtdd_handshake_throttled_total` | counter | ClientHello с адреса, превысившего порог неудачных проверок: ключи проверялись только по подсказкам |
+| `mtdd_handshake_throttled_scans_total` | counter | ClientHello с такого адреса, которым всё же проверены все ключи (раз в `hello_throttle_scan_interval_ms`) |
+| `mtdd_handshake_revoked_total{reason}` | counter | ClientHello и заголовки dd с отозванным секретом: `deleted` (пользователь удалён), `rotated` (секрет сменён), `disabled` (пользователь отключён). Маскируются как неудачные, но не считаются подбором. По секретам — `GET /v1/stats/revoked` |
 | `mtdd_handshake_hmac_attempts_total` | counter | Вычисления HMAC при проверке ClientHello (по одному на ключ-кандидат) |
 | `mtdd_replay_cache_entries` | gauge | Записей в кеше повторов ClientHello |
 | `mtdd_replay_cache_evicted_total` | counter | Живые записи, вытесненные из кеша повторов из-за нехватки места |
@@ -141,7 +143,7 @@ IPv6 считаются по `/64`. «Видели» (`seen`) — адрес п�
 | --- | --- | --- |
 | `mtdd_buffer_bytes{state}` | gauge | Байты в буферах соединений: `queued` (в очереди), `pending_write` (ждут записи в сокет), `relay` (в пути relay) |
 | `mtdd_buffer_budget_bytes` | gauge | Занятая часть глобального бюджета буферов (`global_buffer_bytes`) |
-| `mtdd_buffer_budget_refusals_total{kind}` | counter | Отказы бюджета буферов: `client_read` (чтение клиента приостановлено), `accept` (слушатель перестал принимать подключения), `me_dial` (ME-соединение не открыто) |
+| `mtdd_buffer_budget_refusals_total{kind}` | counter | Отказы бюджета буферов: `client_read` (чтение клиента приостановлено), `accept` (слушатель перестал принимать подключения), `me_dial` (ME-соединение не открыто), `web_session` (новая WEB-сессия или WebRTC-канал не принят: доля reactor, вместе с очередями WEB, исчерпана) |
 | `mtdd_me_pending_buffer_bytes` | gauge | Байты, ждущие отправки в ME |
 | `mtdd_client_pool_objects` | gauge | Объекты клиентов в пуле повторного использования |
 | `mtdd_client_allocations_total` | counter | Новые выделения объектов клиентов |

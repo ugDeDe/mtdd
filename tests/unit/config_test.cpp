@@ -485,6 +485,25 @@ TEST(Config, HelloMaskingTimeoutDefaultsToFiveSecondsAndIsBounded) {
     EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
 }
 
+TEST(Config, HelloThrottleScanIntervalAndRevokedRetentionAreBounded) {
+    const auto defaults = mtdd::Config::parse(minimal_config(), "/work");
+    EXPECT_EQ(defaults.hello_throttle_scan_interval, std::chrono::milliseconds(1000));
+    EXPECT_EQ(defaults.public_view()["hello_throttle_scan_interval_ms"].get<std::int64_t>(), 1000);
+    EXPECT_EQ(defaults.revoked_secrets_retention_days, 30U);
+    EXPECT_EQ(defaults.public_view()["revoked_secrets_retention_days"].get<std::int64_t>(), 30);
+    auto value = minimal_config();
+    value["hello_throttle_scan_interval_ms"] = 0;
+    value["revoked_secrets_retention_days"] = 0;
+    const auto off = mtdd::Config::parse(value, "/work");
+    EXPECT_EQ(off.hello_throttle_scan_interval.count(), 0);
+    EXPECT_EQ(off.revoked_secrets_retention_days, 0U);
+    value["hello_throttle_scan_interval_ms"] = 3600001;
+    EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+    value["hello_throttle_scan_interval_ms"] = 3600000;
+    value["revoked_secrets_retention_days"] = 3651;
+    EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+}
+
 TEST(Config, RelayMaxAgeIsOffByDefaultAndValidated) {
     const auto defaults = mtdd::Config::parse(minimal_config(), "/work");
     EXPECT_EQ(defaults.relay_max_age_max.count(), 0);

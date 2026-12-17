@@ -1029,6 +1029,40 @@ TEST(Runtime, PartialClientHelloIsHandedToTheSiteWithItsBytes) {
     ::close(fd);
 }
 
+// Mode dd waits for a 64-byte obfuscated2 header. A start no Telegram client
+// sends must not wait for it: a real site answers a short HTTP probe at once,
+// so the probe reaches the site now, not after hello_masking_timeout.
+TEST(Runtime, DdModeHandsAShortHttpProbeToTheSiteAtOnce) {
+    EchoBackend echo;
+    Daemon daemon(1, false, [&](mtdd::Config& config) {
+        config.fallback_port = echo.port();
+        config.modes = mtdd::kModeEe | mtdd::kModeDd;
+        config.handshake_timeout = 10s;
+        config.hello_masking_timeout = 5s;
+    });
+    const std::string probe = "GET / HTTP/1.0\r\n\r\n";
+    const Bytes wire(probe.begin(), probe.end());
+    ASSERT_EQ(wire.size(), 18U);
+    const int fd = connect_loopback(daemon.port());
+    ASSERT_GE(fd, 0);
+    const auto start = std::chrono::steady_clock::now();
+    ASSERT_TRUE(send_all(fd, wire));
+    Bytes echoed(wire.size());
+    ASSERT_TRUE(recv_exact(fd, echoed.data(), echoed.size(), 2000))
+        << "the probe reaches the site long before hello_masking_timeout";
+    EXPECT_EQ(echoed, wire);
+    EXPECT_LT(std::chrono::steady_clock::now() - start, 1500ms);
+    ::close(fd);
+
+    // A start a client may draw still waits for the rest of its header.
+    const int partial = connect_loopback(daemon.port());
+    ASSERT_GE(partial, 0);
+    ASSERT_TRUE(send_all(partial, Bytes{0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x11, 0x22}));
+    std::this_thread::sleep_for(500ms);
+    EXPECT_EQ(echo.accepted(), 1U) << "a possible dd header is not handed over early";
+    ::close(partial);
+}
+
 TEST(Runtime, HelloMaskingTimeoutZeroKeepsTheHandshakeTimeoutClose) {
     EchoBackend echo;
     Daemon daemon(1, false, [&](mtdd::Config& config) {

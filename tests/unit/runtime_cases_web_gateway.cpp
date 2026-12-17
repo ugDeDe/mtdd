@@ -224,11 +224,13 @@ struct Harness {
     Daemon daemon;
     std::unique_ptr<mtdd::web::Gateway> gateway;
 
-    explicit Harness(const std::function<void(mtdd::WebConfig&)>& tweak = {}, std::size_t loops = 1)
-        : daemon(1, true, [loops](mtdd::Config& config) {
+    explicit Harness(const std::function<void(mtdd::WebConfig&)>& tweak = {}, std::size_t loops = 1,
+                     std::size_t global_buffer_bytes = 0)
+        : daemon(1, true, [loops, global_buffer_bytes](mtdd::Config& config) {
               config.direct_fallback_enabled = true;
               config.direct_fallback_dcs = {2};
               config.workers = static_cast<std::uint32_t>(loops);  // one gateway loop per reactor
+              if (global_buffer_bytes != 0) config.global_buffer_bytes = global_buffer_bytes;
           }) {
         EXPECT_TRUE(daemon.services.add_user("alice", std::string(kSecretHex)));
         EXPECT_TRUE(wait_for([&] { return daemon.services.metadata->snapshot() != nullptr; }, 3s));
@@ -2392,6 +2394,58 @@ TEST(WebGateway, QueuePressureRejectsNewSessionsUntilTheBacklogDrains) {
     ASSERT_TRUE(wait_for([&] { return h.gateway->counters().queue_bytes == 0; }, 3s));
     Response accepted;
     EXPECT_FALSE(h.create(other, next, accepted).empty());
+}
+
+TEST(WebGateway, WebQueuesCountAgainstTheReactorBufferBudget) {
+    // Declared before the daemon: its reactor calls the driver until it stops.
+    std::atomic<std::uint64_t> queued{0};
+    const int loop_fd = ::epoll_create1(EPOLL_CLOEXEC);
+    ASSERT_GE(loop_fd, 0);
+    {
+        Daemon daemon(1, false);
+        ASSERT_TRUE(daemon.services.add_user("alice", std::string(kSecretHex)));
+        mtdd::WebLoopDriver driver;
+        driver.fd = [loop_fd](std::size_t) { return loop_fd; };
+        driver.ready = [](std::size_t) {};
+        driver.tick = [](std::size_t) {};
+        driver.flush = [](std::size_t) {};
+        driver.stop = [](std::size_t) {};
+        driver.queued = [&queued](std::size_t) { return queued.load(); };
+        daemon.set_web_driver(std::move(driver));
+        const auto snapshot = [&] { return daemon.services.stats.snapshot(); };
+        std::uint8_t variant = 0;
+        const auto fake_tls_works = [&] {
+            TestClient client(daemon.port(), secret_bytes());
+            return client.valid() && client.send_hello(0, ++variant);
+        };
+        ASSERT_TRUE(wait_for([&] { return snapshot().buffer_budget_used > 0; }, 3s));
+        const auto base = snapshot().buffer_budget_used;
+        queued = 3U << 20;
+        EXPECT_TRUE(wait_for([&] { return snapshot().buffer_budget_used >= base + (3U << 20); }, 3s));
+        EXPECT_TRUE(fake_tls_works());
+        // A WEB backlog the size of the budget leaves no room for anyone.
+        queued = daemon.services.config.global_buffer_bytes;
+        EXPECT_TRUE(wait_for([&] { return snapshot().budget_refusals["accept"] >= 1; }, 3s));
+        EXPECT_FALSE(fake_tls_works());
+        // As it drains, FakeTLS clients are admitted again.
+        queued = 0;
+        EXPECT_TRUE(wait_for(fake_tls_works, 5s));
+    }
+    ::close(loop_fd);
+}
+
+TEST(WebGateway, FullBufferBudgetRefusesNewSessions) {
+    // A reactor without budget left gives a new WEB session no stream: it is
+    // refused up front like one over web.max_sessions.
+    Harness h({}, 1, 64U * 1024U);
+    Front front(h.gateway->port());
+    const auto bootstrap = h.bridge(front);
+    ASSERT_FALSE(bootstrap.empty());
+    Response refused;
+    EXPECT_TRUE(h.create(front, bootstrap, refused).empty());
+    EXPECT_EQ(refused.status, 503);
+    EXPECT_EQ(refused.headers["retry-after"], "1");
+    EXPECT_GE(h.daemon.services.stats.snapshot().budget_refusals["web_session"], 1U);
 }
 
 TEST(WebGateway, SessionLimitsApplyOnlyWhenConfigured) {

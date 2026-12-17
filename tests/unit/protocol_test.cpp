@@ -1467,6 +1467,31 @@ TEST(FakeTls, AlertFlushesPipelinedObfuscationAndPayload) {
   EXPECT_FALSE(to_client.empty());
 }
 
+TEST(Obfuscation, FirstBytesRuleOutHeadersNoClientSends) {
+  const auto ascii = [](std::string_view text) { return Bytes(text.begin(), text.end()); };
+  // Too short to tell, or a start a client may draw.
+  EXPECT_TRUE(may_be_obfuscation_handshake({}));
+  EXPECT_TRUE(may_be_obfuscation_handshake(ascii("GE")));
+  EXPECT_TRUE(may_be_obfuscation_handshake(Bytes{0x12, 0x34, 0x56, 0x78, 0x01}));
+  EXPECT_TRUE(may_be_obfuscation_handshake(make_client_obfuscation(kSecret, 0xdddddddd, 2).wire));
+  // Starts every Telegram client draws again.
+  EXPECT_FALSE(may_be_obfuscation_handshake(Bytes{0xef}));
+  EXPECT_FALSE(may_be_obfuscation_handshake(ascii("GET / HTTP/1.0\r\n\r\n")));
+  EXPECT_FALSE(may_be_obfuscation_handshake(ascii("HEAD")));
+  EXPECT_FALSE(may_be_obfuscation_handshake(ascii("POST /")));
+  EXPECT_FALSE(may_be_obfuscation_handshake(ascii("OPTIONS * HTTP/1.1")));
+  EXPECT_FALSE(may_be_obfuscation_handshake(Bytes{0xdd, 0xdd, 0xdd, 0xdd, 7}));
+  EXPECT_FALSE(may_be_obfuscation_handshake(Bytes{0xee, 0xee, 0xee, 0xee}));
+  EXPECT_FALSE(may_be_obfuscation_handshake(Bytes{0x16, 0x03, 0x01, 0x02, 0x00}));
+  EXPECT_FALSE(may_be_obfuscation_handshake(Bytes{0x12, 0x34, 0x56, 0x78, 0, 0, 0, 0, 9}));
+  // Other request methods and the HTTP/2 preface.
+  for (const auto* start : {"PUT /a", "DELETE /a", "CONNECT a:443", "PATCH /", "TRACE /", "PRI * HTTP/2.0"}) {
+    EXPECT_FALSE(may_be_obfuscation_handshake(ascii(start))) << start;
+  }
+  // Bytes 4..7 zero need all four of them.
+  EXPECT_TRUE(may_be_obfuscation_handshake(Bytes{0x12, 0x34, 0x56, 0x78, 0, 0, 0}));
+}
+
 TEST(FakeTls, SecretsWipedOnReadyAndReservedOptiRejected) {
   const auto obf = make_client_obfuscation(kSecret, 0xdddddddd, 2);
   Bytes opti = obf.wire;

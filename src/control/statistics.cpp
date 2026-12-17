@@ -14,6 +14,7 @@
 #include <shared_mutex>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -24,7 +25,7 @@ namespace {
 constexpr size_t kRejectReasonCount = 13;
 constexpr size_t kHandshakeResultCount = 4;
 constexpr size_t kBufferStateCount = 3;
-constexpr size_t kApiRouteCount = 27;
+constexpr size_t kApiRouteCount = 28;
 constexpr size_t kApiMethodCount = 5;
 constexpr size_t kApiStatusCount = 14;
 constexpr size_t kMeSlotCount = 13;  // -203, -5..-1, 1..5, 203, other
@@ -37,7 +38,7 @@ constexpr std::array<const char*, kRejectReasonCount> kRejectLabels = {
     "me_unavailable"};
 
 constexpr std::array<const char*, kBudgetRefusalKinds> kBudgetRefusalLabels = {
-    "client_read", "accept", "me_dial"};
+    "client_read", "accept", "me_dial", "web_session"};
 
 constexpr std::array<const char*, kHandshakeResultCount> kHandshakeLabels = {
     "success", "failure", "timeout", "replay"};
@@ -65,7 +66,7 @@ constexpr std::array<const char*, kApiRouteCount> kApiRouteLabels = {
     "/v1/users/{name}/enable", "/v1/users/{name}/disable",
     "/v1/users/{name}/reset-quota", "/v1/users/{name}/devices", "/v1/suspects",
     "/v1/ad-tag", "/v1/ja4", "/v1/shaping", "/v1/pool", "/v1/pool/hll", "/v1/web",
-    "/v1/ready/dns"};
+    "/v1/ready/dns", "/v1/stats/revoked"};
 
 constexpr std::array<const char*, kApiMethodCount> kApiMethodLabels = {
     "GET", "POST", "PATCH", "DELETE", "OTHER"};
@@ -159,6 +160,7 @@ size_t route_index(ApiRoute route) {
     case ApiRoute::pool_hll: return 24;
     case ApiRoute::web: return 25;
     case ApiRoute::dns_ready: return 26;
+    case ApiRoute::stats_revoked: return 27;
   }
   return 7;
 }
@@ -833,6 +835,24 @@ struct Statistics::Impl {
   mutable std::mutex shaping_mutex;
   std::array<ShapingClassSnapshot, 2> shaping{};
   std::atomic<uint64_t> hello_throttled{0};
+  std::atomic<uint64_t> hello_throttled_scans{0};
+  std::array<std::atomic<uint64_t>, kRevokedReasons> hello_revoked{};
+  // Rare (a former user's device retrying): one lock per attempt is fine.
+  struct RevokedKey {
+    std::string name;
+    uint64_t revision{0};
+    RevokedReason reason{RevokedReason::deleted};
+    bool operator<(const RevokedKey& other) const {
+      return std::tie(name, revision, reason) <
+             std::tie(other.name, other.revision, other.reason);
+    }
+  };
+  struct RevokedCount {
+    uint64_t attempts{0};
+    int64_t last_at{0};
+  };
+  mutable std::mutex revoked_mutex;
+  std::map<RevokedKey, RevokedCount> revoked_attempts;
   std::atomic<uint64_t> hello_hmac_attempts{0};
   std::atomic<uint64_t> replay_evicted{0};
   std::array<std::atomic<uint64_t>, kApiRouteCount * kApiMethodCount * kApiStatusCount>
@@ -1196,6 +1216,51 @@ void Statistics::set_shaping_class(size_t index, const ShapingClassSnapshot& val
 }
 void Statistics::hello_throttled() noexcept {
   impl_->hello_throttled.fetch_add(1, std::memory_order_relaxed);
+}
+void Statistics::hello_throttled_scan() noexcept {
+  impl_->hello_throttled_scans.fetch_add(1, std::memory_order_relaxed);
+}
+void Statistics::hello_revoked(RevokedReason reason, std::string_view name, uint64_t revision,
+                               int64_t now_unix) noexcept {
+  const auto index = static_cast<size_t>(reason);
+  if (index >= kRevokedReasons) return;
+  impl_->hello_revoked[index].fetch_add(1, std::memory_order_relaxed);
+  try {
+    std::lock_guard<std::mutex> lock(impl_->revoked_mutex);
+    auto& map = impl_->revoked_attempts;
+    Impl::RevokedKey key{std::string(name), revision, reason};
+    auto found = map.find(key);
+    if (found == map.end()) {
+      if (map.size() >= kMaxRevokedAttempts) {
+        // Full: forget the secret seen least recently.
+        auto oldest = map.begin();
+        for (auto it = map.begin(); it != map.end(); ++it) {
+          if (it->second.last_at < oldest->second.last_at) oldest = it;
+        }
+        map.erase(oldest);
+      }
+      found = map.emplace(std::move(key), Impl::RevokedCount{}).first;
+    }
+    ++found->second.attempts;
+    found->second.last_at = now_unix;
+  } catch (...) {
+    // The counter above is what monitoring reads; the list is best effort.
+  }
+}
+std::vector<RevokedAttempts> Statistics::revoked_attempts() const {
+  std::vector<RevokedAttempts> out;
+  {
+    std::lock_guard<std::mutex> lock(impl_->revoked_mutex);
+    out.reserve(impl_->revoked_attempts.size());
+    for (const auto& [key, count] : impl_->revoked_attempts) {
+      out.push_back(RevokedAttempts{key.name, key.reason, key.revision, count.attempts,
+                                    count.last_at});
+    }
+  }
+  std::stable_sort(out.begin(), out.end(), [](const RevokedAttempts& a, const RevokedAttempts& b) {
+    return a.last_at > b.last_at;
+  });
+  return out;
 }
 void Statistics::hello_hmac_attempts(uint64_t count) noexcept {
   if (count != 0) impl_->hello_hmac_attempts.fetch_add(count, std::memory_order_relaxed);
@@ -2021,6 +2086,10 @@ StatisticsSnapshot Statistics::status_snapshot() const {
   out.replay_cache_entries = replay_entries;
   out.replay_cache_evicted_total = impl_->replay_evicted.load(std::memory_order_relaxed);
   out.hello_throttled_total = impl_->hello_throttled.load(std::memory_order_relaxed);
+  out.hello_throttled_scans_total = impl_->hello_throttled_scans.load(std::memory_order_relaxed);
+  for (size_t i = 0; i < kRevokedReasons; ++i) {
+    out.hello_revoked_total[i] = impl_->hello_revoked[i].load(std::memory_order_relaxed);
+  }
   out.hello_hmac_attempts_total =
       impl_->hello_hmac_attempts.load(std::memory_order_relaxed) +
       worker_hello_hmac_attempts;
@@ -2432,6 +2501,13 @@ std::string Statistics::prometheus_text() const {
                 "", snapshot.replay_cache_entries);
   append_metric(out, "mtdd_replay_cache_evicted_total", "", snapshot.replay_cache_evicted_total);
   append_metric(out, "mtdd_handshake_throttled_total", "", snapshot.hello_throttled_total);
+  append_metric(out, "mtdd_handshake_throttled_scans_total", "",
+                snapshot.hello_throttled_scans_total);
+  for (size_t i = 0; i < kRevokedReasons; ++i) {
+    append_metric(out, "mtdd_handshake_revoked_total",
+                  std::string("reason=\"") + to_string(static_cast<RevokedReason>(i)) + "\"",
+                  snapshot.hello_revoked_total[i]);
+  }
   append_metric(out, "mtdd_handshake_hmac_attempts_total", "",
                 snapshot.hello_hmac_attempts_total);
 

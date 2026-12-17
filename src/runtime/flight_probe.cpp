@@ -163,18 +163,32 @@ private:
 
 std::optional<ServerProbe> handshake(int fd, const std::string& server_name,
                                      Clock::time_point deadline,
-                                     const std::function<bool()>& cancelled, bool offer_pq) {
+                                     const std::function<bool()>& cancelled, bool offer_pq,
+                                     protocol::CertCompression compression) {
     const Probe probe(fd, deadline, cancelled);
     std::unique_ptr<SSL_CTX, SslFree> ctx(SSL_CTX_new(TLS_client_method()));
     if (!ctx) return std::nullopt;
+    // Keep the baseline independent of OpenSSL's compiled-in codecs.
+#ifdef SSL_OP_NO_RX_CERTIFICATE_COMPRESSION
+    if (compression == protocol::CertCompression::none) {
+        SSL_CTX_set_options(ctx.get(), SSL_OP_NO_RX_CERTIFICATE_COMPRESSION);
+    } else {
+        int algorithm = static_cast<int>(compression);
+        if (SSL_CTX_set1_cert_comp_preference(ctx.get(), &algorithm, 1) != 1) return std::nullopt;
+        SSL_CTX_clear_options(ctx.get(), SSL_OP_NO_RX_CERTIFICATE_COMPRESSION);
+    }
+#else
+    (void)compression;
+#endif
     // What browsers (and the Telegram client's ClientHello) offer; the server
     // echoes the choice in EncryptedExtensions, which is part of the flight.
     static constexpr unsigned char kAlpn[] = "\x02h2\x08http/1.1";
     if (SSL_CTX_set_alpn_protos(ctx.get(), kAlpn, sizeof(kAlpn) - 1) != 0) return std::nullopt;
-    // The Chrome/Telegram suite order: a server that honours the client's
-    // order picks AES-128-GCM, one with its own preference shows it here.
-    if (SSL_CTX_set_ciphersuites(ctx.get(), "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:"
-                                            "TLS_CHACHA20_POLY1305_SHA256") != 1) {
+    // TDLib's Darwin template puts AES-256 first; Chrome puts AES-128 first.
+    const char* suites = compression == protocol::CertCompression::zlib
+        ? "TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256"
+        : "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256";
+    if (SSL_CTX_set_ciphersuites(ctx.get(), suites) != 1) {
         return std::nullopt;
     }
     // Key shares for both X25519MLKEM768 and X25519, as the Telegram client
@@ -326,7 +340,8 @@ std::optional<ServerProbe> probe_server(const std::string& address, std::uint16_
                                         const std::string& server_name,
                                         std::chrono::milliseconds timeout,
                                         const std::function<bool()>& cancelled, bool offer_pq,
-                                        const io::ConnectOptions& connect_options) {
+                                        const io::ConnectOptions& connect_options,
+                                        protocol::CertCompression compression) {
     if (cancelled && cancelled()) return std::nullopt;
     const auto started = Clock::now();
     const auto deadline = started + timeout;
@@ -339,7 +354,8 @@ std::optional<ServerProbe> probe_server(const std::string& address, std::uint16_
         // One TCP round trip (SYN -> SYN-ACK); an immediate connect is ~0.
         const auto connect_rtt =
             std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - started);
-        result = handshake(connection.fd.get(), server_name, deadline, cancelled, offer_pq);
+        result = handshake(connection.fd.get(), server_name, deadline, cancelled, offer_pq,
+                           compression);
         if (result) {
             result->connect_rtt = connect_rtt;
             if (result->hello_latency) {

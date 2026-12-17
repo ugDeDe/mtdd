@@ -128,6 +128,8 @@ int serve(const mtdd::Config& config, const std::filesystem::path& config_path) 
     block_shutdown_signals(); // All background threads inherit this mask.
     mtdd::RevisionBarrier applied;
     mtdd::control::StoreOptions store_options;
+    store_options.revoked_retention =
+        std::chrono::hours(24) * config.revoked_secrets_retention_days;
     store_options.ack_hook = [&](std::uint64_t revision, std::chrono::milliseconds timeout) {
         return applied.wait(revision, timeout);
     };
@@ -151,8 +153,9 @@ int serve(const mtdd::Config& config, const std::filesystem::path& config_path) 
     // settings.
     struct ReloadWorker {
         ReloadWorker(mtdd::Runtime& rt, mtdd::ShapingOverride& sh, mtdd::Config initial,
-                     std::filesystem::path path)
+                     std::filesystem::path path, mtdd::control::UserStore& users)
             : runtime_(rt),
+              users_(users),
               shaping_(sh),
               config_path_(std::move(path)),
               live_config_(std::move(initial)),
@@ -189,11 +192,17 @@ int serve(const mtdd::Config& config, const std::filesystem::path& config_path) 
         void run() {
             std::unique_lock lock{mutex_};
             while (true) {
-                cv_.wait(lock, [this] { return stop_ || requested_; });
+                cv_.wait_for(lock, std::chrono::minutes(1), [this] { return stop_ || requested_; });
                 if (stop_) break;
+                const bool reload = requested_;
                 requested_ = false;
                 lock.unlock();
-                apply_reload();
+                if (reload) apply_reload();
+                try {
+                    users_.expire_revoked();
+                } catch (const std::exception&) {
+                    std::cerr << "mtdd: could not expire revoked secrets\n";
+                }
                 lock.lock();
             }
         }
@@ -236,6 +245,7 @@ int serve(const mtdd::Config& config, const std::filesystem::path& config_path) 
         }
 
         mtdd::Runtime& runtime_;
+        mtdd::control::UserStore& users_;
         mtdd::ShapingOverride& shaping_;
         std::filesystem::path config_path_;
         mutable std::mutex config_mutex_;
@@ -247,7 +257,7 @@ int serve(const mtdd::Config& config, const std::filesystem::path& config_path) 
         bool stop_{false};
         std::thread thread_;
     };
-    ReloadWorker reload_worker{runtime, shaping, config, config_path};
+    ReloadWorker reload_worker{runtime, shaping, config, config_path, users};
     // systemctl reload mtdd (SIGHUP): re-read the file off reactor 0 and apply
     // the settings that can change without dropping clients.
     runtime.on_reload([&reload_worker] { reload_worker.request(); });
@@ -347,6 +357,7 @@ int serve(const mtdd::Config& config, const std::filesystem::path& config_path) 
             return runtime.open_web_stream(index, port, std::move(peer), std::move(user), mode);
         };
         deps.loops = runtime.worker_count();
+        deps.budget_full = [&runtime](std::size_t index) { return runtime.web_budget_full(index); };
         deps.users = &users;
         web_gateway = std::make_unique<mtdd::web::Gateway>(config, std::move(deps));
         runtime.set_web_driver(web_gateway->driver());

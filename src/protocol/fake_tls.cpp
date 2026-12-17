@@ -193,6 +193,8 @@ HelloStatus validate_hello_core(std::span<const std::uint8_t> record, std::int64
   if (pos + ext_len != record.size()) return HelloStatus::Invalid;
 
   bool offers_pq = false;
+  CertCompression cert_compression = CertCompression::none;
+  bool seen_compression = false;
   bool offers_x25519 = false;
   std::string server_name;
   const std::size_t ext_end = pos + ext_len;
@@ -216,6 +218,18 @@ HelloStatus validate_hello_core(std::span<const std::uint8_t> record, std::int64
         kp += 4 + key_len;
       }
       if (kp != ks_end) return HelloStatus::Invalid;
+    } else if (type == 27) {  // compress_certificate (RFC 8879)
+      if (seen_compression || len < 3 || len % 2 == 0 || record[pos] != len - 1) {
+        return HelloStatus::Invalid;
+      }
+      seen_compression = true;
+      for (std::size_t p = pos + 1; p < pos + len; p += 2) {
+        const auto id = be16(record, p);
+        if (id == 1 || id == 2) {
+          cert_compression = static_cast<CertCompression>(id);
+          break;
+        }
+      }
     } else if (type == 0x0000) {  // server_name
       if (len < 2) return HelloStatus::Invalid;
       const std::size_t list_len = be16(record, pos);
@@ -285,6 +299,7 @@ HelloStatus validate_hello_core(std::span<const std::uint8_t> record, std::int64
   out.timestamp = mask;
   out.server_name = std::move(server_name);
   out.offers_pq = offers_pq;
+  out.cert_compression = cert_compression;
   out.offers_x25519 = offers_x25519;
   out.tls13_suites = tls13_suites;
   return HelloStatus::Ok;
@@ -602,6 +617,29 @@ ObfuscationStatus parse_obfuscation_handshake(std::span<const std::uint8_t> hand
 std::array<std::uint8_t, 32> obfuscation_replay_key(std::span<const std::uint8_t> handshake) {
   if (handshake.size() < 56) throw std::invalid_argument("obfuscation handshake too short");
   return crypto::sha256(handshake.subspan(8, 48));
+}
+
+bool may_be_obfuscation_handshake(std::span<const std::uint8_t> prefix) noexcept {
+  if (prefix.empty()) return true;
+  if (prefix[0] == 0xef) return false;
+  if (prefix.size() < 4) return true;
+  // Request methods a client never sends (reserved_nonce has the ones it
+  // draws again), and the start of the HTTP/2 connection preface.
+  static constexpr std::array<std::array<std::uint8_t, 4>, 6> kForeign{{
+      {{'P', 'U', 'T', ' '}}, {{'D', 'E', 'L', 'E'}}, {{'C', 'O', 'N', 'N'}},
+      {{'P', 'A', 'T', 'C'}}, {{'T', 'R', 'A', 'C'}}, {{'P', 'R', 'I', ' '}},
+  }};
+  const std::array<std::uint8_t, 4> first{prefix[0], prefix[1], prefix[2], prefix[3]};
+  for (const auto& foreign : kForeign) {
+    if (first == foreign) return false;
+  }
+  if (prefix.size() < 8) {
+    // reserved_nonce() reads bytes 4..7 too: pad them with a non-zero byte
+    // so only the four leading bytes decide here.
+    std::array<std::uint8_t, 8> head{prefix[0], prefix[1], prefix[2], prefix[3], 1, 1, 1, 1};
+    return !reserved_nonce(head);
+  }
+  return !reserved_nonce(prefix.first(8));
 }
 
 constexpr std::size_t kTlsHeaderSize = 5;

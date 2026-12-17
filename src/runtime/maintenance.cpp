@@ -238,6 +238,13 @@ bool Runtime::Impl::budget_allows(std::size_t extra) const {
     return extra <= limit - budget_used_;
 }
 
+bool Runtime::Impl::budget_allows_without_web(std::size_t extra) const {
+    const std::size_t limit = config_.global_buffer_bytes;
+    const std::size_t used = budget_used_ > web_accounted_ ? budget_used_ - web_accounted_ : 0;
+    if (used >= limit) return false;
+    return extra <= limit - used;
+}
+
 void Runtime::Impl::note_budget_refusal(control::BudgetRefusal kind) {
     const auto index = static_cast<std::size_t>(kind);
     if (index < budget_refusals_.size()) ++budget_refusals_[index];
@@ -266,9 +273,14 @@ void Runtime::Impl::log_budget_pressure(Time now) {
     const auto client_reads = delta[static_cast<std::size_t>(control::BudgetRefusal::client_read)];
     const auto accepts = delta[static_cast<std::size_t>(control::BudgetRefusal::accept)];
     const auto dials = delta[static_cast<std::size_t>(control::BudgetRefusal::me_dial)];
+    const auto web = delta[static_cast<std::size_t>(control::BudgetRefusal::web_session)];
     if (client_reads != 0) line += " client_reads_paused=" + std::to_string(client_reads);
     if (accepts != 0) line += " accept_paused=" + std::to_string(accepts);
     if (dials != 0) line += " me_connections_not_opened=" + std::to_string(dials);
+    if (web != 0) line += " web_sessions_refused=" + std::to_string(web);
+    if (web_accounted_ != 0) {
+        line += " web_queues_mib=" + std::to_string(web_accounted_ / kMiB);
+    }
     if (stalls != 0) line += " handshakes_timed_out_stalled=" + std::to_string(stalls);
     line += "; raise global_buffer_bytes (now split over workers)\n";
     // One write per line keeps reactors' lines whole in the journal.
@@ -369,6 +381,31 @@ void Runtime::Impl::reaccount_shared() {
     shared_accounted_ = next;
 }
 
+void Runtime::Impl::account_web_queues() {
+    // The WEB sessions of this reactor's gateway loop: relay frames queued
+    // for their clients and client data not yet taken by the streams. They
+    // count against the same budget, so FakeTLS admission sees them and a
+    // full budget refuses new WEB sessions too (web_budget_full).
+    const auto& driver = shared_->web_driver;
+    const std::size_t next =
+        web_loop_token_ != 0 && driver.queued ? static_cast<std::size_t>(driver.queued(worker_index_)) : 0;
+    if (next >= web_accounted_) {
+        budget_used_ += next - web_accounted_;
+    } else {
+        const std::size_t drop = web_accounted_ - next;
+        budget_used_ = drop > budget_used_ ? 0 : budget_used_ - drop;
+    }
+    web_accounted_ = next;
+}
+
+bool Runtime::Impl::web_budget_full() {
+    // The listener's threshold (update_listener_interest): a session the
+    // reactor could not give a stream to is refused before it starts.
+    if (budget_allows(detail::kBudgetHeadroom + 8192)) return false;
+    note_budget_refusal(control::BudgetRefusal::web_session);
+    return true;
+}
+
 void Runtime::Impl::forget_accounting(std::size_t accounted) {
     budget_used_ = accounted > budget_used_ ? 0 : budget_used_ - accounted;
 }
@@ -393,12 +430,16 @@ void Runtime::Impl::unpause_clients_if_possible(Time now) {
     }
     // Clients resume only with more free budget than an ME read needs, so the
     // shared writer is always re-armed first and never starved by its clients.
+    // WEB streams resume on the budget without the WEB queues, as they paused
+    // (client_may_read): their input is already queued in the session.
     if (paused_clients_.empty()) return;
-    if (!budget_allows(detail::kClientReadReservation)) {
+    if (!budget_allows_without_web(detail::kClientReadReservation)) {
         reaccount_shared();
         return;
     }
-    const bool direct_can_resume = budget_allows(detail::kDirectReadReservation);
+    const bool clients_can_resume = budget_allows(detail::kClientReadReservation);
+    const bool direct_can_resume =
+        clients_can_resume && budget_allows(detail::kDirectReadReservation);
     std::vector<std::uint64_t> remaining;
     remaining.reserve(paused_clients_.size());
     for (const std::uint64_t token : paused_clients_) {
@@ -420,11 +461,17 @@ void Runtime::Impl::unpause_clients_if_possible(Time now) {
         bool* backend_paused =
             client.fallback_link ? &client.fallback_link->backend_budget_paused : nullptr;
         const bool was_other = client.budget_paused || (backend_paused && *backend_paused);
-        client.budget_paused = false;
-        if (backend_paused) *backend_paused = false;
-        if (was_other) {
-            update_client_interest(client);
-            if (client.phase == Client::Phase::fallback) update_fallback_backend_interest(client);
+        if (was_other && !client.pipe && !clients_can_resume) {
+            keep = true;
+        } else {
+            client.budget_paused = false;
+            if (backend_paused) *backend_paused = false;
+            if (was_other) {
+                update_client_interest(client);
+                if (client.phase == Client::Phase::fallback) {
+                    update_fallback_backend_interest(client);
+                }
+            }
         }
         if (keep) remaining.push_back(token);
     }

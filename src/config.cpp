@@ -732,11 +732,11 @@ Config Config::parse(const nlohmann::json& value, const std::filesystem::path& b
     const std::set<std::string> allowed{
         "proxy_host", "proxy_port", "public_host", "public_port", "control_host", "control_port", "allow_remote_control",
         "me_stall_reserve", "me_media_spare", "me_output_progress",
-        "api_token_env", "tls_domain", "ad_tag", "users_path", "me_config_path", "me_secret_path",
+        "api_token_env", "tls_domain", "ad_tag", "users_path", "revoked_secrets_retention_days", "me_config_path", "me_secret_path",
         "workers", "worker_cpus", "me_wait_limit", "max_connections", "max_handshakes", "max_frame_bytes", "connection_queue_bytes",
         "global_buffer_bytes", "handshake_timeout_seconds", "client_clock_skew_seconds", "idle_timeout_seconds", "shutdown_timeout_seconds",
         "server_hello_delay_min_ms", "server_hello_delay_max_ms", "server_hello_delay_auto",
-        "s2c_padding_max_bytes", "server_hello_chop_bytes", "server_hello_chop_limit_bytes", "server_hello_split", "hello_masking_timeout_ms", "hello_hold_min_ms", "hello_hold_max_ms", "hello_pace_burst", "hello_pace_refill_ms", "hello_pace_wait_max_ms", "relay_max_age_min_seconds",
+        "s2c_padding_max_bytes", "server_hello_chop_bytes", "server_hello_chop_limit_bytes", "server_hello_split", "hello_masking_timeout_ms", "hello_throttle_scan_interval_ms", "hello_hold_min_ms", "hello_hold_max_ms", "hello_pace_burst", "hello_pace_refill_ms", "hello_pace_wait_max_ms", "relay_max_age_min_seconds",
         "relay_max_age_max_seconds", "relay_max_age_idle_seconds", "metadata_refresh_seconds", "fallback_host", "fallback_port", "fallback_proxy_protocol", "masking", "unique_ip_stats_path", "usage_state_path",
         "direct_fallback_enabled", "direct_fallback_dcs", "me_connections_per_dc",
         "me_clients_per_writer", "client_keepalive_seconds", "client_ack_timeout_seconds",
@@ -863,6 +863,8 @@ Config Config::parse(const nlohmann::json& value, const std::filesystem::path& b
             throw std::invalid_argument("ad_tag must not be all zero when set");
     }
     config.users_path = resolve(base, text(value, "users_path", "users.json"));
+    config.revoked_secrets_retention_days = static_cast<std::uint32_t>(
+        number(value, "revoked_secrets_retention_days", 30, 0, 3650));
     if (value.contains("me_config_path")) config.me_config_path = resolve(base, text(value, "me_config_path", ""));
     if (value.contains("me_secret_path")) config.me_secret_path = resolve(base, text(value, "me_secret_path", ""));
     if (config.me_config_path.empty() != config.me_secret_path.empty())
@@ -980,6 +982,9 @@ Config Config::parse(const nlohmann::json& value, const std::filesystem::path& b
     }
     config.hello_masking_timeout = std::chrono::milliseconds(
         number(value, "hello_masking_timeout_ms", config.hello_masking_timeout.count(), 0, 60000));
+    config.hello_throttle_scan_interval = std::chrono::milliseconds(
+        number(value, "hello_throttle_scan_interval_ms",
+               config.hello_throttle_scan_interval.count(), 0, 3600000));
     const auto max_hold = static_cast<std::uint64_t>(Config::kMaxHelloHold.count());
     const auto hold_min = number(value, "hello_hold_min_ms", 0, 0, max_hold);
     config.hello_hold_min = std::chrono::milliseconds(hold_min);
@@ -1208,6 +1213,7 @@ nlohmann::json Config::public_view() const {
         {"tls_domain", tls_domain},
         {"ad_tag_set", std::any_of(ad_tag.begin(), ad_tag.end(), [](auto b) { return b != 0; })},
         {"users_path", users_path.string()},
+        {"revoked_secrets_retention_days", revoked_secrets_retention_days},
         {"unique_ip_stats_path", unique_ip_stats_path.string()},
         {"usage_state_path", usage_state_path.string()},
         {"unique_ip_min_bytes", unique_ip_min_bytes},
@@ -1242,6 +1248,7 @@ nlohmann::json Config::public_view() const {
                                : server_hello_split == ServerHelloSplit::after_record ? "after_record"
                                                                                       : "off"},
         {"hello_masking_timeout_ms", hello_masking_timeout.count()},
+        {"hello_throttle_scan_interval_ms", hello_throttle_scan_interval.count()},
         {"hello_hold_min_ms", hello_hold_min.count()},
         {"hello_hold_max_ms", hello_hold_max.count()},
         {"hello_pace_burst", hello_pace_burst},

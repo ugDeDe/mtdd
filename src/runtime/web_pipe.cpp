@@ -139,6 +139,11 @@ WebStream* Runtime::open_web_stream(std::size_t reactor, WebStreamPort& port, io
     return state_->reactors[reactor]->open_pipe_stream(port, peer, user, mode);
 }
 
+bool Runtime::web_budget_full(std::size_t reactor) {
+    if (reactor >= state_->reactors.size()) return false;
+    return state_->reactors[reactor]->web_budget_full();
+}
+
 void Runtime::set_web_driver(WebLoopDriver driver) {
     auto& shared = *state_->shared;
     if (shared.web_driver_set.load(std::memory_order_acquire)) return;  // once

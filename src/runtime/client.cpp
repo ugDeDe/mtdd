@@ -18,6 +18,8 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -519,7 +521,9 @@ bool Runtime::Impl::client_may_read(Client& client, Time now) {
         rate_gate(client, control::Direction::client_to_server, now)) {
         return false;
     }
-    if (!budget_allows(detail::kClientReadReservation)) {
+    const bool fits = client.pipe ? budget_allows_without_web(detail::kClientReadReservation)
+                                  : budget_allows(detail::kClientReadReservation);
+    if (!fits) {
         client.budget_paused = true;
         if (client.phase != Client::Phase::relay) client.handshake_budget_stalled = true;
         paused_clients_.push_back(client.token);
@@ -568,9 +572,11 @@ void Runtime::Impl::read_client(Client& client, Time now) {
             limit = scan.status == protocol::HelloStatus::NeedMoreData
                         ? std::min(limit, scan.want)
                         : 0;
-            // Mode dd: not TLS, so up to the end of the obfuscated2 header.
+            // Mode dd: not TLS, so up to the end of the obfuscated2 header
+            // (unless its first bytes already rule one out).
             if (scan.status == protocol::HelloStatus::NotTls && (config_.modes & kModeDd) != 0 &&
-                client.hello.size() < protocol::kObfuscationHandshakeSize) {
+                client.hello.size() < protocol::kObfuscationHandshakeSize &&
+                protocol::may_be_obfuscation_handshake(client.hello)) {
                 limit = std::min(detail::kReadBatch - total,
                                  protocol::kObfuscationHandshakeSize - client.hello.size());
             }
@@ -673,9 +679,14 @@ void Runtime::Impl::consume_proxy_header(Client& client, Time now) {
 }
 
 void Runtime::Impl::classify_client_hello(Client& client, Time now) {
+    hello_last_revoked_ = kNoRevoked;
     const auto scan = protocol::scan_client_hello(client.hello);
-    if (scan.status == protocol::HelloStatus::NotTls && (config_.modes & kModeDd) != 0) {
-        // Mode dd: a plain obfuscated2 client sends its 64-byte header at once.
+    // Mode dd: a plain obfuscated2 client sends its 64-byte header at once. A
+    // start no Telegram client sends (an HTTP request, say) goes to the site
+    // right away, as it does without dd, instead of waiting for 64 bytes
+    // until hello_masking_timeout: a real site answers such a probe at once.
+    if (scan.status == protocol::HelloStatus::NotTls && (config_.modes & kModeDd) != 0 &&
+        protocol::may_be_obfuscation_handshake(client.hello)) {
         if (client.hello.size() < protocol::kObfuscationHandshakeSize) {
             reaccount(client);
             return;
@@ -691,8 +702,8 @@ void Runtime::Impl::classify_client_hello(Client& client, Time now) {
         if (client.watched) watch_hello(client, tls ? reassembled : client.hello);
         if (tls) {
             suspect(client, control::SuspectSignal::junk);  // malformed record(s)
-        } else {
-            suspect_first_bytes(client);
+        } else if (hello_last_revoked_ == kNoRevoked) {
+            suspect_first_bytes(client);  // (a revoked dd secret is a former user)
         }
         if (masking_enabled()) {
             const auto original = std::move(client.hello);
@@ -797,6 +808,9 @@ void Runtime::Impl::process_client_hello(Client& client, Time now, std::size_t r
             refuse_replay(control::RejectReason::auth_failed);
             return;
         }
+        // A revoked secret: a former user's device (counted and logged by
+        // note_revoked_hello), never scored as a suspect.
+        const bool revoked = hello_last_revoked_ != kNoRevoked;
         // JA4 after the HMAC outcome is known, never before: a failed hello
         // is fingerprinted only within the sampling budget (record_ja4).
         record_ja4(client, record,
@@ -811,11 +825,11 @@ void Runtime::Impl::process_client_hello(Client& client, Time now, std::size_t r
                 watch_log(client, "auth", "result=clock_skew skew=" + std::to_string(*clock_skew) +
                                               "s user=" + user->name);
             }
-        } else if (client.watched) {
+        } else if (client.watched && !revoked) {
             watch_log(client, "auth", "result=bad_secret");
         }
         std::optional<std::string> matched_domain;
-        if (config_.suspects && !clock_skew && !web_host_hello(record)) {
+        if (config_.suspects && !clock_skew && !revoked && !web_host_hello(record)) {
             // E: someone who knows our domain but not a valid secret. (A WEB
             // host's ordinary TLS clients are the WEB proxy's users.)
             const auto sni = protocol::client_hello_sni(record);
@@ -912,14 +926,14 @@ bool Runtime::Impl::accept_raw_client(Client& client, Time now) {
     const auto snapshot = users_snapshot_ ? users_snapshot_ : users_.snapshot();
     if (!snapshot) return false;
     if (hello_keys_snapshot_ != snapshot) rebuild_hello_keys(snapshot);
-    if (raw_keys_.empty()) return false;
-    const bool throttled = hello_throttled(client, now);
+    if (raw_keys_.empty() && revoked_raw_keys_.empty()) return false;
+    const bool throttled = hello_limited_to_hints(client, now);
     const std::span<const std::uint8_t> header(client.hello.data(), protocol::kObfuscationHandshakeSize);
     // key = SHA-256(header[8..40] || secret), iv = header[40..56]; the
     // decrypted bytes 56..60 carry the transport tag, dd for this mode.
     std::array<std::uint8_t, 48> material{};
     std::copy_n(header.begin() + 8, 32, material.begin());
-    const auto try_key = [&](const RawKey& key) {
+    const auto try_key = [&](const auto& key) {
         std::copy(key.secret.begin(), key.secret.end(), material.begin() + 32);
         auto aes_key = protocol::crypto::sha256(material);
         std::array<std::uint8_t, protocol::kObfuscationHandshakeSize> plain{};
@@ -931,32 +945,44 @@ bool Runtime::Impl::accept_raw_client(Client& client, Time now) {
         return secure;
     };
     const RawKey* match = nullptr;
-    std::array<std::size_t, 2> tried{raw_keys_.size(), raw_keys_.size()};
+    // The users hinted for the address, then for its prefix, each once.
+    std::array<std::size_t, 2 * detail::kHelloHintUsers> tried{};
     std::size_t tried_count = 0;
+    const auto was_tried = [&](std::size_t index) {
+        return std::find(tried.begin(), tried.begin() + static_cast<std::ptrdiff_t>(tried_count),
+                         index) != tried.begin() + static_cast<std::ptrdiff_t>(tried_count);
+    };
     const detail::IpKey ip = detail::hello_ip_key(client.peer);
     for (const auto* hint : {hello_ip_hints_.find(ip),
                              hello_prefix_hints_.find(detail::hello_prefix_key(ip))}) {
-        if (hint == nullptr) continue;
-        const auto found = raw_key_by_name_.find(hint->user);
-        if (found == raw_key_by_name_.end()) continue;
-        const std::size_t index = found->second;
-        if (tried_count != 0 && tried[0] == index) continue;
-        tried[tried_count++] = index;
-        if (try_key(raw_keys_[index])) {
-            match = &raw_keys_[index];
-            break;
+        if (hint == nullptr || match != nullptr) continue;
+        for (const std::uint64_t hinted : hint->users) {
+            if (hinted == 0) break;
+            const auto found = raw_key_by_name_.find(hinted);
+            if (found == raw_key_by_name_.end() || was_tried(found->second)) continue;
+            const std::size_t index = found->second;
+            tried[tried_count++] = index;
+            if (try_key(raw_keys_[index])) {
+                match = &raw_keys_[index];
+                break;
+            }
         }
     }
+    std::uint32_t revoked = kNoRevoked;
     if (match == nullptr) {
         if (throttled) {
             stats_.hello_throttled();
         } else {
             for (std::size_t i = 0; i < raw_keys_.size(); ++i) {
-                if ((tried_count > 0 && tried[0] == i) || (tried_count > 1 && tried[1] == i)) {
-                    continue;
-                }
+                if (was_tried(i)) continue;
                 if (try_key(raw_keys_[i])) {
                     match = &raw_keys_[i];
+                    break;
+                }
+            }
+            for (std::size_t i = 0; match == nullptr && i < revoked_raw_keys_.size(); ++i) {
+                if (try_key(revoked_raw_keys_[i])) {
+                    revoked = revoked_raw_keys_[i].owner;
                     break;
                 }
             }
@@ -964,7 +990,11 @@ bool Runtime::Impl::accept_raw_client(Client& client, Time now) {
     }
     protocol::crypto::secure_zero(material);
     if (match == nullptr) {
-        note_hello_failure(client, now);
+        if (revoked != kNoRevoked) {
+            note_revoked_hello(client, revoked);
+        } else {
+            note_hello_failure(client, now, !throttled);
+        }
         return false;
     }
     const control::UserRecord& user = *match->user;
@@ -1196,6 +1226,13 @@ void Runtime::Impl::rebuild_hello_keys(
     for (auto& key : raw_keys_) protocol::crypto::secure_zero(key.secret);
     raw_keys_.clear();
     raw_key_by_name_.clear();
+    for (auto& key : revoked_raw_keys_) protocol::crypto::secure_zero(key.secret);
+    revoked_raw_keys_.clear();
+    revoked_keys_.clear();
+    revoked_hello_keys_.clear();
+    revoked_hello_owner_.clear();
+    revoked_hello_domain_.clear();
+    hello_revoked_candidates_.clear();
     hello_keys_snapshot_.reset();
     hello_keys_.reserve(snapshot->users.size());
     hello_key_metrics_.reserve(snapshot->users.size());
@@ -1255,18 +1292,81 @@ void Runtime::Impl::rebuild_hello_keys(
         if (same) hello_key_dup_next_[secrets[i - 1].second] = secrets[i].second;
     }
     for (auto& [secret, index] : secrets) protocol::crypto::secure_zero(secret);
+    rebuild_revoked_keys(*snapshot);
     hello_key_mark_.assign(count, 0);
     hello_mark_generation_ = 0;
-    hello_candidates_.reserve(count);
+    hello_candidates_.reserve(count + revoked_hello_keys_.size());
     hello_candidate_index_.reserve(count);
+    hello_revoked_candidates_.reserve(revoked_hello_keys_.size());
     hello_keys_snapshot_ = snapshot;
+}
+
+void Runtime::Impl::rebuild_revoked_keys(const control::UserSnapshot& snapshot) {
+    // Disabled users' secrets and the store's deleted and rotated ones, newest
+    // first; each secret once, and none that an enabled user has now.
+    struct Source {
+        const std::string* name;
+        const std::string* secret;
+        const std::string* domain;
+        std::uint8_t modes;
+        control::RevokedReason reason;
+        std::uint64_t revision;
+    };
+    std::vector<Source> sources;
+    sources.reserve(snapshot.revoked.size());
+    std::unordered_set<std::string_view> taken;
+    for (const auto& user : snapshot.users) {
+        if (user.enabled) {
+            taken.insert(user.secret_hex);
+        } else {
+            sources.push_back(Source{&user.name, &user.secret_hex, &user.policy.tls_domain,
+                                     user.policy.modes, control::RevokedReason::disabled,
+                                     user.generation});
+        }
+    }
+    for (const auto& entry : snapshot.revoked) {
+        sources.push_back(Source{&entry.name, &entry.secret_hex, &entry.tls_domain, entry.modes,
+                                 entry.reason, entry.revision});
+    }
+    std::stable_sort(sources.begin(), sources.end(), [](const Source& a, const Source& b) {
+        return a.revision > b.revision;
+    });
+    for (const auto& source : sources) {
+        if (revoked_keys_.size() >= detail::kMaxRevokedKeys) break;
+        if (!taken.insert(*source.secret).second) continue;
+        std::array<std::uint8_t, 16> secret{};
+        if (!parse_user_secret(*source.secret, secret)) continue;
+        const std::uint8_t modes = user_modes(config_.modes, source.modes);
+        const auto owner = static_cast<std::uint32_t>(revoked_keys_.size());
+        revoked_keys_.push_back(RevokedKey{*source.name, source.reason, source.revision});
+        if ((modes & kModeDd) != 0) revoked_raw_keys_.push_back(RevokedRawKey{secret, owner});
+        if ((modes & kModeEe) != 0) {
+            revoked_hello_keys_.emplace_back(secret);
+            revoked_hello_owner_.push_back(owner);
+            std::string domain;
+            normalize_sni(source.domain->empty() ? config_.tls_domain : *source.domain, domain);
+            revoked_hello_domain_.push_back(std::move(domain));
+        }
+        protocol::crypto::secure_zero(secret);
+    }
+}
+
+void Runtime::Impl::note_revoked_hello(const Client& client, std::uint32_t owner) {
+    hello_last_revoked_ = owner;
+    const RevokedKey& key = revoked_keys_[owner];
+    stats_.hello_revoked(key.reason, key.name, key.revision, unix_now());
+    if (client.watched) {
+        watch_log(client, "auth",
+                  std::string("result=revoked reason=") + control::to_string(key.reason) +
+                      " user=" + key.name);
+    }
 }
 
 void Runtime::Impl::note_hello_success(const Client& client, const control::UserRecord& user) {
     const detail::IpKey ip = detail::hello_ip_key(client.peer);
     const std::uint64_t name = user_name_hash(user.name);
-    hello_ip_hints_.upsert(ip).user = name;
-    hello_prefix_hints_.upsert(detail::hello_prefix_key(ip)).user = name;
+    hello_ip_hints_.upsert(ip).note(name);
+    hello_prefix_hints_.upsert(detail::hello_prefix_key(ip)).note(name);
 }
 
 namespace {
@@ -1277,7 +1377,32 @@ std::uint64_t throttle_window(std::chrono::steady_clock::time_point now) noexcep
         detail::kHelloThrottleWindow.count());
 }
 
+std::int64_t steady_ms(std::chrono::steady_clock::time_point now) noexcept {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+}
+
 }  // namespace
+
+bool Runtime::Impl::hello_limited_to_hints(const Client& client, Time now) {
+    if (!hello_throttled(client, now)) return false;
+    const auto interval = config_.hello_throttle_scan_interval.count();
+    auto* entry = hello_failures_.find(detail::hello_ip_key(client.peer));
+    if (interval <= 0 || entry == nullptr) return true;
+    // A throttled address keeps sending failures, each after a full scan
+    // until now; its next full scan comes one interval after the last.
+    const std::int64_t now_ms = steady_ms(now);
+    if (entry->scanned_ms != 0 && now_ms - entry->scanned_ms < interval) return true;
+    const std::int64_t second = now_ms / 1000;
+    if (second != hello_scan_second_) {
+        hello_scan_second_ = second;
+        hello_scans_ = 0;
+    }
+    if (hello_scans_ >= detail::kHelloThrottledScansPerSecond) return true;
+    ++hello_scans_;
+    entry->scanned_ms = now_ms;
+    stats_.hello_throttled_scan();
+    return false;
+}
 
 bool Runtime::Impl::hello_throttled(const Client& client, Time now) {
     const auto* entry = hello_failures_.find(detail::hello_ip_key(client.peer));
@@ -1296,7 +1421,7 @@ bool Runtime::Impl::hello_throttled(const Client& client, Time now) {
     return estimate >= detail::kHelloThrottleFailures;
 }
 
-void Runtime::Impl::note_hello_failure(const Client& client, Time now) {
+void Runtime::Impl::note_hello_failure(const Client& client, Time now, bool scanned) {
     auto& entry = hello_failures_.upsert(detail::hello_ip_key(client.peer));
     const std::uint64_t window = throttle_window(now);
     if (entry.window != window) {
@@ -1305,6 +1430,7 @@ void Runtime::Impl::note_hello_failure(const Client& client, Time now) {
         entry.window = window;
     }
     if (entry.current < UINT32_MAX) ++entry.current;
+    if (scanned) entry.scanned_ms = steady_ms(now);
 }
 
 bool Runtime::Impl::authenticate_hello(Client& client, std::span<const std::uint8_t> record,
@@ -1314,6 +1440,7 @@ bool Runtime::Impl::authenticate_hello(Client& client, std::span<const std::uint
                                        std::shared_ptr<control::UserMetrics>& metrics,
                                        std::optional<std::int64_t>& clock_skew) {
     hello_last_throttled_ = false;
+    hello_last_revoked_ = kNoRevoked;
     const auto snapshot = users_snapshot_ ? users_snapshot_ : users_.snapshot();
     if (!snapshot) return false;
     if (hello_keys_snapshot_ != snapshot) rebuild_hello_keys(snapshot);
@@ -1327,7 +1454,7 @@ bool Runtime::Impl::authenticate_hello(Client& client, std::span<const std::uint
         const Client& client;
         bool throttled;
         bool selected;
-    } selection{client, hello_throttled(client, now), false};
+    } selection{client, hello_limited_to_hints(client, now), false};
     hello_last_throttled_ = selection.throttled;
     const auto allowed = [this](std::uint32_t index) {
         return hello_key_domain_[index].empty() || hello_key_domain_[index] == hello_sni_;
@@ -1341,6 +1468,7 @@ bool Runtime::Impl::authenticate_hello(Client& client, std::span<const std::uint
         normalize_sni(server_name, hello_sni_);
         hello_candidates_.clear();
         hello_candidate_index_.clear();
+        hello_revoked_candidates_.clear();
         if (++hello_mark_generation_ == 0) {
             std::fill(hello_key_mark_.begin(), hello_key_mark_.end(), 0U);
             hello_mark_generation_ = 1;
@@ -1355,9 +1483,12 @@ bool Runtime::Impl::authenticate_hello(Client& client, std::span<const std::uint
         for (const auto* hint : {hello_ip_hints_.find(ip),
                                  hello_prefix_hints_.find(detail::hello_prefix_key(ip))}) {
             if (hint == nullptr) continue;
-            const auto found = hello_key_by_name_.find(hint->user);
-            if (found != hello_key_by_name_.end() && allowed_here(found->second)) {
-                add(found->second);
+            for (const std::uint64_t hinted : hint->users) {
+                if (hinted == 0) break;
+                const auto found = hello_key_by_name_.find(hinted);
+                if (found != hello_key_by_name_.end() && allowed_here(found->second)) {
+                    add(found->second);
+                }
             }
         }
         if (selection.throttled) {
@@ -1378,6 +1509,14 @@ bool Runtime::Impl::authenticate_hello(Client& client, std::span<const std::uint
                     add(hello_any_domain_keys_[right++]);
                 }
             }
+            // Revoked secrets last: only a hello every active key missed
+            // reaches them.
+            for (std::uint32_t i = 0; i < revoked_hello_keys_.size(); ++i) {
+                const auto& domain = revoked_hello_domain_[i];
+                if (!domain.empty() && domain != hello_sni_) continue;
+                hello_candidates_.push_back(&revoked_hello_keys_[i]);
+                hello_revoked_candidates_.push_back(i);
+            }
         }
         return std::span<const protocol::crypto::HmacSha256Key* const>(hello_candidates_);
     };
@@ -1387,18 +1526,26 @@ bool Runtime::Impl::authenticate_hello(Client& client, std::span<const std::uint
     const std::int64_t now_unix = unix_now();
     const auto status = protocol::validate_client_hello(
         record, select, now_unix, config_.client_clock_skew_seconds, found, matched);
-    const bool authenticated = (status == protocol::HelloStatus::Ok ||
+    const bool signed_by_key = (status == protocol::HelloStatus::Ok ||
                                 status == protocol::HelloStatus::ClockSkew) &&
-                               matched < hello_candidate_index_.size();
+                               matched < hello_candidates_.size();
+    const std::size_t active = hello_candidate_index_.size();
+    const bool authenticated = signed_by_key && matched < active;
     if (selection.selected) {
         stats_.hello_hmac_attempts(worker_index_,
-                                   authenticated ? matched + 1 : hello_candidates_.size());
+                                   signed_by_key ? matched + 1 : hello_candidates_.size());
+    }
+    if (signed_by_key && !authenticated) {
+        // A revoked secret: a former user's device, masked like any failure
+        // but not counted as a guess against its address.
+        note_revoked_hello(client, revoked_hello_owner_[hello_revoked_candidates_[matched - active]]);
+        return false;
     }
     if (status == protocol::HelloStatus::Unauthenticated &&
         (!hello_candidates_.empty() || selection.throttled)) {
         // Every candidate missed (or the address is already throttled): a
         // guess. A foreign SNI that cost nothing is not counted.
-        note_hello_failure(client, now);
+        note_hello_failure(client, now, !selection.throttled);
     }
     if (!authenticated) return false;
     // Resolve a duplicate secret to the first user, in snapshot order, that
@@ -1482,11 +1629,12 @@ void Runtime::Impl::begin_client_tls(Client& client, const control::UserRecord& 
         if (const auto* profile = cached_server_profile(*tls_config.expected_server_name)) {
             server_timing = profile->timing;
             auto& options = tls_config.server_hello;
-            options.app_data_min = profile->min - detail::kServerFlightJitter;
-            options.app_data_max = profile->max + detail::kServerFlightJitter;
-            options.cipher = profile->cipher;
-            options.key_share_first = profile->key_share_first;
-            options.decline_pq = profile->decline_pq;
+            const auto& shape = profile->for_client(info.cert_compression);
+            options.app_data_min = shape.min - detail::kServerFlightJitter;
+            options.app_data_max = shape.max + detail::kServerFlightJitter;
+            options.cipher = shape.cipher;
+            options.key_share_first = shape.key_share_first;
+            options.decline_pq = shape.decline_pq;
         }
     }
     if (!x25519_pool_.empty()) {

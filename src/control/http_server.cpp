@@ -32,6 +32,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -370,6 +371,7 @@ struct ControlServer::Impl {
       case ApiRoute::stats_summary: handle_stats_summary(request, status); break;
       case ApiRoute::stats_me: handle_stats_me(request, status); break;
       case ApiRoute::stats_users: handle_stats_users(request, status); break;
+      case ApiRoute::stats_revoked: handle_stats_revoked(request, status); break;
       case ApiRoute::events: handle_events(request, status); break;
       case ApiRoute::user_enable:
       case ApiRoute::user_disable:
@@ -913,6 +915,59 @@ struct ControlServer::Impl {
     data["buffer_budget"] = budget_json(snapshot);
     status = 200;
     send_json(request, status, json{{"data", std::move(data)}}, users->revision);
+  }
+
+  // Revoked secrets that devices still use, the latest attempt first: who
+  // keeps connecting after a deletion, a rotation or a disable. Never the
+  // secrets themselves.
+  void handle_stats_revoked(evhttp_request* request, int& status) {
+    Query query;
+    if (reply_query_error(request, parse_query(request, {"limit", "offset"}, query), status)) {
+      return;
+    }
+    uint64_t limit = 100;
+    uint64_t offset = 0;
+    if (reply_query_error(request, query_uint(query, "limit", 1, 10000, limit), status) ||
+        reply_query_error(request, query_uint(query, "offset", 0, UINT32_MAX, offset),
+                          status)) {
+      return;
+    }
+    const auto users = store.snapshot();
+    const auto attempts = stats.revoked_attempts();
+    const StatisticsSnapshot snapshot = stats.snapshot();
+    std::map<std::pair<std::string_view, uint64_t>, int64_t> revoked_at;
+    for (const auto& entry : users->revoked) {
+      revoked_at.emplace(std::pair<std::string_view, uint64_t>(entry.name, entry.revision),
+                         entry.revoked_at);
+    }
+    json totals = json::object();
+    for (size_t i = 0; i < kRevokedReasons; ++i) {
+      totals[to_string(static_cast<RevokedReason>(i))] = snapshot.hello_revoked_total[i];
+    }
+    json rows = json::array();
+    for (size_t i = static_cast<size_t>(std::min<uint64_t>(offset, attempts.size()));
+         i < attempts.size() && rows.size() < limit; ++i) {
+      const auto& row = attempts[i];
+      json item{{"name", row.name},
+                {"reason", to_string(row.reason)},
+                {"revision", row.revision},
+                {"attempts", row.attempts},
+                {"last_attempt_at", format_rfc3339(row.last_at)}};
+      // Disabled users are not in the revoked list: their secret is still
+      // the user's, so there is no time it was taken away.
+      const auto known = revoked_at.find(
+          std::pair<std::string_view, uint64_t>(row.name, row.revision));
+      item["revoked_at"] =
+          known != revoked_at.end() ? json(format_rfc3339(known->second)) : json(nullptr);
+      rows.push_back(std::move(item));
+    }
+    status = 200;
+    send_json(request, status,
+              json{{"data",
+                    {{"attempts_total", std::move(totals)},
+                     {"total", attempts.size()},
+                     {"secrets", std::move(rows)}}}},
+              users->revision);
   }
 
   void handle_stats_users(evhttp_request* request, int& status) {

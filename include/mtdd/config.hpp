@@ -259,6 +259,10 @@ struct Config {
     // (or, through SOCKS5, the address the proxy reports).
     std::string me_nat_ip;
     std::filesystem::path users_path;
+    // Deleted users' secrets and secrets replaced by a rotation are kept this
+    // long ("<users_path>.revoked"): a device still using one is a former
+    // user, not a guess, and does not throttle its address. 0 = keep none.
+    std::uint32_t revoked_secrets_retention_days{30};
     std::filesystem::path unique_ip_stats_path; // optional private HLL checkpoints
     std::filesystem::path usage_state_path;     // optional private per-user quota counters
     // Payload bytes (c2s + s2c) one connection must transfer before its IP
@@ -362,6 +366,12 @@ struct Config {
     // Telegram sends its ClientHello right after connect. 0 = off (wait
     // handshake_timeout, then close); at or above handshake_timeout = off.
     std::chrono::milliseconds hello_masking_timeout{5000};
+    // An address with many failed ClientHellos is throttled: its hellos are
+    // tried against the keys of the users last seen from it and its prefix
+    // only. Once per this interval such an address still gets every key
+    // tried, so a user new to a shared (CGNAT) address is let in on a retry
+    // instead of locked out. 0 = never.
+    std::chrono::milliseconds hello_throttle_scan_interval{1000};
     // Pause in the middle of the ClientHello (TCP flow control). The listener
     // gets the smallest receive buffer the kernel allows, so the SYN-ACK
     // offers a ~1.1 KB window and the first ClientHello bytes fill it: the

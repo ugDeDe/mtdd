@@ -611,7 +611,10 @@ void Runtime::Impl::run() {
                 poll_users(now);
                 poll_metadata(now);
                 housekeeping(now);
-                if (web_loop_token_ != 0) shared_->web_driver.tick(worker_index_);
+                if (web_loop_token_ != 0) {
+                    shared_->web_driver.tick(worker_index_);
+                    account_web_queues();
+                }
                 // Test seam: a synthetic fatal error leaves the loop like any
                 // other exception, so finalize() runs and run() rethrows.
                 if (detail::consume_reactor_fatal_for_test(worker_index_)) {
@@ -825,6 +828,12 @@ void Runtime::Impl::run() {
             now = Clock::now();
             ++wait_round_;
             wait_slept_ = now - wait_from >= detail::kWaitSleptAfter;
+            // Paused connections whose time has come go before this wake's
+            // events: a new connection's first request must not take a freed
+            // shared budget from the connections already waiting for it.
+            if (const auto next = rate_clients_.next(); next && *next <= now) {
+                process_rate_resumes(now);
+            }
             for (int i = 0; i < count; ++i) {
                 const std::uint64_t token = events[static_cast<std::size_t>(i)].data.u64;
                 const Target* found = find_target(token);
