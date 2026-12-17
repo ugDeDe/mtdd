@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="308" height="32" viewBox="0 0 308 32">
+  <title>Поддержать криптовалютой через CryptoBot</title>
+  <rect width="308" height="32" rx="6" fill="#102b40"/>
+  <path d="M92 0h210q6 0 6 6v20q0 6-6 6H92z" fill="#42c7f4"/>
+  <g font-family="Arial, sans-serif" font-size="13" font-weight="bold" text-anchor="middle">
+    <text x="46" y="21" fill="#fff">CryptoBot</text>
+    <text x="200" y="21" fill="#0b1426">Поддержать криптовалютой</text>
+  </g>
+</svg>
