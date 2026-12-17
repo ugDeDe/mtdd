@@ -19,6 +19,11 @@ Telegram.
 <code>SHA256SUMS</code> не учитывается. Это не число уникальных установок;
 телеметрии в mtdd нет.</sub></p>
 
+Если mtdd оказался вам полезен, вы можете поддержать дальнейшую разработку проекта.
+
+<a href="https://pay.cloudtips.ru/p/55e0c14e"><img alt="Поддержать рублём через CloudTips" src="docs/cloudtips.svg"></a>
+<a href="https://t.me/send?start=IVlb0zoxO6Vd"><img alt="Поддержать криптовалютой через CryptoBot" src="docs/cryptobot.svg"></a>
+
 **[🚀 Установка](#быстрый-старт)** · **[🎛️ Лаунчер](#лаунчер-управления)** · **[⚙️ Настройки](docs/CONFIG.md)** · **[🔑 API и ссылки](#управление-и-наблюдение)** · **[📚 Техдокументация](docs/TECHNICAL.md)** · **[❓ FAQ](#faq)**
 
 </div>
