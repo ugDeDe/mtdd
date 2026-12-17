@@ -3177,8 +3177,10 @@ begin_update() {
 restore_update_file() {
     local path=$1 saved="$work/previous/$2" dir
     if [[ ! -e $saved && ! -L $saved ]]; then
-        rm -f -- "$path"
-        return
+        # In an EXIT trap Bash 5.2's bare return can inherit the failed
+        # update's status instead of reporting whether cleanup succeeded.
+        rm -f -- "$path" || return 1
+        return 0
     fi
     # Rename on the target filesystem, including for a running executable.
     dir=$(mktemp -d "${path%/*}/.rollback.XXXXXXXX") || return 1
