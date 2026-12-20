@@ -811,7 +811,7 @@ void Runtime::Impl::pump_c2s(Client& client, Time now) {
             close_client(token, control::RelayCloseReason::backpressure);
             return;
         }
-        const bool use_fast_out = me.can_batch(estimate);
+        const bool use_fast_out = me.prepare_fast_out(estimate);
         auto& output = use_fast_out ? me.fast_out : me_encode_buffer_;
         if (!use_fast_out) output.clear();
         try {
@@ -819,6 +819,7 @@ void Runtime::Impl::pump_c2s(Client& client, Time now) {
                 client.conn_id, message.data, client.peer_wire, client.tls->proto_tag(),
                 message.quick_ack, output, client.active_ad_tag());
             if (status != protocol::Status::Ok) {
+                if (use_fast_out) reaccount(me);
                 if (me.session->state() == protocol::MiddleEndSession::State::Failed) {
                     fail_me(me, now);
                 } else {

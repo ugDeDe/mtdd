@@ -219,6 +219,7 @@ TEST(HelloSplit, TrailingExcessBytesAreInvalid) {
   wire[11] = static_cast<std::uint8_t>(last_len >> 8);
   wire[12] = static_cast<std::uint8_t>(last_len);
   EXPECT_EQ(scan_client_hello(wire).status, HelloStatus::Invalid);
+  EXPECT_EQ(scan_client_hello_prefix(wire).status, HelloStatus::Invalid);
   // Known once the handshake length (its 4th byte is the first byte of the
   // second record) and the header of the oversized record are both in.
   EXPECT_EQ(scan_client_hello(std::span<const std::uint8_t>(wire).first(13)).status,
@@ -237,9 +238,14 @@ TEST(HelloSplit, TrailingExcessBytesAreInvalid) {
   Bytes after = split(rec, {3});
   after.push_back(0x14);
   EXPECT_EQ(scan_client_hello(after).status, HelloStatus::Invalid);
+  const auto prefix = scan_client_hello_prefix(after);
+  ASSERT_EQ(prefix.status, HelloStatus::Ok);
+  EXPECT_EQ(prefix.records, 2u);
+  EXPECT_EQ(prefix.wire_size, after.size() - 1);
   Bytes after_single = rec;
   after_single.push_back(0x14);
   EXPECT_EQ(scan_client_hello(after_single).status, HelloStatus::Invalid);
+  EXPECT_EQ(scan_client_hello_prefix(after_single).wire_size, rec.size());
 }
 
 TEST(HelloSplit, DeclaredHandshakeLengthOutsideLimitsIsInvalid) {

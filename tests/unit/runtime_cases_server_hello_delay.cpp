@@ -1,5 +1,6 @@
 #include "../support/runtime_fixture.hpp"
 
+#include <netinet/tcp.h>
 #include <sys/ioctl.h>
 
 // ---------------------------------------------------------------------------
@@ -77,13 +78,17 @@ TEST(ServerHelloDelay, HelloIsHeldForTheDelayAndThePipelinedSessionStillWorks) {
         TestClient client(daemon.port(), secret_bytes());
         ASSERT_TRUE(client.valid());
         // The client does not wait for the ServerHello: CCS, obfuscation and
-        // the first message follow the hello at once. None of it may be read
-        // (nor answered) before the held hello is out.
+        // the first message follow the hello at once. None may be processed
+        // before the held hello is out. Cork them into the same TCP segment.
+        const int cork = 1;
+        ASSERT_EQ(::setsockopt(client.fd(), IPPROTO_TCP, TCP_CORK, &cork, sizeof(cork)), 0);
         const auto sent = Clock::now();
         ASSERT_TRUE(client.send_hello_bytes(
             make_client_hello(secret_bytes(), now_unix(), kDomain)));
         ASSERT_TRUE(client.start_obfuscation(2));
         ASSERT_TRUE(client.send_message(burst_payload(0)));
+        const int uncork = 0;
+        ASSERT_EQ(::setsockopt(client.fd(), IPPROTO_TCP, TCP_CORK, &uncork, sizeof(uncork)), 0);
         const auto first = read_server_flight(client.fd(), sent);
         ASSERT_TRUE(first.has_value()) << "the ServerHello flight comes first, whole";
         EXPECT_GE(*first, 250ms);

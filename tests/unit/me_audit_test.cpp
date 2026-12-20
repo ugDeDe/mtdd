@@ -2336,6 +2336,78 @@ TEST(MeAudit, PartialMeSendRetainsTailWithoutCopyAndDrainsBeforeOverflow) {
     EXPECT_EQ(me.armed & EPOLLOUT, 0U);
 }
 
+TEST(MeAudit, FastOutPartialDrainCompactsAndBoundsCapacity) {
+    using Impl = mtdd::Runtime::Impl;
+    AuditReactor test("fast-out-compact");
+    auto& reactor = *test.reactor;
+    if (!reactor.epoll_.valid()) reactor.epoll_.reset(::epoll_create1(EPOLL_CLOEXEC));
+    ASSERT_TRUE(reactor.epoll_.valid());
+    constexpr std::size_t kMaxBytes = 40000;
+    Impl::MeConn me;
+    me.state = Impl::MeConn::State::ready;
+    me.token = reactor.add_target({Impl::Kind::me, &me});
+    me.out.emplace(kMaxBytes);
+
+    // Reclaim the consumed prefix before growing past out->max_bytes().
+    me.fast_out.assign(30000, 0xaa);
+    me.fast_offset = 20000;
+    EXPECT_FALSE(me.prepare_fast_out(30001));
+    ASSERT_TRUE(me.prepare_fast_out(15000));
+    EXPECT_EQ(me.fast_offset, 0U);
+    EXPECT_EQ(me.fast_out.size(), 10000U);
+    EXPECT_LE(me.fast_out.capacity(), kMaxBytes);
+    me.clear_fast_out();
+
+    int sockets[2];
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets), 0);
+    me.fd.reset(sockets[0]);
+    mtdd::io::UniqueFd peer(sockets[1]);
+    const int small = 4096;
+    ASSERT_EQ(::setsockopt(me.fd.get(), SOL_SOCKET, SO_SNDBUF, &small, sizeof(small)), 0);
+
+    Bytes expected;
+    Bytes received;
+    const auto append_chunk = [&](std::size_t size, std::uint8_t tag) {
+        Bytes chunk(size);
+        for (std::size_t i = 0; i < size; ++i) {
+            chunk[i] = static_cast<std::uint8_t>((tag + i) % 251);
+        }
+        expected.insert(expected.end(), chunk.begin(), chunk.end());
+        return chunk;
+    };
+    const Bytes seed = append_chunk(16000, 1);
+    me.fast_out.assign(seed.begin(), seed.end());
+    reactor.reaccount(me);
+
+    for (std::size_t round = 0; round < 32; ++round) {
+        reactor.pump_me_out(me);
+        std::array<std::uint8_t, 8192> buf{};
+        const ssize_t n = ::recv(peer.get(), buf.data(), buf.size(), MSG_DONTWAIT);
+        if (n > 0) {
+            received.insert(received.end(), buf.data(), buf.data() + n);
+        }
+        const Bytes part = append_chunk(8000, static_cast<std::uint8_t>(round + 2));
+        ASSERT_TRUE(reactor.stage_me_bytes(me, part)) << round;
+        reactor.reaccount(me);
+        EXPECT_LE(me.fast_out.capacity(), kMaxBytes) << round;
+        EXPECT_LE(me.pending_out_bytes(), kMaxBytes) << round;
+        EXPECT_EQ(me.accounted, me.out->capacity_bytes() + me.fast_out.capacity() + me.frame_capacity)
+            << round;
+    }
+
+    while (received.size() < expected.size()) {
+        reactor.pump_me_out(me);
+        std::array<std::uint8_t, 16384> buf{};
+        const ssize_t n = ::recv(peer.get(), buf.data(), buf.size(), MSG_DONTWAIT);
+        ASSERT_GT(n, 0) << "no progress draining the remaining bytes";
+        received.insert(received.end(), buf.data(), buf.data() + n);
+    }
+    EXPECT_EQ(received, expected);
+    EXPECT_EQ(me.tx_bytes, expected.size());
+    EXPECT_FALSE(me.has_pending_out());
+    reactor.remove_target(me.token);
+}
+
 TEST(MeAudit, DirectSendQueuesOnlyUnwrittenBytesAndPreservesOrder) {
     AuditReactor test("direct-send");
     auto& reactor = *test.reactor;

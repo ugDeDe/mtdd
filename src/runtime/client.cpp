@@ -242,10 +242,11 @@ void Runtime::Impl::accept_clients(Time now) {
         auto& accepted = shared_->accepted_per_worker[worker_index_];
         accepted.store(accepted.load(std::memory_order_relaxed) + 1U,
                        std::memory_order_relaxed);
+        Client* client = nullptr;
         try {
             io::UniqueFd owned{fd};
             control::RejectReason failure = control::RejectReason::overload;
-            Client* client = make_client(
+            client = make_client(
                 std::move(owned), now, failure,
                 io::endpoint_from_address(&address, static_cast<std::size_t>(length)));
             if (client == nullptr) {
@@ -261,6 +262,18 @@ void Runtime::Impl::accept_clients(Time now) {
         } catch (const std::exception&) {
             stats_.connection_closed(worker_index_);
             shared_->release_connection();
+            continue;
+        }
+        // A backlog often already has data. Limit eager handshakes per turn
+        // so a connect burst cannot monopolize an established relay's reactor.
+        constexpr std::size_t kEagerReads = 8;
+        if (client->hello_hold || accepted_now > kEagerReads) continue;
+        const auto token = client->token;
+        try {
+            handle_client(*client, EPOLLIN, now);
+        } catch (const std::exception&) {
+            // The client owns the connection slot from here on.
+            close_client(token);
         }
     }
     if (drained) {
@@ -509,8 +522,8 @@ void Runtime::Impl::handle_client(Client& client, std::uint32_t events, Time now
         if (client.phase == Client::Phase::fallback) {
             // Classification happened during this read; continue the event in
             // the fallback handler so RDHUP/OUT are not interpreted by the
-            // FakeTLS drain list. EPOLLIN is spent: the hello was read
-            // exactly and the masking backend is still connecting, so another
+            // FakeTLS drain list. EPOLLIN is spent: the hello was forwarded
+            // and the masking backend is still connecting, so another
             // read would only return EAGAIN; later bytes raise EPOLLIN again.
             handle_fallback_client(client, events & ~static_cast<std::uint32_t>(EPOLLIN), now);
             return;
@@ -617,21 +630,29 @@ void Runtime::Impl::read_client(Client& client, Time now) {
             }
             limit = std::min(limit, want);
         } else if (client.phase == Client::Phase::tls_hello) {
-            // Read only up to the end of the current record header or body:
-            // no byte after the ClientHello (one or more records) lands in
-            // client.hello. A classified hello reads nothing more here.
+            // Read up to a full ClientHello in one recv() instead of a 5-byte
+            // record header followed by its body. Any trailing pipelined bytes
+            // (e.g. CCS/AppData) are split off in process_client_hello().
             const auto& hello = client.hello_view();
             const auto scan = protocol::scan_client_hello(hello);
-            limit = scan.status == protocol::HelloStatus::NeedMoreData
-                        ? std::min(limit, scan.want)
-                        : 0;
-            // Mode dd: not TLS, so up to the end of the obfuscated2 header
-            // (unless its first bytes already rule one out).
-            if (scan.status == protocol::HelloStatus::NotTls && (config_.modes & kModeDd) != 0 &&
-                hello.size() < protocol::kObfuscationHandshakeSize &&
-                protocol::may_be_obfuscation_handshake(hello)) {
+            if (scan.status == protocol::HelloStatus::NeedMoreData) {
+                constexpr std::size_t kHelloCap =
+                    protocol::kFakeTlsMaxClientHello + 5U * protocol::kFakeTlsMaxHelloRecords;
+                // Native TLS needs exact record boundaries for routing and
+                // the later handoff of the socket to kTLS.
+                const auto want = shared_->web_tls || shared_->own_tls
+                                      ? scan.want : kHelloCap - hello.size();
+                limit = std::min(limit, want);
+            } else if (scan.status == protocol::HelloStatus::NotTls &&
+                       (config_.modes & kModeDd) != 0 &&
+                       hello.size() < protocol::kObfuscationHandshakeSize &&
+                       protocol::may_be_obfuscation_handshake(hello)) {
+                // Mode dd: not TLS, so up to the end of the obfuscated2 header
+                // (unless its first bytes already rule one out).
                 limit = std::min(detail::kReadBatch - total,
                                  protocol::kObfuscationHandshakeSize - hello.size());
+            } else {
+                limit = 0;
             }
             if (limit == 0) break;
         }
@@ -647,7 +668,7 @@ void Runtime::Impl::read_client(Client& client, Time now) {
                                  now);
             if (find_client(token) == nullptr) return;
             if (client.phase == Client::Phase::fallback) return;
-            // The ClientHello was read exactly and answered: the client waits
+            // The ClientHello was classified and answered: the client waits
             // for that answer, so probing on would only return EAGAIN. Bytes
             // it sent anyway raise EPOLLIN again (level-triggered).
             if (reading_hello && client.phase != Client::Phase::tls_hello &&
@@ -737,7 +758,7 @@ void Runtime::Impl::consume_proxy_header(Client& client, Time now) {
 void Runtime::Impl::classify_client_hello(Client& client, Time now) {
     hello_last_revoked_ = kNoRevoked;
     auto& hello = acquire_hs(client).hello;
-    const auto scan = protocol::scan_client_hello(hello);
+    const auto scan = protocol::scan_client_hello_prefix(hello);
     // Mode dd: a plain obfuscated2 client sends its 64-byte header at once. A
     // start no Telegram client sends (an HTTP request, say) goes to the site
     // right away, as it does without dd, instead of waiting for 64 bytes
@@ -774,14 +795,15 @@ void Runtime::Impl::classify_client_hello(Client& client, Time now) {
     }
     if (scan.status == protocol::HelloStatus::Ok) {
         const std::uint64_t token = client.token;
-        process_client_hello(client, now, scan.records);
+        process_client_hello(client, now, scan);
         reaccount_shared();
         if (clients_.find(token) == clients_.end()) return;
     }
     reaccount(client);
 }
 
-void Runtime::Impl::process_client_hello(Client& client, Time now, std::size_t records) {
+void Runtime::Impl::process_client_hello(Client& client, Time now,
+                                         const protocol::ClientHelloScan& scan) {
     // Keep ownership local even if a callback closes/recycles this client.
     // Retain at most one ordinary hello per reactor for the next accept.
     auto& hello = acquire_hs(client).hello;
@@ -809,9 +831,10 @@ void Runtime::Impl::process_client_hello(Client& client, Time now, std::size_t r
     // and served as the single record the client signed. Masking still gets
     // `original` exactly as it arrived.
     std::vector<std::uint8_t> reassembled;
-    std::span<const std::uint8_t> record = original;
-    if (records > 1) {
-        reassembled = protocol::reassemble_client_hello(original);
+    const std::span<const std::uint8_t> wire(original);
+    auto record = wire.first(scan.wire_size);
+    if (scan.records > 1) {
+        reassembled = protocol::reassemble_client_hello(record);
         record = reassembled;
     }
 
@@ -986,6 +1009,17 @@ void Runtime::Impl::process_client_hello(Client& client, Time now, std::size_t r
     }
     if (!admit_user(client, *user, now, std::move(matched_metrics))) return;
     begin_client_tls(client, *user, std::move(info), matched_hmac_key, record, now);
+    const auto trailing = wire.subspan(scan.wire_size);
+    if (!trailing.empty() && find_client(token) && client.phase == Client::Phase::tls_handshake) {
+        if (client.held_server_hello_empty()) {
+            feed_client_tls(client, trailing, now);
+        } else {
+            // Reuse the now-empty, budget-accounted hello buffer until release.
+            client.ensure_hs().hello.assign(trailing.begin(), trailing.end());
+            client.held_input_seen = true;
+            update_client_interest(client);
+        }
+    }
     if (clients_.find(token) != clients_.end()) reaccount(client);
 }
 
@@ -1913,6 +1947,18 @@ void Runtime::Impl::release_server_hello(Client& client, Time now) {
         // Chopped/split/pipe/EINTR path: write now and re-arm EPOLLIN.
         pump_client_out(client, now);
     }
+    if (!find_client(token) || client.phase != Client::Phase::tls_handshake ||
+        client.hello_empty()) return;
+    std::vector<std::uint8_t> trailing;
+    trailing.swap(client.hs->hello);
+    feed_client_tls(client, trailing, now);
+    if (!find_client(token)) return;
+    if (client.route == Client::Route::direct && client.direct_view().flush.pending()) {
+        pump_direct_c2s(client);
+        if (!find_client(token)) return;
+    }
+    reaccount(client);
+    update_client_interest(client);
 }
 
 void Runtime::Impl::feed_client_tls(Client& client, std::span<const std::uint8_t> wire, Time now) {
@@ -2048,7 +2094,7 @@ void Runtime::Impl::feed_client_tls(Client& client, std::span<const std::uint8_t
                     can_direct = false;
                 }
                 if (can_direct) {
-                    const bool use_fast_out = me->can_batch(estimate);
+                    const bool use_fast_out = me->prepare_fast_out(estimate);
                     auto& output = use_fast_out ? me->fast_out : me_encode_buffer_;
                     if (!use_fast_out) output.clear();
                     try {
@@ -2057,6 +2103,7 @@ void Runtime::Impl::feed_client_tls(Client& client, std::span<const std::uint8_t
                             client.tls->proto_tag(), quick_ack, output,
                             client.active_ad_tag());
                         if (st != protocol::Status::Ok) {
+                            if (use_fast_out) reaccount(*me);
                             if (me->session->state() == protocol::MiddleEndSession::State::Failed) {
                                 fail_me_now = true;
                                 forwarded_me = me;
@@ -2067,6 +2114,7 @@ void Runtime::Impl::feed_client_tls(Client& client, std::span<const std::uint8_t
                             return;
                         }
                     } catch (const std::exception&) {
+                        if (use_fast_out) reaccount(*me);
                         fail_me_now = true;
                         forwarded_me = me;
                         aborted = true;

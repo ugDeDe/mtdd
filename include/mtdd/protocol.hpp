@@ -438,7 +438,7 @@ inline constexpr std::size_t kFakeTlsMaxHelloRecords = 16;
 struct ClientHelloScan {
   // NeedMoreData: a valid prefix of a ClientHello; NotTls: the first record
   // header is not a TLS handshake record; Invalid: anything else that cannot
-  // become a ClientHello within the limits; Ok: the input is exactly one
+  // become a ClientHello within the limits; Ok: the scanned bytes form one
   // complete ClientHello (1..kFakeTlsMaxHelloRecords records, total body
   // 100..kFakeTlsMaxClientHello bytes, nothing after it).
   HelloStatus status{HelloStatus::NeedMoreData};
@@ -447,11 +447,17 @@ struct ClientHelloScan {
   std::size_t want{0};
   // Complete record headers seen.
   std::size_t records{0};
+  // Ok only: complete ClientHello length including all record headers.
+  std::size_t wire_size{0};
 };
+
+// Stream variant: allow subsequent records after the complete ClientHello.
+// Excess bytes inside the final handshake record are still invalid.
+[[nodiscard]] ClientHelloScan scan_client_hello_prefix(std::span<const std::uint8_t> wire);
 
 // Classifies a received prefix as early as its bytes allow. The first record
 // is classified only from its complete 5-byte header, as before. Pure: the
-// result depends only on `wire`, so feeding byte by byte or at once agrees.
+// result depends only on `wire`. Requires the entire input to be one hello.
 [[nodiscard]] ClientHelloScan scan_client_hello(std::span<const std::uint8_t> wire);
 
 // The single canonical record for a scan_client_hello() Ok input (identical to

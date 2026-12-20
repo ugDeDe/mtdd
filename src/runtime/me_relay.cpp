@@ -128,6 +128,9 @@ void Runtime::Impl::pump_me_out(MeConn& me) {
             }
         }
         if (me.fast_offset != me.fast_out.size()) {
+            if (me.fast_offset >= me.fast_out.capacity() / 4) {
+                me.compact_fast_out();
+            }
             reaccount(me);
             update_me_interest(me);
             return;
@@ -253,13 +256,9 @@ void Runtime::Impl::clear_me_first_replies(MeConn& me) noexcept {
 bool Runtime::Impl::stage_me_bytes(MeConn& me, std::span<const std::uint8_t> bytes) {
     if (bytes.empty()) return true;
     if (!me.out) return false;
-    if (!me.fast_out.empty() && me.can_batch(bytes.size())) {
-        try {
-            me.fast_out.insert(me.fast_out.end(), bytes.begin(), bytes.end());
-            return true;
-        } catch (const std::bad_alloc&) {
-            return false;
-        }
+    if (!me.fast_out.empty() && me.prepare_fast_out(bytes.size())) {
+        me.fast_out.insert(me.fast_out.end(), bytes.begin(), bytes.end());
+        return true;
     }
     std::size_t moved = 0;
     if (me.frames.empty()) {

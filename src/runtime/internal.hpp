@@ -2441,10 +2441,38 @@ struct Runtime::Impl {
             protocol::Bytes().swap(fast_out);
         }
 
-        bool can_batch(std::size_t bytes) const noexcept {
+        void compact_fast_out() noexcept {
+            if (fast_offset == 0) return;
+            if (fast_offset >= fast_out.size()) {
+                fast_offset = 0;
+                fast_out.clear();
+                return;
+            }
+            const std::size_t remaining = fast_out.size() - fast_offset;
+            std::memmove(fast_out.data(), fast_out.data() + fast_offset, remaining);
+            fast_out.resize(remaining);
+            fast_offset = 0;
+        }
+
+        // Make room before encoding advances the shared CBC stream. Both
+        // queued and immediate requests must use the same bounded growth.
+        bool prepare_fast_out(std::size_t bytes) noexcept {
             if (!out || !out->empty() || !frames.empty()) return false;
-            const std::size_t pending = fast_out.size() - fast_offset;
-            return pending <= out->max_bytes() && bytes <= out->max_bytes() - pending;
+            const std::size_t max_bytes = out->max_bytes();
+            if (bytes > max_bytes || fast_out.size() - fast_offset > max_bytes - bytes) {
+                return false;
+            }
+            if (fast_out.size() > max_bytes - bytes) compact_fast_out();
+            const std::size_t cap = fast_out.capacity();
+            if (bytes <= cap - fast_out.size()) return true;
+            const std::size_t need = fast_out.size() + bytes;
+            const std::size_t doubled = cap > max_bytes / 2 ? max_bytes : cap * 2;
+            try {
+                fast_out.reserve(std::max(need, doubled));
+                return true;
+            } catch (const std::bad_alloc&) {
+                return false;
+            }
         }
 
         std::size_t pending_out_bytes() const noexcept {
@@ -2881,7 +2909,7 @@ struct Runtime::Impl {
     // Peer-dependent admission work (watch_ips, suspects), run at accept or,
     // with PROXY protocol, once the header named the client.
     void admit_client_peer(Client& client, Time now);
-    void process_client_hello(Client& client, Time now, std::size_t records);
+    void process_client_hello(Client& client, Time now, const protocol::ClientHelloScan& scan);
     void refresh_personal_domains();
     /// The configured domain (global first, then personal) that covers `sni`
     /// (equal or a subdomain); empty when the name is not ours.
