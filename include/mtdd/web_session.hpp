@@ -202,7 +202,8 @@ public:
     // only the sequence state. Every unacknowledged batch keeps its seq with
     // no relay frames (the bridge accepts only seq == last + 1), and one more
     // batch CLOSEs the streams the client may still think open. False, with
-    // nothing changed, when more than `max_journal` batches are unacknowledged.
+    // nothing changed, if more than `max_journal` batches are unacknowledged
+    // or the pending CLOSE ids would exceed the tombstone budget.
     bool shed(std::size_t max_journal);
     void set_batch_limits(std::size_t batch_bytes, std::size_t data_frame) noexcept {
         limits_.batch_bytes = batch_bytes;

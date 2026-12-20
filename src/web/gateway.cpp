@@ -1890,7 +1890,8 @@ struct Loop {
             local_404(conn, true);
             return;
         }
-        if (session->http_v2) {
+        // Only a v2 takeover can restore a shell's slot and replay state.
+        if (session->http_v2 || session->shell) {
             local_404(conn, true, Miss::ws_taken);
             return;
         }
@@ -1930,7 +1931,7 @@ struct Loop {
             local_404(conn, true);
             return;
         }
-        if (session->http_v2) {
+        if (session->http_v2 || session->shell) {
             local_404(conn, true, Miss::ws_taken);
             return;
         }
@@ -3533,7 +3534,7 @@ struct Loop {
         return session.resumable && !session.http_v2 ? session.carrier_end : SessionEnd::https_idle;
     }
 
-    // False: the session ends instead (too many unacknowledged batches).
+    // False: the session ends instead (too many unacknowledged batches or CLOSE ids).
     bool enter_shell(SessionEntry& session, Clock::time_point now) {
         if (!session.logic->shed(kShellJournal)) return false;  // drops the streams through the hook
         decltype(session.streams)().swap(session.streams);

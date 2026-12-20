@@ -503,6 +503,29 @@ bool gone_over_ws(std::uint16_t port, const std::string& token) {
 
 }  // namespace
 
+TEST(WebGraceShell, LegacyRequestsCannotUseAnIdleV2SessionWithoutReacquiringItsSlot) {
+    Harness h([](mtdd::WebConfig& web) {
+        web.reconnect_grace = 1s;
+        web.idle_grace = 60s;
+    });
+    Front front(h.gateway->port());
+    Live live;
+    ASSERT_TRUE(start_live(h, front, live));
+    ::close(live.fd);
+    ASSERT_TRUE(wait_for([&] { return h.gateway->counters().shells_live == 1; }, 5000ms));
+    const auto auth = "Bearer " + live.token;
+    Response up, down;
+    ASSERT_TRUE(front.request("POST", "/api/v1/up", {{"Authorization", auth}, {"X-Up-Seq", "2"}}, {}, up));
+    EXPECT_EQ(up.status, 404);
+    ASSERT_TRUE(front.request("POST", "/api/v1/down", {{"Authorization", auth}, {"X-Down-Cursor", "0"}}, {}, down));
+    EXPECT_EQ(down.status, 404);
+    Bytes carry;
+    const int fd = open_v2(h.gateway->port(), live.token, live.last_seq, carry);
+    ASSERT_GE(fd, 0);
+    EXPECT_EQ(h.gateway->counters().shell_returns[0], 1U);
+    ::close(fd);
+}
+
 TEST(WebGraceShell, AWebSocketBackAfterTheGraceGetsEmptyBatchesAndCloseThenNewStreamsWork) {
     Harness h([](mtdd::WebConfig& web) {
         web.reconnect_grace = 1s;

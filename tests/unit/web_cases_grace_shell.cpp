@@ -199,6 +199,40 @@ TEST(WebGraceShell, TooLongAJournalLeavesTheSessionAlone) {
     EXPECT_TRUE(h.session.has_downlink());
 }
 
+TEST(WebGraceShell, PendingCloseSurvivesTombstoneTrimAndASecondDisconnect) {
+    ShellHarness h;
+    ASSERT_EQ(h.session.apply(frames({{FrameType::open, 1, {}}})), Session::Uplink::ok);
+    h.session.backend_closed(1);
+    h.session.journal_message();
+    // These newer, client-initiated closes have no pending downlink.
+    for (std::uint32_t id = 2; id <= 260; ++id) {
+        ASSERT_EQ(h.session.apply(frames({{FrameType::open, id, {}}, {FrameType::close, id, {}}})),
+                  Session::Uplink::ok);
+    }
+    ASSERT_TRUE(h.session.shed(512));
+    ASSERT_TRUE(h.session.resume(1));
+    ASSERT_TRUE(h.session.shed(512));
+    ASSERT_EQ(h.session.journal_size(), 2U);
+    EXPECT_TRUE(parse(h.session.journal(0)).frames.empty());
+    EXPECT_EQ(parse(h.session.journal(1)).frames,
+              (std::vector<std::pair<FrameType, std::uint32_t>>{{FrameType::close, 1}}));
+    EXPECT_EQ(h.session.apply(frames({{FrameType::data, 1, Bytes{42}}})), Session::Uplink::ok);
+    EXPECT_EQ(h.session.apply(frames({{FrameType::open, 1, {}}})), Session::Uplink::fail);
+}
+
+TEST(WebGraceShell, ExcessPendingClosesRejectShellBeforeClosingLiveStreams) {
+    SessionLimits limits;
+    limits.tombstones = 1;
+    ShellHarness h(limits);
+    ASSERT_EQ(h.session.apply(frames({{FrameType::open, 1, {}}, {FrameType::open, 2, {}}})),
+              Session::Uplink::ok);
+    h.session.backend_closed(1);
+    EXPECT_FALSE(h.session.shed(512));
+    EXPECT_TRUE(h.session.live(2));
+    EXPECT_TRUE(h.closed.empty());
+    EXPECT_TRUE(h.session.has_downlink());
+}
+
 TEST(WebGraceShell, AnIdleSessionShedsToOneCloseBatch) {
     ShellHarness h;
     ASSERT_EQ(h.session.apply_message(client_batch(1, 0, frames({{FrameType::open, 5, {}}}))), Session::Uplink::ok);
