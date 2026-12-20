@@ -55,7 +55,7 @@ void Runtime::Impl::attach_to_me(Client& client, MeConn& me) {
         }
     }
     client.conn_id = id;
-    clients_by_conn_.emplace(id, &client);
+    clients_by_conn_.try_emplace(id, &client);
     client.conn_registered = true;
     me.link_client(client);
 }
@@ -312,10 +312,10 @@ bool Runtime::Impl::push_client_wire(Client& client, std::span<const std::uint8_
         }
     } else {
         auto& burst = acquire_burst(client);
-        // Drop the prefix already copied into `out` before appending, so the
-        // retained wire stays bounded by logically pending bytes instead of
-        // growing with every insert.
-        if (burst.s2c_offset > 0) {
+        // Drop the prefix already copied into `out` only when the tail no
+        // longer fits the retained capacity (matching queue_me_tail()).
+        if (burst.s2c_offset > 0 &&
+            wire.size() > burst.s2c_wire.capacity() - burst.s2c_wire.size()) {
             burst.s2c_wire.erase(
                 burst.s2c_wire.begin(),
                 burst.s2c_wire.begin() + static_cast<std::ptrdiff_t>(burst.s2c_offset));
@@ -522,6 +522,13 @@ void Runtime::Impl::pump_client_out(Client& client, Time now) {
 
 void Runtime::Impl::acquire_s2c_batch(Client& client) noexcept {
     if (client.burst && client.burst->s2c_batch.capacity() != 0) return;
+    if (s2c_single_batch_.capacity() != 0) {
+        auto& burst = acquire_burst(client);
+        burst.s2c_batch = std::move(s2c_single_batch_);
+        s2c_single_batch_ = {};
+        burst.s2c_batch.clear();
+        return;
+    }
     if (s2c_batch_pool_.empty()) return;
     auto& burst = acquire_burst(client);
     burst.s2c_batch = std::move(s2c_batch_pool_.back());
@@ -537,8 +544,15 @@ void Runtime::Impl::release_s2c_batch(Client& client) noexcept {
     const std::size_t cap = burst.s2c_batch.capacity();
     if (cap == 0) return;
     burst.s2c_batch.clear();
-    if (cap <= kS2cBatchPoolMaxBuf && s2c_batch_pool_.size() < kS2cBatchPoolMax &&
+    if (s2c_single_batch_.capacity() == 0 && cap <= kS2cBatchPoolMaxBuf &&
         s2c_batch_pool_bytes_ <= kS2cBatchPoolBytes - cap) {
+        s2c_single_batch_ = std::move(burst.s2c_batch);
+        burst.s2c_batch = {};
+        return;
+    }
+    const std::size_t pooled = s2c_batch_pool_bytes_ + s2c_single_batch_.capacity();
+    if (cap <= kS2cBatchPoolMaxBuf && s2c_batch_pool_.size() < kS2cBatchPoolMax &&
+        pooled <= kS2cBatchPoolBytes && pooled <= kS2cBatchPoolBytes - cap) {
         try {
             s2c_batch_pool_.push_back(std::move(burst.s2c_batch));
             burst.s2c_batch = {};
@@ -721,7 +735,7 @@ bool Runtime::Impl::finish_s2c_batch(Client& client, bool write_now, Time now) {
     // transitions and a wakeup per answered client. EPOLLOUT is armed by
     // pump_client_out() only when the kernel buffer is full.
     pump_client_out(client, stamp);
-    return clients_.find(token) != clients_.end();
+    return find_client(token) != nullptr;
 }
 
 void Runtime::Impl::flush_s2c_batches(Time now) {
@@ -729,15 +743,14 @@ void Runtime::Impl::flush_s2c_batches(Time now) {
     const Time stamp = now != Time{} ? now : Clock::now();
     // Swap out first: a flush can close clients but never appends answers, so
     // the list cannot grow while it is being processed.
-    std::vector<std::uint64_t> tokens;
-    tokens.swap(s2c_batch_tokens_);
-    for (const std::uint64_t token : tokens) {
-        const auto found = clients_.find(token);
-        if (found == clients_.end()) continue;
-        (void)finish_s2c_batch(*found->second, true, stamp);
+    s2c_flush_batch_.clear();
+    s2c_flush_batch_.swap(s2c_batch_tokens_);
+    for (const std::uint64_t token : s2c_flush_batch_) {
+        Client* client = find_client(token);
+        if (client == nullptr) continue;
+        (void)finish_s2c_batch(*client, true, stamp);
     }
-    tokens.clear();
-    if (s2c_batch_tokens_.empty()) s2c_batch_tokens_.swap(tokens);
+    s2c_flush_batch_.clear();
     reaccount_shared();
 }
 
@@ -758,7 +771,7 @@ void Runtime::Impl::enqueue_ready(Client& client) {
     // Dead tokens are normally dropped by the ready pump. During a long
     // outage that pump is asleep, so bound stale entries as well as clients.
     if (me.state != MeConn::State::ready && me.ready_clients.size() >= 2U * config_.me_wait_limit) {
-        std::erase_if(me.ready_clients, [this](auto token) { return !clients_.contains(token); });
+        std::erase_if(me.ready_clients, [this](auto token) { return find_client(token) == nullptr; });
     }
     client.in_me_queue = true;
     ++me.queued_clients;
@@ -861,7 +874,7 @@ void Runtime::Impl::update_c2s_backpressure(Client& client) {
     std::size_t backlog = 0;
     std::size_t hard_limit = 0;
     std::size_t target = 0;
-    std::size_t slack = detail::kReadBatch + protocol::kFakeTlsMaxRecordBody;
+    std::size_t slack = client_relay_read_batch(client) + protocol::kFakeTlsMaxRecordBody;
     if (client.route == Client::Route::direct) {
         if (!client.direct_view().out) return;
         backlog = client.direct_view().out->bytes();
@@ -1130,6 +1143,8 @@ void Runtime::Impl::close_client(std::uint64_t token, bool record_pending_handsh
     }
     release_s2c_batch(client);
     release_me_output_extra_staging(client);
+    release_hs(client);
+    release_burst(client);
     forget_client_gauges(client);
     forget_accounting(client.accounted);
     if (client_count_ > 0) --client_count_;

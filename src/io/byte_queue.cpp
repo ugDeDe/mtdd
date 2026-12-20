@@ -4,6 +4,7 @@
 #include <sys/uio.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <new>
 
@@ -17,7 +18,51 @@ constexpr int kMaxEintrRetries = 8;
 static_assert(ByteQueue::kRetainedIdleChunks == 1,
               "spare_ implements exactly one retained idle block");
 
+/// Bounded per-thread freelist of 16 KiB ByteQueue chunks (at most 1 MiB per
+/// worker thread). Fixed-size std::array guarantees pool_put() never allocates.
+struct ChunkPool {
+    static constexpr std::size_t kMaxChunks = 64U;
+    std::array<std::vector<std::uint8_t>, kMaxChunks> chunks{};
+    std::size_t count{0};
+    bool alive{true};
+
+    ~ChunkPool() noexcept {
+        alive = false;
+        for (std::size_t i = 0; i < count; ++i) {
+            std::vector<std::uint8_t>().swap(chunks[i]);
+        }
+        count = 0;
+    }
+};
+
+thread_local ChunkPool g_chunk_pool;
+
+void pool_put(std::vector<std::uint8_t>&& data) noexcept {
+    if (data.capacity() != ByteQueue::kChunkBytes) return;
+    if (!g_chunk_pool.alive || g_chunk_pool.count >= ChunkPool::kMaxChunks) return;
+    data.clear();
+    g_chunk_pool.chunks[g_chunk_pool.count++] = std::move(data);
+}
+
+std::vector<std::uint8_t> pool_take() {
+    if (g_chunk_pool.alive && g_chunk_pool.count > 0) {
+        std::vector<std::uint8_t> chunk = std::move(g_chunk_pool.chunks[--g_chunk_pool.count]);
+        chunk.clear();
+        return chunk;
+    }
+    std::vector<std::uint8_t> chunk;
+    chunk.reserve(ByteQueue::kChunkBytes);
+    return chunk;
+}
+
 }  // namespace
+
+ByteQueue::~ByteQueue() noexcept {
+    for (std::size_t i = head_; i < chunks_.size(); ++i) {
+        pool_put(std::move(chunks_[i].data));
+    }
+    pool_put(std::move(spare_));
+}
 
 ByteQueue::ByteQueue(ByteQueue&& other) noexcept
     : chunks_(std::move(other.chunks_)),
@@ -80,8 +125,9 @@ ByteQueue::Chunk& ByteQueue::tail_chunk() {
             chunk.data = std::move(spare_);
             chunk.data.clear();
         } else {
-            // Reserve the fixed block once so appends never reallocate it.
-            chunk.data.reserve(kChunkBytes);
+            // Take a warm 16 KiB block from the thread-local freelist or
+            // reserve a fixed block once so appends never reallocate it.
+            chunk.data = pool_take();
         }
         chunks_.push_back(std::move(chunk));
     }
@@ -130,9 +176,14 @@ void ByteQueue::consume(std::size_t count) noexcept {
         if (front.offset == front.data.size()) {
             front.data.clear();
             front.offset = 0;
-            // Keep at most one drained block; the rest must not accumulate.
-            if (spare_.capacity() < kChunkBytes && front.data.capacity() >= kChunkBytes) {
-                spare_ = std::move(front.data);
+            // Keep at most one drained block on the queue; return extras to
+            // the bounded thread-local freelist instead of freeing per burst.
+            if (front.data.capacity() >= kChunkBytes) {
+                if (spare_.capacity() < kChunkBytes) {
+                    spare_ = std::move(front.data);
+                } else {
+                    pool_put(std::move(front.data));
+                }
             }
             pop_front_chunk();
         }
@@ -160,8 +211,12 @@ void ByteQueue::trim_to(std::size_t target) noexcept {
         if (tail.data.size() == tail.offset) {
             tail.data.clear();
             tail.offset = 0;
-            if (spare_.capacity() < kChunkBytes && tail.data.capacity() >= kChunkBytes) {
-                spare_ = std::move(tail.data);
+            if (tail.data.capacity() >= kChunkBytes) {
+                if (spare_.capacity() < kChunkBytes) {
+                    spare_ = std::move(tail.data);
+                } else {
+                    pool_put(std::move(tail.data));
+                }
             }
             chunks_.pop_back();
             if (no_chunks()) {
@@ -317,6 +372,18 @@ void ByteQueue::release_idle() noexcept {
 }
 
 void ByteQueue::clear() noexcept {
+    // Keep at most one retained block on the queue; recycle any additional
+    // drained blocks into the bounded thread-local freelist.
+    for (std::size_t i = head_; i < chunks_.size(); ++i) {
+        if (chunks_[i].data.capacity() >= kChunkBytes) {
+            if (spare_.capacity() < kChunkBytes) {
+                chunks_[i].data.clear();
+                spare_ = std::move(chunks_[i].data);
+            } else {
+                pool_put(std::move(chunks_[i].data));
+            }
+        }
+    }
     chunks_.clear();
     head_ = 0;
     bytes_ = 0;

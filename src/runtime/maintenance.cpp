@@ -98,13 +98,20 @@ void Runtime::Impl::housekeeping(Time now) {
     // inside the handshake that needs one.
     try {
         x25519_pool_.reserve(detail::kX25519PoolSize);
-        for (std::size_t i = 0;
-             i < detail::kX25519PoolRefill && x25519_pool_.size() < detail::kX25519PoolSize; ++i) {
-            std::array<std::uint8_t, 32> private_key{};
-            random_(private_key);
-            const auto public_key = protocol::crypto::x25519_public_key(private_key);
-            protocol::crypto::secure_zero(private_key);
-            x25519_pool_.push_back(public_key);
+        const std::size_t deficit = x25519_pool_.size() < detail::kX25519PoolSize
+                                        ? detail::kX25519PoolSize - x25519_pool_.size()
+                                        : 0;
+        const std::size_t count = std::min(detail::kX25519PoolRefill, deficit);
+        if (count != 0) {
+            std::array<std::array<std::uint8_t, 32>, detail::kX25519PoolRefill> privs{};
+            std::array<std::array<std::uint8_t, 32>, detail::kX25519PoolRefill> pubs{};
+            for (std::size_t i = 0; i < count; ++i) random_(privs[i]);
+            protocol::crypto::x25519_public_key_batch(
+                std::span(privs).first(count), std::span(pubs).first(count));
+            for (std::size_t i = 0; i < count; ++i) {
+                protocol::crypto::secure_zero(privs[i]);
+                x25519_pool_.push_back(pubs[i]);
+            }
         }
     } catch (...) {
         // Allocation or OpenSSL failure: handshakes derive their own key.
@@ -223,7 +230,7 @@ void Runtime::Impl::retire_aged_clients(Time now) {
                              std::chrono::milliseconds(
                                  ((static_cast<std::int64_t>(draw[0]) << 8) | draw[1]) %
                                  (spread + 1));
-        if (!shared_->max_age.try_take(detail::hello_ip_key(client.peer), now, now + spacing)) {
+        if (!shared_->max_age.try_take(detail::hello_ip_key(client.peer_wire), now, now + spacing)) {
             continue;  // another session of this address was just retired
         }
         if (client.watched) watch_log(*found->second, "close", "reason=max_age");
@@ -290,7 +297,7 @@ void Runtime::Impl::log_budget_pressure(Time now) {
 std::size_t Runtime::Impl::shared_bytes() const noexcept {
     return read_buffer_.capacity() + plain_buffer_.capacity() + frame_buffer_.capacity() +
            wire_buffer_.capacity() + to_me_buffer_.capacity() + me_encode_buffer_.capacity() +
-           s2c_batch_pool_bytes_ + spare_hello_.capacity();
+           s2c_single_batch_.capacity() + s2c_batch_pool_bytes_ + spare_hellos_bytes_;
 }
 
 void Runtime::Impl::reaccount(Client& client) {
@@ -442,12 +449,14 @@ void Runtime::Impl::unpause_clients_if_possible(Time now) {
     const bool clients_can_resume = budget_allows(detail::kClientReadReservation);
     const bool direct_can_resume =
         clients_can_resume && budget_allows(detail::kDirectReadReservation);
-    std::vector<std::uint64_t> remaining;
-    remaining.reserve(paused_clients_.size());
+    unpause_remaining_.clear();
+    if (unpause_remaining_.capacity() < paused_clients_.size()) {
+        unpause_remaining_.reserve(paused_clients_.size());
+    }
     for (const std::uint64_t token : paused_clients_) {
-        const auto found = clients_.find(token);
-        if (found == clients_.end()) continue;
-        Client& client = *found->second;
+        Client* live = find_client(token);
+        if (live == nullptr) continue;
+        Client& client = *live;
         bool keep = false;
         if (client.direct_view().budget_paused) {
             if (!direct_can_resume) {
@@ -475,9 +484,10 @@ void Runtime::Impl::unpause_clients_if_possible(Time now) {
                 }
             }
         }
-        if (keep) remaining.push_back(token);
+        if (keep) unpause_remaining_.push_back(token);
     }
-    paused_clients_.swap(remaining);
+    paused_clients_.swap(unpause_remaining_);
+    unpause_remaining_.clear();
 }
 
 // ---------------------------------------------------------------------------
@@ -674,8 +684,11 @@ void Runtime::Impl::finalize() {
     stats_.set_client_pool(worker_index_, 0,
                            lifecycle.allocations.load(std::memory_order_relaxed),
                            lifecycle.reuses.load(std::memory_order_relaxed));
+    protocol::UninitBytes().swap(s2c_single_batch_);
     s2c_batch_pool_.clear();
     s2c_batch_pool_bytes_ = 0;
+    spare_hellos_.clear();
+    spare_hellos_bytes_ = 0;
     release_client_pool();
     // The last reactor to finish clears the process-wide IP gauges. Every
     // reactor closed its clients above, so no decrement can race this clear.

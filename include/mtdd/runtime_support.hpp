@@ -144,17 +144,26 @@ public:
         return heap_.front().at;
     }
 
-    std::vector<std::uint64_t> due(Time now, std::size_t limit = 256) {
+    void due(Time now, std::vector<std::uint64_t>& result, std::size_t limit = 256) {
+        result.clear();
         // Hot path after every epoll batch: the earliest timer is usually still
-        // in the future, so return before touching the allocator.
-        if (limit == 0 || heap_.empty() || heap_.front().at > now) return {};
-        std::vector<std::uint64_t> result;
-        result.reserve(std::min(limit, heap_.size()));
+        // in the future, so return before touching the vector.
+        if (limit == 0 || heap_.empty() || heap_.front().at > now) return;
+        const std::size_t wanted = std::min(limit, heap_.size());
+        if (result.capacity() < wanted) result.reserve(wanted);
         while (!heap_.empty() && heap_.front().at <= now && result.size() < limit) {
             const auto token = heap_.front().token;
             result.push_back(token);
             pop_front();
         }
+    }
+
+    std::vector<std::uint64_t> due(Time now, std::size_t limit = 256) {
+        // Hot path after every epoll batch: the earliest timer is usually still
+        // in the future, so return before touching the allocator.
+        if (limit == 0 || heap_.empty() || heap_.front().at > now) return {};
+        std::vector<std::uint64_t> result;
+        due(now, result, limit);
         return result;
     }
 

@@ -513,12 +513,14 @@ void Runtime::Impl::handle_direct_backend(Client& client, std::uint32_t events, 
 
 void Runtime::Impl::finish_direct_eof(Time now) {
     if (direct_eof_clients_.empty()) return;
-    std::vector<std::uint64_t> remaining;
-    remaining.reserve(direct_eof_clients_.size());
+    direct_eof_remaining_.clear();
+    if (direct_eof_remaining_.capacity() < direct_eof_clients_.size()) {
+        direct_eof_remaining_.reserve(direct_eof_clients_.size());
+    }
     for (const std::uint64_t token : direct_eof_clients_) {
-        const auto found = clients_.find(token);
-        if (found == clients_.end()) continue;
-        Client& client = *found->second;
+        Client* live = find_client(token);
+        if (live == nullptr) continue;
+        Client& client = *live;
         if (client.route != Client::Route::direct || !client.direct().eof) continue;
         const bool drained = (!client.out || client.out->empty()) &&
                              client.s2c_wire_empty() && client.c2s.empty() &&
@@ -531,10 +533,11 @@ void Runtime::Impl::finish_direct_eof(Time now) {
             // client's queue to drain, up to shutdown_timeout.
             close_client(token, control::RelayCloseReason::remote_close);
         } else {
-            remaining.push_back(token);
+            direct_eof_remaining_.push_back(token);
         }
     }
-    direct_eof_clients_.swap(remaining);
+    direct_eof_clients_.swap(direct_eof_remaining_);
+    direct_eof_remaining_.clear();
 }
 
 } // namespace mtdd

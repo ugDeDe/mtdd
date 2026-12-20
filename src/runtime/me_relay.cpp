@@ -134,7 +134,8 @@ void Runtime::Impl::pump_me_out(MeConn& me) {
         }
         me.fast_offset = 0;
         me.fast_out.clear();
-        if (me.fast_out.capacity() > detail::kScratchShrinkBytes) me.clear_fast_out();
+        const std::size_t keep = std::min(me.out->max_bytes(), std::size_t{1U << 20});
+        if (me.fast_out.capacity() > keep) me.clear_fast_out();
     }
     while (!me.frames.empty()) {
         StagedFrame& frame = me.frames.front();
@@ -327,9 +328,9 @@ void Runtime::Impl::flush_pending_me(Time now) {
         me_flush_batch_.clear();
         me_flush_batch_.swap(me_flush_tokens_);
         for (const std::uint64_t token : me_flush_batch_) {
-            const auto found = me_by_token_.find(token);
-            if (found == me_by_token_.end() || found->second == nullptr) continue;
-            MeConn& me = *found->second;
+            MeConn* me_ptr = find_me(token);
+            if (me_ptr == nullptr) continue;
+            MeConn& me = *me_ptr;
             if (!me.flush_pending) continue;
             me.flush_pending = false;
             if (me.failure_deferred) continue;
@@ -393,9 +394,9 @@ void Runtime::Impl::pump_me_ready_queue(MeConn& me, Time now) {
         ++scanned;
         const std::uint64_t token = me.ready_clients.front();
         me.ready_clients.pop_front();
-        const auto found = clients_.find(token);
-        if (found == clients_.end()) continue; // closed client: lazy drop
-        Client& client = *found->second;
+        Client* live = find_client(token);
+        if (live == nullptr) continue; // closed client: lazy drop
+        Client& client = *live;
         if (client.me != &me) {
             // A live client can only be a member of its own signed-DC queue.
             // Never touch its flag here: its owning queue still owns it.
@@ -406,7 +407,7 @@ void Runtime::Impl::pump_me_ready_queue(MeConn& me, Time now) {
             if (me.queued_clients > 0) --me.queued_clients;
         }
         pump_c2s(client, now);
-        if (clients_.find(token) == clients_.end()) continue;
+        if (find_client(token) == nullptr) continue;
         // Exactly one re-enqueue, through the single owner. No second push.
         enqueue_ready(client);
         ++processed;

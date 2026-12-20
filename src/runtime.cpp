@@ -156,6 +156,10 @@ ReplayCache::Outcome ReplayCache::insert(const std::array<std::uint8_t, 32>& key
     const std::uint32_t now_tick = tick(now);
     // +1: a slot never expires before its full retention has passed.
     const std::uint32_t expiry = now_tick + retention_.load(std::memory_order_relaxed) + 1U;
+    std::uint64_t k0 = 0;
+    std::uint64_t k1 = 0;
+    std::memcpy(&k0, key.data(), sizeof(k0));
+    std::memcpy(&k1, key.data() + sizeof(k0), sizeof(k1));
     const std::size_t index = bucket_of(key);
     Shard& shard = shard_of(index);
     Bucket& bucket = table_[index];
@@ -165,7 +169,11 @@ ReplayCache::Outcome ReplayCache::insert(const std::array<std::uint8_t, 32>& key
     for (std::size_t slot = 0; slot < kReplayBucketSlots; ++slot) {
         const std::uint32_t slot_expiry = bucket.expiry[slot];
         if (slot_expiry > now_tick) {
-            if (std::memcmp(bucket.keys[slot].data(), key.data(), 16) == 0) {
+            std::uint64_t s0 = 0;
+            std::uint64_t s1 = 0;
+            std::memcpy(&s0, bucket.keys[slot].data(), sizeof(s0));
+            std::memcpy(&s1, bucket.keys[slot].data() + sizeof(s0), sizeof(s1));
+            if (s0 == k0 && s1 == k1) {
                 return Outcome::duplicate;
             }
             if (slot_expiry < bucket.expiry[soonest] || bucket.expiry[soonest] <= now_tick) {
@@ -184,7 +192,8 @@ ReplayCache::Outcome ReplayCache::insert(const std::array<std::uint8_t, 32>& key
         outcome = Outcome::evicted;
         evicted_.fetch_add(1, std::memory_order_relaxed);
     } else if (bucket.expiry[free_slot] == 0) {
-        shard.used.fetch_add(1, std::memory_order_relaxed);
+        shard.used.store(shard.used.load(std::memory_order_relaxed) + 1U,
+                         std::memory_order_relaxed);
     }
     std::memcpy(bucket.keys[free_slot].data(), key.data(), 16);
     bucket.expiry[free_slot] = expiry;
@@ -213,7 +222,10 @@ void ReplayCache::evict(std::chrono::steady_clock::time_point now) {
             }
         }
     }
-    if (freed != 0) shard.used.fetch_sub(freed, std::memory_order_relaxed);
+    if (freed != 0) {
+        shard.used.store(shard.used.load(std::memory_order_relaxed) - freed,
+                         std::memory_order_relaxed);
+    }
 }
 
 std::size_t ReplayCache::size() const noexcept {
@@ -347,36 +359,13 @@ Runtime::Impl::Impl(const Config& config, control::UserStore& users,
         hello_ip_hints_.set_seed(seed_at(0));
         hello_prefix_hints_.set_seed(seed_at(8));
         hello_failures_.set_seed(seed_at(16));
-        // CSPRNG-seeded xoshiro256++ for non-secret S2C transport padding.
-        struct PadPrng {
-            std::array<std::uint64_t, 4> s;
-            std::uint64_t next() noexcept {
-                const auto rotl = [](std::uint64_t x, int k) noexcept {
-                    return (x << k) | (x >> (64 - k));
-                };
-                const std::uint64_t result = rotl(s[0] + s[3], 23) + s[0];
-                const std::uint64_t t = s[1] << 17;
-                s[2] ^= s[0];
-                s[3] ^= s[1];
-                s[1] ^= s[2];
-                s[0] ^= s[3];
-                s[2] ^= t;
-                s[3] = rotl(s[3], 45);
-                return result;
-            }
-        };
-        auto prng = std::make_shared<PadPrng>(
-            PadPrng{{seed_at(24), seed_at(32), seed_at(40), seed_at(48)}});
-        if ((prng->s[0] | prng->s[1] | prng->s[2] | prng->s[3]) == 0) prng->s[0] = 1;
-        s2c_pad_random_ = [prng](std::span<std::uint8_t> out) {
-            std::size_t off = 0;
-            while (off < out.size()) {
-                const std::uint64_t word = prng->next();
-                const std::size_t take = std::min<std::size_t>(sizeof(word), out.size() - off);
-                std::memcpy(out.data() + off, &word, take);
-                off += take;
-            }
-        };
+        // CSPRNG-seeded xoshiro256++ for non-secret S2C transport padding,
+        // stored inline (single-pointer capture fits std::function SBO).
+        pad_prng_.s = {seed_at(24), seed_at(32), seed_at(40), seed_at(48)};
+        if ((pad_prng_.s[0] | pad_prng_.s[1] | pad_prng_.s[2] | pad_prng_.s[3]) == 0) {
+            pad_prng_.s[0] = 1;
+        }
+        s2c_pad_random_ = [this](std::span<std::uint8_t> out) { pad_prng_.fill(out); };
     }
     for (const auto& entry : config_.watch_ips) {
         auto net = detail::parse_watch_net(entry);
@@ -1203,29 +1192,27 @@ void Runtime::Impl::handle_event(const Target& target, std::uint32_t events, Tim
         // Deadline-only token: it is never registered with epoll.
         break;
     case Kind::direct_backend: {
-        const auto found = clients_.find(target.owner);
-        if (found == clients_.end()) break;
-        Client& client = *found->second;
-        if (client.route != Client::Route::direct) break;
-        handle_direct_backend(client, events, now);
+        Client* client = find_client(target.owner);
+        if (client == nullptr) break;
+        if (client->route != Client::Route::direct) break;
+        handle_direct_backend(*client, events, now);
         break;
     }
     case Kind::fallback_backend: {
-        const auto found = clients_.find(target.owner);
-        if (found == clients_.end()) break;
-        Client& client = *found->second;
+        Client* client = find_client(target.owner);
+        if (client == nullptr) break;
         // The target table is authoritative for this backend registration; it
         // is removed on close, so no stale pointer/token can reach this branch.
-        if (!client.fallback_link || !client.fallback_link->backend.valid()) break;
-        handle_fallback_backend(client, events, now);
+        if (!client->fallback_link || !client->fallback_link->backend.valid()) break;
+        handle_fallback_backend(*client, events, now);
         break;
     }
     }
 }
 
 void Runtime::Impl::process_deadlines(Time now) {
-    auto due = deadlines_.due(now, 256);
-    for (const std::uint64_t token : due) {
+    deadlines_.due(now, due_tokens_, 256);
+    for (const std::uint64_t token : due_tokens_) {
         const Target* target = find_target(token);
         if (target == nullptr) continue;
         // Copy before dispatch: the handler may remove_target(token).
@@ -1253,32 +1240,31 @@ void Runtime::Impl::process_deadlines(Time now) {
             } else if (kind == Kind::me_ping && object != nullptr) {
                 on_me_ping_deadline(*static_cast<MeConn*>(object), now);
             } else if (kind == Kind::direct_backend) {
-                const auto found = clients_.find(owner);
-                if (found == clients_.end()) continue;
-                Client& client = *found->second;
-                if (client.route != Client::Route::direct) continue;
-                if (client.direct_view().connecting) {
-                    ++direct_connect_fail_[client.route_dc];
-                    close_client(client.token);
-                } else if ((client.direct_view().eof &&
-                            now >= client.direct_view().eof_at + config_.shutdown_timeout) ||
-                           (client.direct_view().fin_pending && !client.direct_view().eof &&
-                            now >= client.direct_view().fin_at + config_.shutdown_timeout)) {
-                    close_client(client.token);
+                Client* client = find_client(owner);
+                if (client == nullptr) continue;
+                if (client->route != Client::Route::direct) continue;
+                if (client->direct_view().connecting) {
+                    ++direct_connect_fail_[client->route_dc];
+                    close_client(client->token);
+                } else if ((client->direct_view().eof &&
+                            now >= client->direct_view().eof_at + config_.shutdown_timeout) ||
+                           (client->direct_view().fin_pending && !client->direct_view().eof &&
+                            now >= client->direct_view().fin_at + config_.shutdown_timeout)) {
+                    close_client(client->token);
                 }
             } else if (kind == Kind::fallback_backend) {
-                const auto found = clients_.find(owner);
-                if (found == clients_.end()) continue;
-                Client& client = *found->second;
-                if (client.backend_token() == token) on_fallback_deadline(client, now);
+                Client* client = find_client(owner);
+                if (client == nullptr) continue;
+                if (client->backend_token() == token) on_fallback_deadline(*client, now);
             }
         } catch (...) {
             try {
                 if (kind == Kind::client) {
                     close_client(token);
                 } else if (kind == Kind::direct_backend || kind == Kind::fallback_backend) {
-                    const auto owner_client = clients_.find(owner);
-                    if (owner_client != clients_.end()) close_client(owner_client->first);
+                    if (Client* owner_client = find_client(owner); owner_client != nullptr) {
+                        close_client(owner_client->token);
+                    }
                 } else if ((kind == Kind::me || kind == Kind::me_ping) && object != nullptr) {
                     fail_me(*static_cast<MeConn*>(object), now);
                 }

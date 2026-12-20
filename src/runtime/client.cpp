@@ -122,8 +122,10 @@ std::unique_ptr<Runtime::Impl::Client> Runtime::Impl::acquire_client() {
         Client* recycled = free_clients_.back();
         free_clients_.pop_back();
         telemetry.reuses.add(worker_index_, 1);
-        telemetry.last_reused.store(reinterpret_cast<std::uintptr_t>(recycled),
-                                    std::memory_order_relaxed);
+        if (telemetry.last_reused.load(std::memory_order_relaxed) == 0) {
+            telemetry.last_reused.store(reinterpret_cast<std::uintptr_t>(recycled),
+                                        std::memory_order_relaxed);
+        }
         // Every reactor owns its own freelist; the published depth is the
         // process-wide sum, maintained per worker.
         telemetry.pooled.sub(worker_index_, 1);
@@ -147,12 +149,23 @@ void Runtime::Impl::recycle_client(std::unique_ptr<Client> client) noexcept {
             // state and zeroes every flag. If the reset itself or the freelist
             // push throws, `raw` remains a valid Client and the unique_ptr
             // below still deletes it, so the strong guarantee is preserved.
+            // Keep Client::out allocated (cleared and idle-trimmed) to avoid
+            // reallocating io::ByteQueue on every accepted connection.
+            LazyByteQueue kept_out;
+            if (raw->out && raw->out->max_bytes() == config_.connection_queue_bytes) {
+                raw->out->clear();
+                raw->out->release_idle();
+                kept_out = std::move(raw->out);
+            }
             *raw = Client{};
+            raw->out = std::move(kept_out);
             free_clients_.push_back(raw);
             client.release();
             telemetry.releases.add(worker_index_, 1);
-            telemetry.last_recycled.store(reinterpret_cast<std::uintptr_t>(raw),
-                                          std::memory_order_relaxed);
+            if (telemetry.last_recycled.load(std::memory_order_relaxed) == 0) {
+                telemetry.last_recycled.store(reinterpret_cast<std::uintptr_t>(raw),
+                                              std::memory_order_relaxed);
+            }
             telemetry.pooled.add(worker_index_, 1);
             return;
         } catch (...) {
@@ -226,8 +239,9 @@ void Runtime::Impl::accept_clients(Time now) {
             break;
         }
         stats_.connection_accepted(worker_index_);
-        shared_->accepted_per_worker[worker_index_].fetch_add(
-            1, std::memory_order_relaxed);
+        auto& accepted = shared_->accepted_per_worker[worker_index_];
+        accepted.store(accepted.load(std::memory_order_relaxed) + 1U,
+                       std::memory_order_relaxed);
         try {
             io::UniqueFd owned{fd};
             control::RejectReason failure = control::RejectReason::overload;
@@ -306,8 +320,11 @@ Runtime::Impl::Client* Runtime::Impl::make_client(io::UniqueFd fd, Time now,
         owned = acquire_client();
         if (!web_stream) {
             auto& hello = acquire_hs(*owned).hello;
-            if (spare_hello_.capacity() != 0) {
-                hello.swap(spare_hello_);
+            if (!spare_hellos_.empty()) {
+                hello.swap(spare_hellos_.back());
+                spare_hellos_.pop_back();
+                const std::size_t cap = hello.capacity();
+                spare_hellos_bytes_ = cap > spare_hellos_bytes_ ? 0 : spare_hellos_bytes_ - cap;
                 reaccount_shared();
             }
             hello.reserve(512);
@@ -338,7 +355,9 @@ Runtime::Impl::Client* Runtime::Impl::make_client(io::UniqueFd fd, Time now,
     owned->phase = web_stream             ? Client::Phase::tls_handshake
                    : config_.proxy_protocol ? Client::Phase::proxy_header
                                             : Client::Phase::tls_hello;
-    owned->out.emplace(config_.connection_queue_bytes);
+    if (!owned->out || owned->out->max_bytes() != config_.connection_queue_bytes) {
+        owned->out.emplace(config_.connection_queue_bytes);
+    }
     owned->last_activity = now;
     owned->handshake_pending = true;
     // A socketless WEB stream has no TCP segments of its own to chop.
@@ -474,11 +493,11 @@ void Runtime::Impl::handle_client(Client& client, std::uint32_t events, Time now
         // paused client (EPOLLIN not armed) keeps its pause and loses it.
         if ((events & EPOLLIN) != 0 && client.phase == Client::Phase::relay) {
             read_client(client, now);
-            if (clients_.find(token) == clients_.end()) return;  // read error: classified
+            if (find_client(token) == nullptr) return;  // read error: classified
             if (client.route == Client::Route::direct &&
                 client.direct_view().flush.pending()) {
                 pump_direct_c2s(client);
-                if (clients_.find(token) == clients_.end()) return;
+                if (find_client(token) == nullptr) return;
             }
         }
         close_client(token, hangup_close_reason(client.fd.get()));
@@ -486,7 +505,7 @@ void Runtime::Impl::handle_client(Client& client, std::uint32_t events, Time now
     }
     if ((events & EPOLLIN) != 0) {
         read_client(client, now);
-        if (clients_.find(token) == clients_.end()) return;
+        if (find_client(token) == nullptr) return;
         if (client.phase == Client::Phase::fallback) {
             // Classification happened during this read; continue the event in
             // the fallback handler so RDHUP/OUT are not interpreted by the
@@ -499,31 +518,31 @@ void Runtime::Impl::handle_client(Client& client, std::uint32_t events, Time now
         if (client.route == Client::Route::direct &&
             client.direct_view().flush.pending()) {
             pump_direct_c2s(client);
-            if (clients_.find(token) == clients_.end()) return;
+            if (find_client(token) == nullptr) return;
         }
     }
     if ((events & EPOLLRDHUP) != 0) {
-        const auto found = clients_.find(token);
-        if (found == clients_.end()) return;
+        Client* live = find_client(token);
+        if (live == nullptr) return;
         // RDHUP only says a FIN is queued. Do not latch EOF and do not disable
         // EPOLLIN until recv()==0, or a buffered tail (e.g. while budget-paused)
         // would be discarded.
-        latch_fin_pending(*found->second, now);
+        latch_fin_pending(*live, now);
     }
     if ((events & EPOLLOUT) != 0) {
-        const auto found = clients_.find(token);
-        if (found == clients_.end()) return;
-        pump_client_out(*found->second, now);
-        const auto after = clients_.find(token);
-        if (after == clients_.end()) return;
-        if (after->second->phase == Client::Phase::tls_front &&
-            after->second->tls_front_done && !client_wants_write(*after->second)) {
-            finish_tls_front(*after->second, now);
+        Client* live = find_client(token);
+        if (live == nullptr) return;
+        pump_client_out(*live, now);
+        Client* after = find_client(token);
+        if (after == nullptr) return;
+        if (after->phase == Client::Phase::tls_front &&
+            after->tls_front_done && !client_wants_write(*after)) {
+            finish_tls_front(*after, now);
             return;
         }
-        pump_c2s(*after->second, now);
-        if (clients_.find(token) == clients_.end()) return;
-        enqueue_ready(*after->second);
+        pump_c2s(*after, now);
+        if (find_client(token) == nullptr) return;
+        enqueue_ready(*after);
     }
 }
 
@@ -564,9 +583,16 @@ bool Runtime::Impl::client_may_read(Client& client, Time now) {
 void Runtime::Impl::read_client(Client& client, Time now) {
     if (!client_may_read(client, now)) return;
     const std::uint64_t token = client.token;
+    std::size_t read_batch = client_relay_read_batch(client);
+    if (read_batch > detail::kReadBatch) {
+        const std::size_t need = read_batch + detail::kBudgetHeadroom / 2 + 8U * 1024U;
+        if (!(client.pipe ? budget_allows_without_web(need) : budget_allows(need))) {
+            read_batch = detail::kReadBatch;
+        }
+    }
     std::size_t total = 0;
-    while (total < detail::kReadBatch) {
-        std::size_t limit = detail::kReadBatch - total;
+    while (total < read_batch) {
+        std::size_t limit = read_batch - total;
         if (client.phase == Client::Phase::proxy_header) {
             // v2 is read exactly; v1 at most up to kProxyHeaderV1Max bytes,
             // which is less than the shortest header plus ClientHello, so a
@@ -619,7 +645,7 @@ void Runtime::Impl::read_client(Client& client, Time now) {
                                        client.phase == Client::Phase::proxy_header;
             consume_client_bytes(client, std::span<const std::uint8_t>(read_buffer_).first(bytes),
                                  now);
-            if (clients_.find(token) == clients_.end()) return;
+            if (find_client(token) == nullptr) return;
             if (client.phase == Client::Phase::fallback) return;
             // The ClientHello was read exactly and answered: the client waits
             // for that answer, so probing on would only return EAGAIN. Bytes
@@ -700,7 +726,7 @@ void Runtime::Impl::consume_proxy_header(Client& client, Time now) {
     client.phase = Client::Phase::tls_hello;
     const std::uint64_t token = client.token;
     admit_client_peer(client, now);
-    if (clients_.find(token) == clients_.end()) return;
+    if (find_client(token) == nullptr) return;
     if (client.hello_empty()) {
         reaccount(client);
         return;
@@ -761,15 +787,22 @@ void Runtime::Impl::process_client_hello(Client& client, Time now, std::size_t r
     auto& hello = acquire_hs(client).hello;
     auto original = std::move(hello);
     struct ReturnHello {
+        Impl& impl;
         protocol::Bytes& bytes;
-        protocol::Bytes& spare;
         ~ReturnHello() {
-            if (bytes.capacity() <= protocol::kFakeTlsMaxClientHello) {
-                bytes.clear();
-                spare.swap(bytes);
+            const std::size_t cap = bytes.capacity();
+            if (cap != 0 && cap <= protocol::kFakeTlsMaxClientHello &&
+                impl.spare_hellos_.size() < kMaxSpareHellos) {
+                try {
+                    bytes.clear();
+                    impl.spare_hellos_.push_back(std::move(bytes));
+                    impl.spare_hellos_bytes_ += cap;
+                    impl.reaccount_shared();
+                } catch (...) {
+                }
             }
         }
-    } return_hello{original, spare_hello_};
+    } return_hello{*this, original};
     hello.clear();
     const std::uint64_t token = client.token;
     // A ClientHello split over several records is authenticated, replay-keyed
@@ -957,7 +990,8 @@ void Runtime::Impl::process_client_hello(Client& client, Time now, std::size_t r
 }
 
 bool Runtime::Impl::accept_raw_client(Client& client, Time now) {
-    const auto snapshot = users_snapshot_ ? users_snapshot_ : users_.snapshot();
+    std::shared_ptr<const control::UserSnapshot> fetched;
+    const auto& snapshot = users_snapshot_ ? users_snapshot_ : (fetched = users_.snapshot());
     if (!snapshot) return false;
     if (hello_keys_snapshot_ != snapshot) rebuild_hello_keys(snapshot);
     if (raw_keys_.empty() && revoked_raw_keys_.empty()) return false;
@@ -987,7 +1021,7 @@ bool Runtime::Impl::accept_raw_client(Client& client, Time now) {
         return std::find(tried.begin(), tried.begin() + static_cast<std::ptrdiff_t>(tried_count),
                          index) != tried.begin() + static_cast<std::ptrdiff_t>(tried_count);
     };
-    const detail::IpKey ip = detail::hello_ip_key(client.peer);
+    const detail::IpKey ip = detail::hello_ip_key(client.peer_wire);
     for (const auto* hint : {hello_ip_hints_.find(ip),
                              hello_prefix_hints_.find(detail::hello_prefix_key(ip))}) {
         if (hint == nullptr || match != nullptr) continue;
@@ -1200,7 +1234,8 @@ Runtime::Impl::Client* Runtime::Impl::adopt_web_client(io::UniqueFd fd, const io
         throw;
     }
     const std::uint64_t token = client->token;
-    const auto snapshot = users_snapshot_ ? users_snapshot_ : users_.snapshot();
+    std::shared_ptr<const control::UserSnapshot> fetched;
+    const auto& snapshot = users_snapshot_ ? users_snapshot_ : (fetched = users_.snapshot());
     const control::UserRecord* user = snapshot ? snapshot->find(user_name) : nullptr;
     std::array<std::uint8_t, 16> secret{};
     // Streams come only from the gateway, which runs only with WEB on: the
@@ -1398,7 +1433,7 @@ void Runtime::Impl::note_revoked_hello(const Client& client, std::uint32_t owner
 }
 
 void Runtime::Impl::note_hello_success(const Client& client, const control::UserRecord& user) {
-    const detail::IpKey ip = detail::hello_ip_key(client.peer);
+    const detail::IpKey ip = detail::hello_ip_key(client.peer_wire);
     const std::uint64_t name = user_name_hash(user.name);
     hello_ip_hints_.upsert(ip).note(name);
     hello_prefix_hints_.upsert(detail::hello_prefix_key(ip)).note(name);
@@ -1476,7 +1511,8 @@ bool Runtime::Impl::authenticate_hello(Client& client, std::span<const std::uint
                                        std::optional<std::int64_t>& clock_skew) {
     hello_last_throttled_ = false;
     hello_last_revoked_ = kNoRevoked;
-    const auto snapshot = users_snapshot_ ? users_snapshot_ : users_.snapshot();
+    std::shared_ptr<const control::UserSnapshot> fetched;
+    const auto& snapshot = users_snapshot_ ? users_snapshot_ : (fetched = users_.snapshot());
     if (!snapshot) return false;
     if (hello_keys_snapshot_ != snapshot) rebuild_hello_keys(snapshot);
 
@@ -1514,7 +1550,7 @@ bool Runtime::Impl::authenticate_hello(Client& client, std::span<const std::uint
             hello_candidates_.push_back(&hello_keys_[index]);
             hello_candidate_index_.push_back(index);
         };
-        const detail::IpKey ip = detail::hello_ip_key(selection.client.peer);
+        const detail::IpKey ip = detail::hello_ip_key(selection.client.peer_wire);
         for (const auto* hint : {hello_ip_hints_.find(ip),
                                  hello_prefix_hints_.find(detail::hello_prefix_key(ip))}) {
             if (hint == nullptr) continue;
@@ -1649,19 +1685,20 @@ void Runtime::Impl::begin_client_tls(Client& client, const control::UserRecord& 
     tls_config.skew_seconds = config_.client_clock_skew_seconds;
     tls_config.max_client_hello = protocol::kFakeTlsMaxClientHello;
     tls_config.max_record_body = protocol::kFakeTlsMaxRecordBody;
-    tls_config.max_pending_plaintext = detail::kReadBatch + 2U * protocol::kFakeTlsMaxRecordBody;
+    tls_config.max_pending_plaintext =
+        detail::kClientRelayReadBatch + 2U * protocol::kFakeTlsMaxRecordBody;
     tls_config.secure_max_padding = config_.s2c_padding_max_bytes;
-    if (!user.policy.tls_domain.empty()) {
-        tls_config.expected_server_name = user.policy.tls_domain;
-    } else if (!config_.tls_domain.empty()) {
-        tls_config.expected_server_name = config_.tls_domain;
-    }
+    // authenticate_hello() already verified exact SNI match, so skip copying
+    // expected_server_name into FakeTlsConnection::Config.
+    const std::string_view expected_sni = !user.policy.tls_domain.empty()
+                                              ? std::string_view(user.policy.tls_domain)
+                                              : std::string_view(config_.tls_domain);
     // The real server of the user's domain sized this flight and chose this
     // suite, extension order and group (measured off the reactor); unmeasured,
     // the protocol layer draws a fallback length and echoes the client.
     std::optional<detail::ServerTiming> server_timing;
-    if (tls_config.expected_server_name && masking_dns_) {
-        if (const auto* profile = cached_server_profile(*tls_config.expected_server_name)) {
+    if (!expected_sni.empty() && masking_dns_) {
+        if (const auto* profile = cached_server_profile(expected_sni)) {
             server_timing = profile->timing;
             auto& options = tls_config.server_hello;
             const auto& shape = profile->for_client(info.cert_compression);
@@ -1900,7 +1937,7 @@ void Runtime::Impl::feed_client_tls(Client& client, std::span<const std::uint8_t
     if (client.phase != Client::Phase::relay && client.tls->state() ==
                                                    protocol::FakeTlsConnection::State::Ready) {
         client_tls_ready(client, now);
-        if (clients_.find(token) == clients_.end()) return;
+        if (find_client(token) == nullptr) return;
     }
     if (!plain_buffer_.empty() && client.phase == Client::Phase::relay &&
         client.route == Client::Route::direct) {
@@ -2011,13 +2048,6 @@ void Runtime::Impl::feed_client_tls(Client& client, std::span<const std::uint8_t
                     can_direct = false;
                 }
                 if (can_direct) {
-                    if (!budget_allows(estimate)) {
-                        stats_.add_backpressure(control::Direction::client_to_server);
-                        close_now = true;
-                        close_reason = control::RelayCloseReason::backpressure;
-                        aborted = true;
-                        return;
-                    }
                     const bool use_fast_out = me->can_batch(estimate);
                     auto& output = use_fast_out ? me->fast_out : me_encode_buffer_;
                     if (!use_fast_out) output.clear();

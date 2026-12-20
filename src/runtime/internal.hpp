@@ -17,10 +17,12 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <functional>
 #include <list>
@@ -49,6 +51,11 @@ namespace detail {
 // larger than 4 KiB, so a 32 KiB batch is used instead of a 4 KiB recv. It is
 // still bounded, which keeps one event from monopolising the worker.
 inline constexpr std::size_t kReadBatch = 32U * 1024U;
+// Client relay reads use a larger batch than kReadBatch (32 KiB is 10 bytes
+// short of two full 16,389-byte FakeTLS records, splitting ~50% of upload
+// records). Non-relay reads (hello, proxy header, tls_front, fallback) stay
+// at kReadBatch.
+inline constexpr std::size_t kClientRelayReadBatch = 128U * 1024U;
 // WEB stream hand-offs a reactor may hold before draining its inbox; beyond
 // that Runtime::inject_web_stream() refuses (the WEB session closes the stream).
 inline constexpr std::size_t kWebInboxLimit = 4096;
@@ -160,7 +167,7 @@ inline void trim_buffer(std::vector<std::uint8_t>& buffer) {
 // shrink would malloc/free (mmap/munmap above 128 KiB) for every media response,
 // so only genuinely large capacity is released and 64 KiB is kept warm.
 // Interior buffers are charged to the relay budget by capacity.
-inline constexpr std::size_t kScratchShrinkBytes = 256U * 1024U;
+inline constexpr std::size_t kScratchShrinkBytes = 512U * 1024U;
 inline constexpr std::size_t kScratchRetainBytes = 64U * 1024U;
 
 template <typename Vec>
@@ -768,21 +775,150 @@ inline IpKey collapse_ip_key(IpKey key) noexcept {
 
 struct IpKeyHash {
     std::size_t operator()(const IpKey& key) const noexcept {
-        std::uint64_t hash = 0xcbf29ce484222325ULL;
-        for (const auto byte : key) {
-            hash ^= byte;
-            hash *= 0x100000001b3ULL;
-        }
+        std::uint64_t lo = 0;
+        std::uint64_t hi = 0;
+        std::memcpy(&lo, key.data(), sizeof(lo));
+        std::memcpy(&hi, key.data() + sizeof(lo), sizeof(hi));
+        std::uint64_t hash = lo ^ (hi * 0x9e3779b97f4a7c15ULL);
+        hash ^= hash >> 30;
+        hash *= 0xbf58476d1ce4e5b9ULL;
+        hash ^= hash >> 27;
+        hash *= 0x94d049bb133111ebULL;
+        hash ^= hash >> 31;
         return static_cast<std::size_t>(hash);
     }
 };
 
 struct ConnIdHash {
     std::size_t operator()(const ConnId& id) const noexcept {
-        std::uint64_t value = 0;
-        for (const auto byte : id) value = (value << 8) | byte;
-        return static_cast<std::size_t>(value * 0x9e3779b97f4a7c15ULL);
+        static_assert(sizeof(ConnId) == sizeof(std::uint64_t));
+        std::uint64_t word = 0;
+        std::memcpy(&word, id.data(), sizeof(word));
+        word ^= word >> 30;
+        word *= 0xbf58476d1ce4e5b9ULL;
+        word ^= word >> 27;
+        word *= 0x94d049bb133111ebULL;
+        word ^= word >> 31;
+        return static_cast<std::size_t>(word);
     }
+};
+
+// Flat open-addressed power-of-two table mapping 8-byte ConnId -> Value*
+// with backward-shift deletion (no tombstones, no per-node heap allocations).
+template <typename ValuePtr>
+class ConnClientMap {
+public:
+    struct Slot {
+        ConnId first{};
+        ValuePtr second{nullptr};
+        bool occupied{false};
+    };
+    using iterator = Slot*;
+    using const_iterator = const Slot*;
+
+    iterator end() noexcept { return nullptr; }
+    const_iterator end() const noexcept { return nullptr; }
+    std::size_t size() const noexcept { return size_; }
+    bool empty() const noexcept { return size_ == 0; }
+
+    iterator find(const ConnId& key) noexcept {
+        if (slots_.empty()) return nullptr;
+        const std::size_t mask = slots_.size() - 1U;
+        std::size_t pos = ConnIdHash{}(key) & mask;
+        while (slots_[pos].occupied) {
+            if (slots_[pos].first == key) return &slots_[pos];
+            pos = (pos + 1U) & mask;
+        }
+        return nullptr;
+    }
+
+    const_iterator find(const ConnId& key) const noexcept {
+        if (slots_.empty()) return nullptr;
+        const std::size_t mask = slots_.size() - 1U;
+        std::size_t pos = ConnIdHash{}(key) & mask;
+        while (slots_[pos].occupied) {
+            if (slots_[pos].first == key) return &slots_[pos];
+            pos = (pos + 1U) & mask;
+        }
+        return nullptr;
+    }
+
+    std::size_t count(const ConnId& key) const noexcept {
+        return find(key) != nullptr ? 1U : 0U;
+    }
+
+    std::pair<iterator, bool> try_emplace(const ConnId& key, ValuePtr value) {
+        if (iterator existing = find(key); existing != nullptr) {
+            return {existing, false};
+        }
+        if ((size_ + 1U) * 2U > slots_.size()) {
+            rehash(slots_.empty() ? 16U : slots_.size() * 2U);
+        }
+        const std::size_t mask = slots_.size() - 1U;
+        std::size_t pos = ConnIdHash{}(key) & mask;
+        while (slots_[pos].occupied) {
+            pos = (pos + 1U) & mask;
+        }
+        slots_[pos] = Slot{key, value, true};
+        ++size_;
+        return {&slots_[pos], true};
+    }
+
+    std::pair<iterator, bool> emplace(const ConnId& key, ValuePtr value) {
+        return try_emplace(key, value);
+    }
+
+    std::size_t erase(const ConnId& key) noexcept {
+        if (slots_.empty()) return 0;
+        const std::size_t mask = slots_.size() - 1U;
+        std::size_t pos = ConnIdHash{}(key) & mask;
+        while (slots_[pos].occupied) {
+            if (slots_[pos].first == key) {
+                --size_;
+                std::size_t hole = pos;
+                std::size_t cur = (hole + 1U) & mask;
+                while (slots_[cur].occupied) {
+                    const std::size_t home = ConnIdHash{}(slots_[cur].first) & mask;
+                    if (((cur - home) & mask) >= ((cur - hole) & mask)) {
+                        slots_[hole] = slots_[cur];
+                        hole = cur;
+                    }
+                    cur = (cur + 1U) & mask;
+                }
+                slots_[hole].occupied = false;
+                slots_[hole].second = nullptr;
+                return 1U;
+            }
+            pos = (pos + 1U) & mask;
+        }
+        return 0;
+    }
+
+    void clear() noexcept {
+        for (auto& slot : slots_) {
+            slot.occupied = false;
+            slot.second = nullptr;
+        }
+        size_ = 0;
+    }
+
+private:
+    void rehash(std::size_t new_cap) {
+        std::vector<Slot> fresh(new_cap);
+        const std::size_t mask = new_cap - 1U;
+        for (const auto& s : slots_) {
+            if (!s.occupied) continue;
+            std::size_t pos = ConnIdHash{}(s.first) & mask;
+            while (fresh[pos].occupied) {
+                pos = (pos + 1U) & mask;
+            }
+            fresh[pos] = s;
+        }
+        slots_.swap(fresh);
+    }
+
+    std::vector<Slot> slots_;
+    std::size_t size_{0};
 };
 
 // ClientHello admission state kept per reactor (no locks). With SO_REUSEPORT
@@ -803,6 +939,11 @@ inline constexpr std::uint32_t kHelloThrottledScansPerSecond = 8;
 inline constexpr std::size_t kMaxRevokedKeys = 256;
 
 // Hint keys: the address itself, and its /24 (IPv4) or /56 (IPv6) prefix.
+inline IpKey hello_ip_key(const std::array<std::uint8_t, 20>& wire) noexcept {
+    IpKey key{};
+    std::copy_n(wire.begin(), key.size(), key.begin());
+    return key;
+}
 IpKey hello_ip_key(const protocol::Endpoint& peer) noexcept;
 IpKey hello_prefix_key(const IpKey& ip) noexcept;
 
@@ -816,7 +957,7 @@ public:
     static constexpr std::size_t kWays = 4;
 
     explicit BoundedIpMap(std::size_t capacity = 4096, std::uint64_t seed = 0) noexcept
-        : sets_(std::max<std::size_t>(1, capacity / kWays)), seed_(seed) {}
+        : sets_(std::bit_floor(std::max<std::size_t>(1, capacity / kWays))), seed_(seed) {}
 
     void set_seed(std::uint64_t seed) noexcept { seed_ = seed; }
 
@@ -859,15 +1000,17 @@ private:
         Value value{};
     };
     std::size_t set_of(const IpKey& key) const noexcept {
-        std::uint64_t hash = seed_ ^ 0x9e3779b97f4a7c15ULL;
-        for (const auto byte : key) {
-            hash ^= byte;
-            hash *= 0x100000001b3ULL;
-        }
-        hash ^= hash >> 29;
+        std::uint64_t lo = 0;
+        std::uint64_t hi = 0;
+        std::memcpy(&lo, key.data(), sizeof(lo));
+        std::memcpy(&hi, key.data() + sizeof(lo), sizeof(hi));
+        std::uint64_t hash = (lo ^ seed_) ^ (hi * 0x9e3779b97f4a7c15ULL);
+        hash ^= hash >> 30;
         hash *= 0xbf58476d1ce4e5b9ULL;
-        hash ^= hash >> 32;
-        return static_cast<std::size_t>(hash % sets_);
+        hash ^= hash >> 27;
+        hash *= 0x94d049bb133111ebULL;
+        hash ^= hash >> 31;
+        return static_cast<std::size_t>(hash) & (sets_ - 1U);
     }
 
     std::size_t sets_;
@@ -2299,8 +2442,9 @@ struct Runtime::Impl {
         }
 
         bool can_batch(std::size_t bytes) const noexcept {
-            return out && out->empty() && frames.empty() &&
-                   bytes <= out->max_bytes() - fast_out.size();
+            if (!out || !out->empty() || !frames.empty()) return false;
+            const std::size_t pending = fast_out.size() - fast_offset;
+            return pending <= out->max_bytes() && bytes <= out->max_bytes() - pending;
         }
 
         std::size_t pending_out_bytes() const noexcept {
@@ -2563,6 +2707,38 @@ struct Runtime::Impl {
     std::uint64_t add_target(const Target& target);
     Target* find_target(std::uint64_t token);
     void remove_target(std::uint64_t token);
+    Client* find_client(std::uint64_t token) noexcept {
+        if (Target* target = find_target(token);
+            target != nullptr && target->kind == Kind::client && target->object != nullptr) {
+            return static_cast<Client*>(target->object);
+        }
+        const auto found = clients_.find(token);
+        return found == clients_.end() ? nullptr : found->second.get();
+    }
+    MeConn* find_me(std::uint64_t token) noexcept {
+        if (Target* target = find_target(token);
+            target != nullptr && target->kind == Kind::me && target->object != nullptr) {
+            return static_cast<MeConn*>(target->object);
+        }
+        const auto found = me_by_token_.find(token);
+        return found == me_by_token_.end() ? nullptr : found->second;
+    }
+    // Effective read batch for a client socket: kClientRelayReadBatch in relay
+    // phase when queue capacity, read_buffer_ and budget allow; kReadBatch
+    // otherwise (preserving kClientReadReservation headroom invariants).
+    std::size_t client_relay_read_batch(const Client& client) const noexcept {
+        if (client.phase != Client::Phase::relay) return detail::kReadBatch;
+        const std::size_t hard_limit =
+            client.route == Client::Route::direct
+                ? (client.direct_view().out ? client.direct_view().out->max_bytes() : 0)
+                : std::max(config_.connection_queue_bytes, config_.max_frame_bytes + 4096);
+        const std::size_t batch = std::min(detail::kClientRelayReadBatch, read_buffer_.size());
+        if (batch <= detail::kReadBatch) return detail::kReadBatch;
+        if (hard_limit <= batch + protocol::kFakeTlsMaxRecordBody + detail::kReadBatch) {
+            return detail::kReadBatch;
+        }
+        return batch;
+    }
     bool set_interest(std::uint64_t token, int fd, std::uint32_t& armed,
                       std::uint32_t desired);
     void update_client_interest(Client& client);
@@ -3130,6 +3306,33 @@ struct Runtime::Impl {
     // Fast CSPRNG-seeded per-reactor PRNG for non-secret S2C transport padding
     // (0..15 random bytes per MTProto frame). All cryptographic secrets/nonces
     // continue to use `random_` (OpenSSL CSPRNG).
+    struct PadPrng {
+        std::array<std::uint64_t, 4> s{1, 0, 0, 0};
+        std::uint64_t next() noexcept {
+            const auto rotl = [](std::uint64_t x, int k) noexcept {
+                return (x << k) | (x >> (64 - k));
+            };
+            const std::uint64_t result = rotl(s[0] + s[3], 23) + s[0];
+            const std::uint64_t t = s[1] << 17;
+            s[2] ^= s[0];
+            s[3] ^= s[1];
+            s[1] ^= s[2];
+            s[0] ^= s[3];
+            s[2] ^= t;
+            s[3] = rotl(s[3], 45);
+            return result;
+        }
+        void fill(std::span<std::uint8_t> out) noexcept {
+            std::size_t off = 0;
+            while (off < out.size()) {
+                const std::uint64_t word = next();
+                const std::size_t take = std::min<std::size_t>(sizeof(word), out.size() - off);
+                std::memcpy(out.data() + off, &word, take);
+                off += take;
+            }
+        }
+    };
+    PadPrng pad_prng_{};
     protocol::RandomFn s2c_pad_random_;
     // Worker-local snapshot of MaskingResolver::server_profiles(), refreshed
     // only when MaskingResolver::profiles_version() changes (~once per 6 h).
@@ -3139,11 +3342,12 @@ struct Runtime::Impl {
         server_profiles_cache_;
     // Warm staging buffers reused across finish_s2c_batch() / deliver_payload()
     // so media answers do not malloc/free per client per read_me().
-    static constexpr std::size_t kS2cBatchPoolMax = 64;
+    static constexpr std::size_t kS2cBatchPoolMax = 256;
     // Reuse staging buffers up to a full framed ME read (e.g. 2x64 KiB or
     // 256 KiB media answers), capped at 4 MiB total per worker.
     static constexpr std::size_t kS2cBatchPoolMaxBuf = detail::kMeReadBatch + (64U << 10);
     static constexpr std::size_t kS2cBatchPoolBytes = 4U << 20;
+    protocol::UninitBytes s2c_single_batch_;
     std::vector<protocol::UninitBytes> s2c_batch_pool_;
     std::size_t s2c_batch_pool_bytes_{0};
     std::size_t me_output_extra_staging_bytes_{0};
@@ -3198,12 +3402,13 @@ struct Runtime::Impl {
     // Stable identity for deferred failures and deadline/target lookups. Raw
     // pointers are valid while the owning DcPool holds the connection.
     std::unordered_map<std::uint64_t, MeConn*> me_by_token_;
-    std::unordered_map<detail::ConnId, Client*, detail::ConnIdHash> clients_by_conn_;
+    detail::ConnClientMap<Client*> clients_by_conn_;
 
     Deadlines deadlines_;
 
     std::shared_ptr<const control::UserSnapshot> users_snapshot_;
     std::vector<std::uint64_t> s2c_batch_tokens_;
+    std::vector<std::uint64_t> s2c_flush_batch_;
     std::size_t accept_burst_{1};
     // epoll_wait() rounds of this reactor, whether the last one had to sleep
     // for its events, and the round in which the last listener event
@@ -3330,7 +3535,9 @@ struct Runtime::Impl {
     std::size_t handshake_count_{0};
 
     std::vector<std::uint8_t> read_buffer_;
-    std::vector<std::uint8_t> spare_hello_;
+    static constexpr std::size_t kMaxSpareHellos = 32;
+    std::vector<std::vector<std::uint8_t>> spare_hellos_;
+    std::size_t spare_hellos_bytes_{0};
     std::vector<std::unique_ptr<Client::HandshakeAux>> hs_pool_;
     std::vector<std::unique_ptr<Client::BurstState>> burst_pool_;
     void release_burst(Client& client) noexcept {
@@ -3393,8 +3600,14 @@ struct Runtime::Impl {
     std::vector<std::uint64_t> me_flush_batch_;
 
     std::vector<std::uint64_t> deferred_closes_;
+    std::vector<std::uint64_t> deferred_close_batch_;
     std::vector<std::uint64_t> deferred_me_failures_;
+    std::vector<std::uint64_t> deferred_me_batch_;
+    std::vector<detail::ConnId> remote_close_batch_;
+    std::vector<std::uint64_t> due_tokens_;
+    std::vector<std::uint64_t> rate_due_tokens_;
     std::vector<std::uint64_t> paused_clients_;
+    std::vector<std::uint64_t> unpause_remaining_;
     Deadlines rate_clients_;  // Earliest pause per client, independent of idle/handshake timers.
     bool rate_refund_pending_{false};
     std::uint64_t rate_wait_seq_{0};
@@ -3405,6 +3618,7 @@ struct Runtime::Impl {
     std::vector<std::uint64_t> fallback_clients_;
     std::vector<std::uint64_t> fallback_remaining_; // sweep scratch, reused
     std::vector<std::uint64_t> direct_eof_clients_;
+    std::vector<std::uint64_t> direct_eof_remaining_;
     std::map<std::int16_t, std::uint64_t> direct_accepted_;
     std::map<std::int16_t, std::uint64_t> direct_connect_fail_;
     std::map<std::int16_t, std::uint64_t> direct_tx_bytes_;

@@ -499,7 +499,9 @@ void Runtime::Impl::read_me(MeConn& me, Time now) {
             publish_me_control(me.dc);
         }
     }
-    reaccount_shared();
+    // flush_s2c_batches() in ~S2cFlush calls reaccount_shared() when
+    // s2c_batch_tokens_ is non-empty; avoid calling it twice on the same read.
+    if (s2c_batch_tokens_.empty()) reaccount_shared();
     reaccount(me);
     if (became_ready) on_me_ready(me, now);
     // Orphan-answer feedback is queued from the decoder callback and encoded
@@ -527,11 +529,11 @@ void Runtime::Impl::flush_remote_closes(MeConn& me) {
     // 8-byte frame header, 4-byte CRC and CBC padding to 16, the encoded frame
     // is exactly 32 bytes. Admitting that size BEFORE encode_close() is what
     // keeps write_seq/CBC atomic: encode_close advances both while encoding.
-    std::vector<detail::ConnId> pending;
-    me.remote_close.consume(pending);
+    remote_close_batch_.clear();
+    me.remote_close.consume(remote_close_batch_);
     // Staged, not written one by one: the whole feedback batch leaves in the
     // flush before the next epoll_wait.
-    for (const auto& id : pending) {
+    for (const auto& id : remote_close_batch_) {
         const auto staged =
             stage_me_close(me, id, detail::consume_remote_close_push_failure_for_test());
         if (staged == MeCloseStage::skipped) {

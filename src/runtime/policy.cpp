@@ -635,8 +635,9 @@ void Runtime::Impl::process_rate_resumes(Time now) {
     // pumping: a held request can immediately create a fresh pause.
     constexpr std::size_t kResumeBatch = 256;
     const auto cutoff = std::exchange(rate_refund_pending_, false) ? Time::max() : now;
-    const auto due = rate_clients_.due(cutoff, kResumeBatch);
-    if (due.empty()) return;
+    rate_clients_.due(cutoff, rate_due_tokens_, kResumeBatch);
+    if (rate_due_tokens_.empty()) return;
+    const auto& due = rate_due_tokens_;
     loop_stats_.rate_resume_scanned += due.size();
     // Offer the budgets in the order the connections began waiting, not in
     // timer order. A shared budget admits the first connection that looks and

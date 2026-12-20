@@ -2108,4 +2108,264 @@ TEST(Crypto, X25519BatchMatchesSingleForVariedSizes) {
   }
 }
 
+TEST(Crypto, AesCbcEncryptMatchesEvpInPlaceDisjointOverlapAndChaining) {
+  std::array<std::uint8_t, 32> key{};
+  std::array<std::uint8_t, 16> iv{};
+  for (std::size_t i = 0; i < key.size(); ++i) key[i] = static_cast<std::uint8_t>(i * 19 + 5);
+  for (std::size_t i = 0; i < iv.size(); ++i) iv[i] = static_cast<std::uint8_t>(i * 7 + 13);
+
+  std::vector<std::uint8_t> plain(16384);
+  for (std::size_t i = 0; i < plain.size(); ++i) {
+    plain[i] = static_cast<std::uint8_t>((i * 41 + 23) & 0xffu);
+  }
+
+  std::vector<std::uint8_t> expected(plain.size());
+  {
+    EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
+    ASSERT_NE(ctx, nullptr);
+    ASSERT_EQ(EVP_EncryptInit_ex(ctx, EVP_aes_256_cbc(), nullptr, key.data(), iv.data()), 1);
+    ASSERT_EQ(EVP_CIPHER_CTX_set_padding(ctx, 0), 1);
+    int out_len = 0;
+    ASSERT_EQ(EVP_EncryptUpdate(ctx, expected.data(), &out_len, plain.data(),
+                                static_cast<int>(plain.size())),
+              1);
+    ASSERT_EQ(out_len, static_cast<int>(plain.size()));
+    EVP_CIPHER_CTX_free(ctx);
+  }
+
+  // In-place multi-call IV chaining.
+  {
+    crypto::AesCbc enc(key, iv);
+    std::vector<std::uint8_t> out = plain;
+    std::size_t off = 0;
+    for (const std::size_t chunk : {16u, 32u, 48u, 128u, 192u, 256u, 1024u, 4096u}) {
+      enc.encrypt(std::span(out).subspan(off, chunk));
+      off += chunk;
+    }
+    enc.encrypt(std::span(out).subspan(off));
+    EXPECT_EQ(out, expected);
+  }
+
+  // Disjoint out-of-place encrypt.
+  {
+    crypto::AesCbc enc(key, iv);
+    std::vector<std::uint8_t> out(plain.size());
+    enc.encrypt(plain, out);
+    EXPECT_EQ(out, expected);
+    EXPECT_THROW(enc.encrypt(plain, std::span(out).first(16)), std::invalid_argument);
+  }
+
+  // Partial overlap (shift left and shift right).
+  {
+    crypto::AesCbc enc(key, iv);
+    std::vector<std::uint8_t> buf(plain.size() + 32);
+    std::copy(plain.begin(), plain.end(), buf.begin() + 32);
+    enc.encrypt(std::span(buf).subspan(32, plain.size()), std::span(buf).subspan(0, plain.size()));
+    EXPECT_EQ(std::vector<std::uint8_t>(buf.begin(),
+                                        buf.begin() + static_cast<std::ptrdiff_t>(plain.size())),
+              expected);
+  }
+  {
+    crypto::AesCbc enc(key, iv);
+    std::vector<std::uint8_t> buf(plain.size() + 32);
+    std::copy(plain.begin(), plain.end(), buf.begin());
+    enc.encrypt(std::span(buf).subspan(0, plain.size()), std::span(buf).subspan(32, plain.size()));
+    EXPECT_EQ(std::vector<std::uint8_t>(buf.begin() + 32, buf.end()), expected);
+  }
+
+  // Move-from and wipe() reject subsequent operations.
+  {
+    crypto::AesCbc a(key, iv);
+    crypto::AesCbc b(std::move(a));
+    std::vector<std::uint8_t> blk(16, 0x11);
+    EXPECT_THROW(a.encrypt(blk), std::runtime_error);
+    b.encrypt(blk);
+    b.wipe();
+    EXPECT_THROW(b.encrypt(blk), std::runtime_error);
+    EXPECT_THROW(b.decrypt(blk), std::runtime_error);
+  }
+}
+
+TEST(Crypto, Sha256AndHmacMidstateMatchOpenSslAcrossBoundaries) {
+  const auto openssl_sha256 = [](std::span<const std::uint8_t> data) {
+    std::array<std::uint8_t, 32> out{};
+    unsigned int len = 0;
+    EXPECT_EQ(EVP_Digest(data.data(), data.size(), out.data(), &len, EVP_sha256(), nullptr), 1);
+    EXPECT_EQ(len, out.size());
+    return out;
+  };
+  const auto openssl_hmac = [](std::span<const std::uint8_t> key,
+                               std::span<const std::uint8_t> data) {
+    std::array<std::uint8_t, 32> hashed_key{};
+    if (key.size() > 64) {
+      unsigned int klen = 0;
+      EXPECT_EQ(EVP_Digest(key.data(), key.size(), hashed_key.data(), &klen, EVP_sha256(), nullptr),
+                1);
+      key = hashed_key;
+    }
+    std::array<std::uint8_t, 64> ipad{};
+    std::array<std::uint8_t, 64> opad{};
+    ipad.fill(0x36);
+    opad.fill(0x5c);
+    for (std::size_t i = 0; i < key.size(); ++i) {
+      ipad[i] = static_cast<std::uint8_t>(ipad[i] ^ key[i]);
+      opad[i] = static_cast<std::uint8_t>(opad[i] ^ key[i]);
+    }
+    std::vector<std::uint8_t> inner_in;
+    inner_in.insert(inner_in.end(), ipad.begin(), ipad.end());
+    inner_in.insert(inner_in.end(), data.begin(), data.end());
+    std::array<std::uint8_t, 32> inner{};
+    unsigned int len = 0;
+    EXPECT_EQ(EVP_Digest(inner_in.data(), inner_in.size(), inner.data(), &len, EVP_sha256(),
+                         nullptr),
+              1);
+    std::array<std::uint8_t, 96> outer_in{};
+    std::copy(opad.begin(), opad.end(), outer_in.begin());
+    std::copy(inner.begin(), inner.end(), outer_in.begin() + 64);
+    std::array<std::uint8_t, 32> out{};
+    EXPECT_EQ(EVP_Digest(outer_in.data(), outer_in.size(), out.data(), &len, EVP_sha256(), nullptr),
+              1);
+    return out;
+  };
+
+  A16 key16{};
+  for (std::size_t i = 0; i < key16.size(); ++i) key16[i] = static_cast<std::uint8_t>(i * 13 + 7);
+  const crypto::HmacSha256Key keyed(key16);
+
+  Bytes buf(4096);
+  for (std::size_t i = 0; i < buf.size(); ++i) buf[i] = static_cast<std::uint8_t>((i * 29 + 3) & 0xffu);
+
+  for (std::size_t sz = 0; sz <= 200; ++sz) {
+    const auto slice = std::span<const std::uint8_t>(buf).first(sz);
+    EXPECT_EQ(crypto::sha256(slice), openssl_sha256(slice)) << "sha256 sz=" << sz;
+    EXPECT_EQ(crypto::hmac_sha256(key16, slice), openssl_hmac(key16, slice)) << "hmac sz=" << sz;
+    EXPECT_EQ(keyed.mac(slice), openssl_hmac(key16, slice)) << "keyed sz=" << sz;
+  }
+  for (const std::size_t sz : {55u, 56u, 63u, 64u, 65u, 119u, 120u, 128u, 1024u, 4096u}) {
+    const auto slice = std::span<const std::uint8_t>(buf).first(sz);
+    EXPECT_EQ(crypto::sha256(slice), openssl_sha256(slice)) << "sha256 sz=" << sz;
+    EXPECT_EQ(keyed.mac(slice), openssl_hmac(key16, slice)) << "keyed sz=" << sz;
+    // Split mac(a, b, c) across block boundaries.
+    const std::size_t s1 = sz / 3;
+    const std::size_t s2 = sz / 2;
+    EXPECT_EQ(keyed.mac(slice.first(s1), slice.subspan(s1, s2 - s1), slice.subspan(s2)),
+              openssl_hmac(key16, slice))
+        << "split sz=" << sz;
+  }
+
+  // Key > 64 bytes.
+  const Bytes long_key(131, 0xaa);
+  const auto sample = std::span<const std::uint8_t>(buf).first(128);
+  EXPECT_EQ(crypto::hmac_sha256(long_key, sample), openssl_hmac(long_key, sample));
+  EXPECT_EQ(crypto::hmac_sha256(long_key, sample.first(55), sample.subspan(55)),
+            openssl_hmac(long_key, sample));
+}
+
+TEST(Crypto, Crc32VpclmulAndIncrementalUpdateMatchReference) {
+  const auto reference = [](std::span<const std::uint8_t> data) {
+    std::uint32_t crc = 0xffffffffu;
+    for (const auto byte : data) {
+      crc ^= byte;
+      for (int bit = 0; bit < 8; ++bit) {
+        crc = (crc >> 1) ^ ((crc & 1u) ? 0xedb88320u : 0u);
+      }
+    }
+    return crc ^ 0xffffffffu;
+  };
+  const auto reference_c = [](std::span<const std::uint8_t> data) {
+    std::uint32_t crc = 0xffffffffu;
+    for (const auto byte : data) {
+      crc ^= byte;
+      for (int bit = 0; bit < 8; ++bit) {
+        crc = (crc >> 1) ^ ((crc & 1u) ? 0x82f63b78u : 0u);
+      }
+    }
+    return crc ^ 0xffffffffu;
+  };
+
+  Bytes storage(131072 + 16);
+  for (std::size_t i = 0; i < storage.size(); ++i) {
+    storage[i] = static_cast<std::uint8_t>((i * 131 + 17) ^ (i >> 5));
+  }
+  const std::array<std::size_t, 16> sizes{
+      0, 1, 7, 16, 63, 64, 127, 128, 129, 255, 256, 257, 384, 1024, 16401, 131072};
+  for (const std::size_t off : {0u, 1u, 3u, 7u, 15u}) {
+    for (const std::size_t sz : sizes) {
+      const auto slice = std::span<const std::uint8_t>(storage).subspan(off, sz);
+      EXPECT_EQ(crypto::crc32(slice), reference(slice)) << "crc32 off=" << off << " sz=" << sz;
+      const std::size_t split = sz / 3;
+      const std::uint32_t inc =
+          crypto::crc32_update(crypto::crc32_update(0, slice.first(split)), slice.subspan(split));
+      EXPECT_EQ(inc, reference(slice)) << "crc32_update off=" << off << " sz=" << sz;
+      const std::uint32_t inc_c =
+          crypto::crc32c_update(crypto::crc32c_update(0, slice.first(split)), slice.subspan(split));
+      EXPECT_EQ(inc_c, reference_c(slice)) << "crc32c_update off=" << off << " sz=" << sz;
+    }
+  }
+}
+
+TEST(Crypto, AesCtrVaesMatchesEvpAcrossTlsRecordsAndRepeatedSmallCalls) {
+  const auto openssl_aes_ctr = [](const A32& key, const A16& iv,
+                                  std::span<const std::uint8_t> in) {
+    std::unique_ptr<EVP_CIPHER_CTX, decltype(&EVP_CIPHER_CTX_free)> ctx(EVP_CIPHER_CTX_new(),
+                                                                        &EVP_CIPHER_CTX_free);
+    EXPECT_NE(ctx, nullptr);
+    EXPECT_EQ(EVP_EncryptInit_ex(ctx.get(), EVP_aes_256_ctr(), nullptr, key.data(), iv.data()), 1);
+    Bytes out(in.size());
+    int out_len = 0;
+    if (!in.empty()) {
+      EXPECT_EQ(EVP_EncryptUpdate(ctx.get(), out.data(), &out_len, in.data(),
+                                  static_cast<int>(in.size())),
+                1);
+      EXPECT_EQ(out_len, static_cast<int>(in.size()));
+    }
+    return out;
+  };
+
+  A32 key{};
+  A16 iv{};
+  for (std::size_t i = 0; i < key.size(); ++i) key[i] = static_cast<std::uint8_t>(i * 3 + 17);
+  for (std::size_t i = 0; i < iv.size(); ++i) iv[i] = static_cast<std::uint8_t>(i * 5 + 1);
+
+  Bytes plain(65536);
+  for (std::size_t i = 0; i < plain.size(); ++i) {
+    plain[i] = static_cast<std::uint8_t>((i * 53 + 11) & 0xffu);
+  }
+
+  for (const std::size_t sz : {0u, 1u, 15u, 16u, 64u, 127u, 128u, 129u, 255u, 256u, 257u, 383u,
+                               384u, 511u, 1024u, 16384u, 16401u, 32802u, 65536u}) {
+    const auto slice = std::span<const std::uint8_t>(plain).first(sz);
+    const Bytes expected = openssl_aes_ctr(key, iv, slice);
+    Bytes in_place(slice.begin(), slice.end());
+    Bytes out_of_place(sz);
+    crypto::AesCtr ctr_in(key, iv);
+    crypto::AesCtr ctr_out(key, iv);
+    ctr_in.apply(in_place);
+    ctr_out.apply(slice, out_of_place);
+    EXPECT_EQ(in_place, expected) << "sz=" << sz;
+    EXPECT_EQ(out_of_place, expected) << "sz=" << sz;
+  }
+
+  // Repeated <= 256 B calls reusing pooled/cached round keys.
+  {
+    const Bytes expected = openssl_aes_ctr(key, iv, std::span<const std::uint8_t>(plain).first(6400));
+    Bytes actual(plain.begin(), plain.begin() + 6400);
+    crypto::AesCtr ctr(key, iv);
+    for (std::size_t off = 0; off < actual.size(); off += 64) {
+      ctr.apply(std::span<std::uint8_t>(actual).subspan(off, 64));
+    }
+    EXPECT_EQ(actual, expected);
+  }
+  // Repeated 16401 B TLS records hitting VAES 8-way + 4-way + VEX tail.
+  {
+    const Bytes expected = openssl_aes_ctr(key, iv, std::span<const std::uint8_t>(plain).first(49203));
+    Bytes actual(plain.begin(), plain.begin() + 49203);
+    crypto::AesCtr ctr(key, iv);
+    for (std::size_t off = 0; off < actual.size(); off += 16401) {
+      ctr.apply(std::span<std::uint8_t>(actual).subspan(off, 16401));
+    }
+    EXPECT_EQ(actual, expected);
+  }
+}
+
 }  // namespace mtdd::protocol

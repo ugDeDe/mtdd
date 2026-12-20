@@ -215,26 +215,28 @@ void Runtime::Impl::finish_eof_clients(Time now, bool force) {
 
 void Runtime::Impl::process_deferred() {
     if (!deferred_closes_.empty()) {
-        auto pending = std::move(deferred_closes_);
-        deferred_closes_.clear();
-        for (const std::uint64_t token : pending) {
-            const auto found = clients_.find(token);
-            if (found == clients_.end()) continue;
-            found->second->deferred = false;
+        deferred_close_batch_.clear();
+        deferred_close_batch_.swap(deferred_closes_);
+        for (const std::uint64_t token : deferred_close_batch_) {
+            Client* client = find_client(token);
+            if (client == nullptr) continue;
+            client->deferred = false;
             close_client(token);
         }
+        deferred_close_batch_.clear();
     }
     if (!deferred_me_failures_.empty()) {
-        auto failures = std::move(deferred_me_failures_);
-        deferred_me_failures_.clear();
+        deferred_me_batch_.clear();
+        deferred_me_batch_.swap(deferred_me_failures_);
         const Time now = Clock::now();
-        for (const std::uint64_t token : failures) {
-            const auto found = me_by_token_.find(token);
-            if (found == me_by_token_.end() || found->second == nullptr) continue;
-            MeConn& me = *found->second;
+        for (const std::uint64_t token : deferred_me_batch_) {
+            MeConn* me_ptr = find_me(token);
+            if (me_ptr == nullptr) continue;
+            MeConn& me = *me_ptr;
             me.failure_deferred = false;
             fail_me(me, now, control::MeEvent::deferred_failure);
         }
+        deferred_me_batch_.clear();
     }
 }
 

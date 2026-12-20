@@ -18,8 +18,7 @@
 namespace mtdd {
 namespace {
 
-detail::IpKey make_ip_key(const protocol::Endpoint& peer) {
-    const auto wire = peer.wire20();
+detail::IpKey make_ip_key(const std::array<std::uint8_t, 20>& wire) noexcept {
     detail::IpKey key{};
     std::copy_n(wire.begin(), key.size(), key.begin());
     return detail::collapse_ip_key(key);
@@ -45,7 +44,7 @@ Runtime::Impl::IpCountResult Runtime::Impl::count_client_unique_ip(
     if (client.metrics == nullptr) return IpCountResult::failure;
     if (client.user_name.empty()) return IpCountResult::failure;
 
-    const detail::IpKey key = make_ip_key(client.peer);
+    const detail::IpKey key = make_ip_key(client.peer_wire);
     {
         auto& shard = shared_->ip_shard_for(key);
         const std::lock_guard lock{shard.mutex};

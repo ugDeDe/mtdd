@@ -55,8 +55,14 @@ using ProcessId = std::array<std::uint8_t, 12>;
 // answer switch to the negotiated mode.
 enum class ChecksumMode { Crc32, Crc32c };
 
+std::uint32_t rpc_crc_update(ChecksumMode mode, std::uint32_t prev,
+                             std::span<const std::uint8_t> data) {
+  return mode == ChecksumMode::Crc32c ? crypto::crc32c_update(prev, data)
+                                      : crypto::crc32_update(prev, data);
+}
+
 std::uint32_t rpc_crc(ChecksumMode mode, std::span<const std::uint8_t> data) {
-  return mode == ChecksumMode::Crc32c ? crypto::crc32c(data) : crypto::crc32(data);
+  return rpc_crc_update(mode, 0, data);
 }
 
 // Telegram's struct process_id is 12 bytes: IPv4, u16 port, u16 pid, u32 utime.
@@ -125,8 +131,8 @@ std::int64_t system_now() {
 }
 
 template <typename Vec>
-void release_if_large(Vec& b) {
-  if (b.capacity() > 64u * 1024u && b.empty()) Vec().swap(b);
+void release_if_large(Vec& b, std::size_t threshold = 64u * 1024u) {
+  if (b.capacity() > threshold && b.empty()) Vec().swap(b);
 }
 
 // Geometric capacity growth with bounded slack so repeated frame appends into a
@@ -146,7 +152,11 @@ void write_u32_le(std::uint8_t* dst, std::uint32_t v) noexcept {
 }
 
 bool tag_nonzero(const AdTag& tag) noexcept {
-  return std::any_of(tag.bytes.begin(), tag.bytes.end(), [](std::uint8_t b) { return b != 0; });
+  std::uint64_t lo = 0;
+  std::uint64_t hi = 0;
+  std::memcpy(&lo, tag.bytes.data(), sizeof(lo));
+  std::memcpy(&hi, tag.bytes.data() + sizeof(lo), sizeof(hi));
+  return (lo | hi) != 0;
 }
 
 std::size_t add_sat(std::size_t a, std::size_t b) {
@@ -564,7 +574,7 @@ struct MiddleEndSession::Impl {
     // Keep only the unconsumed residue; the consumed prefix is dropped at most
     // once per feed and only when it is at least half the buffer.
     compact_plaintext();
-    release_if_large(plaintext);
+    release_if_large(plaintext, 512u * 1024u);
     return Status::NeedMoreData;
   }
 };
@@ -768,49 +778,93 @@ Status MiddleEndSession::encode_client_message(const ConnId& conn_id,
   if (has_tag) flags |= kFlagHasAdTag;
   flags |= (proto_tag == ProtoTag::Secure) ? (kFlagIntermediate | kFlagPad) : kFlagIntermediate;
   if (quick_ack) flags |= kFlagQuickAck;
-  if (payload.size() >= 8 &&
-      std::all_of(payload.begin(), payload.begin() + 8, [](std::uint8_t b) { return b == 0; })) {
-    flags |= kFlagNotEncrypted;
+  if (payload.size() >= 8) {
+    std::uint64_t first8 = 0;
+    std::memcpy(&first8, payload.data(), sizeof(first8));
+    if (first8 == 0) flags |= kFlagNotEncrypted;
   }
 
-  // 56-byte header; with a tag, a 28-byte block (extra_size + TL_PROXY_TAG +
+  // 64-byte frame+RPC header (len + seq + type + flags + conn_id + peer +
+  // advertised); with a tag, a 28-byte block (extra_size + TL_PROXY_TAG +
   // 16-byte tag + padding) follows. Without a tag the whole block, including
   // its extra_size field, is omitted.
-  const std::size_t overhead = (has_tag ? 84u : 56u) + 12u;
+  const std::size_t hdr_len = has_tag ? 92u : 64u;
+  const std::size_t overhead = hdr_len + 4u;
   if (s.cfg.max_frame < overhead || payload.size() > s.cfg.max_frame - overhead) {
     return s.local_error("client payload exceeds ME frame limit");
   }
 
-  // Encode the ME frame straight into the caller's output vector. The previous
-  // implementation built an `rpc` payload, copied it into `frame`, encrypted
-  // `frame`, and copied that into `to_me`; the layered copies are gone and only
-  // the appended tail is encrypted in place.
+  // Encode header straight into `to_me`, compute CRC incrementally over
+  // header || payload, and encrypt aligned payload blocks out-of-place
+  // straight from `payload` into `to_me` (skipping the append memcpy pass).
   const std::size_t total = overhead + payload.size();  // len + seq + rpc + crc
   const std::size_t padded = (total + 15u) & ~std::size_t{15};
   const std::size_t start = to_me.size();
   reserve_growing(to_me, start + padded);
-  put32(to_me, static_cast<std::uint32_t>(total));
-  put32(to_me, static_cast<std::uint32_t>(s.write_seq));
-  put32(to_me, kRpcProxyReq);
-  put32(to_me, flags);
-  to_me.insert(to_me.end(), conn_id.begin(), conn_id.end());
-  append(to_me, peer_wire);
-  append(to_me, s.advertised_wire);
+  to_me.resize(start + padded);
+  std::uint8_t* const dst = to_me.data() + start;
+
+  write_u32_le(dst + 0, static_cast<std::uint32_t>(total));
+  write_u32_le(dst + 4, static_cast<std::uint32_t>(s.write_seq));
+  write_u32_le(dst + 8, kRpcProxyReq);
+  write_u32_le(dst + 12, flags);
+  std::memcpy(dst + 16, conn_id.data(), 8);
+  std::memcpy(dst + 24, peer_wire.data(), 20);
+  std::memcpy(dst + 44, s.advertised_wire.data(), 20);
   if (has_tag) {
-    put32(to_me, 24);  // extra_size: TL_PROXY_TAG block
-    put32(to_me, kTlProxyTag);
-    to_me.push_back(16);  // TL string length
-    to_me.insert(to_me.end(), request_tag.bytes.begin(), request_tag.bytes.end());
-    to_me.insert(to_me.end(), {0, 0, 0});  // 4-byte alignment
+    write_u32_le(dst + 64, 24);  // extra_size: TL_PROXY_TAG block
+    write_u32_le(dst + 68, kTlProxyTag);
+    dst[72] = 16;  // TL string length
+    std::memcpy(dst + 73, request_tag.bytes.data(), 16);
+    dst[89] = 0;
+    dst[90] = 0;
+    dst[91] = 0;
   }
-  append(to_me, payload);
-  put32(to_me, rpc_crc(s.crc_mode, std::span<const std::uint8_t>(to_me).subspan(start)));
-  while (to_me.size() - start < padded) put32(to_me, 4);
+
+  const std::uint32_t crc =
+      rpc_crc_update(s.crc_mode, rpc_crc_update(s.crc_mode, 0, std::span<const std::uint8_t>(dst, hdr_len)),
+                     payload);
+
   try {
-    s.encryptor->encrypt(std::span<std::uint8_t>(to_me).subspan(start));
+    const std::size_t hdr_aligned = hdr_len & ~std::size_t{15};
+    const std::size_t hdr_rem = hdr_len - hdr_aligned;
+    s.encryptor->encrypt(std::span<std::uint8_t>(dst, hdr_aligned));
+
+    std::size_t payload_off = 0;
+    std::size_t dst_body_off = hdr_aligned;
+    if (hdr_rem != 0) {
+      // With an ad tag, hdr_len == 92 (hdr_aligned == 80, hdr_rem == 12).
+      // Bridge the last 12 header bytes with the first 4 payload bytes.
+      std::array<std::uint8_t, 16> bridge{};
+      std::memcpy(bridge.data(), dst + hdr_aligned, hdr_rem);
+      std::memcpy(bridge.data() + hdr_rem, payload.data(), 16u - hdr_rem);
+      s.encryptor->encrypt(bridge, std::span<std::uint8_t>(dst + hdr_aligned, 16));
+      crypto::secure_zero(bridge);
+      payload_off = 16u - hdr_rem;
+      dst_body_off += 16u;
+    }
+
+    const auto payload_rem = payload.subspan(payload_off);
+    const std::size_t body_aligned = payload_rem.size() & ~std::size_t{15};
+    if (body_aligned != 0) {
+      s.encryptor->encrypt(payload_rem.first(body_aligned),
+                           std::span<std::uint8_t>(dst + dst_body_off, body_aligned));
+    }
+
+    // payload_rem.size() - body_aligned is in {0, 4, 8, 12}, so adding the
+    // 4-byte CRC and 0..12 bytes of u32(4) padding always yields 16 bytes.
+    const auto tail_p = payload_rem.subspan(body_aligned);
+    std::array<std::uint8_t, 16> tail_blk;
+    if (!tail_p.empty()) std::memcpy(tail_blk.data(), tail_p.data(), tail_p.size());
+    write_u32_le(tail_blk.data() + tail_p.size(), crc);
+    for (std::size_t k = tail_p.size() + 4; k < 16; k += 4) {
+      write_u32_le(tail_blk.data() + k, 4);
+    }
+    s.encryptor->encrypt(tail_blk, std::span<std::uint8_t>(dst + padded - 16, 16));
+    crypto::secure_zero(tail_blk);
   } catch (...) {
-    // Unrecoverable EVP failure: wipe the half-written frame (header, payload,
-    // CRC, padding) and mark the shared session Failed before rethrowing.
+    // Unrecoverable cipher failure: wipe the half-written frame (header,
+    // payload, CRC, padding) and mark the shared session Failed before rethrowing.
     crypto::secure_zero(std::span<std::uint8_t>(to_me).subspan(start));
     to_me.resize(start);
     s.fail("ME cipher failure");

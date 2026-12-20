@@ -55,7 +55,7 @@ std::size_t TransportDecoder::retained_bytes() const { return buffer_.capacity()
 void TransportDecoder::release_idle() {
   if (buffer_.empty()) {
     buffer_.clear();
-    if (buffer_.capacity() != 0) Bytes().swap(buffer_);
+    if (buffer_.capacity() != 0) UninitBytes().swap(buffer_);
   }
 }
 

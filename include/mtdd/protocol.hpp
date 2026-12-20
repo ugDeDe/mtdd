@@ -18,6 +18,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <new>
@@ -165,6 +166,7 @@ std::array<std::uint8_t, 32> hmac_sha256(std::span<const std::uint8_t> key,
                                         std::span<const std::uint8_t> prefix,
                                         std::span<const std::uint8_t> data);
 std::uint32_t crc32(std::span<const std::uint8_t> data);
+std::uint32_t crc32_update(std::uint32_t prev, std::span<const std::uint8_t> data);
 
 // HMAC-SHA256 with a fixed 16-byte key whose inner/outer pad blocks are
 // pre-XORed once and stored inline. mac() hashes through a thread-local digest
@@ -186,8 +188,8 @@ class HmacSha256Key {
   std::span<const std::uint8_t, 16> key() const noexcept { return key_; }
 
  private:
-  std::array<std::uint8_t, 64> ipad_{};
-  std::array<std::uint8_t, 64> opad_{};
+  std::array<std::uint32_t, 8> ipad_state_{};
+  std::array<std::uint32_t, 8> opad_state_{};
   std::array<std::uint8_t, 16> key_{};
   bool valid_{false};
 };
@@ -198,6 +200,7 @@ class HmacSha256Key {
 // binary stays portable x86-64 because only this function is compiled for
 // sse4.2, not the translation unit.
 std::uint32_t crc32c(std::span<const std::uint8_t> data);
+std::uint32_t crc32c_update(std::uint32_t prev, std::span<const std::uint8_t> data);
 // Portable slicing-by-8 CRC-32C. Exposed so tests can cross-check the selected
 // (possibly hardware) path against it on the same machine; production code
 // should call crc32c().
@@ -261,6 +264,8 @@ class AesCbc {
   AesCbc& operator=(const AesCbc&) = delete;
 
   void encrypt(std::span<std::uint8_t> data);  // data.size() % 16 == 0
+  // Encrypts src into dst (both 16-byte aligned, src.size() == dst.size()).
+  void encrypt(std::span<const std::uint8_t> src, std::span<std::uint8_t> dst);
   void decrypt(std::span<std::uint8_t> data);
   // Decrypts src into dst (both 16-byte aligned, src.size() == dst.size()).
   // Separate buffers let callers append plaintext straight into the tail of a
@@ -272,11 +277,11 @@ class AesCbc {
   void ensure(int requested);
 
   ::evp_cipher_ctx_st* ctx_{nullptr};
-  alignas(16) std::array<std::uint8_t, 240> dec_round_keys_{};
+  alignas(16) std::array<std::uint8_t, 240> round_keys_{};
   std::array<std::uint8_t, 32> key_{};
   std::array<std::uint8_t, 16> iv_{};
-  int mode_{0};  // 0 = uninitialised, 1 = encrypt, 2 = decrypt
-  bool use_hw_dec_{false};
+  int mode_{0};  // -1 = moved-from/wiped, 0 = uninitialised, 1 = encrypt, 2 = decrypt
+  bool use_hw_{false};
 };
 
 }  // namespace crypto
@@ -807,7 +812,14 @@ class TransportDecoder {
     return len % 4 == 0;
   }
 
-  Bytes buffer_;
+  static void reserve_buffer_growing(UninitBytes& b, std::size_t needed) {
+    if (needed <= b.capacity()) return;
+    constexpr std::size_t kMaxSlack = 128u * 1024u;
+    const std::size_t grown = b.capacity() + b.capacity() / 2;
+    b.reserve(std::max(needed, std::min(grown, needed + kMaxSlack)));
+  }
+
+  UninitBytes buffer_;
   std::uint32_t max_message_;
   ProtoTag tag_;
   bool failed_{false};
@@ -821,7 +833,10 @@ Status TransportDecoder::feed_each(std::span<const std::uint8_t> wire, Callback&
   if (!buffer_.empty() && !wire.empty()) {
     if (buffer_.size() < 4) {
       const std::size_t take = std::min(4u - buffer_.size(), wire.size());
-      buffer_.insert(buffer_.end(), wire.begin(), wire.begin() + static_cast<std::ptrdiff_t>(take));
+      const std::size_t old = buffer_.size();
+      reserve_buffer_growing(buffer_, old + take);
+      buffer_.resize(old + take);
+      std::memcpy(buffer_.data() + old, wire.data(), take);
       wire = wire.subspan(take);
       if (buffer_.size() < 4) return Status::NeedMoreData;
     }
@@ -833,7 +848,10 @@ Status TransportDecoder::feed_each(std::span<const std::uint8_t> wire, Callback&
     }
     const std::size_t need = 4u + len - buffer_.size();
     const std::size_t take = std::min(need, wire.size());
-    buffer_.insert(buffer_.end(), wire.begin(), wire.begin() + static_cast<std::ptrdiff_t>(take));
+    const std::size_t old = buffer_.size();
+    reserve_buffer_growing(buffer_, old + take);
+    buffer_.resize(old + take);
+    std::memcpy(buffer_.data() + old, wire.data(), take);
     wire = wire.subspan(take);
     if (buffer_.size() < 4u + len) return Status::NeedMoreData;
 
@@ -846,7 +864,7 @@ Status TransportDecoder::feed_each(std::span<const std::uint8_t> wire, Callback&
     on_message(std::span<const std::uint8_t>(buffer_).subspan(4, keep), quick_ack);
     emitted = true;
     buffer_.clear();
-    if (buffer_.capacity() > 64u * 1024u) Bytes().swap(buffer_);
+    if (buffer_.capacity() > 512u * 1024u) UninitBytes().swap(buffer_);
   }
 
   if (buffer_.empty()) {
@@ -856,7 +874,9 @@ Status TransportDecoder::feed_each(std::span<const std::uint8_t> wire, Callback&
       const std::size_t len = word & 0x7fffffffu;
       if (len == 0 || len > max_message_) {
         failed_ = true;
-        buffer_.assign(wire.begin() + static_cast<std::ptrdiff_t>(pos), wire.end());
+        const std::size_t rem = wire.size() - pos;
+        buffer_.resize(rem);
+        std::memcpy(buffer_.data(), wire.data() + pos, rem);
         return Status::ProtocolError;
       }
       if (wire.size() - pos - 4 < len) break;
@@ -864,7 +884,9 @@ Status TransportDecoder::feed_each(std::span<const std::uint8_t> wire, Callback&
       std::size_t keep = 0;
       if (!payload_keep_length(len, keep)) {
         failed_ = true;
-        buffer_.assign(wire.begin() + static_cast<std::ptrdiff_t>(pos), wire.end());
+        const std::size_t rem = wire.size() - pos;
+        buffer_.resize(rem);
+        std::memcpy(buffer_.data(), wire.data() + pos, rem);
         return Status::ProtocolError;
       }
       const bool quick_ack = (word & 0x80000000u) != 0;
@@ -873,7 +895,10 @@ Status TransportDecoder::feed_each(std::span<const std::uint8_t> wire, Callback&
       pos += 4u + len;
     }
     if (pos < wire.size()) {
-      buffer_.assign(wire.begin() + static_cast<std::ptrdiff_t>(pos), wire.end());
+      const std::size_t rem = wire.size() - pos;
+      reserve_buffer_growing(buffer_, rem);
+      buffer_.resize(rem);
+      std::memcpy(buffer_.data(), wire.data() + pos, rem);
     }
   }
 

@@ -1113,8 +1113,10 @@ TEST(MiddleEnd, PipelinedHandshakeAnswerAndEncryptedFrame) {
 }
 
 TEST(MiddleEnd, RetainedBytesReleaseAfterDrain) {
-  auto r = make_ready(300000);
-  Bytes data(100000, 0x5a);
+  // Active streaming buffers up to 512 KiB stay warm to avoid per-read
+  // mmap/munmap churn; genuinely larger payloads are released once drained.
+  auto r = make_ready(700000);
+  Bytes data(600000, 0x5a);
   Bytes ans = cat({from_hex("0dda0344"), le32(0), Bytes(kConnId.begin(), kConnId.end()), data});
   std::vector<std::uint8_t> to_me;
   ASSERT_EQ(r.session->feed(me_encrypted_frame(*r.read_enc, 0, ans), to_me), Status::Ok);
@@ -1123,8 +1125,8 @@ TEST(MiddleEnd, RetainedBytesReleaseAfterDrain) {
   EXPECT_EQ(sink->data[0].payload.size(), data.size());
   EXPECT_LT(r.session->retained_bytes(), 70u * 1024u);
 
-  TransportDecoder dec({ProtoTag::Secure, 200000});
-  Bytes big(100000, 0x42);
+  TransportDecoder dec({ProtoTag::Secure, 700000});
+  Bytes big(600000, 0x42);
   std::vector<TransportDecoder::Message> msgs;
   ASSERT_EQ(dec.feed(cat({le32(static_cast<std::uint32_t>(big.size())), big}), msgs), Status::Ok);
   ASSERT_EQ(msgs.size(), 1u);

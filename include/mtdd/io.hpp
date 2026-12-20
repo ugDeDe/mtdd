@@ -111,6 +111,7 @@ public:
 
     /// @param max_bytes hard upper bound on pending (unsent) payload bytes.
     explicit ByteQueue(std::size_t max_bytes) noexcept : max_bytes_(max_bytes) {}
+    ~ByteQueue() noexcept;
 
     ByteQueue(const ByteQueue&) = delete;
     ByteQueue& operator=(const ByteQueue&) = delete;
