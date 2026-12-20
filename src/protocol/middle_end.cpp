@@ -705,6 +705,26 @@ Status MiddleEndSession::feed(std::span<const std::uint8_t> wire, std::vector<st
   if (pending > limit) return s.fail("ME ciphertext buffering limit");
 
   bool decrypted = false;
+  // Keep small frames cache-local without paying a separate CBC call for
+  // every header and body. A validated large frame can consume its remaining
+  // blocks together instead of growing the buffer one window at a time.
+  constexpr std::size_t kWindow = 16u * 1024u;
+  while (!entered_nonce && s.state == State::Ready && wire.size() > kWindow) {
+    std::size_t take = kWindow;
+    const auto pending_plain = std::span<const std::uint8_t>(s.plaintext).subspan(s.plaintext_pos);
+    if (pending_plain.size() >= 4) {
+      const std::size_t len = rd32(pending_plain, 0);
+      if (len > pending_plain.size() && len <= s.cfg.max_frame) {
+        take = std::max(take, len - pending_plain.size());
+      }
+    }
+    if (take >= wire.size()) break;
+    const auto dst = s.decrypt_available(wire.first(take), decrypted);
+    if (dst != Status::Ok) return dst;
+    const auto st = s.process_encrypted_frames(to_me);
+    if (st != Status::NeedMoreData) return st;
+    wire = wire.subspan(take);
+  }
   const auto dst =
       s.decrypt_available(entered_nonce ? std::span<const std::uint8_t>() : wire, decrypted);
   if (dst != Status::Ok) return dst;

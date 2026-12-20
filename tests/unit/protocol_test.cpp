@@ -2092,7 +2092,44 @@ TEST(Crypto, AesCbcDecryptMatchesEvpInPlaceDisjointOverlapAndChaining) {
 }
 
 TEST(Crypto, X25519BatchMatchesSingleForVariedSizes) {
-  for (const std::size_t count : {0u, 1u, 32u, 33u, 64u}) {
+  // RFC 7748 §6.1 scalar -> public key vector.
+  const auto rfc_priv = arr<32>(
+      from_hex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a"));
+  const auto rfc_pub = arr<32>(
+      from_hex("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"));
+  EXPECT_EQ(crypto::x25519_public_key(rfc_priv), rfc_pub);
+
+  // Edge keys: RFC vector, all-0x00, all-0xFF, digits hitting ±8 and 0 across positions.
+  std::vector<std::array<std::uint8_t, 32>> edge_priv;
+  edge_priv.push_back(rfc_priv);
+  std::array<std::uint8_t, 32> z{};
+  edge_priv.push_back(z);
+  std::array<std::uint8_t, 32> ff{};
+  ff.fill(0xffu);
+  edge_priv.push_back(ff);
+  std::array<std::uint8_t, 32> alt88{};
+  alt88.fill(0x88u);
+  edge_priv.push_back(alt88);
+  std::array<std::uint8_t, 32> alt08{};
+  alt08.fill(0x08u);
+  edge_priv.push_back(alt08);
+  std::array<std::uint8_t, 32> alt7f{};
+  alt7f.fill(0x7fu);
+  edge_priv.push_back(alt7f);
+  std::array<std::uint8_t, 32> alt80{};
+  alt80.fill(0x80u);
+  edge_priv.push_back(alt80);
+  std::array<std::uint8_t, 32> high_only{};
+  high_only[31] = 0x40u;
+  edge_priv.push_back(high_only);
+  std::vector<std::array<std::uint8_t, 32>> edge_pub(edge_priv.size());
+  crypto::x25519_public_key_batch(edge_priv, edge_pub);
+  EXPECT_EQ(edge_pub[0], rfc_pub);
+  for (std::size_t i = 0; i < edge_priv.size(); ++i) {
+    EXPECT_EQ(edge_pub[i], crypto::x25519_public_key(edge_priv[i])) << "edge i=" << i;
+  }
+
+  for (const std::size_t count : {0u, 1u, 2u, 3u, 4u, 5u, 7u, 8u, 31u, 32u, 33u, 64u, 65u}) {
     std::vector<std::array<std::uint8_t, 32>> priv(count);
     std::vector<std::array<std::uint8_t, 32>> pub_batch(count);
     for (std::size_t i = 0; i < count; ++i) {
@@ -2104,6 +2141,84 @@ TEST(Crypto, X25519BatchMatchesSingleForVariedSizes) {
     for (std::size_t i = 0; i < count; ++i) {
       EXPECT_EQ(pub_batch[i], crypto::x25519_public_key(priv[i]))
           << "count=" << count << " i=" << i;
+    }
+  }
+
+  // 10,000 pseudorandom keys cross-checked against the scalar path.
+  constexpr std::size_t kMany = 10000;
+  std::mt19937_64 rng(0x25519a4cULL);
+  std::vector<std::array<std::uint8_t, 32>> many_priv(kMany);
+  std::vector<std::array<std::uint8_t, 32>> many_pub(kMany);
+  for (std::size_t i = 0; i < kMany; ++i) {
+    for (std::size_t w = 0; w < 4; ++w) {
+      const std::uint64_t val = rng();
+      std::memcpy(many_priv[i].data() + w * 8, &val, 8);
+    }
+  }
+  crypto::x25519_public_key_batch(many_priv, many_pub);
+  for (std::size_t i = 0; i < kMany; ++i) {
+    ASSERT_EQ(many_pub[i], crypto::x25519_public_key(many_priv[i])) << "many i=" << i;
+  }
+}
+
+TEST(Crypto, AesCbcDecryptWideVaesSizesMatchOpenSsl) {
+  std::array<std::uint8_t, 32> key{};
+  std::array<std::uint8_t, 16> iv{};
+  for (std::size_t i = 0; i < key.size(); ++i) key[i] = static_cast<std::uint8_t>(i * 23 + 3);
+  for (std::size_t i = 0; i < iv.size(); ++i) iv[i] = static_cast<std::uint8_t>(i * 29 + 7);
+
+  constexpr std::size_t kMaxSize = 4096;
+  Bytes plain(kMaxSize);
+  for (std::size_t i = 0; i < plain.size(); ++i) {
+    plain[i] = static_cast<std::uint8_t>((i * 73 + 41) & 0xffu);
+  }
+  Bytes cipher(kMaxSize);
+  {
+    std::unique_ptr<EVP_CIPHER_CTX, decltype(&EVP_CIPHER_CTX_free)> ctx(EVP_CIPHER_CTX_new(),
+                                                                        &EVP_CIPHER_CTX_free);
+    ASSERT_NE(ctx, nullptr);
+    ASSERT_EQ(EVP_EncryptInit_ex(ctx.get(), EVP_aes_256_cbc(), nullptr, key.data(), iv.data()), 1);
+    ASSERT_EQ(EVP_CIPHER_CTX_set_padding(ctx.get(), 0), 1);
+    int out_len = 0;
+    ASSERT_EQ(EVP_EncryptUpdate(ctx.get(), cipher.data(), &out_len, plain.data(),
+                                static_cast<int>(plain.size())),
+              1);
+    ASSERT_EQ(out_len, static_cast<int>(plain.size()));
+  }
+
+  for (std::size_t sz = 0; sz <= kMaxSize; sz += 16) {
+    const auto c_slice = std::span<const std::uint8_t>(cipher).first(sz);
+    const auto p_slice = std::span<const std::uint8_t>(plain).first(sz);
+    Bytes in_place(c_slice.begin(), c_slice.end());
+    Bytes out_of_place(sz, 0xaa);
+    crypto::AesCbc dec_in(key, iv);
+    crypto::AesCbc dec_out(key, iv);
+    dec_in.decrypt(in_place);
+    dec_out.decrypt(c_slice, out_of_place);
+    ASSERT_EQ(in_place.size(), p_slice.size()) << "sz=" << sz;
+    ASSERT_TRUE(std::equal(in_place.begin(), in_place.end(), p_slice.begin())) << "in sz=" << sz;
+    ASSERT_TRUE(std::equal(out_of_place.begin(), out_of_place.end(), p_slice.begin()))
+        << "out sz=" << sz;
+  }
+}
+
+TEST(Crypto, Crc32cHybridVpclmulMatchesPortableAcrossThresholdsAndAlignments) {
+  std::mt19937 rng(0x48594232u);
+  Bytes storage(131072 + 16);
+  for (auto& byte : storage) byte = static_cast<std::uint8_t>(rng());
+  const std::array<std::size_t, 31> sizes{
+      0,    1,    7,     15,    16,    63,    64,    127,   128,   129,
+      255,  256,  511,   1007,  1008,  1023,  1024,  1025,  1151,  1184,
+      2048, 4096, 16384, 16401, 32768, 65535, 65536, 65537, 65663, 65664, 131072};
+  for (std::size_t off = 0; off < 16; ++off) {
+    for (const std::size_t sz : sizes) {
+      const auto slice = std::span<const std::uint8_t>(storage).subspan(off, sz);
+      const std::uint32_t expected = crypto::crc32c_portable(slice);
+      ASSERT_EQ(crypto::crc32c(slice), expected) << "off=" << off << " sz=" << sz;
+      const std::size_t split = sz / 3;
+      const std::uint32_t inc =
+          crypto::crc32c_update(crypto::crc32c_update(0, slice.first(split)), slice.subspan(split));
+      ASSERT_EQ(inc, expected) << "inc off=" << off << " sz=" << sz;
     }
   }
 }

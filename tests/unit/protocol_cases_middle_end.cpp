@@ -1133,6 +1133,31 @@ TEST(MiddleEnd, RetainedBytesReleaseAfterDrain) {
   EXPECT_LT(dec.retained_bytes(), 70u * 1024u);
 }
 
+TEST(MiddleEnd, CoalescedSmallFramesKeepOnlyWindowSizedStorage) {
+  auto r = make_ready();
+  Bytes batch;
+  for (int i = 0; i < 256; ++i) {
+    const auto payload = cat({from_hex("0dda0344"), le32(0), Bytes(kConnId.begin(), kConnId.end()),
+                              Bytes(1000, static_cast<std::uint8_t>(i))});
+    const auto frame = me_encrypted_frame(*r.read_enc, i, payload);
+    batch.insert(batch.end(), frame.begin(), frame.end());
+  }
+  // Split inside a cipher block at both ends, with frames straddling windows.
+  const std::span<const std::uint8_t> wire(batch);
+  Bytes out;
+  ASSERT_EQ(r.session->feed(wire.first(7), out), Status::NeedMoreData);
+  ASSERT_EQ(r.session->feed(wire.subspan(7, wire.size() - 10), out), Status::Ok);
+  auto* sink = dynamic_cast<TestSink*>(r.session->sink());
+  ASSERT_NE(sink, nullptr);
+  ASSERT_EQ(sink->data.size(), 255u);
+  ASSERT_EQ(r.session->feed(wire.last(3), out), Status::Ok);
+  ASSERT_EQ(sink->data.size(), 256u);
+  for (std::size_t i = 0; i < sink->data.size(); ++i) {
+    EXPECT_EQ(sink->data[i].payload, Bytes(1000, static_cast<std::uint8_t>(i)));
+  }
+  EXPECT_LT(r.session->retained_bytes(), 70u * 1024u);
+}
+
 TEST(MiddleEnd, NearMaxFrameTailPlusNextFrameBatch) {
   auto r = make_ready(4096);
   Bytes big(4068, 0x11);  // RPC_PROXY_ANS payload 16 + 4068 = 4084; frame = 4096

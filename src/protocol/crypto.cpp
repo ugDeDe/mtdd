@@ -1871,8 +1871,43 @@ bool cpu_has_sse42() {
 }
 
 #if defined(__x86_64__)
-// CRC-32C (0x1EDC6F41) via 256-bit VPCLMULQDQ folding (128 bytes/iter) with
-// hardware _mm_crc32_u64/u8 finalization. Precondition: data.size() >= 128.
+// Precomputed GF(2) matrices applying 2^k zero bytes to a CRC-32C state.
+const std::array<std::array<std::uint32_t, 32>, 32>& crc32c_pow2_ops() {
+  static const auto ops = [] {
+    std::array<std::array<std::uint32_t, 32>, 32> table{};
+    crc32c_zeros_op(table[0].data(), 1);
+    for (std::size_t k = 1; k < table.size(); ++k) {
+      gf2_matrix_square(table[k].data(), table[k - 1].data());
+    }
+    return table;
+  }();
+  return ops;
+}
+
+__attribute__((target("avx2"))) std::uint32_t crc32c_shift_by(std::uint32_t crc,
+                                                             std::size_t len) noexcept {
+  const auto& ops = crc32c_pow2_ops();
+  std::size_t k = 0;
+  while (len != 0 && k < ops.size()) {
+    if ((len & 1u) != 0) {
+      // A fixed trip count lets the compiler vectorize this reduction and
+      // avoids unpredictable branches on bits of the running checksum.
+      std::uint32_t shifted = 0;
+      for (unsigned bit = 0; bit < 32; ++bit) {
+        shifted ^= ops[k][bit] & (0u - ((crc >> bit) & 1u));
+      }
+      crc = shifted;
+    }
+    len >>= 1;
+    ++k;
+  }
+  return crc;
+}
+
+// CRC-32C (0x1EDC6F41) via hybrid 256-bit VPCLMULQDQ folding (128 B/iter)
+// interleaved with 3-way parallel hardware _mm_crc32_u64 (48 B/iter) for
+// large inputs. For shorter ones the cost of combining the streams exceeds
+// the gain. Precondition: data.size() >= 128.
 __attribute__((target("vpclmulqdq,avx2,pclmul,sse4.2"))) std::uint32_t crc32c_vpclmul(
     std::uint32_t prev, std::span<const std::uint8_t> data) noexcept {
   const std::uint8_t* p = data.data();
@@ -1891,30 +1926,82 @@ __attribute__((target("vpclmulqdq,avx2,pclmul,sse4.2"))) std::uint32_t crc32c_vp
   x0 = _mm256_xor_si256(
       x0, _mm256_set_epi64x(0, 0, 0, static_cast<long long>(static_cast<std::uint32_t>(~prev))));
 
+  constexpr std::size_t kHybridThreshold = 64u * 1024u;
+  constexpr std::size_t kHybridMaxLen = std::size_t{1} << 30;
   std::size_t off = 128;
-  while (n - off >= 128) {
-    x0 = crc_fold256_vpclmul(x0, k1024, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + off)));
-    x1 = crc_fold256_vpclmul(x1, k1024, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + off + 32)));
-    x2 = crc_fold256_vpclmul(x2, k1024, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + off + 64)));
-    x3 = crc_fold256_vpclmul(x3, k1024, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + off + 96)));
-    off += 128;
-  }
-  x2 = crc_fold256_vpclmul(x0, k512, x2);
-  x3 = crc_fold256_vpclmul(x1, k512, x3);
-  x3 = crc_fold256_vpclmul(x2, k256, x3);
-
-  __m128i y = crc32_fold128(_mm256_castsi256_si128(x3), k128, _mm256_extracti128_si256(x3, 1));
-  while (n - off >= 16) {
-    y = crc32_fold128(y, k128, _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + off)));
-    off += 16;
-  }
   std::uint64_t c = 0;
-  c = _mm_crc32_u64(c, static_cast<std::uint64_t>(_mm_cvtsi128_si64(y)));
-  c = _mm_crc32_u64(c, static_cast<std::uint64_t>(_mm_extract_epi64(y, 1)));
+
+  if (n >= kHybridThreshold && n <= kHybridMaxLen) {
+    // Interleave 128 B/iter on VPCLMUL with 3 * 16 = 48 B/iter on integer CRC32Q.
+    // Total covered: [0, vp_len) via VPCLMUL, [vp_len, vp_len + int_len) via 3-way crc32q.
+    const std::size_t iters = (n - 128) / 176;
+    const std::size_t vp_len = 128 + 128 * iters;
+    const std::size_t int_seg = 16 * iters;
+    const std::size_t int_len = 3 * int_seg;
+    const std::uint8_t* pv = p + 128;
+    const std::uint8_t* pi0 = p + vp_len;
+    const std::uint8_t* pi1 = p + vp_len + int_seg;
+    const std::uint8_t* pi2 = p + vp_len + 2 * int_seg;
+    std::uint64_t c0 = 0;
+    std::uint64_t c1 = 0;
+    std::uint64_t c2 = 0;
+
+    for (std::size_t i = 0; i < iters; ++i) {
+      x0 = crc_fold256_vpclmul(x0, k1024, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pv + 0)));
+      c0 = _mm_crc32_u64(c0, load_u64(pi0 + 0));
+      c1 = _mm_crc32_u64(c1, load_u64(pi1 + 0));
+      c2 = _mm_crc32_u64(c2, load_u64(pi2 + 0));
+      x1 = crc_fold256_vpclmul(x1, k1024, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pv + 32)));
+      x2 = crc_fold256_vpclmul(x2, k1024, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pv + 64)));
+      c0 = _mm_crc32_u64(c0, load_u64(pi0 + 8));
+      c1 = _mm_crc32_u64(c1, load_u64(pi1 + 8));
+      c2 = _mm_crc32_u64(c2, load_u64(pi2 + 8));
+      x3 = crc_fold256_vpclmul(x3, k1024, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pv + 96)));
+      pv += 128;
+      pi0 += 16;
+      pi1 += 16;
+      pi2 += 16;
+    }
+
+    x2 = crc_fold256_vpclmul(x0, k512, x2);
+    x3 = crc_fold256_vpclmul(x1, k512, x3);
+    x3 = crc_fold256_vpclmul(x2, k256, x3);
+
+    const __m128i y =
+        crc32_fold128(_mm256_castsi256_si128(x3), k128, _mm256_extracti128_si256(x3, 1));
+    std::uint64_t c_vp = 0;
+    c_vp = _mm_crc32_u64(c_vp, static_cast<std::uint64_t>(_mm_cvtsi128_si64(y)));
+    c_vp = _mm_crc32_u64(c_vp, static_cast<std::uint64_t>(_mm_extract_epi64(y, 1)));
+
+    std::uint32_t c_int = crc32c_shift_by(static_cast<std::uint32_t>(c0), int_seg) ^
+                          static_cast<std::uint32_t>(c1);
+    c_int = crc32c_shift_by(c_int, int_seg) ^ static_cast<std::uint32_t>(c2);
+    c = static_cast<std::uint64_t>(
+        crc32c_shift_by(static_cast<std::uint32_t>(c_vp), int_len) ^ c_int);
+    off = vp_len + int_len;
+  } else {
+    while (n - off >= 128) {
+      x0 = crc_fold256_vpclmul(x0, k1024, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + off)));
+      x1 = crc_fold256_vpclmul(x1, k1024, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + off + 32)));
+      x2 = crc_fold256_vpclmul(x2, k1024, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + off + 64)));
+      x3 = crc_fold256_vpclmul(x3, k1024, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + off + 96)));
+      off += 128;
+    }
+    x2 = crc_fold256_vpclmul(x0, k512, x2);
+    x3 = crc_fold256_vpclmul(x1, k512, x3);
+    x3 = crc_fold256_vpclmul(x2, k256, x3);
+
+    __m128i y = crc32_fold128(_mm256_castsi256_si128(x3), k128, _mm256_extracti128_si256(x3, 1));
+    while (n - off >= 16) {
+      y = crc32_fold128(y, k128, _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + off)));
+      off += 16;
+    }
+    c = _mm_crc32_u64(c, static_cast<std::uint64_t>(_mm_cvtsi128_si64(y)));
+    c = _mm_crc32_u64(c, static_cast<std::uint64_t>(_mm_extract_epi64(y, 1)));
+  }
+
   while (n - off >= 8) {
-    std::uint64_t w = 0;
-    std::memcpy(&w, p + off, sizeof(w));
-    c = _mm_crc32_u64(c, w);
+    c = _mm_crc32_u64(c, load_u64(p + off));
     off += 8;
   }
   std::uint32_t crc = static_cast<std::uint32_t>(c);
@@ -2368,10 +2455,64 @@ __attribute__((target("vaes,avx2,aes,sse2"))) void aes256_cbc_decrypt_vaes(
   __m128i prev = _mm_loadu_si128(reinterpret_cast<const __m128i*>(iv));
   std::size_t off = 0;
 
-  // Reverse-order unaligned reload/store lets us drop live i0..i5 (freeing 6
-  // YMMs and all vperm2i128 shuffles) while remaining safe for both in-place
-  // (in == out) and disjoint buffers.
-  while (len - off >= 192) {
+  // 8 x 256-bit = 16 AES blocks (256 B) per iteration; 11-12 live YMMs, zero spills.
+  // Reverse-order unaligned reload/store avoids vperm2i128 shuffles and stays safe
+  // for both in-place (in == out) and disjoint buffers.
+  while (len - off >= 256) {
+    __m256i k = vaes_load_rk256(drk_bytes, 0);
+    __m256i b0 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + off + 0)), k);
+    __m256i b1 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + off + 32)), k);
+    __m256i b2 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + off + 64)), k);
+    __m256i b3 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + off + 96)), k);
+    __m256i b4 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + off + 128)), k);
+    __m256i b5 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + off + 160)), k);
+    __m256i b6 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + off + 192)), k);
+    __m256i b7 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + off + 224)), k);
+    for (std::size_t r = 1; r <= 13; ++r) {
+      k = vaes_load_rk256(drk_bytes, r);
+      b0 = _mm256_aesdec_epi128(b0, k);
+      b1 = _mm256_aesdec_epi128(b1, k);
+      b2 = _mm256_aesdec_epi128(b2, k);
+      b3 = _mm256_aesdec_epi128(b3, k);
+      b4 = _mm256_aesdec_epi128(b4, k);
+      b5 = _mm256_aesdec_epi128(b5, k);
+      b6 = _mm256_aesdec_epi128(b6, k);
+      b7 = _mm256_aesdec_epi128(b7, k);
+    }
+    k = vaes_load_rk256(drk_bytes, 14);
+    const __m128i next_prev = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + off + 240));
+    const __m256i p7 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + off + 208));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + off + 224),
+                        _mm256_xor_si256(_mm256_aesdeclast_epi128(b7, k), p7));
+    const __m256i p6 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + off + 176));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + off + 192),
+                        _mm256_xor_si256(_mm256_aesdeclast_epi128(b6, k), p6));
+    const __m256i p5 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + off + 144));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + off + 160),
+                        _mm256_xor_si256(_mm256_aesdeclast_epi128(b5, k), p5));
+    const __m256i p4 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + off + 112));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + off + 128),
+                        _mm256_xor_si256(_mm256_aesdeclast_epi128(b4, k), p4));
+    const __m256i p3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + off + 80));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + off + 96),
+                        _mm256_xor_si256(_mm256_aesdeclast_epi128(b3, k), p3));
+    const __m256i p2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + off + 48));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + off + 64),
+                        _mm256_xor_si256(_mm256_aesdeclast_epi128(b2, k), p2));
+    const __m256i p1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + off + 16));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + off + 32),
+                        _mm256_xor_si256(_mm256_aesdeclast_epi128(b1, k), p1));
+    const __m256i p0 = _mm256_inserti128_si256(
+        _mm256_castsi128_si256(prev),
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + off + 0)), 1);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + off + 0),
+                        _mm256_xor_si256(_mm256_aesdeclast_epi128(b0, k), p0));
+    prev = next_prev;
+    off += 256;
+  }
+
+  // Handle 192 B tail step with 6 x 256-bit (reverse store safe for in-place).
+  if (len - off >= 192) {
     __m256i k = vaes_load_rk256(drk_bytes, 0);
     __m256i b0 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + off + 0)), k);
     __m256i b1 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + off + 32)), k);
@@ -2415,7 +2556,7 @@ __attribute__((target("vaes,avx2,aes,sse2"))) void aes256_cbc_decrypt_vaes(
   }
 
   // Handle 128 B tail step with 4 x 256-bit (reverse store safe for in-place).
-  if (len - off >= 128) {
+  else if (len - off >= 128) {
     __m256i k = vaes_load_rk256(drk_bytes, 0);
     __m256i b0 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + off + 0)), k);
     __m256i b1 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + off + 32)), k);
