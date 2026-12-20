@@ -613,8 +613,10 @@ bool Runtime::Impl::start_fallback(Client& client, std::span<const std::uint8_t>
     // Fallback is not a FakeTLS success and never creates a user session. It
     // does release the bounded handshake slot exactly once.
     record_handshake(client, control::HandshakeResult::failure);
-    client.hello.clear();
-    client.hello.shrink_to_fit();
+    if (client.hs) {
+        client.hs->hello.clear();
+        client.hs->hello.shrink_to_fit();
+    }
     reaccount(client);
 
     if (fallback_enabled()) {

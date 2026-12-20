@@ -530,7 +530,7 @@ TEST_P(MeLogicalCloseAudit, FlushesAcceptedAnswerIfWritableAndClosesOnlyItsClien
         send_me(bytes.first(preceding.size()));
         ASSERT_EQ(me.ans_delivered, 1U);
         ASSERT_FALSE(closing_client.out->empty());
-        ASSERT_LT(closing_client.s2c_offset, closing_client.s2c_wire.size());
+        ASSERT_LT(closing_client.ensure_burst().s2c_offset, closing_client.ensure_burst().s2c_wire.size());
         ASSERT_FALSE(closing_client.in_s2c_batch);
         ASSERT_TRUE(reactor.s2c_batch_tokens_.empty());
         send_me(bytes.subspan(preceding.size()));
@@ -722,26 +722,26 @@ TEST(MeAudit, DownstreamBurstPreservesWireAcrossShortReaderPause) {
     client.me = &me;
     ASSERT_EQ(client.out->append(Bytes(queue, 0xab)), mtdd::io::AppendStatus::ok);
     // Keep an already consumed prefix, as after a short socket write.
-    client.s2c_wire.assign(maximum + 80, 0x11);
-    client.s2c_offset = 80;
+    client.ensure_burst().s2c_wire.assign(maximum + 80, 0x11);
+    client.ensure_burst().s2c_offset = 80;
     test.reactor->reaccount(client);
     const auto now = Impl::Clock::now();
     for (unsigned index = 0; index < 8; ++index) {
-        client.s2c_batch.assign(64U << 10, static_cast<std::uint8_t>(index + 2));
+        client.ensure_burst().s2c_batch.assign(64U << 10, static_cast<std::uint8_t>(index + 2));
         ASSERT_TRUE(test.reactor->finish_s2c_batch(client, false, now)) << index;
     }
     ASSERT_FALSE(client.close_requested);
-    ASSERT_EQ(client.s2c_offset, 0U);
-    ASSERT_EQ(client.s2c_wire.size(), maximum + (512U << 10));
+    ASSERT_EQ(client.ensure_burst().s2c_offset, 0U);
+    ASSERT_EQ(client.ensure_burst().s2c_wire.size(), maximum + (512U << 10));
     EXPECT_EQ(client.out->bytes(), queue);
-    EXPECT_TRUE(std::all_of(client.s2c_wire.begin(), client.s2c_wire.begin() + maximum,
+    EXPECT_TRUE(std::all_of(client.ensure_burst().s2c_wire.begin(), client.ensure_burst().s2c_wire.begin() + maximum,
                             [](auto x) { return x == 0x11; }));
     for (unsigned index = 0; index < 8; ++index) {
-        auto first = client.s2c_wire.begin() + maximum + (index << 16);
+        auto first = client.ensure_burst().s2c_wire.begin() + maximum + (index << 16);
         EXPECT_TRUE(std::all_of(first, first + (64U << 10),
                                 [index](auto x) { return x == index + 2; }));
     }
-    EXPECT_GE(test.reactor->budget_used_, client.s2c_wire.capacity() + queue);
+    EXPECT_GE(test.reactor->budget_used_, client.ensure_burst().s2c_wire.capacity() + queue);
     EXPECT_LT(test.reactor->budget_used_, test.config.global_buffer_bytes / 2);
     client.me = nullptr;
 }
@@ -757,33 +757,37 @@ TEST(MeAudit, DownstreamBurstIsBoundedAndDisallowsPausedOrUnboundClients) {
     me.state = Impl::MeConn::State::ready;
     Impl::Client client;
     client.out.emplace(queue);
-    client.s2c_wire.assign(normal, 0x11);
+    client.ensure_burst().s2c_wire.assign(normal, 0x11);
     const Bytes spill(1, 0xab);
     EXPECT_FALSE(reactor.queue_me_tail(client, spill));
     client.me = &me;
     client.metrics = test.stats.user("paused");
     EXPECT_FALSE(reactor.queue_me_tail(client, spill));
     client.phase = Impl::Client::Phase::relay;
-    for (bool* gate : {&client.rate_pause_s2c, &client.budget_paused, &client.close_requested}) {
-        *gate = true;
-        EXPECT_FALSE(reactor.queue_me_tail(client, spill));
-        *gate = false;
-    }
+    client.rate_pause_s2c = true;
+    EXPECT_FALSE(reactor.queue_me_tail(client, spill));
+    client.rate_pause_s2c = false;
+    client.budget_paused = true;
+    EXPECT_FALSE(reactor.queue_me_tail(client, spill));
+    client.budget_paused = false;
+    client.close_requested = true;
+    EXPECT_FALSE(reactor.queue_me_tail(client, spill));
+    client.close_requested = false;
     client.chop_left = 1;
     EXPECT_FALSE(reactor.queue_me_tail(client, spill));
     client.chop_left = 0;
     EXPECT_FALSE(client.me_output_burst);
-    ASSERT_EQ(client.s2c_wire.size(), normal);
+    ASSERT_EQ(client.ensure_burst().s2c_wire.size(), normal);
     ASSERT_TRUE(reactor.queue_me_tail(client, Bytes(3 * queue, 0x23)));
     EXPECT_TRUE(client.me_output_burst);
     client.metrics = test.stats.user("overflow");
     EXPECT_FALSE(reactor.queue_me_tail(client, spill));
-    EXPECT_EQ(client.s2c_wire.size(), normal + 3 * queue);
-    client.s2c_offset = 100;
+    EXPECT_EQ(client.ensure_burst().s2c_wire.size(), normal + 3 * queue);
+    client.ensure_burst().s2c_offset = 100;
     ASSERT_TRUE(reactor.queue_me_tail(client, Bytes(100, 0x56)));
-    EXPECT_EQ(client.s2c_wire.size(), normal + 3 * queue);
-    EXPECT_EQ(client.s2c_offset, 0U);
-    EXPECT_EQ(client.s2c_wire.back(), 0x56);
+    EXPECT_EQ(client.ensure_burst().s2c_wire.size(), normal + 3 * queue);
+    EXPECT_EQ(client.ensure_burst().s2c_offset, 0U);
+    EXPECT_EQ(client.ensure_burst().s2c_wire.back(), 0x56);
     EXPECT_FALSE(reactor.push_client_wire(client, spill, false));
     const auto metrics = test.stats.prometheus_text();
     EXPECT_NE(metrics.find("mtdd_me_output_total{dc=\"2\",event=\"burst_entered\"} 1\n"), std::string::npos);
@@ -805,6 +809,99 @@ TEST(MeAudit, DownstreamBurstIsBoundedAndDisallowsPausedOrUnboundClients) {
     client.me = nullptr;
 }
 
+TEST(MeAudit, WritableMediaClientSendsOneReadWithoutCopyingIntoTheQueue) {
+    using Impl = mtdd::Runtime::Impl;
+    constexpr auto block = mtdd::detail::kMeReadBatch;
+    AuditReactor test("media-send", 2U << 20, block, 64U << 20);
+    auto& reactor = *test.reactor;
+    auto& me = *reactor.me_pool_[-2].conns.emplace_back(std::make_unique<Impl::MeConn>());
+    me.dc = -2;
+    me.state = Impl::MeConn::State::ready;
+    me.session = std::move(make_ready().session);
+    int pair[2];
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pair), 0);
+    mtdd::io::UniqueFd peer(pair[1]);
+    auto& client = *(reactor.clients_[101] = std::make_unique<Impl::Client>());
+    client.token = 101;
+    client.fd.reset(pair[0]);
+    client.phase = Impl::Client::Phase::relay;
+    client.tls.emplace(mtdd::test::ready_fake_tls());
+    client.out.emplace(block);
+    reactor.attach_to_me(client, me);
+    const int roomy = 512 * 1024;
+    ASSERT_EQ(::setsockopt(pair[0], SOL_SOCKET, SO_SNDBUF, &roomy, sizeof(roomy)), 0);
+    const auto now = Impl::Clock::now();
+    reactor.deliver_payload(me, client.conn_id, Bytes(block, 0x52), now);
+    ASSERT_TRUE(client.out->empty());
+    ASSERT_GT(client.ensure_burst().s2c_batch.size(), block);
+    EXPECT_GE(client.accounted, client.ensure_burst().s2c_batch.capacity());
+    const Bytes expected(client.ensure_burst().s2c_batch.begin(), client.ensure_burst().s2c_batch.end());
+    reactor.flush_s2c_batches(now);
+    ASSERT_TRUE(reactor.clients_.contains(101));
+    Bytes received(expected.size());
+    const auto n = ::recv(peer.get(), received.data(), received.size(), MSG_DONTWAIT);
+    ASSERT_GT(n, 0);
+    EXPECT_TRUE(std::equal(received.begin(), received.begin() + n, expected.begin()));
+    EXPECT_EQ(client.out->bytes() + client.ensure_burst().s2c_wire.size() - client.ensure_burst().s2c_offset,
+              expected.size() - static_cast<std::size_t>(n));
+}
+
+TEST(MeAudit, MediaDirectBatchRespectsNormalQueueLimitWhenMaxFrameIsSmall) {
+    using Impl = mtdd::Runtime::Impl;
+    constexpr auto block = mtdd::detail::kMeReadBatch;
+    // max_frame_bytes is below kMeReadBatch, so queue_me_tail()'s normal limit
+    // equals connection_queue_bytes (256 KiB) with no +4096 frame headroom.
+    AuditReactor test("media-normal-bound", 128U << 10, block, 64U << 20);
+    auto& reactor = *test.reactor;
+    auto& me = *reactor.me_pool_[-2].conns.emplace_back(std::make_unique<Impl::MeConn>());
+    me.dc = -2;
+    me.state = Impl::MeConn::State::ready;
+    me.session = std::move(make_ready().session);
+    int pair[2];
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pair), 0);
+    mtdd::io::UniqueFd peer(pair[1]);
+    auto& client = *(reactor.clients_[102] = std::make_unique<Impl::Client>());
+    client.token = 102;
+    client.fd.reset(pair[0]);
+    client.phase = Impl::Client::Phase::relay;
+    client.tls.emplace(mtdd::test::ready_fake_tls());
+    client.out.emplace(block);
+    reactor.attach_to_me(client, me);
+    // Fill the socket send buffer so flush_s2c_batches() hits EAGAIN and falls
+    // back to queue_me_tail().
+    const Bytes filler(64U << 10, 0xaa);
+    while (::send(pair[0], filler.data(), filler.size(), MSG_DONTWAIT) > 0) {}
+    const auto now = Impl::Clock::now();
+    for (int i = 0; i < 4; ++i) {
+        reactor.deliver_payload(me, client.conn_id, Bytes(64U << 10, static_cast<std::uint8_t>(0x30 + i)), now);
+    }
+    reactor.flush_s2c_batches(now);
+    EXPECT_FALSE(client.close_requested);
+    EXPECT_TRUE(reactor.clients_.contains(102));
+}
+
+TEST(MeAudit, FramedMediaBlocksAreReusedWithinTheWorkerPoolBudget) {
+    using Impl = mtdd::Runtime::Impl;
+    AuditReactor test("media-pool", 2U << 20, 256U << 10, 64U << 20);
+    auto& reactor = *test.reactor;
+    Impl::Client client;
+    const auto baseline = reactor.shared_bytes();
+    constexpr std::size_t framed = (64U << 10) + 80;
+    client.ensure_burst().s2c_batch.resize(framed);
+    const auto capacity = client.ensure_burst().s2c_batch.capacity();
+    reactor.release_s2c_batch(client);
+    ASSERT_EQ(reactor.shared_bytes(), baseline + capacity);
+    reactor.acquire_s2c_batch(client);
+    EXPECT_TRUE(client.s2c_batch_empty());
+    EXPECT_EQ(client.ensure_burst().s2c_batch.capacity(), capacity);
+    EXPECT_EQ(reactor.shared_bytes(), baseline);
+    for (unsigned i = 0; i < 80; ++i) {
+        client.ensure_burst().s2c_batch.resize(framed);
+        reactor.release_s2c_batch(client);
+    }
+    EXPECT_LE(reactor.shared_bytes() - baseline, 4U << 20);
+}
+
 TEST(MeAudit, DownstreamBurstChargesLiveBatchAndOnlyBudgetsNewCapacityOnce) {
     using Impl = mtdd::Runtime::Impl;
     constexpr std::size_t normal = (2U << 20) + 4096;
@@ -818,26 +915,26 @@ TEST(MeAudit, DownstreamBurstChargesLiveBatchAndOnlyBudgetsNewCapacityOnce) {
     client.phase = Impl::Client::Phase::relay;
     client.me = &me;
     client.out.emplace(queue);
-    client.s2c_wire.assign(normal, 0x13);
+    client.ensure_burst().s2c_wire.assign(normal, 0x13);
     r.reaccount_shared();
     r.reaccount(client);
     constexpr auto ceiling = 32U << 20;
     // End the request with a newly grown transient batch. Its memory has
     // to count before budgeting a replacement for the existing vector.
     r.budget_used_ = ceiling - (normal + 3 * queue) - 1024;
-    client.s2c_batch.assign(8192, 0x38);
-    EXPECT_FALSE(r.queue_me_tail(client, client.s2c_batch));
+    client.ensure_burst().s2c_batch.assign(8192, 0x38);
+    EXPECT_FALSE(r.queue_me_tail(client, client.ensure_burst().s2c_batch));
     EXPECT_FALSE(client.me_output_burst);
-    EXPECT_EQ(client.s2c_wire.size(), normal);
+    EXPECT_EQ(client.ensure_burst().s2c_wire.size(), normal);
     EXPECT_GE(r.budget_used_, ceiling - (normal + 3 * queue) + 7168);
     r.budget_used_ -= (1U << 20);
-    ASSERT_TRUE(r.queue_me_tail(client, client.s2c_batch));
-    const auto capacity = client.s2c_wire.capacity();
+    ASSERT_TRUE(r.queue_me_tail(client, client.ensure_burst().s2c_batch));
+    const auto capacity = client.ensure_burst().s2c_wire.capacity();
     r.budget_used_ = ceiling - 1;
-    EXPECT_TRUE(r.queue_me_tail(client, client.s2c_batch));
-    EXPECT_EQ(client.s2c_wire.capacity(), capacity);
+    EXPECT_TRUE(r.queue_me_tail(client, client.ensure_burst().s2c_batch));
+    EXPECT_EQ(client.ensure_burst().s2c_wire.capacity(), capacity);
     r.budget_used_ = ceiling;
-    EXPECT_FALSE(r.queue_me_tail(client, client.s2c_batch));
+    EXPECT_FALSE(r.queue_me_tail(client, client.ensure_burst().s2c_batch));
     const auto metrics = test.stats.prometheus_text();
     EXPECT_NE(metrics.find("mtdd_me_output_total{dc=\"-4\",event=\"budget_rejected\"} 2\n"),
               std::string::npos);
@@ -865,7 +962,7 @@ TEST(MeAudit, DownstreamBurstActuallyDrainsAfterEagainAndReleasesCapacity) {
     c.out.emplace(queue);
     Bytes expected(queue, 0x1a);
     ASSERT_EQ(c.out->append(expected), mtdd::io::AppendStatus::ok);
-    c.s2c_wire.assign(normal, 0x26);
+    c.ensure_burst().s2c_wire.assign(normal, 0x26);
     expected.insert(expected.end(), normal, 0x26);
     ASSERT_TRUE(r.queue_me_tail(c, Bytes(queue, 0x37)));
     expected.insert(expected.end(), queue, 0x37);
@@ -885,7 +982,7 @@ TEST(MeAudit, DownstreamBurstActuallyDrainsAfterEagainAndReleasesCapacity) {
     EXPECT_EQ(actual, expected);
     EXPECT_FALSE(r.client_wants_write(c));
     EXPECT_FALSE(c.me_output_burst);
-    EXPECT_EQ(c.s2c_wire.capacity(), 0U);
+    EXPECT_EQ(c.burst ? c.burst->s2c_wire.capacity() : 0U, 0U);
     EXPECT_LT(r.budget_used_, high);
     EXPECT_NE(test.stats.prometheus_text().find(
         "mtdd_me_output_total{dc=\"-2\",event=\"burst_drained\"} 1\n"), std::string::npos);
@@ -909,9 +1006,9 @@ void prepare_progress_burst(mtdd::Runtime::Impl& reactor, mtdd::Runtime::Impl::C
     client.phase = Impl::Client::Phase::relay;
     client.out.emplace(kProgressQueue);
     ASSERT_EQ(client.out->append(Bytes(kProgressQueue, 0x11)), mtdd::io::AppendStatus::ok);
-    client.s2c_wire.assign(kProgressNormal, 0x22);
+    client.ensure_burst().s2c_wire.assign(kProgressNormal, 0x22);
     ASSERT_TRUE(reactor.queue_me_tail(client, Bytes(kProgressBurst - kProgressNormal, 0x33)));
-    ASSERT_EQ(client.s2c_wire.size(), kProgressBurst);
+    ASSERT_EQ(client.ensure_burst().s2c_wire.size(), kProgressBurst);
 }
 
 TEST(MeAudit, ProgressingDownstreamKeepsTheFullBoundedBurstInOrder) {
@@ -930,15 +1027,15 @@ TEST(MeAudit, ProgressingDownstreamKeepsTheFullBoundedBurstInOrder) {
     EXPECT_FALSE(r.queue_me_tail(c, spill));
     const auto before = Impl::Clock::now();
     r.pump_client_out(c, now - std::chrono::milliseconds{100});
-    ASSERT_GE(c.me_output_progress_at, before);
-    EXPECT_EQ(c.me_output_progress_bytes, 0U);
+    ASSERT_GE(c.ensure_burst().me_output_progress_at, before);
+    EXPECT_EQ(c.burst ? c.burst->me_output_progress_bytes : 0U, 0U);
     EXPECT_FALSE(r.queue_me_tail(c, Bytes(kProgressNormal + 1, 0x44)));
     const Bytes body(kProgressNormal, 0x44);
     ASSERT_TRUE(r.queue_me_tail(c, body));
     const Bytes tail(kProgressLimit - kProgressBurst - body.size(), 0x55);
     ASSERT_TRUE(r.queue_me_tail(c, tail));
-    EXPECT_EQ(c.s2c_wire.size(), kProgressLimit);
-    EXPECT_EQ(c.s2c_wire.capacity(), kProgressLimit);
+    EXPECT_EQ(c.ensure_burst().s2c_wire.size(), kProgressLimit);
+    EXPECT_EQ(c.ensure_burst().s2c_wire.capacity(), kProgressLimit);
     EXPECT_EQ(r.me_output_extra_staging_bytes_, kProgressLimit - kProgressBurst);
     EXPECT_FALSE(r.queue_me_tail(c, spill));
     const auto queued_metrics = test.stats.prometheus_text();
@@ -973,8 +1070,8 @@ TEST(MeAudit, ProgressingDownstreamKeepsTheFullBoundedBurstInOrder) {
     ASSERT_EQ(actual.size(), expected.size());
     EXPECT_TRUE(actual == expected);
     EXPECT_FALSE(c.me_output_burst);
-    EXPECT_EQ(c.me_output_progress_at, Impl::Time{});
-    EXPECT_EQ(c.s2c_wire.capacity(), 0U);
+    EXPECT_EQ(c.burst ? c.burst->me_output_progress_at : Impl::Time{}, Impl::Time{});
+    EXPECT_EQ(c.burst ? c.burst->s2c_wire.capacity() : 0U, 0U);
     EXPECT_EQ(r.me_output_extra_staging_bytes_, 0U);
     EXPECT_LT(r.budget_used_, high);
     EXPECT_NE(test.stats.prometheus_text().find(
@@ -1002,9 +1099,9 @@ TEST(MeAudit, ExtendedDownstreamCountsReacquiringStagingOnceUntilTheSocketDrains
     const Bytes pad(4096, 0x17);
     while (::send(c.fd.get(), pad.data(), pad.size(), MSG_DONTWAIT | MSG_NOSIGNAL) > 0) {}
     ASSERT_TRUE(errno == EAGAIN || errno == EWOULDBLOCK);
-    c.s2c_offset = c.s2c_wire.size() - 1;
+    c.ensure_burst().s2c_offset = c.ensure_burst().s2c_wire.size() - 1;
     r.pump_client_out(c, now);
-    ASSERT_EQ(c.s2c_wire.capacity(), 0U);
+    ASSERT_EQ(c.burst ? c.burst->s2c_wire.capacity() : 0U, 0U);
     ASSERT_EQ(r.me_output_extra_staging_bytes_, 0U);
     ASSERT_TRUE(r.client_wants_write(c));
     EXPECT_NE(test.stats.prometheus_text().find(
@@ -1012,7 +1109,7 @@ TEST(MeAudit, ExtendedDownstreamCountsReacquiringStagingOnceUntilTheSocketDrains
 
     // A second accumulation in the same still-pending burst may acquire
     // staging again, while its original entry count must remain one.
-    c.s2c_wire.assign(kProgressNormal, 0x77);
+    c.ensure_burst().s2c_wire.assign(kProgressNormal, 0x77);
     ASSERT_TRUE(r.queue_me_tail(c, Bytes(kProgressBurst - kProgressNormal, 0x88)));
     r.note_me_output_progress(c, 32U << 10, Impl::Clock::now());
     ASSERT_TRUE(r.queue_me_tail(c, spill));
@@ -1043,8 +1140,8 @@ TEST(MeAudit, ExtendedDownstreamCountsOnlyCompleteRemoteCloseWrites) {
         const Bytes spill(1, 0x66);
         r.pump_client_out(c, now);
         ASSERT_TRUE(r.queue_me_tail(c, spill));
-        c.s2c_offset = c.s2c_wire.size() - 1024;
-        if (has_batch) c.s2c_batch.assign(512, 0x88);
+        c.ensure_burst().s2c_offset = c.ensure_burst().s2c_wire.size() - 1024;
+        if (has_batch) c.ensure_burst().s2c_batch.assign(512, 0x88);
         if (!full) {
             const Bytes pad(4096, 0x17);
             while (::send(c.fd.get(), pad.data(), pad.size(), MSG_DONTWAIT | MSG_NOSIGNAL) > 0) {}
@@ -1058,7 +1155,7 @@ TEST(MeAudit, ExtendedDownstreamCountsOnlyCompleteRemoteCloseWrites) {
         r.defer_close(token);
         ASSERT_TRUE(r.finish_s2c_batch(c, true, now));
         EXPECT_EQ(c.me_output_burst, !full);
-        EXPECT_TRUE(c.s2c_batch.empty());
+        EXPECT_TRUE(c.s2c_batch_empty());
         if (!full) {
             // Handle the already-ready EPOLLOUT before deferred close. Only
             // the retained staging and ordinary queue can be written now.
@@ -1121,13 +1218,13 @@ TEST(MeAudit, RejectedMeBatchCannotCountAsExtendedDrainBeforeDeferredClose) {
     r.clients_.emplace(token, std::move(client));
 
     ASSERT_EQ(c.out->append(Bytes(queue, 0x11)), mtdd::io::AppendStatus::ok);
-    c.s2c_wire.assign(queue, 0x22);
+    c.ensure_burst().s2c_wire.assign(queue, 0x22);
     ASSERT_TRUE(r.queue_me_tail(c, Bytes(queue / 2, 0x33)));
     r.pump_client_out(c);
     ASSERT_TRUE(r.queue_me_tail(c, Bytes(1, 0x44)));
     ASSERT_TRUE(c.me_output_extended_burst);
     r.pump_client_out(c);
-    ASSERT_LT(c.s2c_wire.size() - c.s2c_offset, queue);
+    ASSERT_LT(c.ensure_burst().s2c_wire.size() - c.ensure_burst().s2c_offset, queue);
 
     // Move the final staged bytes into out while the kernel socket is full.
     // The extension's staging is now gone but its burst is still pending.
@@ -1135,7 +1232,7 @@ TEST(MeAudit, RejectedMeBatchCannotCountAsExtendedDrainBeforeDeferredClose) {
     while (::send(c.fd.get(), chunk.data(), chunk.size(), MSG_NOSIGNAL) > 0) {}
     ASSERT_TRUE(errno == EAGAIN || errno == EWOULDBLOCK);
     r.pump_client_out(c);
-    ASSERT_TRUE(c.s2c_wire.empty());
+    ASSERT_TRUE(c.s2c_wire_empty());
     ASSERT_FALSE(c.out->empty());
     ASSERT_EQ(r.me_output_extra_staging_bytes_, 0U);
     const auto retained = c.out->bytes();
@@ -1168,7 +1265,7 @@ TEST(MeAudit, RejectedMeBatchCannotCountAsExtendedDrainBeforeDeferredClose) {
     ASSERT_EQ(me.ans_received, 2U);
     ASSERT_TRUE(c.deferred);
     ASSERT_EQ(c.close_reason, mtdd::control::RelayCloseReason::backpressure);
-    ASSERT_TRUE(c.s2c_batch.empty());
+    ASSERT_TRUE(c.s2c_batch_empty());
     ASSERT_EQ(c.out->bytes(), retained);
     r.handle_event(*r.find_target(token), events.back().events, now);
     EXPECT_FALSE(r.client_wants_write(c));
@@ -1207,19 +1304,19 @@ TEST(MeAudit, BlockedDownstreamCannotRenewAOneTimeSocketWrite) {
     const Bytes spill(2 * mtdd::detail::kWriteBatch + 1, 0x66);
     const auto blocked = Impl::Clock::now();
     r.pump_client_out(c, blocked);
-    EXPECT_EQ(c.me_output_progress_at, Impl::Time{});
-    EXPECT_EQ(c.me_output_progress_bytes, 0U);
+    EXPECT_EQ(c.burst ? c.burst->me_output_progress_at : Impl::Time{}, Impl::Time{});
+    EXPECT_EQ(c.burst ? c.burst->me_output_progress_bytes : 0U, 0U);
     EXPECT_FALSE(r.queue_me_tail(c, spill));
 
     // A real short write does not qualify by itself.
     ASSERT_GT(::recv(reader.get(), padding.data(), padding.size(), MSG_DONTWAIT), 0);
     const auto before = Impl::Clock::now();
     r.pump_client_out(c);
-    ASSERT_EQ(c.me_output_progress_at, Impl::Time{});
-    EXPECT_GE(c.me_output_progress_started_at, before);
-    EXPECT_LE(c.me_output_progress_started_at, Impl::Clock::now());
-    ASSERT_GT(c.me_output_progress_bytes, 0U);
-    ASSERT_LT(c.me_output_progress_bytes, 32U << 10);
+    ASSERT_EQ(c.ensure_burst().me_output_progress_at, Impl::Time{});
+    EXPECT_GE(c.ensure_burst().me_output_progress_started_at, before);
+    EXPECT_LE(c.ensure_burst().me_output_progress_started_at, Impl::Clock::now());
+    ASSERT_GT(c.ensure_burst().me_output_progress_bytes, 0U);
+    ASSERT_LT(c.ensure_burst().me_output_progress_bytes, 32U << 10);
     EXPECT_FALSE(r.queue_me_tail(c, spill));
 
     // Open the window for one qualifying write, then leave it full.
@@ -1228,14 +1325,14 @@ TEST(MeAudit, BlockedDownstreamCannotRenewAOneTimeSocketWrite) {
     ASSERT_EQ(::setsockopt(c.fd.get(), SOL_SOCKET, SO_SNDBUF, &larger_sndbuf,
                            sizeof(larger_sndbuf)), 0);
     r.pump_client_out(c, blocked);
-    ASSERT_NE(c.me_output_progress_at, Impl::Time{});
+    ASSERT_NE(c.ensure_burst().me_output_progress_at, Impl::Time{});
     ASSERT_TRUE(r.queue_me_tail(c, spill));
     ASSERT_EQ(::setsockopt(c.fd.get(), SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf)), 0);
-    c.me_output_progress_at -= std::chrono::milliseconds{51};
-    const auto stale = c.me_output_progress_at;
+    c.ensure_burst().me_output_progress_at -= std::chrono::milliseconds{51};
+    const auto stale = c.ensure_burst().me_output_progress_at;
     r.pump_client_out(c, blocked);
-    EXPECT_EQ(c.me_output_progress_at, stale);
-    EXPECT_GT(c.s2c_wire.size() - c.s2c_offset, kProgressBurst);
+    EXPECT_EQ(c.ensure_burst().me_output_progress_at, stale);
+    EXPECT_GT(c.ensure_burst().s2c_wire.size() - c.ensure_burst().s2c_offset, kProgressBurst);
     EXPECT_FALSE(r.queue_me_tail(c, Bytes(1, 0x77)));
     EXPECT_EQ(r.me_output_extra_staging_bytes_, kProgressLimit - kProgressBurst);
     const auto metrics = test.stats.prometheus_text();
@@ -1267,29 +1364,29 @@ TEST(MeAudit, DownstreamProgressMustFitInOneFiftyMillisecondWindow) {
     for (int i = 0; i < 40; ++i) {
         r.note_me_output_progress(c, 1024, now - 2s + i * 45ms);
     }
-    EXPECT_EQ(c.me_output_progress_at, Impl::Time{});
+    EXPECT_EQ(c.burst ? c.burst->me_output_progress_at : Impl::Time{}, Impl::Time{});
     EXPECT_FALSE(r.queue_me_tail(c, spill));
 
     const auto first = Impl::Clock::now() - 2ms;
     r.note_me_output_progress(c, 16U << 10, first);
     r.note_me_output_progress(c, 16U << 10, first + 1ms);
-    ASSERT_EQ(c.me_output_progress_at, first);
+    ASSERT_EQ(c.ensure_burst().me_output_progress_at, first);
     r.note_me_output_progress(c, 1024, first + 2ms);
-    EXPECT_EQ(c.me_output_progress_at, first);
-    EXPECT_EQ(c.me_output_progress_bytes, 1024U);
+    EXPECT_EQ(c.ensure_burst().me_output_progress_at, first);
+    EXPECT_EQ(c.ensure_burst().me_output_progress_bytes, 1024U);
     ASSERT_TRUE(r.queue_me_tail(c, spill));
 
     // Age just the completed group. A newer partial write cannot renew it.
-    c.me_output_progress_at -= 51ms;
+    c.ensure_burst().me_output_progress_at -= 51ms;
     EXPECT_FALSE(r.queue_me_tail(c, spill));
 
     r.note_me_output_progress(c, 32U << 10, Impl::Clock::now());
-    ASSERT_NE(c.me_output_progress_at, Impl::Time{});
+    ASSERT_NE(c.ensure_burst().me_output_progress_at, Impl::Time{});
     r.note_me_output_progress(c, 16U << 10, Impl::Clock::now());
     r.shared_->set_shaping({});
     r.note_me_output_progress(c, 16U << 10, Impl::Clock::now());
-    EXPECT_EQ(c.me_output_progress_at, Impl::Time{});
-    EXPECT_EQ(c.me_output_progress_bytes, 16U << 10);
+    EXPECT_EQ(c.burst ? c.burst->me_output_progress_at : Impl::Time{}, Impl::Time{});
+    EXPECT_EQ(c.ensure_burst().me_output_progress_bytes, 16U << 10);
     EXPECT_FALSE(r.queue_me_tail(c, spill));
 }
 
@@ -1311,33 +1408,33 @@ TEST(MeAudit, ExtendedDownstreamCompactsOnlyAfterDrainingAQuarterOfItsCapacity) 
     r.pump_client_out(c, now);
     ASSERT_TRUE(r.queue_me_tail(c, body));
     ASSERT_TRUE(r.queue_me_tail(c, tail));
-    ASSERT_EQ(c.s2c_wire.size(), kProgressLimit);
-    ASSERT_EQ(c.s2c_wire.capacity(), kProgressLimit);
+    ASSERT_EQ(c.ensure_burst().s2c_wire.size(), kProgressLimit);
+    ASSERT_EQ(c.ensure_burst().s2c_wire.capacity(), kProgressLimit);
 
-    c.s2c_offset = page.size();
+    c.ensure_burst().s2c_offset = page.size();
     EXPECT_FALSE(r.queue_me_tail(c, page));
-    EXPECT_EQ(c.s2c_offset, page.size());
-    EXPECT_EQ(c.s2c_wire.size(), kProgressLimit);
-    c.s2c_offset = kProgressLimit / 4;
+    EXPECT_EQ(c.ensure_burst().s2c_offset, page.size());
+    EXPECT_EQ(c.ensure_burst().s2c_wire.size(), kProgressLimit);
+    c.ensure_burst().s2c_offset = kProgressLimit / 4;
     ASSERT_TRUE(r.queue_me_tail(c, page));
-    EXPECT_EQ(c.s2c_offset, 0U);
-    EXPECT_EQ(c.s2c_wire.size(), kProgressLimit - kProgressLimit / 4 + page.size());
-    EXPECT_EQ(c.s2c_wire.back(), 0x66);
+    EXPECT_EQ(c.ensure_burst().s2c_offset, 0U);
+    EXPECT_EQ(c.ensure_burst().s2c_wire.size(), kProgressLimit - kProgressLimit / 4 + page.size());
+    EXPECT_EQ(c.ensure_burst().s2c_wire.back(), 0x66);
 
     // At physical exhaustion, the ordinary queue can still compact when
     // the remaining bytes fit. The normal path never needs fresh progress.
-    c.s2c_wire.resize(kProgressLimit);
-    c.s2c_offset = kProgressLimit - kProgressNormal + page.size();
-    c.me_output_progress_at -= std::chrono::milliseconds{51};
+    c.ensure_burst().s2c_wire.resize(kProgressLimit);
+    c.ensure_burst().s2c_offset = kProgressLimit - kProgressNormal + page.size();
+    c.ensure_burst().me_output_progress_at -= std::chrono::milliseconds{51};
     c.rate_pause_s2c = true;
     ASSERT_TRUE(r.queue_me_tail(c, page));
-    EXPECT_EQ(c.s2c_offset, 0U);
-    EXPECT_EQ(c.s2c_wire.size(), kProgressNormal);
+    EXPECT_EQ(c.ensure_burst().s2c_offset, 0U);
+    EXPECT_EQ(c.ensure_burst().s2c_wire.size(), kProgressNormal);
 
-    c.s2c_offset = page.size();
+    c.ensure_burst().s2c_offset = page.size();
     ASSERT_TRUE(r.queue_me_tail(c, page));
-    EXPECT_EQ(c.s2c_offset, page.size());
-    EXPECT_EQ(c.s2c_wire.size(), kProgressNormal + page.size());
+    EXPECT_EQ(c.ensure_burst().s2c_offset, page.size());
+    EXPECT_EQ(c.ensure_burst().s2c_wire.size(), kProgressNormal + page.size());
     const auto metrics = test.stats.prometheus_text();
     EXPECT_NE(metrics.find("mtdd_me_output_total{dc=\"-2\",event=\"limit_rejected\"} 1\n"),
               std::string::npos);
@@ -1358,18 +1455,24 @@ TEST(MeAudit, ProgressDoesNotBypassPolicyOrTheReactorMemoryBoundary) {
     mtdd::io::UniqueFd reader;
     ASSERT_NO_FATAL_FAILURE(prepare_progress_burst(r, c, me, reader));
     r.pump_client_out(c, now);
-    ASSERT_NE(c.me_output_progress_at, Impl::Time{});
+    ASSERT_NE(c.ensure_burst().me_output_progress_at, Impl::Time{});
     const Bytes spill(1, 0x66);
-    for (bool* gate : {&c.rate_pause_c2s, &c.rate_pause_s2c, &c.budget_paused,
-                       &c.me_output_policy_changed, &c.close_requested, &c.policy_tracked,
-                       &c.has_user_rate_limit, &me.budget_paused}) {
-        *gate = true;
+    const auto check_gate = [&](auto setter) {
+        setter(true);
         EXPECT_FALSE(r.queue_me_tail(c, spill));
-        *gate = false;
-    }
-    c.rate_down = 1;
+        setter(false);
+    };
+    check_gate([&](bool v) { c.rate_pause_c2s = v; });
+    check_gate([&](bool v) { c.rate_pause_s2c = v; });
+    check_gate([&](bool v) { c.budget_paused = v; });
+    check_gate([&](bool v) { c.me_output_policy_changed = v; });
+    check_gate([&](bool v) { c.close_requested = v; });
+    check_gate([&](bool v) { c.policy_tracked = v; });
+    check_gate([&](bool v) { c.has_user_rate_limit = v; });
+    check_gate([&](bool v) { me.budget_paused = v; });
+    c.ensure_rate().rate_down = 1;
     EXPECT_FALSE(r.queue_me_tail(c, spill));
-    c.rate_down = 0;
+    c.ensure_rate().rate_down = 0;
     mtdd::control::CreateUserRequest profile;
     profile.name = "progress-test";
     ASSERT_TRUE(test.store->create_user(profile));
@@ -1385,26 +1488,26 @@ TEST(MeAudit, ProgressDoesNotBypassPolicyOrTheReactorMemoryBoundary) {
     EXPECT_FALSE(r.queue_me_tail(c, spill));
     r.pump_client_out(c, now);
     // The second flush moved bytes out of staging. Refill to its old cap.
-    ASSERT_TRUE(r.queue_me_tail(c, Bytes(c.s2c_offset, 0x77)));
-    ASSERT_EQ(c.s2c_wire.size() - c.s2c_offset, kProgressBurst);
+    ASSERT_TRUE(r.queue_me_tail(c, Bytes(c.ensure_burst().s2c_offset, 0x77)));
+    ASSERT_EQ(c.ensure_burst().s2c_wire.size() - c.ensure_burst().s2c_offset, kProgressBurst);
 
     // A replacement counts in full while the old vector and newly encoded
     // batch are still live. The net increase would fit here.
     const auto budget_before = r.budget_used_;
     const auto ceiling = test.config.global_buffer_bytes / 2;
-    c.s2c_batch.assign(8192, 0x88);
+    c.ensure_burst().s2c_batch.assign(8192, 0x88);
     r.budget_used_ = ceiling - kProgressLimit - 4096;
-    EXPECT_FALSE(r.queue_me_tail(c, c.s2c_batch));
-    EXPECT_EQ(c.s2c_wire.capacity(), kProgressBurst);
+    EXPECT_FALSE(r.queue_me_tail(c, c.ensure_burst().s2c_batch));
+    EXPECT_EQ(c.ensure_burst().s2c_wire.capacity(), kProgressBurst);
     EXPECT_EQ(r.me_output_extra_staging_bytes_, 0U);
-    r.budget_used_ = budget_before + c.s2c_batch.capacity();
+    r.budget_used_ = budget_before + c.ensure_burst().s2c_batch.capacity();
 
-    ASSERT_TRUE(r.queue_me_tail(c, c.s2c_batch));
+    ASSERT_TRUE(r.queue_me_tail(c, c.ensure_burst().s2c_batch));
     Impl::Client sibling;
     mtdd::io::UniqueFd sibling_reader;
     ASSERT_NO_FATAL_FAILURE(prepare_progress_burst(r, sibling, me, sibling_reader));
     r.pump_client_out(sibling, now);
-    ASSERT_NE(sibling.me_output_progress_at, Impl::Time{});
+    ASSERT_NE(sibling.ensure_burst().me_output_progress_at, Impl::Time{});
     EXPECT_FALSE(r.queue_me_tail(sibling, spill));
     auto owned = std::make_unique<Impl::Client>(std::move(c));
     owned->token = 9375;
@@ -1459,7 +1562,7 @@ TEST(MeAudit, LargeMeFlushKeepsFifoAcrossTheScheduledPumpAndOnlyQueuesInTheDecod
     const Bytes first(regular, 0x11);
     const auto expected = cat({first, Bytes(2 * regular, 0x22), Bytes(4 * regular, 0x33)});
     ASSERT_EQ(c.out->append(first), mtdd::io::AppendStatus::ok);
-    c.s2c_batch.assign(expected.begin() + regular, expected.end());
+    c.ensure_burst().s2c_batch.assign(expected.begin() + regular, expected.end());
     const auto now = Impl::Clock::now();
     ASSERT_TRUE(r.finish_s2c_batch(c, false, now));
     std::uint8_t probe{};
@@ -1529,16 +1632,26 @@ TEST(MeAudit, LargeMeFlushKeepsOtherRoutesPausesAndLiveShapingAtTheRegularBudget
         Bytes actual(regular);
         EXPECT_EQ(::recv(reader.get(), actual.data(), actual.size(), MSG_WAITALL),
                   static_cast<ssize_t>(actual.size()));
-        EXPECT_EQ(c.last_large_me_flush_round, 0U);
+        EXPECT_EQ(c.last_large_me_flush_round(), 0U);
     };
     ASSERT_NO_FATAL_FAILURE(regular_flush(regular + regular / 2));
-    for (bool* gate : {&c.web_stream, &c.draining, &c.fin_pending, &c.read_eof, &c.close_requested,
-                       &c.budget_paused, &c.c2s_backpressured, &c.rate_pause_c2s, &c.rate_pause_s2c,
-                       &c.has_user_rate_limit, &me.budget_paused, &me.failure_deferred}) {
-        *gate = true;
+    const auto check_gate = [&](auto setter) {
+        setter(true);
         ASSERT_NO_FATAL_FAILURE(regular_flush(kLargeMeWrite));
-        *gate = false;
-    }
+        setter(false);
+    };
+    check_gate([&](bool v) { c.web_stream = v; });
+    check_gate([&](bool v) { c.draining = v; });
+    check_gate([&](bool v) { c.fin_pending = v; });
+    check_gate([&](bool v) { c.read_eof = v; });
+    check_gate([&](bool v) { c.close_requested = v; });
+    check_gate([&](bool v) { c.budget_paused = v; });
+    check_gate([&](bool v) { c.c2s_backpressured = v; });
+    check_gate([&](bool v) { c.rate_pause_c2s = v; });
+    check_gate([&](bool v) { c.rate_pause_s2c = v; });
+    check_gate([&](bool v) { c.has_user_rate_limit = v; });
+    check_gate([&](bool v) { me.budget_paused = v; });
+    check_gate([&](bool v) { me.failure_deferred = v; });
     c.route = Impl::Client::Route::direct;
     ASSERT_NO_FATAL_FAILURE(regular_flush(kLargeMeWrite));
     c.route = Impl::Client::Route::me;
@@ -1548,9 +1661,9 @@ TEST(MeAudit, LargeMeFlushKeepsOtherRoutesPausesAndLiveShapingAtTheRegularBudget
     c.phase = Impl::Client::Phase::tls_handshake;
     ASSERT_NO_FATAL_FAILURE(regular_flush(kLargeMeWrite));
     c.phase = Impl::Client::Phase::relay;
-    c.rate_down = 100000;
+    c.ensure_rate().rate_down = 100000;
     ASSERT_NO_FATAL_FAILURE(regular_flush(kLargeMeWrite));
-    c.rate_down = 0;
+    c.ensure_rate().rate_down = 0;
     c.media[1] = true;
     mtdd::ShapingConfig shaping;
     shaping.media_download.total_kbps = 1000;
@@ -1620,16 +1733,16 @@ TEST(MeAudit, LargeProfiledMeFlushUsesExistingSlotsAndDoesNotChargeAgain) {
             auto& c = *clients[i];
             // All five active connections are now known to the fair splitter.
             r.recompute_rate_share(c);
-            const auto rate_window = c.rate_window;
-            const auto tat = c.rate_tat_down;
+            const auto rate_window = c.ensure_rate().rate_window;
+            const auto tat = c.ensure_rate().rate_tat_down;
             const auto queue_max = c.out->max_bytes();
             const auto expected = i < 4 ? kLargeMeWrite : regular;
             EXPECT_EQ(r.flush_client_out(c).bytes_written, expected);
             if (i == 0) {
                 EXPECT_EQ(r.flush_client_out(c).bytes_written, regular);
             }
-            EXPECT_EQ(c.rate_window, rate_window);
-            EXPECT_EQ(c.rate_tat_down, tat);
+            EXPECT_EQ(c.ensure_rate().rate_window, rate_window);
+            EXPECT_EQ(c.ensure_rate().rate_tat_down, tat);
             EXPECT_EQ(c.out->max_bytes(), queue_max);
         }
         EXPECT_EQ(r.large_me_flushes_, 4U);
@@ -1677,28 +1790,32 @@ TEST(MeAudit, LargeProfiledMeFlushFallsBackForPausesDebtAndPolicyChanges) {
         Bytes copied(regular);
         EXPECT_EQ(::recv(reader.get(), copied.data(), copied.size(), MSG_WAITALL),
                   static_cast<ssize_t>(copied.size()));
-        EXPECT_EQ(c.last_large_me_flush_round, 0U);
+        EXPECT_EQ(c.last_large_me_flush_round(), 0U);
     };
     restage();
-    for (bool* gate : {&c.rate_pause_c2s, &c.rate_pause_s2c, &c.canary, &me.draining}) {
-        *gate = true;
+    const auto check_gate = [&](auto setter) {
+        setter(true);
         ASSERT_NO_FATAL_FAILURE(regular_flush());
-        *gate = false;
+        setter(false);
         restage();
-    }
+    };
+    check_gate([&](bool v) { c.rate_pause_c2s = v; });
+    check_gate([&](bool v) { c.rate_pause_s2c = v; });
+    check_gate([&](bool v) { c.canary = v; });
+    check_gate([&](bool v) { me.draining = v; });
 
-    ++c.share_generation;
+    ++c.ensure_rate().share_generation;
     ASSERT_NO_FATAL_FAILURE(regular_flush());
     r.recompute_rate_share(c);
-    c.rate_down = regular;
+    c.ensure_rate().rate_down = regular;
     ASSERT_NO_FATAL_FAILURE(regular_flush());
     r.recompute_rate_share(c);
-    const auto saved_tat = c.rate_tat_down;
+    const auto saved_tat = c.ensure_rate().rate_tat_down;
     const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
         Impl::Clock::now().time_since_epoch()).count();
-    c.rate_tat_down = now_ns + 2'000'000'000;
+    c.ensure_rate().rate_tat_down = now_ns + 2'000'000'000;
     ASSERT_NO_FATAL_FAILURE(regular_flush());
-    c.rate_tat_down = saved_tat;
+    c.ensure_rate().rate_tat_down = saved_tat;
 
     restage();
     // Another connection can overdraw the shared bucket before this
@@ -1800,7 +1917,7 @@ TEST(MeAudit, LargeMeFlushPreservesPendingBytesOnEagainOrAShortWrite) {
         Bytes remaining(data.size() - result.bytes_written);
         ASSERT_EQ(c.out->peek(remaining), remaining.size());
         EXPECT_TRUE(std::equal(remaining.begin(), remaining.end(), data.begin() + result.bytes_written));
-        EXPECT_EQ(c.last_large_me_flush_round, r.wait_round_);
+        EXPECT_EQ(c.ensure_burst().last_large_me_flush_round, r.wait_round_);
         EXPECT_EQ(r.large_me_flushes_, 1U);
 
         Impl::Client sibling;
@@ -1832,7 +1949,7 @@ TEST(MeAudit, DownstreamBurstRemoteCloseOnlyCountsCompleteSocketWrites) {
         c.phase = Impl::Client::Phase::relay;
         c.me = &me;
         c.out.emplace(8192);
-        c.s2c_wire.assign(12288, 0x44);
+        c.ensure_burst().s2c_wire.assign(12288, 0x44);
         ASSERT_TRUE(r.queue_me_tail(c, Bytes(512, 0x37)));
         ASSERT_TRUE(c.me_output_burst);
         if (!full) {
@@ -1840,7 +1957,7 @@ TEST(MeAudit, DownstreamBurstRemoteCloseOnlyCountsCompleteSocketWrites) {
             while (::send(c.fd.get(), pad.data(), pad.size(), MSG_DONTWAIT | MSG_NOSIGNAL) > 0) {}
             ASSERT_TRUE(errno == EAGAIN || errno == EWOULDBLOCK);
         }
-        c.s2c_batch.assign(512, 0x29);
+        c.ensure_burst().s2c_batch.assign(512, 0x29);
         c.close_reason = mtdd::control::RelayCloseReason::remote_close;
         c.close_requested = true;
         ASSERT_TRUE(r.finish_s2c_batch(c, true, Impl::Clock::now()));
@@ -1856,11 +1973,11 @@ TEST(MeAudit, PartialStagingMustNotRetainUnboundedConsumedPrefix) {
     AuditReactor test("stage");
     mtdd::Runtime::Impl::Client client;
     client.out.emplace(4096);
-    client.s2c_wire.assign(8000, 0x11);
-    client.s2c_offset = 7000;
+    client.ensure_burst().s2c_wire.assign(8000, 0x11);
+    client.ensure_burst().s2c_offset = 7000;
     const Bytes next(7000, 0x22);
     ASSERT_TRUE(test.reactor->push_client_wire(client, next, false));
-    EXPECT_LE(client.s2c_wire.size(), test.config.max_frame_bytes + 4096)
+    EXPECT_LE(client.ensure_burst().s2c_wire.size(), test.config.max_frame_bytes + 4096)
         << "logical pending fits the cap but the consumed prefix keeps growing";
 }
 
@@ -1882,10 +1999,10 @@ TEST(MeAudit, RefundingUnusedMediaCreditWithoutWaitersDoesNotBusyPoll) {
     reactor.next_poll_ = reactor.next_gauge_ = now + std::chrono::seconds(1);
     Impl::Client client;
     client.media[1] = true;
-    client.rate_down = 1024 * 1024;
-    reactor.shared_->media[1].total_rate = client.rate_down;
+    client.ensure_rate().rate_down = 1024 * 1024;
+    reactor.shared_->media[1].total_rate = client.rate_down();
     ASSERT_FALSE(reactor.precharge_media_request(client, now));
-    ASSERT_GT(client.precharge_down, 0u);
+    ASSERT_GT(client.ensure_rate().precharge_down, 0u);
     reactor.refund_precharge(client);
     ASSERT_TRUE(reactor.rate_clients_.empty());
     EXPECT_GT(reactor.wait_timeout_ms(now), 0);
@@ -1898,13 +2015,13 @@ TEST(MeAudit, PrechargeOfPreviouslyIdleMediaRejoinsPeriodicRefunds) {
     auto& client = *(reactor.clients_[12345] = std::make_unique<Impl::Client>());
     client.token = 12345;
     client.media[1] = true;
-    client.rate_down = 1024 * 1024;
-    reactor.shared_->media[1].total_rate = client.rate_down;
+    client.ensure_rate().rate_down = 1024 * 1024;
+    reactor.shared_->media[1].total_rate = client.rate_down();
     ASSERT_FALSE(reactor.precharge_media_request(client, Impl::Clock::now()));
     ASSERT_TRUE(client.in_rate_tracked);
     ASSERT_EQ(reactor.rate_tracked_clients_.size(), 1U);
     reactor.update_rate_demand(client);
-    EXPECT_EQ(client.precharge_down, 0U);
+    EXPECT_EQ(client.ensure_rate().precharge_down, 0U);
 }
 
 TEST(MeAudit, PausedMediaDrainsPaidOutputThenSleepsUntilResume) {
@@ -1927,8 +2044,8 @@ TEST(MeAudit, PausedMediaDrainsPaidOutputThenSleepsUntilResume) {
     ASSERT_EQ(::send(peer.get(), "x", 1, MSG_NOSIGNAL), 1);
     const auto now = Impl::Clock::now();
     r.next_poll_ = r.next_gauge_ = now + 5s;
-    c.rate_down = 65536;
-    r.shared_->media[1].total_rate = c.rate_down;
+    c.ensure_rate().rate_down = 65536;
+    r.shared_->media[1].total_rate = c.rate_down();
     ASSERT_TRUE(r.precharge_media_request(c, now));
     epoll_event event{};
     ASSERT_EQ(::epoll_wait(r.epoll_.get(), &event, 1, 0), 1);
@@ -1961,8 +2078,8 @@ TEST(MeAudit, ResumingHeldMediaRequestPreservesItsNextPauseDeadline) {
     client.phase = Impl::Client::Phase::relay;
     client.tls.emplace(mtdd::test::ready_fake_tls());
     client.media[1] = true;
-    client.rate_down = 65536;
-    reactor.shared_->media[1].total_rate = client.rate_down;
+    client.ensure_rate().rate_down = 65536;
+    reactor.shared_->media[1].total_rate = client.rate_down();
     client.c2s.push_back({Bytes(16, 1), false});
     client.c2s_capacity = client.c2s.front().data.capacity();
     const auto now = Impl::Clock::now();
@@ -3056,7 +3173,7 @@ TEST(MeAudit, ClientAnswerEncodingFailureClosesOnlyThatClient) {
     EXPECT_EQ(me.unanswered_since, mtdd::Runtime::Impl::Time{});
     EXPECT_FALSE(good->pending_quick_ack.has_value());
     EXPECT_FALSE(good->awaiting_reply);
-    EXPECT_TRUE(!good->s2c_batch.empty() || !good->out->empty())
+    EXPECT_TRUE(!good->s2c_batch_empty() || !good->out->empty())
         << "the valid answer was not staged";
     EXPECT_FALSE(me.failure_deferred);
 
@@ -4742,7 +4859,7 @@ mtdd::Runtime::Impl::Client& add_held_hello_client(AuditReactor& test, mtdd::io:
     auto& client = add_handshaking_client(test, peer);
     client.out.emplace(test.config.connection_queue_bytes);
     client.phase = Impl::Client::Phase::tls_handshake;
-    client.held_server_hello = hello;
+    client.ensure_hs().held_server_hello = hello;
     client.deadline_kind = Impl::Client::DeadlineKind::server_hello_delay;
     test.reactor->deadlines_.set(client.token, due);
     test.reactor->reaccount(client);
@@ -4783,8 +4900,8 @@ TEST(MeAudit, HeldServerHelloStopsReadingUntilItsDeadlineReleasesIt) {
 
     test.reactor->on_client_deadline(client, due);
     ASSERT_NE(test.reactor->clients_.find(token), test.reactor->clients_.end());
-    EXPECT_TRUE(client.held_server_hello.empty());
-    EXPECT_EQ(client.held_server_hello.capacity(), 0U);
+    EXPECT_TRUE(client.held_server_hello_empty());
+    EXPECT_EQ(client.hs ? client.hs->held_server_hello.capacity() : 0U, 0U);
     EXPECT_EQ(client.deadline_kind, Impl::Client::DeadlineKind::handshake);
     EXPECT_EQ(test.reactor->deadlines_.next(), due + test.config.handshake_timeout);
     EXPECT_NE(client.armed & EPOLLIN, 0U) << "reading resumes";

@@ -22,9 +22,12 @@ const std::string& Runtime::Impl::client_ja4(Client& client,
                                              std::span<const std::uint8_t> record) {
     if (!client.ja4_done) {
         client.ja4_done = true;
-        if (auto value = protocol::client_hello_ja4(record)) client.ja4 = std::move(*value);
+        if (auto value = protocol::client_hello_ja4(record)) {
+            client.ensure_hs().ja4 = std::move(*value);
+        }
     }
-    return client.ja4;
+    static const std::string kEmpty;
+    return client.hs ? client.hs->ja4 : kEmpty;
 }
 
 void Runtime::Impl::record_ja4(Client& client, std::span<const std::uint8_t> record,

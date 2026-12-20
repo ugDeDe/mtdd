@@ -70,9 +70,15 @@ TEST(FakeTlsSend, RuntimeBufferMatchesSeparateFramingAcrossRecordBoundaries) {
 
 TEST(FakeTlsSend, PreallocatedOutputNeedsNoPerRecordCppAllocation) {
     auto connection = ready_fake_tls();
-    const Bytes plaintext(65537, 0x5a);
+    // AesCtr expands and caches round keys lazily on the first call > 256 B;
+    // warm it up once so this measures steady-state per-record allocations.
+    const Bytes warmup(512, 0x33);
     Bytes output;
-    output.reserve(plaintext.size() + 5 * 5);
+    output.reserve(65537 + 5 * 5);
+    ASSERT_EQ(connection.send(warmup, output), protocol::Status::Ok);
+    output.clear();
+
+    const Bytes plaintext(65537, 0x5a);
     allocations.store(0);
     track_allocations.store(true);
     protocol::Status result{};

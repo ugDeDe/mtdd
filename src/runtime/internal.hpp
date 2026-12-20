@@ -1754,38 +1754,66 @@ struct Runtime::Impl {
 
     struct MeConn;
 
-    // libstdc++ allocates a map and a block even for an empty deque. Most
-    // requests drain immediately; allocate a deque only for a backlog.
-    class RequestQueue {
-        using Message = protocol::TransportDecoder::Message;
-        std::optional<Message> first_;
-        std::unique_ptr<std::deque<Message>> overflow_;
+    // Lazy ByteQueue (8 B instead of 80 B inline): keeps optional-like API so
+    // idle connections pay only a null pointer when no output queue exists.
+    class LazyByteQueue {
+        std::unique_ptr<io::ByteQueue> ptr_;
 
     public:
-        bool empty() const noexcept { return !first_; }
-        bool has_overflow_storage() const noexcept { return overflow_ != nullptr; }
-        const Message& front() const noexcept { return *first_; }
+        explicit operator bool() const noexcept { return ptr_ != nullptr; }
+        [[nodiscard]] bool has_value() const noexcept { return ptr_ != nullptr; }
+        io::ByteQueue* operator->() noexcept { return ptr_.get(); }
+        const io::ByteQueue* operator->() const noexcept { return ptr_.get(); }
+        io::ByteQueue& operator*() noexcept { return *ptr_; }
+        const io::ByteQueue& operator*() const noexcept { return *ptr_; }
+        template <typename... Args>
+        io::ByteQueue& emplace(Args&&... args) {
+            ptr_ = std::make_unique<io::ByteQueue>(std::forward<Args>(args)...);
+            return *ptr_;
+        }
+        void reset() noexcept { ptr_.reset(); }
+    };
+
+    // libstdc++ allocates a map and a block even for an empty deque. Keep even
+    // the single-message slot out-of-line so idle connections pay 8 B (not 48 B),
+    // while still avoiding a deque allocation for a single queued message.
+    class RequestQueue {
+        using Message = protocol::TransportDecoder::Message;
+        struct Storage {
+            std::optional<Message> first;
+            std::unique_ptr<std::deque<Message>> overflow;
+        };
+        std::unique_ptr<Storage> storage_;
+
+    public:
+        bool empty() const noexcept { return !storage_ || !storage_->first; }
+        bool has_overflow_storage() const noexcept {
+            return storage_ != nullptr && storage_->overflow != nullptr;
+        }
+        const Message& front() const noexcept { return *storage_->first; }
 
         void push_back(Message&& message) {
-            if (!first_) {
-                first_.emplace(std::move(message));
+            if (!storage_) storage_ = std::make_unique<Storage>();
+            if (!storage_->first) {
+                storage_->first.emplace(std::move(message));
                 return;
             }
-            if (!overflow_) overflow_ = std::make_unique<std::deque<Message>>();
-            overflow_->push_back(std::move(message));
+            if (!storage_->overflow) storage_->overflow = std::make_unique<std::deque<Message>>();
+            storage_->overflow->push_back(std::move(message));
         }
 
         void pop_front() noexcept {
-            if (!overflow_ || overflow_->empty()) {
-                first_.reset();
+            if (!storage_) return;
+            if (!storage_->overflow || storage_->overflow->empty()) {
+                storage_->first.reset();
                 return;
             }
-            first_.emplace(std::move(overflow_->front()));
-            overflow_->pop_front();
+            storage_->first.emplace(std::move(storage_->overflow->front()));
+            storage_->overflow->pop_front();
         }
 
         void release_idle() noexcept {
-            if (empty()) overflow_.reset();
+            if (empty()) storage_.reset();
         }
     };
 
@@ -1810,60 +1838,78 @@ struct Runtime::Impl {
             hello_hold
         };
 
+        // Cold handshake/diagnostic state. Allocated only while reading the
+        // ClientHello, holding ServerHello, or when suspects/ja4/watch_ips
+        // needs it; recycled into hs_pool_ on entering Phase::relay.
+        struct HandshakeAux {
+            std::vector<std::uint8_t> hello;
+            std::vector<std::uint8_t> held_server_hello;
+            std::string ja4;
+            detail::SynPrint syn;
+            Time watch_start{};
+
+            void clear() noexcept {
+                hello.clear();
+                std::vector<std::uint8_t>().swap(hello);
+                held_server_hello.clear();
+                std::vector<std::uint8_t>().swap(held_server_hello);
+                ja4.clear();
+                ja4.shrink_to_fit();
+                syn = {};
+                watch_start = {};
+            }
+        };
+
+        // Cold ME output / burst / shaping state. Allocated only during active
+        // ME reads, queued s2c tails, or active output shaping; returned to
+        // burst_pool_ once empty and idle.
+        struct BurstState {
+            std::vector<std::uint8_t> s2c_wire; // ordered TLS wire not yet queued
+            // ME answers for this client decoded during the current ME read,
+            // coalesced into open TLS records and written once per read by
+            // flush_s2c_batches(). Empty outside read_me().
+            protocol::UninitBytes s2c_batch;
+            std::size_t s2c_open_record{protocol::FakeTlsConnection::kNoOpenRecord};
+            Time me_output_progress_at{};  // oldest write in the most recent qualifying group
+            Time me_output_progress_started_at{};
+            std::uint64_t me_output_progress_shaping_revision{0};
+            std::uint64_t me_output_progress_users_revision{0};
+            std::size_t me_output_progress_bytes{0};
+            std::size_t me_output_extra_staging{0};
+            std::size_t s2c_offset{0};
+            std::uint64_t last_large_me_flush_round{0};
+            // Media class revision when this backlog of profiled ME output
+            // began to fill. Later queued answers retain that revision until drain.
+            std::uint64_t me_output_shaping_revision{0};
+
+            void clear() noexcept {
+                s2c_wire.clear();
+                std::vector<std::uint8_t>().swap(s2c_wire);
+                s2c_batch.clear();
+                protocol::UninitBytes().swap(s2c_batch);
+                s2c_open_record = protocol::FakeTlsConnection::kNoOpenRecord;
+                me_output_progress_at = {};
+                me_output_progress_started_at = {};
+                me_output_progress_shaping_revision = 0;
+                me_output_progress_users_revision = 0;
+                me_output_progress_bytes = 0;
+                me_output_extra_staging = 0;
+                s2c_offset = 0;
+                last_large_me_flush_round = 0;
+                me_output_shaping_revision = 0;
+            }
+        };
+
+        // 8-byte aligned fields first to eliminate internal padding.
         std::uint64_t token{};
-        io::UniqueFd fd;
-        protocol::Endpoint peer;
-        std::array<std::uint8_t, 20> peer_wire{};
-        Phase phase{Phase::tls_hello};
-        Route route{Route::me};
-        std::int16_t route_dc{0};
-        std::vector<std::uint8_t> hello;
+        std::unique_ptr<HandshakeAux> hs;
         std::optional<protocol::FakeTlsConnection> tls;
         std::optional<protocol::TransportDecoder> decoder;
-        std::optional<io::ByteQueue> out;
-        std::vector<std::uint8_t> s2c_wire; // ordered TLS wire not yet queued
-        // The FakeTLS ServerHello flight while server_hello_delay_* holds it
-        // back. Non-empty only then; the client is not read meanwhile, so no
-        // byte of its can be answered before this is sent.
-        std::vector<std::uint8_t> held_server_hello;
-        // hello_pace_*: its turn was too far away; when the
-        // server_hello_delay deadline fires the connection is closed and
-        // held_server_hello never sent.
-        bool paced_drop{false};
-        // ME answers for this client decoded during the current ME read,
-        // coalesced into open TLS records and written once per read by
-        // flush_s2c_batches(). Empty outside read_me().
-        protocol::UninitBytes s2c_batch;
-        std::size_t s2c_open_record{protocol::FakeTlsConnection::kNoOpenRecord};
-        bool me_output_burst{false};
-        bool me_output_extended_burst{false};
-        bool in_s2c_batch{false};
-        bool me_output_policy_changed{false};
-        Time me_output_progress_at{};  // oldest write in the most recent qualifying group
-        Time me_output_progress_started_at{};
-        std::uint64_t me_output_progress_shaping_revision{0};
-        std::uint64_t me_output_progress_users_revision{0};
-        std::size_t me_output_progress_bytes{0};
-        std::size_t me_output_extra_staging{0};
-        // Latest RPC_SIMPLE_ACK confirm not yet sent. A quick ack is never
-        // written on its own: alone it would be a TLS record with a 4-byte
-        // body, which real TLS (>= 17 bytes of AEAD overhead) never sends. It
-        // rides in front of the next answer to this client instead; a newer
-        // ack replaces an unsent one. Quick acks are an optional hint to the
-        // client, so a late or dropped one costs nothing.
-        std::optional<std::array<std::uint8_t, 4>> pending_quick_ack;
-        std::size_t s2c_offset{0};
-        std::uint64_t last_large_me_flush_round{0};
-        // Media class revision when this backlog of profiled ME output
-        // began to fill. Later queued answers retain that revision until drain.
-        std::uint64_t me_output_shaping_revision{0};
+        LazyByteQueue out;
+        std::unique_ptr<BurstState> burst;
         RequestQueue c2s;
         std::size_t c2s_capacity{0}; // allocated bytes of c2s message vectors
         std::string user_name;
-        // JA4 of the ClientHello (empty: not computed or unparseable). Filled
-        // lazily by client_ja4(), only for hellos that are recorded.
-        std::string ja4;
-        bool ja4_done{false};
         std::uint64_t generation{0};
         std::shared_ptr<control::UserMetrics> metrics;
         // Payload not yet added to `metrics` (see detail::PayloadBatch).
@@ -1872,99 +1918,49 @@ struct Runtime::Impl {
         MeConn* me{nullptr};
         Client* me_prev{nullptr};
         Client* me_next{nullptr};
-        DeadlineKind deadline_kind{DeadlineKind::handshake};
         Time last_activity{};
         Time last_me_payload{};  // matched reply admitted to this client's relay
-        std::uint8_t first_reply_slot{detail::kMeFirstReplyUnseen};
-        std::uint32_t armed{0};
         std::size_t accounted{0};
         std::size_t accounted_queued{0};
         std::size_t accounted_pending_write{0};
         std::size_t accounted_relay{0};
-        bool idle_trimmed{false};
-        bool in_dirty_list{false};
-        bool in_untrimmed_list{false};
-        bool in_rate_tracked{false};
-        bool policy_tracked{false};
-        bool connection_counted{false};
-        bool metrics_counted{false};
-        bool handshake_pending{false};
-        // Unread on purpose until its hello_hold deadline (hello_hold_*_ms).
-        bool hello_hold{false};
-        // Input arrived while the ServerHello was held: EPOLLIN is dropped
-        // until the release (see update_client_interest()).
-        bool held_input_seen{false};
-        // Bytes of the first answer still to leave chopped
-        // (server_hello_chop_bytes); 0 = written normally.
-        std::uint32_t chop_left{0};
-        bool draining{false};
-        bool budget_paused{false};
-        // Set when the budget paused this client's reads before its handshake
-        // finished; a handshake timeout is then the proxy's stall, not the
-        // client's silence.
-        bool handshake_budget_stalled{false};
-        bool in_me_queue{false};
-        bool conn_registered{false};
-        bool deferred{false};
-        bool close_requested{false};
-        // Rate limits are per user but enforced per connection: each active
-        // connection gets an equal share of the user's limit (and of the media
-        // limits) with its own GCRA state, so connections slow down evenly and
-        // independently. rate_up/rate_down hold this connection's current
-        // share in bytes/s (0 = unlimited); the hot path is one branch.
-        std::uint64_t rate_up{0};
-        std::uint64_t rate_down{0};
-        // GCRA tolerance of the current share, bytes; 0 = the default (one
-        // second of the share, at least 64 KiB). Set by a media burst_kib.
-        std::uint64_t burst_up{0};
-        std::uint64_t burst_down{0};
-        std::uint64_t policy_up{0};    // user's configured total, bytes/s
-        std::uint64_t policy_down{0};
-        // Personal media limits (UserPolicy::media_rate_limit_*), indexed like
-        // SharedState::media: bytes/s, 0 = exempt; only when media_policy_set.
-        std::array<std::uint64_t, 2> media_policy{};
-        std::array<bool, 2> media_policy_set{};
-        bool has_user_rate_limit{false};
-        bool me_flush_policy_canary{false};
-        std::int64_t rate_tat_up{0};   // GCRA theoretical arrival time, ns
-        std::int64_t rate_tat_down{0};
-        // Payload bytes moved since the last 1 Hz pass. A limited connection
-        // is counted active at its first bytes (counted_active) and uncounted
-        // by the 1 Hz pass after a silent second, or on close.
-        std::uint64_t window_bytes{0};
-        bool counted_active{false};
-        // Work-conserving split, per direction ([0] = up, [1] = down): bytes
-        // charged against a limited direction and whether it was paused since
-        // the last 1 Hz pass, and this connection's published contribution
-        // (heavy = held at its share; light = last-second payload otherwise).
-        std::array<std::uint64_t, 2> rate_window{};
-        std::array<bool, 2> rate_window_paused{};
-        // The current pause of that direction is the connection's own share
-        // (not only a shared budget): it makes the connection heavy.
-        std::array<bool, 2> rate_pause_own{};
-        std::array<bool, 2> demand_heavy{};
-        std::array<std::int64_t, 2> demand_light{};
-        // Advance charge for media requests sent to the Middle-End whose
-        // answers have not arrived yet (bytes, already charged to the shared
-        // download budgets); answers consume it first, the rest is refunded.
-        std::uint64_t precharge_down{0};
-        // Generations the current share was computed for (user, and each
-        // media class).
-        std::uint64_t share_generation{0};
-        std::array<std::uint64_t, 2> share_media_generation{};
-        // While set, reading from the source of that direction is disabled
-        // (EPOLLIN removed); process_rate_resumes() re-arms it.
-        bool rate_pause_c2s{false};
-        bool rate_pause_s2c{false};
-        // When the current pause began (Impl::rate_wait_seq_). Connections due
-        // together resume oldest first: a budget a shared limit frees goes to
-        // the connections waiting for it before newer ones.
-        std::uint64_t rate_wait_seq{0};
-        // Upstream (client->server) backpressure: direct_out (Direct) or the
-        // undelivered c2s backlog (ME) passed its high watermark, so client
-        // reads stop (EPOLLIN removed) until flush_direct()/pump_c2s() drains
-        // it to the low watermark. See update_c2s_backpressure().
-        bool c2s_backpressured{false};
+        std::uint64_t ip_bytes{0};
+        Time read_eof_at{};
+        Time fin_at{};
+        Time reply_wait_since{};
+        // Device accounting (max_devices): the first non-zero auth_key_id the
+        // connection presents, registered once in SharedState::devices.
+        std::uint64_t auth_key_id{0};
+        // Suspect detection (suspects.cpp): connection timeline and what the
+        // first MTProto frames looked like.
+        Time accepted_at{};
+        Time auth_at{};            // FakeTLS authenticated, Time{} otherwise
+        Time max_age_at{};         // relay_max_age_*: drawn lifetime end, Time{} = none
+        // Rate limits and media shaping state. Allocated only for connections
+        // subject to a user rate limit or active media shaping class.
+        struct RateState {
+            std::uint64_t rate_up{0};
+            std::uint64_t rate_down{0};
+            std::uint64_t burst_up{0};
+            std::uint64_t burst_down{0};
+            std::uint64_t policy_up{0};
+            std::uint64_t policy_down{0};
+            std::array<std::uint64_t, 2> media_policy{};
+            std::array<bool, 2> media_policy_set{};
+            std::int64_t rate_tat_up{0};
+            std::int64_t rate_tat_down{0};
+            std::uint64_t window_bytes{0};
+            std::array<std::uint64_t, 2> rate_window{};
+            std::array<bool, 2> rate_window_paused{};
+            std::array<bool, 2> rate_pause_own{};
+            std::array<bool, 2> demand_heavy{};
+            std::array<std::int64_t, 2> demand_light{};
+            std::uint64_t precharge_down{0};
+            std::uint64_t share_generation{0};
+            std::array<std::uint64_t, 2> share_media_generation{};
+            std::uint64_t rate_wait_seq{0};
+        };
+        std::unique_ptr<RateState> rate;
         // Raw-TLS fallback pair state (phase == fallback). `out` is the
         // backend->client queue; c2b is client->backend. Most connections
         // never fall back, so it lives outside Client and fb() creates it on
@@ -1990,18 +1986,6 @@ struct Runtime::Impl {
             std::string target_address;
         };
         std::unique_ptr<FallbackLink> fallback_link;
-        FallbackLink& fb() {
-            if (!fallback_link) fallback_link = std::make_unique<FallbackLink>();
-            return *fallback_link;
-        }
-        // Read-only checks that must not create the state.
-        [[nodiscard]] std::uint64_t backend_token() const noexcept {
-            return fallback_link ? fallback_link->backend_token : 0;
-        }
-        [[nodiscard]] io::ByteQueue* c2b() const noexcept {
-            return fallback_link && fallback_link->c2b ? &*fallback_link->c2b : nullptr;
-        }
-
         // Direct Telegram DC route (opt-in per signed DC). The client's FakeTLS
         // state stays independent; the direct socket owns its own obfuscated2
         // stream. The authenticated padded-intermediate bytes are relayed
@@ -2025,7 +2009,7 @@ struct Runtime::Impl {
             // The DC->client budget gate refused a read event. While set EPOLLIN is
             // removed so a level-triggered reactor cannot spin on unread data.
             bool budget_paused{false};
-            std::optional<io::ByteQueue> out;
+            LazyByteQueue out;
             // One or more client records were appended since the last upstream
             // flush. The read event drains the whole client batch (up to kReadBatch)
             // and then flushes once, instead of one sendmsg per FakeTLS record.
@@ -2045,6 +2029,196 @@ struct Runtime::Impl {
             std::array<std::uint8_t, 28> scan_head{};
         };
         std::unique_ptr<DirectLink> direct_link;
+        // Native TLS front handshake (Phase::tls_front).
+        std::unique_ptr<detail::TlsFront> tls_front;
+        // A WEB stream without a socket (open_web_stream): bytes come and go
+        // through the gateway's port, fd stays invalid.
+        std::unique_ptr<PipeStream> pipe;
+        // The user's own ad tag (UserPolicy::ad_tag) or pool profile tag for
+        // RPC_PROXY_REQ; allocated only when a connection overrides the global
+        // tag or borrows a pool slot.
+        struct TagState {
+            protocol::AdTag ad_tag{};
+            std::uint32_t pool_slot{0};
+            std::uint64_t pool_generation{0};
+            std::array<std::uint8_t, 16> pool_tag{};
+            bool has_ad_tag{false};
+        };
+        std::unique_ptr<TagState> tags;
+
+        // 4-byte aligned fields.
+        io::UniqueFd fd;
+        std::uint32_t armed{0};
+        // Bytes of the first answer still to leave chopped
+        // (server_hello_chop_bytes); 0 = written normally.
+        std::uint32_t chop_left{0};
+        std::uint32_t max_devices{0};   // user's policy, 0 = unlimited
+
+        // 2-byte aligned fields.
+        std::int16_t route_dc{0};
+        std::int16_t device_dc{0};      // signed DC
+
+        // 1-byte aligned structs/arrays/enums/flags packed together.
+        protocol::Endpoint peer;
+        std::array<std::uint8_t, 20> peer_wire{};
+        detail::IpKey ip_key{};
+        // Latest RPC_SIMPLE_ACK confirm not yet sent. A quick ack is never
+        // written on its own: alone it would be a TLS record with a 4-byte
+        // body, which real TLS (>= 17 bytes of AEAD overhead) never sends. It
+        // rides in front of the next answer to this client instead; a newer
+        // ack replaces an unsent one. Quick acks are an optional hint to the
+        // client, so a late or dropped one costs nothing.
+        std::optional<std::array<std::uint8_t, 4>> pending_quick_ack;
+        Phase phase{Phase::tls_hello};
+        Route route{Route::me};
+        DeadlineKind deadline_kind{DeadlineKind::handshake};
+        std::uint8_t first_reply_slot{detail::kMeFirstReplyUnseen};
+        // First recorded reason this relay session is being closed for;
+        // published once by close_client() for authenticated sessions.
+        control::RelayCloseReason close_reason{control::RelayCloseReason::other};
+        detail::Platform platform{detail::Platform::undefined};
+        detail::TlsTemplate tls_template{detail::TlsTemplate::other};
+        std::uint8_t zero_key_frames{0};  // frames with auth_key_id 0 (key exchange)
+        std::uint8_t watch_frames{0};
+        std::uint8_t device_scan_left{0};  // messages still inspected for a key
+        // Media shaping classes this connection belongs to, fixed when its DC
+        // is known (signed DC < 0 selected by the rule's dcs), indexed like
+        // SharedState::media. Active counts are kept by these flags.
+        std::array<bool, 2> media{};
+        // hello_pace_*: its turn was too far away; when the
+        // server_hello_delay deadline fires the connection is closed and
+        // held_server_hello never sent.
+        bool paced_drop : 1 {false};
+        bool me_output_burst : 1 {false};
+        bool me_output_extended_burst : 1 {false};
+        bool in_s2c_batch : 1 {false};
+        bool me_output_policy_changed : 1 {false};
+        bool ja4_done : 1 {false};
+        bool idle_trimmed : 1 {false};
+        bool in_dirty_list : 1 {false};
+        bool in_untrimmed_list : 1 {false};
+        bool in_rate_tracked : 1 {false};
+        bool policy_tracked : 1 {false};
+        bool connection_counted : 1 {false};
+        bool metrics_counted : 1 {false};
+        bool handshake_pending : 1 {false};
+        // Unread on purpose until its hello_hold deadline (hello_hold_*_ms).
+        bool hello_hold : 1 {false};
+        // Input arrived while the ServerHello was held: EPOLLIN is dropped
+        // until the release (see update_client_interest()).
+        bool held_input_seen : 1 {false};
+        bool draining : 1 {false};
+        bool budget_paused : 1 {false};
+        // Set when the budget paused this client's reads before its handshake
+        // finished; a handshake timeout is then the proxy's stall, not the
+        // client's silence.
+        bool handshake_budget_stalled : 1 {false};
+        bool in_me_queue : 1 {false};
+        bool conn_registered : 1 {false};
+        bool deferred : 1 {false};
+        bool close_requested : 1 {false};
+        bool has_user_rate_limit : 1 {false};
+        bool me_flush_policy_canary : 1 {false};
+        bool counted_active : 1 {false};
+        // Upstream (client->server) backpressure: direct_out (Direct) or the
+        // undelivered c2s backlog (ME) passed its high watermark, so client
+        // reads stop (EPOLLIN removed) until flush_direct()/pump_c2s() drains
+        // it to the low watermark. See update_c2s_backpressure().
+        bool c2s_backpressured : 1 {false};
+        bool ip_counted : 1 {false};
+        // Per-connection payload bytes (c2s+s2c) until the IP qualifies as
+        // active; plain reactor-local fields, no lock or lookup per packet.
+        bool ip_qualified : 1 {false};
+        bool read_eof : 1 {false};   // recv()==0: socket read side is truly empty
+        bool fin_pending : 1 {false}; // RDHUP observed: FIN queued, tail may remain
+        bool drain_tracked : 1 {false};
+        // No ME request correlation exists. This is a conservative heuristic:
+        // true between forwarding any C2S message and the next S2C response.
+        bool awaiting_reply : 1 {false};
+        bool close_reason_set : 1 {false};
+        // Config::watch_ips: this connection is logged stage by stage.
+        bool watched : 1 {false};
+        // PROXY protocol LOCAL/UNKNOWN: `peer` is the front itself, not a
+        // client, so it is never scored as a suspect.
+        bool front_peer : 1 {false};
+        // A WEB proxy logical stream (Runtime::inject_web_stream): raw
+        // obfuscated2 without FakeTLS, user fixed by the WEB session, peer
+        // taken from the trusted front. Never masked, never a suspect.
+        bool web_stream : 1 {false};
+        // The TLS front runs own_tls (plain HTTP to own_tls.site afterwards),
+        // not a WEB host (the socket goes to the gateway).
+        bool tls_front_own : 1 {false};
+        // OpenSSL handshake verified; waiting for client.out to drain before
+        // moving traffic keys into kernel TLS.
+        bool tls_front_done : 1 {false};
+        bool canary : 1 {false};        // authenticated as a bait user
+        bool saw_req_dh : 1 {false};    // key exchange went past req_pq
+        bool device_registered : 1 {false};
+        // Plain bools so policy.cpp can bind them as bool& (still fits in the 8 B tail).
+        bool rate_pause_c2s{false};
+        bool rate_pause_s2c{false};
+
+        BurstState& ensure_burst() {
+            if (!burst) burst = std::make_unique<BurstState>();
+            return *burst;
+        }
+        [[nodiscard]] bool has_s2c_wire() const noexcept {
+            return burst && burst->s2c_offset < burst->s2c_wire.size();
+        }
+        [[nodiscard]] bool s2c_wire_empty() const noexcept {
+            return !burst || burst->s2c_wire.empty();
+        }
+        [[nodiscard]] bool s2c_batch_empty() const noexcept {
+            return !burst || burst->s2c_batch.empty();
+        }
+        [[nodiscard]] std::size_t s2c_staged_bytes() const noexcept {
+            return burst ? (burst->s2c_wire.size() - burst->s2c_offset) : 0;
+        }
+        [[nodiscard]] std::size_t s2c_batch_size() const noexcept {
+            return burst ? burst->s2c_batch.size() : 0;
+        }
+        [[nodiscard]] std::uint64_t me_output_shaping_rev() const noexcept {
+            return burst ? burst->me_output_shaping_revision : 0;
+        }
+        [[nodiscard]] std::uint64_t last_large_me_flush_round() const noexcept {
+            return burst ? burst->last_large_me_flush_round : 0;
+        }
+        [[nodiscard]] std::size_t me_output_extra_staging() const noexcept {
+            return burst ? burst->me_output_extra_staging : 0;
+        }
+
+        HandshakeAux& ensure_hs() {
+            if (!hs) hs = std::make_unique<HandshakeAux>();
+            return *hs;
+        }
+        [[nodiscard]] const std::vector<std::uint8_t>& hello_view() const noexcept {
+            static const std::vector<std::uint8_t> kEmpty;
+            return hs ? hs->hello : kEmpty;
+        }
+        [[nodiscard]] bool hello_empty() const noexcept { return !hs || hs->hello.empty(); }
+        [[nodiscard]] bool held_server_hello_empty() const noexcept {
+            return !hs || hs->held_server_hello.empty();
+        }
+        RateState& ensure_rate() {
+            if (!rate) rate = std::make_unique<RateState>();
+            return *rate;
+        }
+        [[nodiscard]] std::uint64_t rate_up() const noexcept { return rate ? rate->rate_up : 0; }
+        [[nodiscard]] std::uint64_t rate_down() const noexcept { return rate ? rate->rate_down : 0; }
+        [[nodiscard]] bool has_precharge() const noexcept {
+            return rate && rate->precharge_down != 0;
+        }
+        FallbackLink& fb() {
+            if (!fallback_link) fallback_link = std::make_unique<FallbackLink>();
+            return *fallback_link;
+        }
+        // Read-only checks that must not create the state.
+        [[nodiscard]] std::uint64_t backend_token() const noexcept {
+            return fallback_link ? fallback_link->backend_token : 0;
+        }
+        [[nodiscard]] io::ByteQueue* c2b() const noexcept {
+            return fallback_link && fallback_link->c2b ? &*fallback_link->c2b : nullptr;
+        }
         DirectLink& direct() {
             if (!direct_link) direct_link = std::make_unique<DirectLink>();
             return *direct_link;
@@ -2057,84 +2231,17 @@ struct Runtime::Impl {
         [[nodiscard]] bool direct_backlog() const noexcept {
             return direct_link && direct_link->out && !direct_link->out->empty();
         }
-
-        bool ip_counted{false};
-        detail::IpKey ip_key{};
-        // Per-connection payload bytes (c2s+s2c) until the IP qualifies as
-        // active; plain reactor-local fields, no lock or lookup per packet.
-        bool ip_qualified{false};
-        std::uint64_t ip_bytes{0};
-
-        bool read_eof{false};   // recv()==0: socket read side is truly empty
-        Time read_eof_at{};
-        bool fin_pending{false}; // RDHUP observed: FIN queued, tail may remain
-        Time fin_at{};
-        bool drain_tracked{false};
-        // No ME request correlation exists. This is a conservative heuristic:
-        // true between forwarding any C2S message and the next S2C response.
-        bool awaiting_reply{false};
-        Time reply_wait_since{};
         void note_forward(Time now) noexcept {
             if (!awaiting_reply) reply_wait_since = now;
             awaiting_reply = true;
         }
-        // First recorded reason this relay session is being closed for;
-        // published once by close_client() for authenticated sessions.
-        control::RelayCloseReason close_reason{control::RelayCloseReason::other};
-        bool close_reason_set{false};
-        // Media shaping classes this connection belongs to, fixed when its DC
-        // is known (signed DC < 0 selected by the rule's dcs), indexed like
-        // SharedState::media. Active counts are kept by these flags.
-        std::array<bool, 2> media{};
-        // Device accounting (max_devices): the first non-zero auth_key_id the
-        // connection presents, registered once in SharedState::devices.
-        std::uint64_t auth_key_id{0};
-        detail::SynPrint syn;           // from TCP_SAVED_SYN at accept
-        // Config::watch_ips: this connection is logged stage by stage.
-        bool watched{false};
-        // PROXY protocol LOCAL/UNKNOWN: `peer` is the front itself, not a
-        // client, so it is never scored as a suspect.
-        bool front_peer{false};
-        // A WEB proxy logical stream (Runtime::inject_web_stream): raw
-        // obfuscated2 without FakeTLS, user fixed by the WEB session, peer
-        // taken from the trusted front. Never masked, never a suspect.
-        bool web_stream{false};
-        // Native TLS front handshake (Phase::tls_front).
-        std::unique_ptr<detail::TlsFront> tls_front;
-        // The TLS front runs own_tls (plain HTTP to own_tls.site afterwards),
-        // not a WEB host (the socket goes to the gateway).
-        bool tls_front_own{false};
-        // OpenSSL handshake verified; waiting for client.out to drain before
-        // moving traffic keys into kernel TLS.
-        bool tls_front_done{false};
-        // A WEB stream without a socket (open_web_stream): bytes come and go
-        // through the gateway's port, fd stays invalid.
-        std::unique_ptr<PipeStream> pipe;
-        // The user's own ad tag (UserPolicy::ad_tag) for RPC_PROXY_REQ; the
-        // global one when unset. Reloaded with the user snapshot.
-        bool has_ad_tag{false};
-        protocol::AdTag ad_tag{};
-        // Pool profile tag (control::PoolProfile::acquire): drawn once per
-        // connection, it replaces the user's own tag. generation 0 = none.
-        std::uint32_t pool_slot{0};
-        std::uint64_t pool_generation{0};
-        std::array<std::uint8_t, 16> pool_tag{};
-        // Suspect detection (suspects.cpp): connection timeline and what the
-        // first MTProto frames looked like.
-        Time accepted_at{};
-        Time auth_at{};            // FakeTLS authenticated, Time{} otherwise
-        Time max_age_at{};         // relay_max_age_*: drawn lifetime end, Time{} = none
-        bool canary{false};        // authenticated as a bait user
-        std::uint8_t zero_key_frames{0};  // frames with auth_key_id 0 (key exchange)
-        bool saw_req_dh{false};    // key exchange went past req_pq
-        std::uint8_t watch_frames{0};
-        Time watch_start{};
-        detail::Platform platform{detail::Platform::undefined};
-        detail::TlsTemplate tls_template{detail::TlsTemplate::other};
-        std::int16_t device_dc{0};      // signed DC
-        std::uint32_t max_devices{0};   // user's policy, 0 = unlimited
-        std::uint8_t device_scan_left{0};  // messages still inspected for a key
-        bool device_registered{false};
+        TagState& ensure_tags() {
+            if (!tags) tags = std::make_unique<TagState>();
+            return *tags;
+        }
+        [[nodiscard]] const protocol::AdTag* active_ad_tag() const noexcept {
+            return (tags && tags->has_ad_tag) ? &tags->ad_tag : nullptr;
+        }
     };
 
     struct StagedFrame {
@@ -2204,7 +2311,7 @@ struct Runtime::Impl {
             return !fast_out.empty() || (out && !out->empty()) || !frames.empty();
         }
 
-        std::optional<io::ByteQueue> out;
+        LazyByteQueue out;
         std::deque<std::uint64_t> ready_clients;
         // Unique live clients currently present in ready_clients. depth minus
         // this value is the duplicate/stale-entry count (must stay zero).
@@ -2785,7 +2892,7 @@ struct Runtime::Impl {
 
     // Hot path: one add, plus a read-mostly check before calling rate_limited().
     void note_activity(Client& client, std::size_t bytes) noexcept {
-        client.window_bytes += bytes;
+        if (client.rate) client.rate->window_bytes += bytes;
         mark_dirty(client);
         if (!client.counted_active &&
             (client.has_user_rate_limit ||
@@ -3033,7 +3140,10 @@ struct Runtime::Impl {
     // Warm staging buffers reused across finish_s2c_batch() / deliver_payload()
     // so media answers do not malloc/free per client per read_me().
     static constexpr std::size_t kS2cBatchPoolMax = 64;
-    static constexpr std::size_t kS2cBatchPoolMaxBuf = 64U * 1024U;
+    // Reuse staging buffers up to a full framed ME read (e.g. 2x64 KiB or
+    // 256 KiB media answers), capped at 4 MiB total per worker.
+    static constexpr std::size_t kS2cBatchPoolMaxBuf = detail::kMeReadBatch + (64U << 10);
+    static constexpr std::size_t kS2cBatchPoolBytes = 4U << 20;
     std::vector<protocol::UninitBytes> s2c_batch_pool_;
     std::size_t s2c_batch_pool_bytes_{0};
     std::size_t me_output_extra_staging_bytes_{0};
@@ -3221,6 +3331,50 @@ struct Runtime::Impl {
 
     std::vector<std::uint8_t> read_buffer_;
     std::vector<std::uint8_t> spare_hello_;
+    std::vector<std::unique_ptr<Client::HandshakeAux>> hs_pool_;
+    std::vector<std::unique_ptr<Client::BurstState>> burst_pool_;
+    void release_burst(Client& client) noexcept {
+        if (!client.burst) return;
+        client.burst->clear();
+        if (burst_pool_.size() < 128) {
+            try {
+                burst_pool_.push_back(std::move(client.burst));
+                return;
+            } catch (...) {
+            }
+        }
+        client.burst.reset();
+    }
+    Client::BurstState& acquire_burst(Client& client) {
+        if (client.burst) return *client.burst;
+        if (!burst_pool_.empty()) {
+            client.burst = std::move(burst_pool_.back());
+            burst_pool_.pop_back();
+            return *client.burst;
+        }
+        return client.ensure_burst();
+    }
+    void release_hs(Client& client) noexcept {
+        if (!client.hs) return;
+        client.hs->clear();
+        if (hs_pool_.size() < 128) {
+            try {
+                hs_pool_.push_back(std::move(client.hs));
+                return;
+            } catch (...) {
+            }
+        }
+        client.hs.reset();
+    }
+    Client::HandshakeAux& acquire_hs(Client& client) {
+        if (client.hs) return *client.hs;
+        if (!hs_pool_.empty()) {
+            client.hs = std::move(hs_pool_.back());
+            hs_pool_.pop_back();
+            return *client.hs;
+        }
+        return client.ensure_hs();
+    }
     protocol::UninitBytes plain_buffer_;
     std::vector<std::uint8_t> frame_buffer_;
     std::vector<std::uint8_t> wire_buffer_;

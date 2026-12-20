@@ -204,7 +204,7 @@ void Runtime::Impl::retire_aged_clients(Time now) {
         if (client.awaiting_reply || now - client.last_activity < quiet ||
             client.rate_pause_c2s || client.rate_pause_s2c || client.in_s2c_batch ||
             !client.c2s.empty() || (client.out && !client.out->empty()) ||
-            client.s2c_offset < client.s2c_wire.size() ||
+            client.has_s2c_wire() ||
             client.direct_backlog()) {
             continue;
         }
@@ -297,8 +297,8 @@ void Runtime::Impl::reaccount(Client& client) {
     // Queue drains can make a block releasable even without a capacity change.
     client.idle_trimmed = false;
     mark_untrimmed(client);
-    std::size_t next = client.hello.capacity();
-    std::size_t queued = client.s2c_wire.size() + client.c2s_capacity;
+    std::size_t next = client.hs ? client.hs->hello.capacity() : 0;
+    std::size_t queued = (client.burst ? client.burst->s2c_wire.size() : 0) + client.c2s_capacity;
     std::size_t pending_write = 0;
     std::size_t relay = 0;
     if (client.tls) {
@@ -325,9 +325,11 @@ void Runtime::Impl::reaccount(Client& client) {
         queued += b;
         pending_write += b;
     }
-    next += client.s2c_wire.capacity();
-    next += client.held_server_hello.capacity();
-    next += client.s2c_batch.capacity();
+    if (client.burst) {
+        next += client.burst->s2c_wire.capacity();
+        next += client.burst->s2c_batch.capacity();
+    }
+    next += client.hs ? client.hs->held_server_hello.capacity() : 0;
     next += client.c2s_capacity;
 
     const auto update_total = [](auto& total, std::size_t& prev, std::size_t cur) noexcept {
@@ -589,7 +591,7 @@ void Runtime::Impl::shutdown_pump(Time now) {
         const bool direct_tail =
             current->second->direct_view().fin_pending && !current->second->direct_view().eof;
         const bool drained = (!current->second->out || current->second->out->empty()) &&
-                             current->second->s2c_wire.empty() &&
+                             current->second->s2c_wire_empty() &&
                              current->second->c2s.empty() && !current->second->awaiting_reply &&
                              !current->second->direct_backlog() &&
                              !direct_tail;

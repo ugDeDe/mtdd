@@ -1195,6 +1195,26 @@ TEST(RawObfuscation, StartsInObfuscationAndDecryptsEverySplit) {
   }
 }
 
+TEST(RawObfuscation, SignedRouteSurvivesIdleTrimAndIsClearedOnFailure) {
+  CountingRng rng;
+  FakeTlsConnection::Config cfg;
+  cfg.secret = kSecret;
+  cfg.random = rng.fn();
+  cfg.raw_obfuscation = true;
+  cfg.allow_intermediate = true;
+  cfg.max_pending_plaintext = 64;
+  FakeTlsConnection conn(cfg);
+  Bytes output, plain;
+  const auto init = make_client_obfuscation(kSecret, 0xeeeeeeee, -4);
+  ASSERT_EQ(conn.feed(init.wire, output, plain), Status::Ok);
+  conn.release_idle();
+  EXPECT_EQ(conn.dc_id(), -4);
+  EXPECT_EQ(conn.proto_tag(), ProtoTag::Intermediate);
+  ASSERT_EQ(conn.feed(Bytes(65), output, plain), Status::ProtocolError);
+  EXPECT_EQ(conn.dc_id(), 0);
+  EXPECT_EQ(conn.proto_tag(), ProtoTag::Secure);
+}
+
 TEST(RawObfuscation, IntermediateTagOnlyWhenAllowed) {
   const auto obf = make_client_obfuscation(kSecret, 0xeeeeeeee, 4);
   {
@@ -1946,6 +1966,146 @@ TEST(MiddleEnd, PrecomputedPeerWireMatchesEndpointAndDecryptsUninitBuffer) {
   ASSERT_EQ(session_a.feed(ans_frame, to_me), Status::Ok);
   ASSERT_EQ(sink_a->payloads.size(), 1u);
   EXPECT_EQ(sink_a->payloads[0], large_payload);
+}
+
+TEST(Crypto, Crc32cMatchesPortableAcrossSizesAndAlignments) {
+  std::vector<std::uint8_t> buf(131072 + 16);
+  for (std::size_t i = 0; i < buf.size(); ++i) {
+    buf[i] = static_cast<std::uint8_t>((i * 131 + 17) ^ (i >> 5));
+  }
+  const std::array<std::size_t, 16> sizes{
+      0, 1, 3, 7, 8, 15, 16, 63, 64, 127, 128, 129, 255, 1024, 16385, 131072};
+  for (const std::size_t off : {0u, 1u, 3u, 7u, 15u}) {
+    for (const std::size_t sz : sizes) {
+      const std::span<const std::uint8_t> slice(buf.data() + off, sz);
+      EXPECT_EQ(crypto::crc32c(slice), crypto::crc32c_portable(slice))
+          << "off=" << off << " sz=" << sz;
+    }
+  }
+}
+
+TEST(Crypto, AesCtrMatchesEvpAcrossWrapAndReleaseIdle) {
+  std::array<std::uint8_t, 32> key{};
+  for (std::size_t i = 0; i < key.size(); ++i) key[i] = static_cast<std::uint8_t>(i * 7 + 3);
+  // Low 64-bit counter within 3 blocks of 64-bit wrap (hi increments cleanly).
+  const std::array<std::uint8_t, 16> iv{
+      0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+      0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfd};
+
+  std::vector<std::uint8_t> plain(4096 + 17);
+  for (std::size_t i = 0; i < plain.size(); ++i) {
+    plain[i] = static_cast<std::uint8_t>((i * 29 + 5) & 0xffu);
+  }
+
+  std::vector<std::uint8_t> expected(plain.size());
+  {
+    EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
+    ASSERT_NE(ctx, nullptr);
+    int out_len = 0;
+    ASSERT_EQ(EVP_EncryptInit_ex(ctx, EVP_aes_256_ctr(), nullptr, key.data(), iv.data()), 1);
+    ASSERT_EQ(EVP_EncryptUpdate(ctx, expected.data(), &out_len, plain.data(),
+                                static_cast<int>(plain.size())),
+              1);
+    ASSERT_EQ(out_len, static_cast<int>(plain.size()));
+    EVP_CIPHER_CTX_free(ctx);
+  }
+
+  // Single-shot > 256 B across 64-bit counter wrap.
+  std::vector<std::uint8_t> actual = plain;
+  crypto::AesCtr ctr(key, iv);
+  ctr.apply(actual);
+  EXPECT_EQ(actual, expected);
+
+  // Split across short (<= 256 B), release_idle(), large (> 256 B), skip(), and tail.
+  crypto::AesCtr ctr2(key, iv);
+  std::vector<std::uint8_t> piece = plain;
+  ctr2.apply(std::span(piece).subspan(0, 19));
+  ctr2.release_idle();
+  ctr2.apply(std::span(piece).subspan(19, 1300));
+  ctr2.release_idle();
+  ctr2.apply(std::span(piece).subspan(1319));
+  EXPECT_EQ(piece, expected);
+
+  // Verify release_idle() + skip() matches uninterrupted offset.
+  crypto::AesCtr ctr3(key, iv);
+  ctr3.apply(std::span(plain).subspan(0, 5));  // populate partial keystream
+  ctr3.release_idle();
+  ctr3.skip(1000);
+  std::vector<std::uint8_t> tail(plain.begin() + 1005, plain.end());
+  ctr3.apply(tail);
+  EXPECT_EQ(tail, std::vector<std::uint8_t>(expected.begin() + 1005, expected.end()));
+}
+
+TEST(Crypto, AesCbcDecryptMatchesEvpInPlaceDisjointOverlapAndChaining) {
+  std::array<std::uint8_t, 32> key{};
+  std::array<std::uint8_t, 16> iv{};
+  for (std::size_t i = 0; i < key.size(); ++i) key[i] = static_cast<std::uint8_t>(i * 11 + 1);
+  for (std::size_t i = 0; i < iv.size(); ++i) iv[i] = static_cast<std::uint8_t>(i * 13 + 9);
+
+  std::vector<std::uint8_t> plain(16384);
+  for (std::size_t i = 0; i < plain.size(); ++i) {
+    plain[i] = static_cast<std::uint8_t>((i * 37 + 19) & 0xffu);
+  }
+  std::vector<std::uint8_t> cipher = plain;
+  crypto::AesCbc enc(key, iv);
+  enc.encrypt(cipher);
+
+  // In-place multi-call IV chaining covering small, odd-block, and large chunks.
+  {
+    crypto::AesCbc dec(key, iv);
+    std::vector<std::uint8_t> out = cipher;
+    std::size_t off = 0;
+    for (const std::size_t chunk : {16u, 48u, 128u, 192u, 256u, 384u, 4096u}) {
+      dec.decrypt(std::span(out).subspan(off, chunk));
+      off += chunk;
+    }
+    dec.decrypt(std::span(out).subspan(off));
+    EXPECT_EQ(out, plain);
+  }
+
+  // Disjoint buffers.
+  {
+    crypto::AesCbc dec(key, iv);
+    std::vector<std::uint8_t> out(cipher.size());
+    dec.decrypt(cipher, out);
+    EXPECT_EQ(out, plain);
+  }
+
+  // Partial overlapping buffers (shift left and shift right).
+  {
+    crypto::AesCbc dec(key, iv);
+    std::vector<std::uint8_t> buf(cipher.size() + 32);
+    std::copy(cipher.begin(), cipher.end(), buf.begin() + 32);
+    dec.decrypt(std::span(buf).subspan(32, cipher.size()),
+                std::span(buf).subspan(0, cipher.size()));
+    EXPECT_EQ(std::vector<std::uint8_t>(buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(cipher.size())),
+              plain);
+  }
+  {
+    crypto::AesCbc dec(key, iv);
+    std::vector<std::uint8_t> buf(cipher.size() + 32);
+    std::copy(cipher.begin(), cipher.end(), buf.begin());
+    dec.decrypt(std::span(buf).subspan(0, cipher.size()),
+                std::span(buf).subspan(32, cipher.size()));
+    EXPECT_EQ(std::vector<std::uint8_t>(buf.begin() + 32, buf.end()), plain);
+  }
+}
+
+TEST(Crypto, X25519BatchMatchesSingleForVariedSizes) {
+  for (const std::size_t count : {0u, 1u, 32u, 33u, 64u}) {
+    std::vector<std::array<std::uint8_t, 32>> priv(count);
+    std::vector<std::array<std::uint8_t, 32>> pub_batch(count);
+    for (std::size_t i = 0; i < count; ++i) {
+      for (std::size_t j = 0; j < 32; ++j) {
+        priv[i][j] = static_cast<std::uint8_t>((i * 43 + j * 17 + 9) & 0xffu);
+      }
+    }
+    crypto::x25519_public_key_batch(priv, pub_batch);
+    for (std::size_t i = 0; i < count; ++i) {
+      EXPECT_EQ(pub_batch[i], crypto::x25519_public_key(priv[i]))
+          << "count=" << count << " i=" << i;
+    }
+  }
 }
 
 }  // namespace mtdd::protocol

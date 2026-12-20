@@ -61,7 +61,7 @@ void Runtime::Impl::attach_to_me(Client& client, MeConn& me) {
 }
 
 bool Runtime::Impl::client_wants_write(const Client& client) const noexcept {
-    if (client.s2c_offset < client.s2c_wire.size()) return true;
+    if (client.has_s2c_wire()) return true;
     return client.out && !client.out->empty();
 }
 
@@ -74,55 +74,60 @@ bool Runtime::Impl::me_output_progress_allowed(const Client& client) const noexc
            !stopping_ && !client.close_requested && !client.draining && !client.fin_pending &&
            !client.read_eof && !client.budget_paused && !client.rate_pause_c2s &&
            !client.rate_pause_s2c && !client.me_output_policy_changed &&
-           !client.has_user_rate_limit && client.rate_up == 0 && client.rate_down == 0 &&
-           client.policy_up == 0 && client.policy_down == 0 && !client.policy_tracked &&
+           !client.has_user_rate_limit && client.rate_up() == 0 && client.rate_down() == 0 &&
+           (!client.rate || (client.rate->policy_up == 0 && client.rate->policy_down == 0)) &&
+           !client.policy_tracked &&
            !client.canary && !client.me_flush_policy_canary &&
            !shared_->media_shaping_active.load(std::memory_order_relaxed);
 }
 
 void Runtime::Impl::note_me_output_progress(Client& client, std::size_t written, Time now) noexcept {
+    auto& burst = acquire_burst(client);
     const auto shaping_revision = shared_->media_shaping_revision.load(std::memory_order_acquire);
     const auto users_revision = users_snapshot_->revision;
-    if (shaping_revision != client.me_output_progress_shaping_revision ||
-        users_revision != client.me_output_progress_users_revision) {
-        client.me_output_progress_at = Time{};
-        client.me_output_progress_started_at = Time{};
-        client.me_output_progress_bytes = 0;
-        client.me_output_progress_shaping_revision = shaping_revision;
-        client.me_output_progress_users_revision = users_revision;
+    if (shaping_revision != burst.me_output_progress_shaping_revision ||
+        users_revision != burst.me_output_progress_users_revision) {
+        burst.me_output_progress_at = Time{};
+        burst.me_output_progress_started_at = Time{};
+        burst.me_output_progress_bytes = 0;
+        burst.me_output_progress_shaping_revision = shaping_revision;
+        burst.me_output_progress_users_revision = users_revision;
     }
 
     // A single qualifying write starts a fresh window. For small writes the
     // evidence stays valid only while the whole group is inside the window.
     if (written >= kMeOutputProgressBytes) {
-        client.me_output_progress_at = now;
-        client.me_output_progress_started_at = Time{};
-        client.me_output_progress_bytes = 0;
+        burst.me_output_progress_at = now;
+        burst.me_output_progress_started_at = Time{};
+        burst.me_output_progress_bytes = 0;
         return;
     }
-    if (client.me_output_progress_bytes == 0 ||
-        now - client.me_output_progress_started_at > kMeOutputProgressAge) {
-        client.me_output_progress_started_at = now;
-        client.me_output_progress_bytes = 0;
+    if (burst.me_output_progress_bytes == 0 ||
+        now - burst.me_output_progress_started_at > kMeOutputProgressAge) {
+        burst.me_output_progress_started_at = now;
+        burst.me_output_progress_bytes = 0;
     }
-    client.me_output_progress_bytes += written;
-    if (client.me_output_progress_bytes >= kMeOutputProgressBytes) {
-        client.me_output_progress_at = client.me_output_progress_started_at;
-        client.me_output_progress_started_at = Time{};
-        client.me_output_progress_bytes = 0;
+    burst.me_output_progress_bytes += written;
+    if (burst.me_output_progress_bytes >= kMeOutputProgressBytes) {
+        burst.me_output_progress_at = burst.me_output_progress_started_at;
+        burst.me_output_progress_started_at = Time{};
+        burst.me_output_progress_bytes = 0;
     }
 }
 
 void Runtime::Impl::release_me_output_extra_staging(Client& client) noexcept {
-    client.me_output_progress_at = Time{};
-    client.me_output_progress_started_at = Time{};
-    client.me_output_progress_bytes = 0;
-    me_output_extra_staging_bytes_ -= std::exchange(client.me_output_extra_staging, 0);
+    if (!client.burst) return;
+    auto& burst = *client.burst;
+    burst.me_output_progress_at = Time{};
+    burst.me_output_progress_started_at = Time{};
+    burst.me_output_progress_bytes = 0;
+    me_output_extra_staging_bytes_ -= std::exchange(burst.me_output_extra_staging, 0);
 }
 
 void Runtime::Impl::note_me_output_burst_drained(Client& client) noexcept {
     client.me_output_burst = false;
-    const bool extended = std::exchange(client.me_output_extended_burst, false);
+    const bool extended = client.me_output_extended_burst;
+    client.me_output_extended_burst = false;
     if (!client.me) return;
     stats_.me_output(worker_index_, client.me->dc, control::MeOutputEvent::burst_drained);
     if (extended) {
@@ -151,14 +156,15 @@ bool Runtime::Impl::queue_me_tail(Client& client, std::span<const std::uint8_t> 
         if (client.me) stats_.me_output(worker_index_, client.me->dc, event);
         return false;
     };
-    const std::size_t staged = client.s2c_wire.size() - client.s2c_offset;
+    const std::size_t staged = client.burst ? (client.burst->s2c_wire.size() - client.burst->s2c_offset) : 0;
     const std::size_t normal =
         std::max(config_.connection_queue_bytes, config_.max_frame_bytes + 4096);
     const bool fits_normal = staged <= normal && wire.size() <= normal - staged;
-    const bool has_extended_buffer = client.me_output_extra_staging != 0;
+    const bool has_extended_buffer = client.me_output_extra_staging() != 0;
     if (fits_normal && (!has_extended_buffer || staged == 0)) {
         return push_client_wire(client, wire, false) || reject(Event::allocation_rejected);
     }
+    auto& burst = acquire_burst(client);
     // A burst can cover three extra queue lengths, up to 768 KiB and at
     // most half the regular staging limit. Never enlarge a single answer.
     const std::size_t extra = std::min<std::size_t>(
@@ -184,7 +190,7 @@ bool Runtime::Impl::queue_me_tail(Client& client, std::span<const std::uint8_t> 
         // still had a staged tail. A blocked or empty pump cannot renew it.
         constexpr std::size_t kMaxStaging = (5U << 20) + (16U << 10);
         const auto queue = client.out->max_bytes();
-        if (client.me_output_progress_at == Time{}) {
+        if (burst.me_output_progress_at == Time{}) {
             return reject_me_output_limit(client, Reason::no_progress);
         }
         if (queue >= kMaxStaging || burst_limit >= kMaxStaging - queue) {
@@ -197,7 +203,7 @@ bool Runtime::Impl::queue_me_tail(Client& client, std::span<const std::uint8_t> 
         if (limit - burst_limit < me_output_compact_prefix(limit)) {
             return reject_me_output_limit(client, Reason::staging_headroom);
         }
-        if (staged > limit || wire.size() > limit - staged || client.s2c_wire.capacity() > limit) {
+        if (staged > limit || wire.size() > limit - staged || burst.s2c_wire.capacity() > limit) {
             return reject_me_output_limit(client, Reason::staging_limit);
         }
         const std::shared_lock shaping{shared_->media_shaping_mutex, std::try_to_lock};
@@ -205,22 +211,22 @@ bool Runtime::Impl::queue_me_tail(Client& client, std::span<const std::uint8_t> 
         if (!me_output_progress_allowed(client)) {
             return reject_me_output_limit(client, Reason::progress_ineligible);
         }
-        if (Clock::now() - client.me_output_progress_at > kMeOutputProgressAge) {
+        if (Clock::now() - burst.me_output_progress_at > kMeOutputProgressAge) {
             return reject_me_output_limit(client, Reason::progress_expired);
         }
-        if (client.me_output_progress_shaping_revision !=
+        if (burst.me_output_progress_shaping_revision !=
             shared_->media_shaping_revision.load(std::memory_order_acquire)) {
             return reject_me_output_limit(client, Reason::shaping_revision);
         }
         if (!users_snapshot_ ||
-            client.me_output_progress_users_revision != users_snapshot_->revision ||
+            burst.me_output_progress_users_revision != users_snapshot_->revision ||
             users_.snapshot().get() != users_snapshot_.get()) {
             return reject_me_output_limit(client, Reason::users_revision);
         }
         if (!has_extended_buffer) {
             // Charge the whole incremental allowance, including any growth
             // needed when the existing vector is smaller than the burst cap.
-            extra_staging = limit - std::min(burst_limit, client.s2c_wire.capacity());
+            extra_staging = limit - std::min(burst_limit, burst.s2c_wire.capacity());
             const auto quota = config_.global_buffer_bytes / 16;
             if (extra_staging > quota || me_output_extra_staging_bytes_ > quota - extra_staging) {
                 return reject(Event::budget_rejected);
@@ -230,7 +236,7 @@ bool Runtime::Impl::queue_me_tail(Client& client, std::span<const std::uint8_t> 
     // Budget the full replacement while the old vector is still alive.
     // Avoid geometric growth at this boundary. Retire the vector on drain
     // via the usual pump, without a new timer, copy queue or retry.
-    auto& buffer = client.s2c_wire;
+    auto& buffer = burst.s2c_wire;
     const bool grow = buffer.capacity() < (needs_extended_limit ? limit : staged + wire.size());
     if (!fits_normal) {
         reaccount_shared();
@@ -249,20 +255,20 @@ bool Runtime::Impl::queue_me_tail(Client& client, std::span<const std::uint8_t> 
     // old limit. In the expanded buffer, erase at most once per quarter of
     // capacity drained. At that boundary the remaining copy is at most
     // three times the drained prefix.
-    if (client.s2c_offset != 0 &&
+    if (burst.s2c_offset != 0 &&
         ((!has_extended_buffer && (!client.me_output_burst || buffer.size() > limit - wire.size())) ||
          wire.size() > buffer.capacity() - buffer.size())) {
         if (has_extended_buffer && needs_extended_limit &&
-            client.s2c_offset < me_output_compact_prefix(buffer.capacity())) {
+            burst.s2c_offset < me_output_compact_prefix(buffer.capacity())) {
             return reject_me_output_limit(client, Reason::compaction);
         }
-        buffer.erase(buffer.begin(), buffer.begin() + static_cast<std::ptrdiff_t>(client.s2c_offset));
-        client.s2c_offset = 0;
+        buffer.erase(buffer.begin(), buffer.begin() + static_cast<std::ptrdiff_t>(burst.s2c_offset));
+        burst.s2c_offset = 0;
     }
-    if (fits_normal) client.me_output_shaping_revision = 0;
+    if (fits_normal) burst.me_output_shaping_revision = 0;
     buffer.insert(buffer.end(), wire.begin(), wire.end());
     if (extra_staging != 0) {
-        client.me_output_extra_staging = extra_staging;
+        burst.me_output_extra_staging = extra_staging;
         me_output_extra_staging_bytes_ += extra_staging;
         if (!client.me_output_extended_burst) {
             client.me_output_extended_burst = true;
@@ -283,8 +289,8 @@ bool Runtime::Impl::push_client_wire(Client& client, std::span<const std::uint8_
     if (!client.out) return false;
     // Generic output can include a hello or other control bytes. Only the
     // ME batch hand-off can certify the contents of the resulting queue.
-    client.me_output_shaping_revision = 0;
-    const std::size_t staged = client.s2c_wire.size() - client.s2c_offset;
+    if (client.burst) client.burst->me_output_shaping_revision = 0;
+    const std::size_t staged = client.burst ? (client.burst->s2c_wire.size() - client.burst->s2c_offset) : 0;
     const std::size_t cap_limit =
         std::max(config_.connection_queue_bytes, config_.max_frame_bytes + 4096);
     if (staged + wire.size() > cap_limit) return false;
@@ -299,21 +305,23 @@ bool Runtime::Impl::push_client_wire(Client& client, std::span<const std::uint8_
             if (status != io::AppendStatus::ok) taken = 0;
         }
         if (taken < wire.size()) {
-            client.s2c_wire.assign(wire.begin() + static_cast<std::ptrdiff_t>(taken),
-                                   wire.end());
-            client.s2c_offset = 0;
+            auto& burst = acquire_burst(client);
+            burst.s2c_wire.assign(wire.begin() + static_cast<std::ptrdiff_t>(taken),
+                                  wire.end());
+            burst.s2c_offset = 0;
         }
     } else {
+        auto& burst = acquire_burst(client);
         // Drop the prefix already copied into `out` before appending, so the
         // retained wire stays bounded by logically pending bytes instead of
         // growing with every insert.
-        if (client.s2c_offset > 0) {
-            client.s2c_wire.erase(
-                client.s2c_wire.begin(),
-                client.s2c_wire.begin() + static_cast<std::ptrdiff_t>(client.s2c_offset));
-            client.s2c_offset = 0;
+        if (burst.s2c_offset > 0) {
+            burst.s2c_wire.erase(
+                burst.s2c_wire.begin(),
+                burst.s2c_wire.begin() + static_cast<std::ptrdiff_t>(burst.s2c_offset));
+            burst.s2c_offset = 0;
         }
-        client.s2c_wire.insert(client.s2c_wire.end(), wire.begin(), wire.end());
+        burst.s2c_wire.insert(burst.s2c_wire.end(), wire.begin(), wire.end());
     }
     reaccount(client);
     if (rearm_interest) update_client_interest(client);
@@ -327,7 +335,7 @@ io::FlushResult Runtime::Impl::flush_client_out(Client& client) {
         // A non-WEB ME relay owns a TCP socket accepted by the proxy listener.
         // Handshake and shutdown keep the regular write size.
         if (client.out->bytes() >= 2 * detail::kWriteBatch &&
-            client.last_large_me_flush_round != wait_round_ && client.chop_left == 0 &&
+            client.last_large_me_flush_round() != wait_round_ && client.chop_left == 0 &&
             client.phase == Client::Phase::relay && client.route == Client::Route::me &&
             fd >= 0 && !client.pipe && !client.web_stream && client.me && client.me->dc < 0 &&
             client.me->state == MeConn::State::ready && !client.me->failure_deferred &&
@@ -341,8 +349,8 @@ io::FlushResult Runtime::Impl::flush_client_out(Client& client) {
             constexpr std::size_t kLargeWrite = 256U << 10;
             // Check live shaping only for the rare write that would use a slot.
             if ((large_me_flush_round_ != wait_round_ || large_me_flushes_ < kMaxLargeFlushes) &&
-                ((!client.has_user_rate_limit && client.rate_up == 0 &&
-                  client.rate_down == 0 && !rate_limited(client)) ||
+                ((!client.has_user_rate_limit && client.rate_up() == 0 &&
+                  client.rate_down() == 0 && !rate_limited(client)) ||
                  (!client.canary && !client.me->draining &&
                   profiled_me_flush_allowed(client, kLargeWrite)))) {
                 if (large_me_flush_round_ != wait_round_) {
@@ -350,7 +358,7 @@ io::FlushResult Runtime::Impl::flush_client_out(Client& client) {
                     large_me_flushes_ = 0;
                 }
                 ++large_me_flushes_;
-                client.last_large_me_flush_round = wait_round_;
+                acquire_burst(client).last_large_me_flush_round = wait_round_;
                 const auto result = client.out->flush_to(fd, kLargeWrite);
                 if (result.bytes_written > detail::kWriteBatch && client.metrics) {
                     client.metrics->add_me_output(control::UserMeOutputEvent::large_write);
@@ -446,32 +454,35 @@ io::FlushResult Runtime::Impl::flush_client_out(Client& client) {
 
 void Runtime::Impl::pump_client_out(Client& client, Time now) {
     if (!client.out) return;
-    while (client.s2c_offset < client.s2c_wire.size()) {
-        const std::size_t space = client.out->max_bytes() - client.out->bytes();
-        if (space == 0) break;
-        const std::size_t remaining = client.s2c_wire.size() - client.s2c_offset;
-        const std::size_t take = std::min(space, remaining);
-        const auto status =
-            client.out->append(std::span<const std::uint8_t>(client.s2c_wire)
-                                   .subspan(client.s2c_offset, take));
-        if (status != io::AppendStatus::ok) {
-            if (status == io::AppendStatus::allocation_failure) {
-                close_client(client.token);
+    if (client.burst) {
+        auto& burst = *client.burst;
+        while (burst.s2c_offset < burst.s2c_wire.size()) {
+            const std::size_t space = client.out->max_bytes() - client.out->bytes();
+            if (space == 0) break;
+            const std::size_t remaining = burst.s2c_wire.size() - burst.s2c_offset;
+            const std::size_t take = std::min(space, remaining);
+            const auto status =
+                client.out->append(std::span<const std::uint8_t>(burst.s2c_wire)
+                                       .subspan(burst.s2c_offset, take));
+            if (status != io::AppendStatus::ok) {
+                if (status == io::AppendStatus::allocation_failure) {
+                    close_client(client.token);
+                }
+                return;
             }
-            return;
+            burst.s2c_offset += take;
         }
-        client.s2c_offset += take;
-    }
-    if (client.s2c_offset == client.s2c_wire.size()) {
-        if (client.s2c_wire.capacity() != 0) {
-            if (client.s2c_wire.capacity() > detail::kIdleRetainedBytes) {
-                std::vector<std::uint8_t>().swap(client.s2c_wire);
-            } else {
-                client.s2c_wire.clear();
+        if (burst.s2c_offset == burst.s2c_wire.size()) {
+            if (burst.s2c_wire.capacity() != 0) {
+                if (burst.s2c_wire.capacity() > detail::kIdleRetainedBytes) {
+                    std::vector<std::uint8_t>().swap(burst.s2c_wire);
+                } else {
+                    burst.s2c_wire.clear();
+                }
             }
+            burst.s2c_offset = 0;
+            if (client.me_output_burst) release_me_output_extra_staging(client);
         }
-        client.s2c_offset = 0;
-        if (client.me_output_burst) release_me_output_extra_staging(client);
     }
     if (!client.out->empty() && client.pipe) {
         // A socketless WEB stream: as much as the client's credit allows
@@ -494,7 +505,7 @@ void Runtime::Impl::pump_client_out(Client& client, Time now) {
             return;
         }
         if (result.bytes_written > 0) {
-            const bool progress = client.s2c_offset < client.s2c_wire.size() &&
+            const bool progress = client.has_s2c_wire() &&
                 me_output_progress_allowed(client) && users_snapshot_;
             const Time stamp = progress || now == Time{} ? Clock::now() : now;
             touch(client, now != Time{} ? now : stamp);
@@ -510,35 +521,40 @@ void Runtime::Impl::pump_client_out(Client& client, Time now) {
 }
 
 void Runtime::Impl::acquire_s2c_batch(Client& client) noexcept {
-    if (client.s2c_batch.capacity() != 0 || s2c_batch_pool_.empty()) return;
-    client.s2c_batch = std::move(s2c_batch_pool_.back());
+    if (client.burst && client.burst->s2c_batch.capacity() != 0) return;
+    if (s2c_batch_pool_.empty()) return;
+    auto& burst = acquire_burst(client);
+    burst.s2c_batch = std::move(s2c_batch_pool_.back());
     s2c_batch_pool_.pop_back();
-    const std::size_t cap = client.s2c_batch.capacity();
+    const std::size_t cap = burst.s2c_batch.capacity();
     s2c_batch_pool_bytes_ = cap > s2c_batch_pool_bytes_ ? 0 : s2c_batch_pool_bytes_ - cap;
-    client.s2c_batch.clear();
+    burst.s2c_batch.clear();
 }
 
 void Runtime::Impl::release_s2c_batch(Client& client) noexcept {
-    const std::size_t cap = client.s2c_batch.capacity();
+    if (!client.burst) return;
+    auto& burst = *client.burst;
+    const std::size_t cap = burst.s2c_batch.capacity();
     if (cap == 0) return;
-    client.s2c_batch.clear();
-    if (cap <= kS2cBatchPoolMaxBuf && s2c_batch_pool_.size() < kS2cBatchPoolMax) {
+    burst.s2c_batch.clear();
+    if (cap <= kS2cBatchPoolMaxBuf && s2c_batch_pool_.size() < kS2cBatchPoolMax &&
+        s2c_batch_pool_bytes_ <= kS2cBatchPoolBytes - cap) {
         try {
-            s2c_batch_pool_.push_back(std::move(client.s2c_batch));
-            client.s2c_batch = {};
+            s2c_batch_pool_.push_back(std::move(burst.s2c_batch));
+            burst.s2c_batch = {};
             s2c_batch_pool_bytes_ += cap;
             return;
         } catch (...) {
         }
     }
-    protocol::UninitBytes().swap(client.s2c_batch);
+    protocol::UninitBytes().swap(burst.s2c_batch);
 }
 
 bool Runtime::Impl::finish_s2c_batch(Client& client, bool write_now, Time now) {
     // A mid-read hand-off keeps the client listed so the end-of-read flush
     // still writes what was queued here.
     if (write_now) client.in_s2c_batch = false;
-    client.s2c_open_record = protocol::FakeTlsConnection::kNoOpenRecord;
+    if (client.burst) client.burst->s2c_open_record = protocol::FakeTlsConnection::kNoOpenRecord;
     const std::uint64_t token = client.token;
     const Time stamp = now != Time{} ? now : Clock::now();
     const bool flush_remote_tail = write_now && client.close_requested &&
@@ -550,12 +566,17 @@ bool Runtime::Impl::finish_s2c_batch(Client& client, bool write_now, Time now) {
         // waits for a new writable event.
         const int fd = client.fd.get();
         auto result = client.out->flush_to(fd);
-        auto staged = std::span(client.s2c_wire).subspan(client.s2c_offset);
-        bool flushed = result.drained() && staged.empty() && client.s2c_batch.empty();
-        if (result.drained() && (!staged.empty() || !client.s2c_batch.empty())) {
+        std::span<const std::uint8_t> staged;
+        std::span<const std::uint8_t> batch;
+        if (client.burst) {
+            staged = std::span(client.burst->s2c_wire).subspan(client.burst->s2c_offset);
+            batch = client.burst->s2c_batch;
+        }
+        bool flushed = result.drained() && staged.empty() && batch.empty();
+        if (result.drained() && (!staged.empty() || !batch.empty())) {
             std::array<iovec, 2> pieces{{
-                {staged.data(), staged.size()},
-                {client.s2c_batch.data(), client.s2c_batch.size()},
+                {const_cast<std::uint8_t*>(staged.data()), staged.size()},
+                {const_cast<std::uint8_t*>(batch.data()), batch.size()},
             }};
             msghdr message{};
             message.msg_iov = pieces.data();
@@ -563,8 +584,8 @@ bool Runtime::Impl::finish_s2c_batch(Client& client, bool write_now, Time now) {
             const ssize_t sent = ::sendmsg(fd, &message, MSG_NOSIGNAL | MSG_DONTWAIT);
             if (sent > 0) {
                 const auto bytes = static_cast<std::size_t>(sent);
-                flushed = bytes == staged.size() + client.s2c_batch.size();
-                client.s2c_offset += std::min(staged.size(), bytes);
+                flushed = bytes == staged.size() + batch.size();
+                if (client.burst) client.burst->s2c_offset += std::min(staged.size(), bytes);
                 result.bytes_written += bytes;
             } else if (sent < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
                 result.status = io::FlushStatus::error;
@@ -573,7 +594,7 @@ bool Runtime::Impl::finish_s2c_batch(Client& client, bool write_now, Time now) {
         }
         // A pending EPOLLOUT can still drain the retained output before the
         // deferred close. It cannot deliver any batch bytes discarded here.
-        if (!flushed && !client.s2c_batch.empty()) {
+        if (!flushed && !batch.empty()) {
             client.me_output_extended_burst = false;
         }
         release_s2c_batch(client);
@@ -584,9 +605,9 @@ bool Runtime::Impl::finish_s2c_batch(Client& client, bool write_now, Time now) {
             return false;
         }
         if (flushed && client.me_output_burst) {
-            if (client.me_output_extra_staging != 0) {
-                std::vector<std::uint8_t>().swap(client.s2c_wire);
-                client.s2c_offset = 0;
+            if (client.me_output_extra_staging() != 0) {
+                std::vector<std::uint8_t>().swap(client.burst->s2c_wire);
+                client.burst->s2c_offset = 0;
             }
             release_me_output_extra_staging(client);
             note_me_output_burst_drained(client);
@@ -597,15 +618,15 @@ bool Runtime::Impl::finish_s2c_batch(Client& client, bool write_now, Time now) {
     }
     bool fast_path_blocked = false;
     bool fast_path_sent_all = false;
-    if (!client.s2c_batch.empty()) {
+    if (!client.s2c_batch_empty()) {
         const auto release = [this, &client] { release_s2c_batch(client); };
         if ((client.close_requested && !flush_remote_tail) || !client.out) {
             release();
             reaccount(client);
             return false;
         }
-        std::span<const std::uint8_t> pending(client.s2c_batch);
-        if (write_now && client.out->empty() && client.s2c_offset >= client.s2c_wire.size() &&
+        std::span<const std::uint8_t> pending(client.burst->s2c_batch);
+        if (write_now && client.out->empty() && !client.has_s2c_wire() &&
             client.pipe) {
             // room() is capped per call (one relay frame, 64 KiB), not by
             // the stream's credit: push until the batch is out or the credit
@@ -624,7 +645,7 @@ bool Runtime::Impl::finish_s2c_batch(Client& client, bool write_now, Time now) {
             if (moved) touch(client, stamp);
             if (pending.empty()) fast_path_sent_all = true;
             else fast_path_blocked = true;
-        } else if (write_now && client.out->empty() && client.s2c_offset >= client.s2c_wire.size() &&
+        } else if (write_now && client.out->empty() && !client.has_s2c_wire() &&
                    client.chop_left == 0) {
             // Nothing queued ahead: send straight from the batch instead of
             // copying every byte into the queue first. Only the unsent tail
@@ -658,7 +679,7 @@ bool Runtime::Impl::finish_s2c_batch(Client& client, bool write_now, Time now) {
             return fast_path_sent_all;
         }
         const bool had_output = client_wants_write(client);
-        auto shaping_revision = client.me_output_shaping_revision;
+        auto shaping_revision = client.me_output_shaping_rev();
         if (!had_output) {
             shaping_revision = client.has_user_rate_limit
                 ? shared_->media_shaping_revision.load(std::memory_order_acquire) : 0;
@@ -668,7 +689,9 @@ bool Runtime::Impl::finish_s2c_batch(Client& client, bool write_now, Time now) {
             // The decoder can queue before accounting its last answer, but
             // it cannot write until that callback has returned.
             if (!had_output) client.me_output_policy_changed = false;
-            client.me_output_shaping_revision = shaping_revision;
+            if (shaping_revision != 0 || client.burst) {
+                acquire_burst(client).me_output_shaping_revision = shaping_revision;
+            }
         }
         release();
         if (!queued) {
@@ -755,7 +778,7 @@ void Runtime::Impl::pump_c2s(Client& client, Time now) {
     // a shared download budget is overdrawn. Downloads are request-driven, so
     // answers slow down without any data being buffered here.
     if (client.rate_pause_s2c) return;
-    if (client.rate_down != 0 && rate_gate(client, control::Direction::server_to_client, now)) {
+    if (client.rate_down() != 0 && rate_gate(client, control::Direction::server_to_client, now)) {
         return;
     }
     MeConn& me = *client.me;
@@ -781,7 +804,7 @@ void Runtime::Impl::pump_c2s(Client& client, Time now) {
         try {
             const auto status = me.session->encode_client_message(
                 client.conn_id, message.data, client.peer_wire, client.tls->proto_tag(),
-                message.quick_ack, output, client.has_ad_tag ? &client.ad_tag : nullptr);
+                message.quick_ack, output, client.active_ad_tag());
             if (status != protocol::Status::Ok) {
                 if (me.session->state() == protocol::MiddleEndSession::State::Failed) {
                     fail_me(me, now);
@@ -887,7 +910,7 @@ void Runtime::Impl::on_client_deadline(Client& client, Time now) {
             // hello_pace_*: no turn within wait_max; never answered.
             // Counted in mtdd_hello_paced_total only: not a reject and not a
             // failed handshake (the client did nothing wrong).
-            client.held_server_hello.clear();
+            if (client.hs) client.hs->held_server_hello.clear();
             close_client(token, false);
             return;
         }
@@ -910,10 +933,13 @@ void Runtime::Impl::on_client_deadline(Client& client, Time now) {
             // site.
             if (client.watched) {
                 watch_log(client, "masking",
-                          "reason=hello_timeout bytes=" + std::to_string(client.hello.size()));
+                          "reason=hello_timeout bytes=" + std::to_string(client.hello_view().size()));
             }
-            const auto partial = std::move(client.hello);
-            client.hello.clear();
+            std::vector<std::uint8_t> partial;
+            if (client.hs) {
+                partial = std::move(client.hs->hello);
+                client.hs->hello.clear();
+            }
             (void)start_fallback(client, partial, now, partial);
             return;
         }
@@ -1131,15 +1157,24 @@ void Runtime::Impl::trim_idle_client(Client& client) {
     if (client.decoder) client.decoder->release_idle();
     // Staged TLS wire is only releasable when every staged byte was already
     // moved into `out`; a partial stage is real pending output.
-    if (client.s2c_offset >= client.s2c_wire.size()) {
-        client.s2c_wire.clear();
-        if (client.s2c_wire.capacity() != 0) {
-            std::vector<std::uint8_t>().swap(client.s2c_wire);
+    if (client.burst) {
+        auto& burst = *client.burst;
+        if (burst.s2c_offset >= burst.s2c_wire.size()) {
+            burst.s2c_wire.clear();
+            if (burst.s2c_wire.capacity() != 0) {
+                std::vector<std::uint8_t>().swap(burst.s2c_wire);
+            }
+            burst.s2c_offset = 0;
         }
-        client.s2c_offset = 0;
-    }
-    if (client.s2c_batch.empty() && client.s2c_batch.capacity() != 0) {
-        protocol::UninitBytes().swap(client.s2c_batch);
+        if (burst.s2c_batch.empty() && burst.s2c_batch.capacity() != 0) {
+            protocol::UninitBytes().swap(burst.s2c_batch);
+        }
+        if (burst.s2c_wire.empty() && burst.s2c_batch.empty() &&
+            burst.me_output_extra_staging == 0 && burst.me_output_progress_at == Time{} &&
+            burst.me_output_progress_bytes == 0 && burst.me_output_shaping_revision == 0 &&
+            !client.in_s2c_batch) {
+            release_burst(client);
+        }
     }
     reaccount(client);
     client.idle_trimmed = true;

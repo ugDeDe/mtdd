@@ -207,6 +207,11 @@ bool constant_time_equal(std::span<const std::uint8_t> a, std::span<const std::u
 // Uses constant-time fixed-base Curve25519 scalar multiplication with zero heap
 // allocations; hot paths may still use pre-generated keys.
 std::array<std::uint8_t, 32> x25519_public_key(std::span<const std::uint8_t, 32> private_key);
+// Computes multiple RFC 7748 X25519 public keys sharing a single modular
+// inversion via Montgomery's trick (identical output to calling
+// x25519_public_key() per key, constant-time, handles zero denominators).
+void x25519_public_key_batch(std::span<const std::array<std::uint8_t, 32>> private_keys,
+                             std::span<std::array<std::uint8_t, 32>> public_keys);
 void secure_zero(std::span<std::uint8_t> data);
 void secure_zero(void* data, std::size_t size);
 
@@ -226,13 +231,19 @@ class AesCtr {
   // straight into the plaintext buffer, without copying it first).
   void apply(std::span<const std::uint8_t> in, std::span<std::uint8_t> out);
   void skip(std::size_t bytes);
+  void release_idle() noexcept;
   void wipe();
 
  private:
-  alignas(16) std::array<std::uint8_t, 240> round_keys_{};
-  alignas(16) std::array<std::uint8_t, 16> counter_{};
-  alignas(16) std::array<std::uint8_t, 16> keystream_{};
-  ::evp_cipher_ctx_st* ctx_{nullptr};
+  std::uint8_t* ensure_round_keys();
+
+  // Points to expanded AES-NI RoundKeys when use_aesni_, else EVP_CIPHER_CTX*.
+  // Kept out-of-line so idle connections can release the 240-byte schedule
+  // while retaining only the 32-byte key and stream state (80 B total).
+  void* state_{nullptr};
+  std::array<std::uint8_t, 32> key_{};
+  std::array<std::uint8_t, 16> counter_{};
+  std::array<std::uint8_t, 16> keystream_{};
   std::uint8_t ks_used_{16};
   bool use_aesni_{false};
   bool active_{false};
@@ -261,9 +272,11 @@ class AesCbc {
   void ensure(int requested);
 
   ::evp_cipher_ctx_st* ctx_{nullptr};
+  alignas(16) std::array<std::uint8_t, 240> dec_round_keys_{};
   std::array<std::uint8_t, 32> key_{};
   std::array<std::uint8_t, 16> iv_{};
   int mode_{0};  // 0 = uninitialised, 1 = encrypt, 2 = decrypt
+  bool use_hw_dec_{false};
 };
 
 }  // namespace crypto
@@ -794,9 +807,9 @@ class TransportDecoder {
     return len % 4 == 0;
   }
 
-  ProtoTag tag_;
-  std::size_t max_message_;
   Bytes buffer_;
+  std::uint32_t max_message_;
+  ProtoTag tag_;
   bool failed_{false};
 };
 

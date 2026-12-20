@@ -361,7 +361,7 @@ void Runtime::Impl::pump_direct_c2s(Client& client) {
 void Runtime::Impl::read_direct_backend(Client& client, Time now) {
     if (client.direct().connecting || client.direct().eof || !client.out) return;
     if (client.rate_pause_s2c) return;  // resumed by process_rate_resumes()
-    if (client.rate_down != 0 && rate_gate(client, control::Direction::server_to_client, now)) {
+    if (client.rate_down() != 0 && rate_gate(client, control::Direction::server_to_client, now)) {
         return;
     }
     if (!budget_allows(detail::kDirectReadReservation)) {
@@ -381,7 +381,7 @@ void Runtime::Impl::read_direct_backend(Client& client, Time now) {
         if (client.rate_pause_s2c) break;
         // Bytes already staged in this read's batch count against the client
         // queue limit, so a slow client still pauses DC reads.
-        const std::size_t queued = client.out->bytes() + client.s2c_batch.size();
+        const std::size_t queued = client.out->bytes() + client.s2c_batch_size();
         const std::size_t room =
             queued >= client.out->max_bytes() ? 0 : client.out->max_bytes() - queued;
         if (room == 0) {
@@ -403,15 +403,16 @@ void Runtime::Impl::read_direct_backend(Client& client, Time now) {
             auto plain = std::span<std::uint8_t>(read_buffer_).first(bytes);
             client.direct().decrypt->apply(plain);
             acquire_s2c_batch(client);
-            if (client.tls->send(std::span<const std::uint8_t>(plain), client.s2c_batch,
-                                 &client.s2c_open_record) != protocol::Status::Ok) {
+            auto& burst = acquire_burst(client);
+            if (client.tls->send(std::span<const std::uint8_t>(plain), burst.s2c_batch,
+                                 &burst.s2c_open_record) != protocol::Status::Ok) {
                 close_client(token);
                 return;
             }
             if (client.metrics) {
                 add_payload(client, control::Direction::server_to_client, bytes);
                 note_ip_payload(client, bytes);
-                if (client.rate_down != 0) {
+                if (client.rate_down() != 0) {
                     charge_rate(client, control::Direction::server_to_client, bytes, now);
                 }
             }
@@ -434,15 +435,15 @@ void Runtime::Impl::read_direct_backend(Client& client, Time now) {
     }
     // One direct send for everything read in this event; EPOLLOUT is armed by
     // pump_client_out() only if the client socket would block.
-    if (!client.s2c_batch.empty()) {
+    if (!client.s2c_batch_empty()) {
         if (!finish_s2c_batch(client, true, now)) {
             reaccount_shared();
             return;
         }
         reaccount_shared();
         if (clients_.find(token) == clients_.end()) return;
-    } else {
-        client.s2c_open_record = protocol::FakeTlsConnection::kNoOpenRecord;
+    } else if (client.burst) {
+        client.burst->s2c_open_record = protocol::FakeTlsConnection::kNoOpenRecord;
     }
     if (eof) {
         client.direct().eof = true;
@@ -520,7 +521,7 @@ void Runtime::Impl::finish_direct_eof(Time now) {
         Client& client = *found->second;
         if (client.route != Client::Route::direct || !client.direct().eof) continue;
         const bool drained = (!client.out || client.out->empty()) &&
-                             client.s2c_wire.empty() && client.c2s.empty() &&
+                             client.s2c_wire_empty() && client.c2s.empty() &&
                              !client.direct_backlog();
         if (client.close_requested) {
             close_client(token);  // keeps the reason of whoever requested it

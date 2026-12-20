@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <functional>
+#include <limits>
 #include <stdexcept>
 
 namespace mtdd::protocol {
@@ -25,11 +26,16 @@ void reserve_growing(Bytes& b, std::size_t needed) {
 }  // namespace
 
 TransportDecoder::TransportDecoder(Config config)
-    : tag_(config.tag), max_message_(config.max_message) {
+    : max_message_(static_cast<std::uint32_t>(
+          std::min<std::size_t>(config.max_message, std::numeric_limits<std::uint32_t>::max()))),
+      tag_(config.tag) {
   if (tag_ == ProtoTag::Abridged) {
     throw std::invalid_argument("abridged transport is not supported");
   }
-  if (max_message_ == 0) throw std::invalid_argument("max_message must be non-zero");
+  if (config.max_message == 0) throw std::invalid_argument("max_message must be non-zero");
+  if (config.max_message > std::numeric_limits<std::uint32_t>::max()) {
+    throw std::invalid_argument("max_message exceeds 32-bit limit");
+  }
 }
 
 Status TransportDecoder::feed(std::span<const std::uint8_t> wire, std::vector<Message>& out) {

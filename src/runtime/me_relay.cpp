@@ -597,8 +597,26 @@ void Runtime::Impl::deliver_payload(MeConn& me, const detail::ConnId& id,
         defer_close(client.token);
         return;
     }
+    constexpr auto framed_read = detail::kMeReadBatch + 4096;
+    const std::size_t normal =
+        std::max(config_.connection_queue_bytes, config_.max_frame_bytes + 4096);
+    const std::size_t direct_limit = std::min(framed_read, normal);
+    // Conservative upper bound for framing + TLS record headers of this answer.
+    const std::size_t answer_wire_bound =
+        payload.size() + 64U + (payload.size() / protocol::kFakeTlsServerRecordBody + 2U) * 5U;
     try {
+        if (!client.s2c_batch_empty() && client.s2c_batch_size() >= detail::kS2cBatchFlushBytes &&
+            (answer_wire_bound > direct_limit ||
+             client.s2c_batch_size() > direct_limit - answer_wire_bound)) {
+            // Flush the deferred batch before appending another answer so
+            // s2c_batch never grows past queue_me_tail()'s single-batch normal
+            // bound before hitting finish_s2c_batch().
+            if (!finish_s2c_batch(client, false, now)) {
+                return;
+            }
+        }
         acquire_s2c_batch(client);
+        auto& burst = acquire_burst(client);
         if (client.pending_quick_ack) {
             // Same open record as the answer below: the ack is never a record
             // of its own (see Client::pending_quick_ack).
@@ -606,7 +624,7 @@ void Runtime::Impl::deliver_payload(MeConn& me, const detail::ConnId& id,
             protocol::encode_quick_ack(client.tls->proto_tag(), *client.pending_quick_ack,
                                        frame_buffer_);
             client.pending_quick_ack.reset();
-            if (client.tls->send(frame_buffer_, client.s2c_batch, &client.s2c_open_record) !=
+            if (client.tls->send(frame_buffer_, burst.s2c_batch, &burst.s2c_open_record) !=
                 protocol::Status::Ok) {
                 defer_close(client.token);
                 return;
@@ -619,8 +637,8 @@ void Runtime::Impl::deliver_payload(MeConn& me, const detail::ConnId& id,
         // Answers decoded in the same ME read are appended to one open TLS
         // record per client and written once by flush_s2c_batches().
         if (client.tls->send_transport_message(client.tls->proto_tag(), payload,
-                                               client.s2c_batch, s2c_pad_random_,
-                                               &client.s2c_open_record) !=
+                                               burst.s2c_batch, s2c_pad_random_,
+                                               &burst.s2c_open_record) !=
             protocol::Status::Ok) {
             defer_close(client.token);
             return;
@@ -629,9 +647,19 @@ void Runtime::Impl::deliver_payload(MeConn& me, const detail::ConnId& id,
             client.in_s2c_batch = true;
             s2c_batch_tokens_.push_back(client.token);
         }
-        if (client.s2c_batch.size() >= detail::kS2cBatchFlushBytes &&
-            !finish_s2c_batch(client, false, now)) {
-            return;
+        if (burst.s2c_batch.size() >= detail::kS2cBatchFlushBytes) {
+            // A writable socket can take one ME read straight from the encoded
+            // batch at end-of-read. Avoid copying it into the output queue and
+            // draining it in 64 KiB writes. Stay within queue_me_tail()'s normal
+            // bound so an EAGAIN never rejects the unsent suffix as oversized.
+            if (burst.s2c_batch.size() <= direct_limit && client.out &&
+                client.out->max_bytes() >= detail::kMeReadBatch && !client_wants_write(client) &&
+                !client.pipe && client.chop_left == 0 && !client.has_user_rate_limit &&
+                client.rate_down() == 0) {
+                reaccount(client);
+            } else if (!finish_s2c_batch(client, false, now)) {
+                return;
+            }
         }
     } catch (const std::bad_alloc&) {
         // R4: allocation/framing failure for ONE logical client must not tear
@@ -664,7 +692,7 @@ void Runtime::Impl::deliver_payload(MeConn& me, const detail::ConnId& id,
     // Charge the bucket anyway: an overdrawn bucket pauses this client's c2s
     // reads (see update_client_interest), which throttles request-driven
     // downloads. A single answer can still exceed the rate momentarily.
-    if (client.rate_down != 0) {
+    if (client.rate_down() != 0) {
         charge_rate(client, control::Direction::server_to_client, payload.size(), now);
         // An ME answer arrives whole: the request's advance has now paid for
         // what it was for, and the unused rest goes back at once. Held for

@@ -648,8 +648,9 @@ void Runtime::Impl::run() {
                     flush_payload(client);
                     // Preserve window_bytes for step 2 on rate-tracked/shaping
                     // clients so active ones are not immediately decayed.
-                    if (!scan_shaping && !client.in_rate_tracked && !client.counted_active) {
-                        client.window_bytes = 0;
+                    if (!scan_shaping && !client.in_rate_tracked && !client.counted_active &&
+                        client.rate) {
+                        client.rate->window_bytes = 0;
                     }
                 }
 
@@ -659,14 +660,15 @@ void Runtime::Impl::run() {
                     shaping_revision_ = revision;
                     for (auto& [token, client] : clients_) {
                         (void)token;
-                        if (client->counted_active && client->window_bytes == 0 &&
+                        if (client->counted_active &&
+                            (!client->rate || client->rate->window_bytes == 0) &&
                             !client->rate_pause_c2s && !client->rate_pause_s2c) {
                             set_counted_active(*client, false);
                         }
-                        client->window_bytes = 0;
+                        if (client->rate) client->rate->window_bytes = 0;
                         update_rate_demand(*client);
-                        if (client->counted_active || client->rate_up != 0 ||
-                            client->rate_down != 0 || rate_limited(*client)) {
+                        if (client->counted_active || client->rate_up() != 0 ||
+                            client->rate_down() != 0 || rate_limited(*client)) {
                             recompute_rate_share(*client);
                         }
                     }
@@ -676,14 +678,15 @@ void Runtime::Impl::run() {
                         const auto found = clients_.find(token);
                         if (found == clients_.end()) continue;
                         Client& client = *found->second;
-                        if (client.counted_active && client.window_bytes == 0 &&
+                        if (client.counted_active &&
+                            (!client.rate || client.rate->window_bytes == 0) &&
                             !client.rate_pause_c2s && !client.rate_pause_s2c) {
                             set_counted_active(client, false);
                         }
-                        client.window_bytes = 0;
+                        if (client.rate) client.rate->window_bytes = 0;
                         update_rate_demand(client);
                         if (client.counted_active || client.rate_pause_c2s || client.rate_pause_s2c ||
-                            client.precharge_down != 0 || client.has_user_rate_limit) {
+                            client.has_precharge() || client.has_user_rate_limit) {
                             recompute_rate_share(client);
                             rate_tracked_remaining_.push_back(token);
                         } else {
@@ -996,7 +999,7 @@ void Runtime::Impl::update_client_interest(Client& client) {
     if (!client.read_eof && !client.draining && !client.budget_paused &&
         !client.close_requested && !rate_paused && !client.c2s_backpressured &&
         !client.hello_hold && !client.tls_front_done &&
-        (client.held_server_hello.empty() ||
+        (client.held_server_hello_empty() ||
          (!client.held_input_seen && (client.armed & EPOLLIN) != 0))) {
         desired |= EPOLLIN;
     }
@@ -1176,10 +1179,10 @@ void Runtime::Impl::handle_event(const Target& target, std::uint32_t events, Tim
         // A handler may close and recycle the client, so revalidate its token.
         const bool check = events == EPOLLOUT && client->out.has_value();
         const auto token = client->token;
-        const auto pending = check ? client->out->bytes() + client->s2c_wire.size() - client->s2c_offset : 0;
+        const auto pending = check ? client->out->bytes() + client->s2c_staged_bytes() : 0;
         handle_client(*client, events, now);
         if (check && find_target(token) && (client->armed & EPOLLOUT) != 0 && client->out &&
-            client->out->bytes() + client->s2c_wire.size() - client->s2c_offset == pending) {
+            client->out->bytes() + client->s2c_staged_bytes() == pending) {
             ++loop_stats_.epoll_no_progress;
         }
         break;

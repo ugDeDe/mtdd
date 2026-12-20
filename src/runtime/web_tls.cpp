@@ -115,7 +115,7 @@ bool Runtime::Impl::start_tls_front(Client& client, std::span<const std::uint8_t
     client.tls_front_own = own;
     client.tls_front_done = false;
     client.phase = Client::Phase::tls_front;
-    client.hello.clear();
+    if (client.hs) client.hs->hello.clear();
     wire_buffer_.clear();
     const auto status = client.tls_front->feed(records, wire_buffer_);
     if (status == detail::TlsFront::Status::failed) {
@@ -132,7 +132,7 @@ bool Runtime::Impl::start_tls_front(Client& client, std::span<const std::uint8_t
         return true;
     }
     if (delay.count() > 0) {
-        client.held_server_hello.assign(wire_buffer_.begin(), wire_buffer_.end());
+        client.ensure_hs().held_server_hello.assign(wire_buffer_.begin(), wire_buffer_.end());
         client.deadline_kind = Client::DeadlineKind::server_hello_delay;
         deadlines_.set(token, now + delay);
         detail::trim_scratch(wire_buffer_);
@@ -158,18 +158,19 @@ bool Runtime::Impl::start_tls_front(Client& client, std::span<const std::uint8_t
 
 void Runtime::Impl::feed_tls_front(Client& client, Time now) {
     const std::uint64_t token = client.token;
-    const std::size_t complete = detail::tls_complete_records(client.hello);
+    auto& hello = client.ensure_hs().hello;
+    const std::size_t complete = detail::tls_complete_records(hello);
     if (complete == 0) {
-        if (detail::tls_record_want(client.hello) == 0) {
+        if (detail::tls_record_want(hello) == 0) {
             count_tls_front(stats_, client.tls_front_own, control::WebTlsResult::tls_failed);
             close_client(token, false);
         }
         return;
     }
     wire_buffer_.clear();
-    const auto status = client.tls_front->feed(std::span<const std::uint8_t>(client.hello).first(complete),
+    const auto status = client.tls_front->feed(std::span<const std::uint8_t>(hello).first(complete),
                                                wire_buffer_);
-    client.hello.erase(client.hello.begin(), client.hello.begin() + static_cast<std::ptrdiff_t>(complete));
+    hello.erase(hello.begin(), hello.begin() + static_cast<std::ptrdiff_t>(complete));
     if (status == detail::TlsFront::Status::failed ||
         (!wire_buffer_.empty() && !push_client_wire(client, wire_buffer_, false))) {
         count_tls_front(stats_, client.tls_front_own, control::WebTlsResult::tls_failed);
@@ -186,7 +187,7 @@ void Runtime::Impl::feed_tls_front(Client& client, Time now) {
         pump_client_out(client, now);
         if (clients_.find(token) == clients_.end()) return;
     }
-    if (!client.hello.empty() && detail::tls_record_want(client.hello) == 0) {
+    if (!client.hello_empty() && detail::tls_record_want(client.hello_view()) == 0) {
         count_tls_front(stats_, client.tls_front_own, control::WebTlsResult::tls_failed);
         close_client(token, false);
     }
@@ -209,7 +210,7 @@ void Runtime::Impl::finish_tls_front(Client& client, Time now) {
     // record layer: if outbound handshake bytes are still queued, drain them
     // first (waiting for EPOLLOUT if the socket would block) while keeping
     // EPOLLIN disarmed so post-Finished bytes stay in the kernel.
-    if (!client.hello.empty()) {
+    if (!client.hello_empty()) {
         if (client.watched) watch_log(client, client.tls_front_own ? "own_tls" : "web_tls", "ktls_failed unread_bytes");
         count_tls_front(stats_, client.tls_front_own, control::WebTlsResult::ktls_failed);
         close_client(token, false);

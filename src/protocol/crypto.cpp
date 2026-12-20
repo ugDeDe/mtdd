@@ -45,13 +45,25 @@ bool rand_bytes_chunked(std::span<std::uint8_t> out) {
   return true;
 }
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+inline void fast_zero(void* data, std::size_t size) noexcept {
+  if (size == 0) return;
+  std::memset(data, 0, size);
+  __asm__ __volatile__("" : : "r"(data) : "memory");
+}
+#else
+inline void fast_zero(void* data, std::size_t size) noexcept {
+  if (size != 0) OPENSSL_cleanse(data, size);
+}
+#endif
+
 }  // namespace
 
 RandomFn buffered_random() {
   struct Pool {
     std::array<std::uint8_t, 16384> bytes{};
     std::size_t used{16384};
-    ~Pool() { OPENSSL_cleanse(bytes.data(), bytes.size()); }
+    ~Pool() { fast_zero(bytes.data(), bytes.size()); }
   };
   auto pool = std::make_shared<Pool>();
   return [pool](std::span<std::uint8_t> out) {
@@ -64,7 +76,7 @@ RandomFn buffered_random() {
     }
     if (pool->bytes.size() - pool->used < out.size()) {
       if (!rand_bytes_chunked(pool->bytes)) {
-        OPENSSL_cleanse(pool->bytes.data(), pool->bytes.size());
+        fast_zero(pool->bytes.data(), pool->bytes.size());
         pool->used = pool->bytes.size();
         throw_openssl_error("RAND_bytes failed");
       }
@@ -72,7 +84,7 @@ RandomFn buffered_random() {
     }
     std::memcpy(out.data(), pool->bytes.data() + pool->used, out.size());
     // Served bytes are erased so the block never hands out a value twice.
-    OPENSSL_cleanse(pool->bytes.data() + pool->used, out.size());
+    fast_zero(pool->bytes.data() + pool->used, out.size());
     pool->used += out.size();
   };
 }
@@ -449,11 +461,11 @@ bool constant_time_equal(std::span<const std::uint8_t> a, std::span<const std::u
 }
 
 void secure_zero(std::span<std::uint8_t> data) {
-  if (!data.empty()) OPENSSL_cleanse(data.data(), data.size());
+  fast_zero(data.data(), data.size());
 }
 
 void secure_zero(void* data, std::size_t size) {
-  if (size) OPENSSL_cleanse(data, size);
+  fast_zero(data, size);
 }
 
 namespace {
@@ -791,30 +803,44 @@ inline GeP1P1 ge_madd(const GeP3& p, const GePrecomp& q) noexcept {
 
 using Ed25519BaseTable = std::array<std::array<GePrecomp, 8>, 32>;
 
-const Ed25519BaseTable& ed25519_base_table() {
-  static const Ed25519BaseTable table = [] {
-    // Standard Ed25519 basepoint B (RFC 8032 Section 5.1) and 2*d mod (2^255-19).
+// A second precomputed table for 16 * 256^i * B eliminates the 4 point
+// doublings between odd and even nibbles in fixed-base scalar multiplication.
+struct Ed25519DualTable {
+  Ed25519BaseTable even{};  // 256^i * B
+  Ed25519BaseTable odd{};   // 16 * 256^i * B
+};
+
+const Ed25519DualTable& ed25519_dual_table() {
+  static const Ed25519DualTable table = [] {
     constexpr Fe kBx{{0x62d608f25d51aULL, 0x412a4b4f6592aULL, 0x75b7171a4b31dULL,
                       0x1ff60527118feULL, 0x216936d3cd6e5ULL}};
     constexpr Fe kBy{{0x6666666666658ULL, 0x4ccccccccccccULL, 0x1999999999999ULL,
                       0x3333333333333ULL, 0x6666666666666ULL}};
     constexpr Fe kD2{{0x69b9426b2f159ULL, 0x35050762add7aULL, 0x3cf44c0038052ULL,
                       0x6738cc7407977ULL, 0x2406d9dc56dffULL}};
-    Ed25519BaseTable out{};
-    GeP3 bi{kBx, kBy, fe_one(), fe_mul(kBx, kBy)};
-    for (std::size_t i = 0; i < 32; ++i) {
-      const GeCached bi_cached{fe_add(bi.Y, bi.X), fe_sub(bi.Y, bi.X), bi.Z, fe_mul(bi.T, kD2)};
-      GeP3 cur = bi;
+    Ed25519DualTable out{};
+    auto fill_row = [&](std::array<GePrecomp, 8>& row, const GeP3& base) {
+      const GeCached cached{fe_add(base.Y, base.X), fe_sub(base.Y, base.X), base.Z,
+                            fe_mul(base.T, kD2)};
+      GeP3 cur = base;
       for (std::size_t k = 0; k < 8; ++k) {
         const Fe zinv = fe_invert(cur.Z);
         const Fe x = fe_mul(cur.X, zinv);
         const Fe y = fe_mul(cur.Y, zinv);
-        out[i][k] = GePrecomp{fe_add(y, x), fe_sub(y, x), fe_mul(fe_mul(x, y), kD2)};
-        if (k < 7) cur = ge_p1p1_to_p3(ge_add(cur, bi_cached));
+        row[k] = GePrecomp{fe_add(y, x), fe_sub(y, x), fe_mul(fe_mul(x, y), kD2)};
+        if (k < 7) cur = ge_p1p1_to_p3(ge_add(cur, cached));
       }
+    };
+    GeP3 bi{kBx, kBy, fe_one(), fe_mul(kBx, kBy)};
+    for (std::size_t i = 0; i < 32; ++i) {
+      fill_row(out.even[i], bi);
+      GeP2 p2 = ge_p3_to_p2(bi);
+      for (int step = 0; step < 3; ++step) p2 = ge_p1p1_to_p2(ge_p2_dbl(p2));
+      const GeP3 bi16 = ge_p1p1_to_p3(ge_p2_dbl(p2));
+      fill_row(out.odd[i], bi16);
       if (i < 31) {
-        GeP2 p2 = ge_p3_to_p2(bi);
-        for (int step = 0; step < 7; ++step) p2 = ge_p1p1_to_p2(ge_p2_dbl(p2));
+        p2 = ge_p3_to_p2(bi16);
+        for (int step = 0; step < 3; ++step) p2 = ge_p1p1_to_p2(ge_p2_dbl(p2));
         bi = ge_p1p1_to_p3(ge_p2_dbl(p2));
       }
     }
@@ -858,12 +884,12 @@ GePrecomp select_precomp(const Ed25519BaseTable& table, std::size_t pos, std::in
   return t;
 }
 
-}  // namespace
-
-std::array<std::uint8_t, 32> x25519_public_key(std::span<const std::uint8_t, 32> private_key) {
+// Evaluates Montgomery map numerator/denominator (num = Z + Y, den = Z - Y)
+// for a single RFC 7748 clamped scalar using the dual table (no doublings, and
+// skips the final X/T multiplications).
+void x25519_num_den(std::span<const std::uint8_t, 32> private_key, Fe& num, Fe& den) noexcept {
   std::array<std::uint8_t, 32> e{};
   std::memcpy(e.data(), private_key.data(), e.size());
-  // RFC 7748 Section 5 scalar clamping.
   e[0] &= 248u;
   e[31] &= 127u;
   e[31] |= 64u;
@@ -881,41 +907,101 @@ std::array<std::uint8_t, 32> x25519_public_key(std::span<const std::uint8_t, 32>
   }
   digits[63] = static_cast<std::int8_t>(static_cast<std::int32_t>(digits[63]) + carry);
 
-  const auto& table = ed25519_base_table();
+  const auto& dual = ed25519_dual_table();
   GeP3 h{fe_zero(), fe_one(), fe_one(), fe_zero()};
   GePrecomp t{};
-  for (std::size_t i = 1; i < 64; i += 2) {
-    t = select_precomp(table, i / 2, digits[i]);
+  for (std::size_t i = 0; i < 32; ++i) {
+    t = select_precomp(dual.odd, i, digits[2 * i + 1]);
     h = ge_p1p1_to_p3(ge_madd(h, t));
   }
-  GeP2 r = ge_p3_to_p2(h);
-  r = ge_p1p1_to_p2(ge_p2_dbl(r));
-  r = ge_p1p1_to_p2(ge_p2_dbl(r));
-  r = ge_p1p1_to_p2(ge_p2_dbl(r));
-  h = ge_p1p1_to_p3(ge_p2_dbl(r));
-  for (std::size_t i = 0; i < 64; i += 2) {
-    t = select_precomp(table, i / 2, digits[i]);
+  for (std::size_t i = 0; i < 31; ++i) {
+    t = select_precomp(dual.even, i, digits[2 * i]);
     h = ge_p1p1_to_p3(ge_madd(h, t));
   }
-
-  // Birational map from twisted Edwards (X:Y:Z) to Montgomery u = (Z + Y) / (Z - Y).
-  // When Z == Y (point at infinity), fe_invert(0) == 0 produces u == 0.
-  Fe num = fe_add(h.Z, h.Y);
-  Fe den = fe_sub(h.Z, h.Y);
-  Fe inv_den = fe_invert(den);
-  Fe u = fe_mul(num, inv_den);
-  const auto out = fe_tobytes(u);
+  t = select_precomp(dual.even, 31, digits[62]);
+  const GeP1P1 last = ge_madd(h, t);
+  // Only Y and Z of P3 are needed for u = (Z + Y) / (Z - Y).
+  const Fe y = fe_mul(last.Y, last.Z);
+  const Fe z = fe_mul(last.Z, last.T);
+  num = fe_add(z, y);
+  den = fe_sub(z, y);
 
   secure_zero(e);
   secure_zero(digits.data(), digits.size());
   secure_zero(&t, sizeof(t));
   secure_zero(&h, sizeof(h));
-  secure_zero(&r, sizeof(r));
+}
+
+bool fe_is_zero(const Fe& a) noexcept {
+  const auto bytes = fe_tobytes(a);
+  std::uint8_t acc = 0;
+  for (auto b : bytes) acc |= b;
+  return acc == 0;
+}
+
+}  // namespace
+
+std::array<std::uint8_t, 32> x25519_public_key(std::span<const std::uint8_t, 32> private_key) {
+  Fe num{};
+  Fe den{};
+  x25519_num_den(private_key, num, den);
+  Fe inv_den = fe_invert(den);
+  Fe u = fe_mul(num, inv_den);
+  const auto out = fe_tobytes(u);
   secure_zero(&num, sizeof(num));
   secure_zero(&den, sizeof(den));
   secure_zero(&inv_den, sizeof(inv_den));
   secure_zero(&u, sizeof(u));
   return out;
+}
+
+void x25519_public_key_batch(std::span<const std::array<std::uint8_t, 32>> private_keys,
+                             std::span<std::array<std::uint8_t, 32>> public_keys) {
+  if (private_keys.size() != public_keys.size()) {
+    throw std::invalid_argument("x25519_public_key_batch: size mismatch");
+  }
+  const std::size_t n = private_keys.size();
+  if (n == 0) return;
+  if (n == 1) {
+    public_keys[0] = x25519_public_key(private_keys[0]);
+    return;
+  }
+  // Process in fixed-size stack chunks so batch inversion has zero heap churn.
+  constexpr std::size_t kChunk = 32;
+  std::array<Fe, kChunk> nums{};
+  std::array<Fe, kChunk> dens{};
+  std::array<Fe, kChunk> prefix{};
+  std::array<std::uint8_t, kChunk> is_zero{};
+  for (std::size_t base = 0; base < n; base += kChunk) {
+    const std::size_t m = std::min(kChunk, n - base);
+    Fe acc = fe_one();
+    for (std::size_t i = 0; i < m; ++i) {
+      x25519_num_den(private_keys[base + i], nums[i], dens[i]);
+      prefix[i] = acc;
+      const bool z = fe_is_zero(dens[i]);
+      is_zero[i] = z ? 1 : 0;
+      Fe factor = dens[i];
+      fe_cmov(factor, fe_one(), z ? ~std::uint64_t{0} : std::uint64_t{0});
+      acc = fe_mul(acc, factor);
+    }
+    Fe inv = fe_invert(acc);
+    for (std::size_t i = m; i > 0; --i) {
+      const std::size_t idx = i - 1;
+      const std::uint64_t zmask = is_zero[idx] ? ~std::uint64_t{0} : std::uint64_t{0};
+      Fe inv_d = fe_mul(inv, prefix[idx]);
+      Fe factor = dens[idx];
+      fe_cmov(factor, fe_one(), zmask);
+      inv = fe_mul(inv, factor);
+      Fe u = fe_mul(nums[idx], inv_d);
+      fe_cmov(u, fe_zero(), zmask);
+      public_keys[base + idx] = fe_tobytes(u);
+    }
+    secure_zero(nums.data(), m * sizeof(Fe));
+    secure_zero(dens.data(), m * sizeof(Fe));
+    secure_zero(prefix.data(), m * sizeof(Fe));
+    secure_zero(&acc, sizeof(acc));
+    secure_zero(&inv, sizeof(inv));
+  }
 }
 
 namespace {
@@ -1121,6 +1207,93 @@ bool cpu_has_sse42() {
   static const bool supported = __builtin_cpu_supports("sse4.2") != 0;
   return supported;
 }
+
+#if defined(__x86_64__)
+__attribute__((target("pclmul,sse4.2"))) inline __m128i crc32c_fold128(
+    __m128i x, __m128i k, __m128i d) noexcept {
+  return _mm_xor_si128(
+      _mm_xor_si128(_mm_clmulepi64_si128(x, k, 0x00), _mm_clmulepi64_si128(x, k, 0x11)), d);
+}
+
+__attribute__((target("vpclmulqdq,avx2,pclmul,sse4.2"))) inline __m256i crc32c_fold256(
+    __m256i x, __m256i k, __m256i d) noexcept {
+  return _mm256_xor_si256(
+      _mm256_xor_si256(_mm256_clmulepi64_epi128(x, k, 0x00), _mm256_clmulepi64_epi128(x, k, 0x11)),
+      d);
+}
+
+// CRC-32C (0x1EDC6F41) via 256-bit VPCLMULQDQ folding (128 bytes/iter) with
+// hardware _mm_crc32_u64/u8 finalization. Precondition: data.size() >= 256.
+__attribute__((target("vpclmulqdq,avx2,pclmul,sse4.2"))) std::uint32_t crc32c_vpclmul(
+    std::span<const std::uint8_t> data) noexcept {
+  const std::uint8_t* p = data.data();
+  const std::size_t n = data.size();
+  // Exact Intel-paper folding constants for Castagnoli 0x1EDC6F41:
+  // k1024: (t=992, t=1056), k512: (t=480, t=544), k128: (t=96, t=160).
+  const __m256i k1024 = _mm256_set_epi64x(0x0d3b6092LL, 0x6992cea2LL, 0x0d3b6092LL, 0x6992cea2LL);
+  const __m256i k512 = _mm256_set_epi64x(0x9e4addf8LL, 0x740eef02LL, 0x9e4addf8LL, 0x740eef02LL);
+  const __m128i k128 = _mm_set_epi64x(0x14cd00bd6LL, 0xf20c0dfeLL);
+
+  __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
+  __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 32));
+  __m256i x2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 64));
+  __m256i x3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 96));
+  x0 = _mm256_xor_si256(x0, _mm256_set_epi64x(0, 0, 0, 0xffffffffLL));
+
+  std::size_t off = 128;
+  while (n - off >= 128) {
+    x0 = crc32c_fold256(x0, k1024, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + off)));
+    x1 = crc32c_fold256(x1, k1024,
+                        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + off + 32)));
+    x2 = crc32c_fold256(x2, k1024,
+                        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + off + 64)));
+    x3 = crc32c_fold256(x3, k1024,
+                        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + off + 96)));
+    off += 128;
+  }
+  x2 = crc32c_fold256(x0, k512, x2);
+  x3 = crc32c_fold256(x1, k512, x3);
+
+  __m128i y = _mm256_castsi256_si128(x2);
+  y = crc32c_fold128(y, k128, _mm256_extracti128_si256(x2, 1));
+  y = crc32c_fold128(y, k128, _mm256_castsi256_si128(x3));
+  y = crc32c_fold128(y, k128, _mm256_extracti128_si256(x3, 1));
+  while (n - off >= 16) {
+    y = crc32c_fold128(y, k128, _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + off)));
+    off += 16;
+  }
+  std::uint64_t c = 0;
+  c = _mm_crc32_u64(c, static_cast<std::uint64_t>(_mm_cvtsi128_si64(y)));
+  c = _mm_crc32_u64(c, static_cast<std::uint64_t>(_mm_extract_epi64(y, 1)));
+  while (n - off >= 8) {
+    c = _mm_crc32_u64(c, load_u64(p + off));
+    off += 8;
+  }
+  std::uint32_t crc = static_cast<std::uint32_t>(c);
+  if (n - off >= 4) {
+    std::uint32_t w = 0;
+    std::memcpy(&w, p + off, 4);
+    crc = _mm_crc32_u32(crc, w);
+    off += 4;
+  }
+  if (n - off >= 2) {
+    std::uint16_t w = 0;
+    std::memcpy(&w, p + off, 2);
+    crc = _mm_crc32_u16(crc, w);
+    off += 2;
+  }
+  if (off < n) crc = _mm_crc32_u8(crc, p[off]);
+  return ~crc;
+}
+
+bool cpu_has_vpclmul_avx2() {
+  static const bool supported = __builtin_cpu_supports("vpclmulqdq") != 0 &&
+                                __builtin_cpu_supports("avx2") != 0 &&
+                                __builtin_cpu_supports("pclmul") != 0 &&
+                                __builtin_cpu_supports("sse4.2") != 0;
+  return supported;
+}
+#endif
 #else
 #define MTDD_HAVE_SSE42_CRC32C 0
 #endif
@@ -1133,6 +1306,9 @@ std::uint32_t crc32c_portable(std::span<const std::uint8_t> data) {
 
 std::uint32_t crc32c(std::span<const std::uint8_t> data) {
 #if MTDD_HAVE_SSE42_CRC32C
+#if defined(__x86_64__)
+  if (data.size() >= 256 && cpu_has_vpclmul_avx2()) return crc32c_vpclmul(data);
+#endif
   if (cpu_has_sse42()) return crc32c_sse42(data);
 #endif
   return crc32c_portable_impl(data);
@@ -1145,6 +1321,13 @@ namespace {
 
 bool cpu_has_aesni() {
   static const bool supported = __builtin_cpu_supports("aes") != 0;
+  return supported;
+}
+
+bool cpu_has_vaes_avx2() {
+  static const bool supported = __builtin_cpu_supports("vaes") != 0 &&
+                                __builtin_cpu_supports("avx2") != 0 &&
+                                __builtin_cpu_supports("aes") != 0;
   return supported;
 }
 
@@ -1302,6 +1485,184 @@ __attribute__((target("aes,sse2"))) void aes256_ctr_fill_keystream_aesni(
   _mm_storeu_si128(reinterpret_cast<__m128i*>(ks), block);
 }
 
+__attribute__((target("vaes,avx2,aes,sse2"))) std::size_t aes256_ctr_apply_vaes(
+    const std::uint8_t* rk_bytes, std::uint64_t& hi, std::uint64_t& lo, const std::uint8_t* in,
+    std::uint8_t* out, std::size_t len) noexcept {
+  // 4 x 256-bit registers = 8 AES blocks (128 B) per iteration without YMM spills.
+  alignas(32) __m256i rk[15];
+  for (int i = 0; i < 15; ++i) {
+    rk[i] = _mm256_broadcastsi128_si256(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(rk_bytes + i * 16)));
+  }
+  const __m256i bswap = _mm256_set_epi8(
+      8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7,
+      8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7);
+  const __m256i inc2 = _mm256_set_epi64x(2, 0, 2, 0);
+  const __m256i inc4 = _mm256_set_epi64x(4, 0, 4, 0);
+  const __m256i inc6 = _mm256_set_epi64x(6, 0, 6, 0);
+  const __m256i inc8 = _mm256_set_epi64x(8, 0, 8, 0);
+  __m256i c0 = _mm256_set_epi64x(static_cast<long long>(lo + 1), static_cast<long long>(hi),
+                                 static_cast<long long>(lo), static_cast<long long>(hi));
+  std::size_t off = 0;
+  while (len - off >= 128 && lo <= std::numeric_limits<std::uint64_t>::max() - 8) {
+    __m256i k = rk[0];
+    __m256i b0 = _mm256_xor_si256(_mm256_shuffle_epi8(c0, bswap), k);
+    __m256i b1 = _mm256_xor_si256(_mm256_shuffle_epi8(_mm256_add_epi64(c0, inc2), bswap), k);
+    __m256i b2 = _mm256_xor_si256(_mm256_shuffle_epi8(_mm256_add_epi64(c0, inc4), bswap), k);
+    __m256i b3 = _mm256_xor_si256(_mm256_shuffle_epi8(_mm256_add_epi64(c0, inc6), bswap), k);
+    c0 = _mm256_add_epi64(c0, inc8);
+    lo += 8;
+    for (int r = 1; r <= 13; ++r) {
+      k = rk[r];
+      b0 = _mm256_aesenc_epi128(b0, k);
+      b1 = _mm256_aesenc_epi128(b1, k);
+      b2 = _mm256_aesenc_epi128(b2, k);
+      b3 = _mm256_aesenc_epi128(b3, k);
+    }
+    k = rk[14];
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + off + 0),
+                        _mm256_xor_si256(_mm256_aesenclast_epi128(b0, k),
+                                         _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + off + 0))));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + off + 32),
+                        _mm256_xor_si256(_mm256_aesenclast_epi128(b1, k),
+                                         _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + off + 32))));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + off + 64),
+                        _mm256_xor_si256(_mm256_aesenclast_epi128(b2, k),
+                                         _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + off + 64))));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + off + 96),
+                        _mm256_xor_si256(_mm256_aesenclast_epi128(b3, k),
+                                         _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + off + 96))));
+    off += 128;
+  }
+  return off;
+}
+
+__attribute__((target("aes,sse2"))) void aes256_expand_dec_key_aesni(
+    const std::uint8_t* key, std::uint8_t* drk_bytes) noexcept {
+  alignas(16) std::uint8_t erk[240]{};
+  aes256_expand_key_aesni(key, erk);
+  _mm_storeu_si128(reinterpret_cast<__m128i*>(drk_bytes + 0 * 16), load_rk(erk, 14));
+  for (std::size_t i = 1; i < 14; ++i) {
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(drk_bytes + i * 16),
+                     _mm_aesimc_si128(load_rk(erk, 14 - i)));
+  }
+  _mm_storeu_si128(reinterpret_cast<__m128i*>(drk_bytes + 14 * 16), load_rk(erk, 0));
+  fast_zero(erk, sizeof(erk));
+}
+
+__attribute__((target("vaes,avx2,aes,sse2"))) std::size_t aes256_cbc_decrypt_vaes(
+    const std::uint8_t* drk_bytes, std::uint8_t iv[16], const std::uint8_t* in,
+    std::uint8_t* out, std::size_t len) noexcept {
+  alignas(32) __m256i rk[15];
+  for (int i = 0; i < 15; ++i) {
+    rk[i] = _mm256_broadcastsi128_si256(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(drk_bytes + i * 16)));
+  }
+  __m128i prev = _mm_loadu_si128(reinterpret_cast<const __m128i*>(iv));
+  std::size_t off = 0;
+  while (len - off >= 192) {
+    const __m256i i0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + off + 0));
+    const __m256i i1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + off + 32));
+    const __m256i i2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + off + 64));
+    const __m256i i3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + off + 96));
+    const __m256i i4 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + off + 128));
+    const __m256i i5 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + off + 160));
+    __m256i k = rk[0];
+    __m256i b0 = _mm256_xor_si256(i0, k);
+    __m256i b1 = _mm256_xor_si256(i1, k);
+    __m256i b2 = _mm256_xor_si256(i2, k);
+    __m256i b3 = _mm256_xor_si256(i3, k);
+    __m256i b4 = _mm256_xor_si256(i4, k);
+    __m256i b5 = _mm256_xor_si256(i5, k);
+    for (int r = 1; r <= 13; ++r) {
+      k = rk[r];
+      b0 = _mm256_aesdec_epi128(b0, k);
+      b1 = _mm256_aesdec_epi128(b1, k);
+      b2 = _mm256_aesdec_epi128(b2, k);
+      b3 = _mm256_aesdec_epi128(b3, k);
+      b4 = _mm256_aesdec_epi128(b4, k);
+      b5 = _mm256_aesdec_epi128(b5, k);
+    }
+    k = rk[14];
+    const __m256i p0 =
+        _mm256_inserti128_si256(_mm256_castsi128_si256(prev), _mm256_castsi256_si128(i0), 1);
+    const __m256i p1 = _mm256_permute2x128_si256(i0, i1, 0x21);
+    const __m256i p2 = _mm256_permute2x128_si256(i1, i2, 0x21);
+    const __m256i p3 = _mm256_permute2x128_si256(i2, i3, 0x21);
+    const __m256i p4 = _mm256_permute2x128_si256(i3, i4, 0x21);
+    const __m256i p5 = _mm256_permute2x128_si256(i4, i5, 0x21);
+    prev = _mm256_extracti128_si256(i5, 1);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + off + 0),
+                        _mm256_xor_si256(_mm256_aesdeclast_epi128(b0, k), p0));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + off + 32),
+                        _mm256_xor_si256(_mm256_aesdeclast_epi128(b1, k), p1));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + off + 64),
+                        _mm256_xor_si256(_mm256_aesdeclast_epi128(b2, k), p2));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + off + 96),
+                        _mm256_xor_si256(_mm256_aesdeclast_epi128(b3, k), p3));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + off + 128),
+                        _mm256_xor_si256(_mm256_aesdeclast_epi128(b4, k), p4));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + off + 160),
+                        _mm256_xor_si256(_mm256_aesdeclast_epi128(b5, k), p5));
+    off += 192;
+  }
+  _mm_storeu_si128(reinterpret_cast<__m128i*>(iv), prev);
+  return off;
+}
+
+__attribute__((target("aes,sse2"))) void aes256_cbc_decrypt_aesni(
+    const std::uint8_t* drk_bytes, std::uint8_t iv[16], const std::uint8_t* in,
+    std::uint8_t* out, std::size_t len) noexcept {
+  std::size_t off = 0;
+  if (len >= 192 && cpu_has_vaes_avx2()) {
+    off = aes256_cbc_decrypt_vaes(drk_bytes, iv, in, out, len);
+  }
+  __m128i prev = _mm_loadu_si128(reinterpret_cast<const __m128i*>(iv));
+  while (len - off >= 128) {
+    const __m128i i0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + off + 0));
+    const __m128i i1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + off + 16));
+    const __m128i i2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + off + 32));
+    const __m128i i3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + off + 48));
+    const __m128i i4 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + off + 64));
+    const __m128i i5 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + off + 80));
+    const __m128i i6 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + off + 96));
+    const __m128i i7 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + off + 112));
+    const __m128i k0 = load_rk(drk_bytes, 0);
+    __m128i b0 = _mm_xor_si128(i0, k0), b1 = _mm_xor_si128(i1, k0);
+    __m128i b2 = _mm_xor_si128(i2, k0), b3 = _mm_xor_si128(i3, k0);
+    __m128i b4 = _mm_xor_si128(i4, k0), b5 = _mm_xor_si128(i5, k0);
+    __m128i b6 = _mm_xor_si128(i6, k0), b7 = _mm_xor_si128(i7, k0);
+    for (std::size_t r = 1; r <= 13; ++r) {
+      const __m128i kr = load_rk(drk_bytes, r);
+      b0 = _mm_aesdec_si128(b0, kr); b1 = _mm_aesdec_si128(b1, kr);
+      b2 = _mm_aesdec_si128(b2, kr); b3 = _mm_aesdec_si128(b3, kr);
+      b4 = _mm_aesdec_si128(b4, kr); b5 = _mm_aesdec_si128(b5, kr);
+      b6 = _mm_aesdec_si128(b6, kr); b7 = _mm_aesdec_si128(b7, kr);
+    }
+    const __m128i k14 = load_rk(drk_bytes, 14);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out + off + 0), _mm_xor_si128(_mm_aesdeclast_si128(b0, k14), prev));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out + off + 16), _mm_xor_si128(_mm_aesdeclast_si128(b1, k14), i0));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out + off + 32), _mm_xor_si128(_mm_aesdeclast_si128(b2, k14), i1));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out + off + 48), _mm_xor_si128(_mm_aesdeclast_si128(b3, k14), i2));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out + off + 64), _mm_xor_si128(_mm_aesdeclast_si128(b4, k14), i3));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out + off + 80), _mm_xor_si128(_mm_aesdeclast_si128(b5, k14), i4));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out + off + 96), _mm_xor_si128(_mm_aesdeclast_si128(b6, k14), i5));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out + off + 112), _mm_xor_si128(_mm_aesdeclast_si128(b7, k14), i6));
+    prev = i7;
+    off += 128;
+  }
+  while (len - off >= 16) {
+    const __m128i c = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + off));
+    __m128i b = _mm_xor_si128(c, load_rk(drk_bytes, 0));
+    for (std::size_t r = 1; r <= 13; ++r) b = _mm_aesdec_si128(b, load_rk(drk_bytes, r));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out + off),
+                     _mm_xor_si128(_mm_aesdeclast_si128(b, load_rk(drk_bytes, 14)), prev));
+    prev = c;
+    off += 16;
+  }
+  _mm_storeu_si128(reinterpret_cast<__m128i*>(iv), prev);
+}
+
 __attribute__((target("aes,sse2"))) void aes256_ctr_apply_aesni(
     const std::uint8_t* rk_bytes, std::uint8_t ctr[16], std::uint8_t ks[16],
     std::uint8_t& ks_used, const std::uint8_t* in, std::uint8_t* out, std::size_t len) noexcept {
@@ -1318,6 +1679,10 @@ __attribute__((target("aes,sse2"))) void aes256_ctr_apply_aesni(
 
   std::uint64_t hi = load_be64(ctr);
   std::uint64_t lo = load_be64(ctr + 8);
+
+  if (len - off >= 128 && cpu_has_vaes_avx2()) {
+    off += aes256_ctr_apply_vaes(rk_bytes, hi, lo, in + off, out + off, len - off);
+  }
 
   while (len - off >= 128) {
     __m128i b0 = make_ctr_block(hi, lo);
@@ -1445,10 +1810,42 @@ __attribute__((target("aes,sse2"))) void aes256_ctr_apply_aesni(
 
 }  // namespace
 
+namespace {
+
+struct AesCtrRoundKeys {
+  alignas(16) std::array<std::uint8_t, 240> data{};
+  ~AesCtrRoundKeys() { fast_zero(data.data(), data.size()); }
+};
+
+void free_aes_ctr_state(void*& state, bool use_aesni) noexcept {
+  if (!state) return;
+  if (use_aesni) {
+    delete static_cast<AesCtrRoundKeys*>(state);
+  } else {
+    EVP_CIPHER_CTX_free(static_cast<EVP_CIPHER_CTX*>(state));
+  }
+  state = nullptr;
+}
+
+}  // namespace
+
+std::uint8_t* AesCtr::ensure_round_keys() {
+#if MTDD_HAVE_AESNI
+  if (!state_) {
+    auto* rk = new AesCtrRoundKeys();
+    aes256_expand_key_aesni(key_.data(), rk->data.data());
+    state_ = rk;
+  }
+  return static_cast<AesCtrRoundKeys*>(state_)->data.data();
+#else
+  return nullptr;
+#endif
+}
+
 AesCtr::AesCtr(std::span<const std::uint8_t, 32> key, std::span<const std::uint8_t, 16> iv) {
 #if MTDD_HAVE_AESNI
   if (cpu_has_aesni()) {
-    aes256_expand_key_aesni(key.data(), round_keys_.data());
+    std::memcpy(key_.data(), key.data(), key_.size());
     std::memcpy(counter_.data(), iv.data(), counter_.size());
     ks_used_ = 16;
     use_aesni_ = true;
@@ -1456,19 +1853,19 @@ AesCtr::AesCtr(std::span<const std::uint8_t, 32> key, std::span<const std::uint8
     return;
   }
 #endif
-  ctx_ = EVP_CIPHER_CTX_new();
-  if (!ctx_) fail("EVP_CIPHER_CTX_new");
-  if (EVP_EncryptInit_ex(ctx_, aes_256_ctr_cipher(), nullptr, key.data(), iv.data()) != 1) {
-    EVP_CIPHER_CTX_free(ctx_);
-    ctx_ = nullptr;
+  EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
+  if (!ctx) fail("EVP_CIPHER_CTX_new");
+  if (EVP_EncryptInit_ex(ctx, aes_256_ctr_cipher(), nullptr, key.data(), iv.data()) != 1) {
+    EVP_CIPHER_CTX_free(ctx);
     fail("aes-256-ctr init");
   }
+  state_ = ctx;
   active_ = true;
 }
 
 AesCtr::~AesCtr() {
-  EVP_CIPHER_CTX_free(ctx_);
-  secure_zero(round_keys_);
+  free_aes_ctr_state(state_, use_aesni_);
+  secure_zero(key_);
   secure_zero(counter_);
   secure_zero(keystream_);
   ks_used_ = 16;
@@ -1477,29 +1874,29 @@ AesCtr::~AesCtr() {
 }
 
 AesCtr::AesCtr(AesCtr&& other) noexcept
-    : round_keys_(other.round_keys_),
+    : state_(std::exchange(other.state_, nullptr)),
+      key_(other.key_),
       counter_(other.counter_),
       keystream_(other.keystream_),
-      ctx_(std::exchange(other.ctx_, nullptr)),
       ks_used_(std::exchange(other.ks_used_, std::uint8_t{16})),
       use_aesni_(std::exchange(other.use_aesni_, false)),
       active_(std::exchange(other.active_, false)) {
-  secure_zero(other.round_keys_);
+  secure_zero(other.key_);
   secure_zero(other.counter_);
   secure_zero(other.keystream_);
 }
 
 AesCtr& AesCtr::operator=(AesCtr&& other) noexcept {
   if (this != &other) {
-    EVP_CIPHER_CTX_free(ctx_);
-    round_keys_ = other.round_keys_;
+    free_aes_ctr_state(state_, use_aesni_);
+    state_ = std::exchange(other.state_, nullptr);
+    key_ = other.key_;
     counter_ = other.counter_;
     keystream_ = other.keystream_;
-    ctx_ = std::exchange(other.ctx_, nullptr);
     ks_used_ = std::exchange(other.ks_used_, std::uint8_t{16});
     use_aesni_ = std::exchange(other.use_aesni_, false);
     active_ = std::exchange(other.active_, false);
-    secure_zero(other.round_keys_);
+    secure_zero(other.key_);
     secure_zero(other.counter_);
     secure_zero(other.keystream_);
   }
@@ -1512,14 +1909,25 @@ void AesCtr::apply(std::span<std::uint8_t> data) {
   const int size = update_size(data.size());
 #if MTDD_HAVE_AESNI
   if (use_aesni_) {
-    aes256_ctr_apply_aesni(round_keys_.data(), counter_.data(), keystream_.data(), ks_used_,
+    if (!state_ && data.size() <= 256) {
+      // Avoid heap allocation for short one-shot calls (e.g. handshake init).
+      alignas(16) std::array<std::uint8_t, 240> local_rk{};
+      aes256_expand_key_aesni(key_.data(), local_rk.data());
+      aes256_ctr_apply_aesni(local_rk.data(), counter_.data(), keystream_.data(), ks_used_,
+                             data.data(), data.data(), data.size());
+      fast_zero(local_rk.data(), local_rk.size());
+      return;
+    }
+    aes256_ctr_apply_aesni(ensure_round_keys(), counter_.data(), keystream_.data(), ks_used_,
                            data.data(), data.data(), data.size());
     return;
   }
 #endif
   int out_len = 0;
   // CTR has no buffered partial output; EVP permits exact input/output aliasing.
-  if (EVP_EncryptUpdate(ctx_, data.data(), &out_len, data.data(), size) != 1 || out_len != size) {
+  if (EVP_EncryptUpdate(static_cast<EVP_CIPHER_CTX*>(state_), data.data(), &out_len, data.data(),
+                        size) != 1 ||
+      out_len != size) {
     fail("aes-256-ctr update");
   }
 }
@@ -1531,13 +1939,23 @@ void AesCtr::apply(std::span<const std::uint8_t> in, std::span<std::uint8_t> out
   const int size = update_size(in.size());
 #if MTDD_HAVE_AESNI
   if (use_aesni_) {
-    aes256_ctr_apply_aesni(round_keys_.data(), counter_.data(), keystream_.data(), ks_used_,
+    if (!state_ && in.size() <= 256) {
+      alignas(16) std::array<std::uint8_t, 240> local_rk{};
+      aes256_expand_key_aesni(key_.data(), local_rk.data());
+      aes256_ctr_apply_aesni(local_rk.data(), counter_.data(), keystream_.data(), ks_used_,
+                             in.data(), out.data(), in.size());
+      fast_zero(local_rk.data(), local_rk.size());
+      return;
+    }
+    aes256_ctr_apply_aesni(ensure_round_keys(), counter_.data(), keystream_.data(), ks_used_,
                            in.data(), out.data(), in.size());
     return;
   }
 #endif
   int out_len = 0;
-  if (EVP_EncryptUpdate(ctx_, out.data(), &out_len, in.data(), size) != 1 || out_len != size) {
+  if (EVP_EncryptUpdate(static_cast<EVP_CIPHER_CTX*>(state_), out.data(), &out_len, in.data(),
+                        size) != 1 ||
+      out_len != size) {
     fail("aes-256-ctr update");
   }
 }
@@ -1560,7 +1978,15 @@ void AesCtr::skip(std::size_t bytes) {
     }
     const std::size_t tail = bytes % 16u;
     if (tail != 0) {
-      aes256_ctr_fill_keystream_aesni(round_keys_.data(), counter_.data(), keystream_.data());
+      if (!state_) {
+        alignas(16) std::array<std::uint8_t, 240> local_rk{};
+        aes256_expand_key_aesni(key_.data(), local_rk.data());
+        aes256_ctr_fill_keystream_aesni(local_rk.data(), counter_.data(), keystream_.data());
+        fast_zero(local_rk.data(), local_rk.size());
+      } else {
+        aes256_ctr_fill_keystream_aesni(static_cast<AesCtrRoundKeys*>(state_)->data.data(),
+                                        counter_.data(), keystream_.data());
+      }
       ks_used_ = static_cast<std::uint8_t>(tail);
     }
     return;
@@ -1575,11 +2001,20 @@ void AesCtr::skip(std::size_t bytes) {
   secure_zero(zeros);
 }
 
-void AesCtr::wipe() {
-  if (ctx_) {
-    EVP_CIPHER_CTX_reset(ctx_);
+void AesCtr::release_idle() noexcept {
+  if (use_aesni_ && state_) {
+    delete static_cast<AesCtrRoundKeys*>(state_);
+    state_ = nullptr;
   }
-  secure_zero(round_keys_);
+}
+
+void AesCtr::wipe() {
+  if (use_aesni_) {
+    free_aes_ctr_state(state_, true);
+  } else if (state_) {
+    EVP_CIPHER_CTX_reset(static_cast<EVP_CIPHER_CTX*>(state_));
+  }
+  secure_zero(key_);
   secure_zero(counter_);
   secure_zero(keystream_);
   ks_used_ = 16;
@@ -1595,15 +2030,20 @@ AesCbc::AesCbc(std::span<const std::uint8_t, 32> key, std::span<const std::uint8
 
 AesCbc::~AesCbc() {
   EVP_CIPHER_CTX_free(ctx_);
+  secure_zero(dec_round_keys_);
   secure_zero(key_);
   secure_zero(iv_);
+  use_hw_dec_ = false;
 }
 
 AesCbc::AesCbc(AesCbc&& other) noexcept
     : ctx_(std::exchange(other.ctx_, nullptr)),
+      dec_round_keys_(other.dec_round_keys_),
       key_(other.key_),
       iv_(other.iv_),
-      mode_(std::exchange(other.mode_, 0)) {
+      mode_(std::exchange(other.mode_, 0)),
+      use_hw_dec_(std::exchange(other.use_hw_dec_, false)) {
+  secure_zero(other.dec_round_keys_);
   secure_zero(other.key_);
   secure_zero(other.iv_);
 }
@@ -1612,9 +2052,12 @@ AesCbc& AesCbc::operator=(AesCbc&& other) noexcept {
   if (this != &other) {
     EVP_CIPHER_CTX_free(ctx_);
     ctx_ = std::exchange(other.ctx_, nullptr);
+    dec_round_keys_ = other.dec_round_keys_;
     key_ = other.key_;
     iv_ = other.iv_;
     mode_ = std::exchange(other.mode_, 0);
+    use_hw_dec_ = std::exchange(other.use_hw_dec_, false);
+    secure_zero(other.dec_round_keys_);
     secure_zero(other.key_);
     secure_zero(other.iv_);
   }
@@ -1625,6 +2068,15 @@ void AesCbc::ensure(int requested) {
   if (!ctx_) fail("aes-256-cbc moved-from");
   if (mode_ == requested) return;
   if (mode_ != 0) throw std::logic_error("AES-CBC stream reused in both directions");
+#if MTDD_HAVE_AESNI
+  if (requested == 2 && cpu_has_aesni()) {
+    aes256_expand_dec_key_aesni(key_.data(), dec_round_keys_.data());
+    secure_zero(key_);
+    use_hw_dec_ = true;
+    mode_ = 2;
+    return;
+  }
+#endif
   if (EVP_CipherInit_ex(ctx_, aes_256_cbc_cipher(), nullptr, key_.data(), iv_.data(),
                         requested == 1 ? 1 : 0) != 1) {
     fail("aes-256-cbc init");
@@ -1656,6 +2108,14 @@ void AesCbc::decrypt(std::span<std::uint8_t> data) {
   if (data.size() % 16 != 0) throw std::invalid_argument("AES-CBC input must be 16-byte aligned");
   const int size = update_size(data.size(), 16);
   ensure(2);
+#if MTDD_HAVE_AESNI
+  if (use_hw_dec_) {
+    (void)size;
+    aes256_cbc_decrypt_aesni(dec_round_keys_.data(), iv_.data(), data.data(), data.data(),
+                             data.size());
+    return;
+  }
+#endif
   int out_len = 0;
   if (EVP_DecryptUpdate(ctx_, data.data(), &out_len, data.data(), size) != 1 || out_len != size) {
     fail("aes-256-cbc decrypt");
@@ -1668,6 +2128,30 @@ void AesCbc::decrypt(std::span<const std::uint8_t> src, std::span<std::uint8_t> 
   if (src.size() % 16 != 0) throw std::invalid_argument("AES-CBC input must be 16-byte aligned");
   const int size = update_size(src.size(), 16);
   ensure(2);
+#if MTDD_HAVE_AESNI
+  if (use_hw_dec_) {
+    (void)size;
+    const std::less<const std::uint8_t*> before;
+    const bool same = src.data() == dst.data();
+    const bool disjoint = !before(src.data(), dst.data() + dst.size()) ||
+                          !before(dst.data(), src.data() + src.size());
+    if (same || disjoint) {
+      aes256_cbc_decrypt_aesni(dec_round_keys_.data(), iv_.data(), src.data(), dst.data(),
+                               src.size());
+      return;
+    }
+    // Partial overlap: decrypt block-by-block with a temp block? Safer: copy via
+    // scratch isn't needed for ME, just handle in-place fallback cleanly.
+    std::array<std::uint8_t, 16> prev{};
+    std::memcpy(prev.data(), iv_.data(), 16);
+    std::memmove(dst.data(), src.data(), src.size());
+    aes256_cbc_decrypt_aesni(dec_round_keys_.data(), prev.data(), dst.data(), dst.data(),
+                             dst.size());
+    std::memcpy(iv_.data(), prev.data(), 16);
+    secure_zero(prev);
+    return;
+  }
+#endif
   int out_len = 0;
   if (EVP_DecryptUpdate(ctx_, dst.data(), &out_len, src.data(), size) != 1 || out_len != size) {
     fail("aes-256-cbc decrypt");
@@ -1678,9 +2162,11 @@ void AesCbc::wipe() {
   if (ctx_) {
     EVP_CIPHER_CTX_reset(ctx_);
   }
+  secure_zero(dec_round_keys_);
   secure_zero(key_);
   secure_zero(iv_);
   mode_ = 0;
+  use_hw_dec_ = false;
 }
 
 }  // namespace crypto
