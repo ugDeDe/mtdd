@@ -102,7 +102,7 @@ std::string link_secret(std::span<const std::uint8_t> secret, bool base_path);
 // ---------------------------------------------------------------------------
 // Carrier tokens: 32 bytes = 16-byte nonce || first 16 bytes of
 // HMAC-SHA256(key, "mtdd-web-token-v1" || 0 || nonce). The nonce is
-// kind:u8 | owner:u8 | reserved:u16 | random:u96.
+// kind:u8 | owner:u8 | node:u16 (big-endian) | random:u96.
 // ---------------------------------------------------------------------------
 
 enum class TokenKind : std::uint8_t { bootstrap = 1, session = 2 };
@@ -111,6 +111,9 @@ struct TokenInfo {
     TokenKind kind{TokenKind::bootstrap};
     // Reactor that owns the session (stage 3); 0 until then.
     std::uint8_t owner{0};
+    // web.node_id of the node that issued it (nodes of a cluster share the
+    // key); 0 = a token of a node without one (these bytes were reserved).
+    std::uint16_t node{0};
 };
 
 using Token = std::array<std::uint8_t, 32>;
@@ -123,7 +126,7 @@ public:
     TokenSigner(const TokenSigner&) = delete;
     TokenSigner& operator=(const TokenSigner&) = delete;
 
-    Token issue(TokenKind kind, std::uint8_t owner, const RandomBytes& random) const;
+    Token issue(TokenKind kind, std::uint8_t owner, const RandomBytes& random, std::uint16_t node = 0) const;
     // Constant-time MAC check. nullopt for a forged, altered or unknown-kind token.
     std::optional<TokenInfo> verify(std::span<const std::uint8_t> token) const;
 

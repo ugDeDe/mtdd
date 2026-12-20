@@ -341,6 +341,23 @@ TEST(WebTls, ProxyV2WebSocketCloseNotifyIsNotAReadError) {
     EXPECT_EQ(counters.ws_errors[static_cast<std::size_t>(mtdd::web::WsError::read)], 0U);
 }
 
+// close_notify right after a request for the site is a FIN, not a read error
+// (plain recv() returns EIO for it on kernel TLS): the site still answers.
+TEST(WebTls, CloseNotifyAfterASiteRequestStillGetsTheAnswer) {
+    if (!mtdd::detail::ktls_supported()) GTEST_SKIP() << "kernel TLS unavailable (modprobe tls)";
+    TlsHarness h;
+    ASSERT_TRUE(h.active);
+    TlsClient client(h.daemon.port(), kTlsHost);
+    ASSERT_TRUE(client.connected());
+    const std::string request = std::string("GET /robots.txt HTTP/1.1\r\nHost: ") + kTlsHost + "\r\n\r\n";
+    ASSERT_TRUE(client.write_all(Bytes(request.begin(), request.end())));
+    ASSERT_TRUE(client.send_close_notify());
+    // The echo site sends the request back.
+    std::array<std::uint8_t, 4> echoed{};
+    ASSERT_TRUE(client.read_exact(echoed));
+    EXPECT_EQ(std::string(echoed.begin(), echoed.end()), "GET ");
+}
+
 TEST(WebTls, AcmeAndForeignNamesStillGoToMasking) {
     if (!mtdd::detail::ktls_supported()) GTEST_SKIP() << "kernel TLS unavailable (modprobe tls)";
     TlsHarness h;

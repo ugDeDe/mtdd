@@ -607,13 +607,21 @@ bool Runtime::Impl::finish_s2c_batch(Client& client, bool write_now, Time now) {
         std::span<const std::uint8_t> pending(client.s2c_batch);
         if (write_now && client.out->empty() && client.s2c_offset >= client.s2c_wire.size() &&
             client.pipe) {
+            // room() is capped per call (one relay frame, 64 KiB), not by
+            // the stream's credit: push until the batch is out or the credit
+            // or session budget is spent. Each round takes at least one byte,
+            // so the batch bounds the loop. A remote close discards whatever
+            // stays here, which used to be everything past the first 64 KiB.
             auto& port = *client.pipe->port;
-            const std::size_t take = std::min(port.room(), pending.size());
-            if (take != 0) {
+            bool moved = false;
+            while (!pending.empty()) {
+                const std::size_t take = std::min(port.room(), pending.size());
+                if (take == 0) break;
                 port.push(pending.first(take));
                 pending = pending.subspan(take);
-                touch(client, stamp);
+                moved = true;
             }
+            if (moved) touch(client, stamp);
             if (pending.empty()) fast_path_sent_all = true;
             else fast_path_blocked = true;
         } else if (write_now && client.out->empty() && client.s2c_offset >= client.s2c_wire.size() &&

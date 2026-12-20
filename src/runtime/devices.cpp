@@ -132,92 +132,84 @@ DeviceTable::Admit DeviceTable::admit(const std::string& user_name, std::int16_t
     if (changed != nullptr) *changed = true;
     const std::size_t idx = shard_index(user_name);
     Shard& shard = shards_[idx];
-    std::unique_lock<std::mutex> lock(shard.mutex);
-    const auto [user_it, inserted_user] = shard.users.try_emplace(user_name);
-    (void)inserted_user;
-    UserKeys* user = &user_it->second;
-    PerDc* on_dc = &user->per_dc[dc];
     const Key id{key, dc};
-    if (const auto found = user->keys.find(id); found != user->keys.end()) {
-        const bool was_idle = found->second.open++ == 0;
-        if (was_idle) {
-            on_dc->idle.erase(found->second.idle);
-            shard.global_idle.erase(found->second.global_idle);
-            ++on_dc->count.connected;
-        }
-        found->second.last = now;
-        found->second.peer = peer;
-        if (platform != Platform::undefined) found->second.platform = platform;
-        if (!was_idle) {
-            if (changed != nullptr) *changed = false;
-            else devices = total(*user);
-            return Admit::ok;
-        }
-        devices = total(*user);
-        return Admit::ok;
-    }
-    if (max_devices != 0) {
-        // The limit counts keys of this DC within the window: expired idle
-        // keys are dropped first, so they never hold a slot.
-        expire(shard, *user, *on_dc, now, window);
-        while (on_dc->count.recent >= max_devices) {
-            // Only devices with an open connection hold a slot: the least
-            // recently seen idle key gives way (a switched device, or the
-            // previous temporary key of the same one).
-            if (on_dc->idle.empty()) {
-                devices = total(*user);
-                return Admit::limit;
-            }
-            const auto it = user->keys.find(on_dc->idle.front());
-            if (it == user->keys.end()) {
-                on_dc->idle.pop_front();
-                continue;
-            }
-            erase_key(shard, *user, it);
-        }
-    } else if (user->keys.size() >= per_user_cap_) {
-        expire(shard, *user, *on_dc, now, window);
-        while (user->keys.size() >= per_user_cap_) {
-            if (!evict_one_user_idle(shard, *user, *on_dc)) {
-                devices = total(*user);
-                return Admit::ok;
-            }
-        }
-    }
-    while (total_keys_.load(std::memory_order_relaxed) >= global_cap_) {
-        if (evict_one_shard_idle(shard)) continue;
-        // No idle key in this shard: temporarily release our shard lock to
-        // evict one idle key from another shard (avoids lock-order inversion).
-        lock.unlock();
-        const bool evicted = evict_one_other_shard_idle(idx);
-        lock.lock();
-        const auto refreshed = shard.users.try_emplace(user_name).first;
-        user = &refreshed->second;
-        on_dc = &user->per_dc[dc];
-        // Re-check if another thread inserted this key while unlocked.
-        if (const auto found = user->keys.find(id); found != user->keys.end()) {
-            if (found->second.open++ == 0) {
-                on_dc->idle.erase(found->second.idle);
+    std::unique_lock<std::mutex> lock(shard.mutex);
+    // A global eviction releases the shard lock, and another reactor may
+    // admit a key of this user (or this very key) meanwhile. Every check
+    // therefore runs again after it: deciding on the stale pass let two
+    // concurrent new keys both pass max_devices.
+    bool evicted_elsewhere = true;
+    for (;;) {
+        // Resolved again on every pass: prune() may erase a user entry left
+        // without keys while the lock was released.
+        UserKeys& user = shard.users.try_emplace(user_name).first->second;
+        PerDc& on_dc = user.per_dc[dc];
+        if (const auto found = user.keys.find(id); found != user.keys.end()) {
+            const bool was_idle = found->second.open++ == 0;
+            if (was_idle) {
+                on_dc.idle.erase(found->second.idle);
                 shard.global_idle.erase(found->second.global_idle);
-                ++on_dc->count.connected;
+                ++on_dc.count.connected;
             }
             found->second.last = now;
             found->second.peer = peer;
             if (platform != Platform::undefined) found->second.platform = platform;
-            devices = total(*user);
+            if (!was_idle && changed != nullptr) {
+                *changed = false;
+                return Admit::ok;
+            }
+            devices = total(user);
             return Admit::ok;
         }
-        if (!evicted) {
-            devices = total(*user);
+        if (max_devices != 0) {
+            // The limit counts keys of this DC within the window: expired idle
+            // keys are dropped first, so they never hold a slot.
+            expire(shard, user, on_dc, now, window);
+            while (on_dc.count.recent >= max_devices) {
+                // Only devices with an open connection hold a slot: the least
+                // recently seen idle key gives way (a switched device, or the
+                // previous temporary key of the same one).
+                if (on_dc.idle.empty()) {
+                    devices = total(user);
+                    return Admit::limit;
+                }
+                const auto it = user.keys.find(on_dc.idle.front());
+                if (it == user.keys.end()) {
+                    on_dc.idle.pop_front();
+                    continue;
+                }
+                erase_key(shard, user, it);
+            }
+        } else if (user.keys.size() >= per_user_cap_) {
+            expire(shard, user, on_dc, now, window);
+            while (user.keys.size() >= per_user_cap_) {
+                if (!evict_one_user_idle(shard, user, on_dc)) {
+                    devices = total(user);
+                    return Admit::ok;
+                }
+            }
+        }
+        while (total_keys_.load(std::memory_order_relaxed) >= global_cap_ &&
+               evict_one_shard_idle(shard)) {
+        }
+        if (total_keys_.load(std::memory_order_relaxed) < global_cap_) {
+            user.keys.emplace(id, Entry{1, now, peer, platform, {}, {}});
+            total_keys_.fetch_add(1, std::memory_order_relaxed);
+            ++on_dc.count.recent;
+            ++on_dc.count.connected;
+            devices = total(user);
+            return Admit::ok;
+        }
+        if (!evicted_elsewhere) {
+            devices = total(user);
             return max_devices == 0 ? Admit::ok : Admit::limit;
         }
+        // No idle key in this shard: temporarily release our shard lock to
+        // evict one idle key from another shard (avoids lock-order inversion).
+        lock.unlock();
+        evicted_elsewhere = evict_one_other_shard_idle(idx);
+        lock.lock();
     }
-    user->keys.emplace(id, Entry{1, now, peer, platform, {}, {}});
-    total_keys_.fetch_add(1, std::memory_order_relaxed);
-    ++on_dc->count.recent;
-    ++on_dc->count.connected;
-    devices = total(*user);
-    return Admit::ok;
 }
 
 void DeviceTable::release(const std::string& user_name, std::int16_t dc, std::uint64_t key,

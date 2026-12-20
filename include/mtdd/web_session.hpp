@@ -164,6 +164,8 @@ public:
     std::span<const std::uint8_t> journal(std::size_t i) const { return journal_[i].bytes; }
     std::uint64_t journal_sequence(std::size_t i) const { return journal_[i].seq; }
     std::size_t journal_bytes() const { return journal_bytes_; }
+    // The oldest unacknowledged batch: what the peer waits for next.
+    std::size_t journal_head_bytes() const { return journal_.empty() ? 0 : journal_.front().bytes.size(); }
     std::uint64_t last_down_seq() const { return down_seq_; }
 
     // --- striped sessions (several WebSockets at once) ------------------------
@@ -195,6 +197,13 @@ public:
 
     // Ends every stream (hooks.closed for each).
     void close_all();
+    // Idle phase of a resumable session (web.idle_grace_seconds): ends every
+    // stream (hooks.closed for each), drops queued and early data, and keeps
+    // only the sequence state. Every unacknowledged batch keeps its seq with
+    // no relay frames (the bridge accepts only seq == last + 1), and one more
+    // batch CLOSEs the streams the client may still think open. False, with
+    // nothing changed, when more than `max_journal` batches are unacknowledged.
+    bool shed(std::size_t max_journal);
     void set_batch_limits(std::size_t batch_bytes, std::size_t data_frame) noexcept {
         limits_.batch_bytes = batch_bytes;
         limits_.data_frame = data_frame;

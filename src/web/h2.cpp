@@ -23,7 +23,6 @@ using Headers = decltype(HttpRequest::headers);
 using Fd = io::UniqueFd;
 using namespace std::chrono_literals;
 
-constexpr std::size_t kFirstMessage = 16U * 1024U;
 constexpr std::size_t kQueue = 64U * 1024U;
 // A multiplexed upload needs more credit per round trip than an ordinary
 // request. Give it only to an authenticated carrier, keeping backpressure
@@ -31,6 +30,10 @@ constexpr std::size_t kQueue = 64U * 1024U;
 // credit once half the window is consumed, so the upload runs at about
 // window/2 per round trip: 512 KiB capped it near 2 MiB/s at 70 ms.
 constexpr std::int32_t kCarrierUploadWindow = 4 * 1024 * 1024;
+// Credit goes back as bytes move toward the gateway's socket pair, so a
+// stream the gateway stops reading holds up to about two windows here; a few
+// wide streams per connection bound that (later carriers keep 64 KiB).
+constexpr std::size_t kCarrierStreams = 4;
 constexpr std::uint32_t kStreams = 128;
 constexpr auto kKeepalive = 75s;
 constexpr auto kRequestTimeout = 60s;
@@ -201,7 +204,8 @@ struct H2::Impl {
         Time started{};
         std::uint32_t interest{0};
         bool headers{false};
-        bool waiting_token{false};
+        bool carrier{false};
+        bool wide{false};
         bool websocket{false};
         bool tunnel{false};
         bool chunked{false};
@@ -300,7 +304,6 @@ struct H2::Impl {
         Stream& stream = found->second;
         stream.request_end = (frame->hd.flags & NGHTTP2_FLAG_END_STREAM) != 0;
         if (!stream.headers && !self.start_request(id, stream)) return NGHTTP2_ERR_CALLBACK_FAILURE;
-        if (stream.waiting_token && !self.check_token(id, stream)) return NGHTTP2_ERR_CALLBACK_FAILURE;
         return 0;
     }
 
@@ -311,15 +314,16 @@ struct H2::Impl {
         const auto found = self.streams.find(id);
         if (found == self.streams.end() || found->second.reset) return 0;
         Stream& stream = found->second;
-        if (!stream.upstream.valid() && !stream.waiting_token)
+        if (!stream.upstream.valid())
             return nghttp2_session_consume_stream(session_in, id, size) == 0 ? 0 : NGHTTP2_ERR_CALLBACK_FAILURE;
         stream.pending.insert(stream.pending.end(), data, data + size);
-        if (stream.waiting_token && !self.check_token(id, stream)) return NGHTTP2_ERR_CALLBACK_FAILURE;
         return 0;
     }
 
     static int on_close(nghttp2_session*, std::int32_t id, std::uint32_t, void* context) {
         auto& self = *static_cast<Impl*>(context);
+        const auto found = self.streams.find(id);
+        if (found != self.streams.end() && found->second.wide) --self.wide_streams;
         self.streams.erase(id);
         self.activity = std::chrono::steady_clock::now();
         return 0;
@@ -349,8 +353,22 @@ struct H2::Impl {
             request.headers.emplace_back("cookie", std::move(cookies));
         }
         stream.chunked = !stream.websocket && !stream.request_end && !request.header("content-length");
-        stream.waiting_token = is_carrier(request);
-        return stream.waiting_token || start_http1(id, stream);
+        stream.carrier = is_carrier(request);
+        if (!start_http1(id, stream)) return false;
+        // An authenticated upload gets its wide window at once; a WebSocket
+        // once the gateway has accepted it (parse_response).
+        return stream.websocket || !stream.upstream.valid() || stream.request_end || widen(id, stream);
+    }
+
+    // The carrier upload window for an authenticated carrier stream (never
+    // the site's, never an unauthenticated one), within kCarrierStreams.
+    bool widen(std::int32_t id, Stream& stream) {
+        if (!stream.carrier || stream.wide || stream.reset || wide_streams >= kCarrierStreams) return true;
+        if (nghttp2_session_set_local_window_size(session.get(), NGHTTP2_FLAG_NONE, id, kCarrierUploadWindow) != 0)
+            return false;
+        stream.wide = true;
+        ++wide_streams;
+        return true;
     }
 
     bool connect(std::int32_t id, Stream& stream, Bytes initial, std::span<const std::uint8_t> token) {
@@ -383,29 +401,6 @@ struct H2::Impl {
             return reply(id, stream, 400, {}, true);
         if (connect(id, stream, std::move(initial), {})) return true;
         return reply(id, stream, 502, {}, true);
-    }
-
-    bool check_token(std::int32_t id, Stream& stream) {
-        const auto& input = stream.pending;
-        std::uint32_t length = 0;
-        if (input.size() >= 4) {
-            for (std::size_t i = 0; i < 4; ++i) length = (length << 8) | input[i];
-            if (length != 0 && length <= kFirstMessage && input.size() >= 4 + length) {
-                stream.waiting_token = false;
-                if (!connect(id, stream, {}, std::span(input).subspan(4, length))) return start_http1(id, stream);
-                stream.tunnel = true;
-                stream.chunked = false;
-                consume(stream.pending, 4 + length);
-                const Headers headers{{"content-type", "application/octet-stream"}};
-                return nghttp2_session_consume_stream(session.get(), id, 4 + length) == 0 &&
-                       nghttp2_session_set_local_window_size(
-                           session.get(), NGHTTP2_FLAG_NONE, id, kCarrierUploadWindow) == 0 &&
-                       reply(id, stream, 200, headers, false);
-            }
-        }
-        if (!stream.request_end && (input.size() < 4 || (length != 0 && length <= kFirstMessage))) return true;
-        stream.waiting_token = false;
-        return start_http1(id, stream);
     }
 
     static ssize_t read_response(nghttp2_session*, std::int32_t, std::uint8_t* output,
@@ -458,6 +453,7 @@ struct H2::Impl {
             if (!stream.websocket || !accept || *accept != websocket_accept(stream.upgrade_key)) return false;
             stream.tunnel = true;
             status = 200;
+            if (!widen(id, stream)) return false;
         }
         const bool no_body = !stream.tunnel && (status == 204 || status == 304 || stream.request.method == "HEAD");
         if (status >= 200 && !stream.tunnel && !no_body && (fields.chunked || fields.content_length))
@@ -608,6 +604,7 @@ struct H2::Impl {
     Time activity;
     bool settings_received{false};
     bool draining{false};
+    std::size_t wide_streams{0};
     std::unordered_map<std::int32_t, Stream> streams;
     std::unique_ptr<nghttp2_session, decltype(&nghttp2_session_del)> session{nullptr, nghttp2_session_del};
 };

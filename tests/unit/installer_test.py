@@ -21,26 +21,51 @@ INSTALLER = ROOT / "install.sh"
 
 
 class KernelTuningTest(unittest.TestCase):
-    def generate(self, page_size, files):
+    # Fake modprobe bodies; the real one must never run from a test.
+    MODPROBE_FAILS = "exit 1\n"
+    # Loading tcp_bbr makes bbr appear in the available list, as on a stock
+    # Debian/Ubuntu kernel (CONFIG_TCP_CONG_BBR=m).
+    MODPROBE_LOADS = (
+        'avail=proc/sys/net/ipv4/tcp_available_congestion_control\n'
+        'case "$2" in\n'
+        '  tcp_bbr) grep -qw bbr "$avail" || printf " bbr" >>"$avail"; exit 0 ;;\n'
+        '  sch_fq) exit 0 ;;\n'
+        'esac\n'
+        'exit 1\n')
+
+    def tune(self, root, page_size, files, modprobe=MODPROBE_FAILS):
+        """Runs tune_kernel's script in `root`; returns the sysctl conf."""
         body = INSTALLER.read_text().split("tune_kernel() {", 1)[1]
         script = body.split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+        for name, value in {
+            "proc/meminfo": "MemTotal: 1048576 kB",
+            "proc/sys/net/ipv4/tcp_mem": "1 2 3",
+            "proc/sys/net/ipv4/tcp_max_orphans": "100",
+            "proc/sys/net/core/somaxconn": "20000",
+            **files,
+        }.items():
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(value)
+        bindir = root / "bin"
+        bindir.mkdir(exist_ok=True)
+        fake = bindir / "modprobe"
+        fake.write_text('#!/bin/sh\necho "$*" >>modprobe.log\n' + modprobe)
+        fake.chmod(0o755)
+        (root / "modprobe.log").write_text("")
+        script = script.replace("/proc/", "proc/").replace("/sys/fs/", "sys/fs/")
+        env = dict(os.environ, PATH=f"{bindir}:{os.environ.get('PATH', '/usr/bin:/bin')}")
+        subprocess.run(["python3", "-", "conf", "modules"], cwd=root, check=True, env=env,
+                       input=f"import os; os.sysconf = lambda key: {page_size}\n" + script,
+                       text=True)
+        self.modprobe_calls = (root / "modprobe.log").read_text().splitlines()
+        modules = root / "modules"
+        self.modules = modules.read_text() if modules.exists() else None
+        return (root / "conf").read_text()
+
+    def generate(self, page_size, files, modprobe=MODPROBE_FAILS):
         with tempfile.TemporaryDirectory() as tmp:
-            root = pathlib.Path(tmp)
-            for name, value in {
-                "proc/meminfo": "MemTotal: 1048576 kB",
-                "proc/sys/net/ipv4/tcp_mem": "1 2 3",
-                "proc/sys/net/ipv4/tcp_max_orphans": "100",
-                "proc/sys/net/core/somaxconn": "20000",
-                **files,
-            }.items():
-                path = root / name
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(value)
-            script = script.replace("/proc/", "proc/").replace("/sys/fs/", "sys/fs/")
-            subprocess.run(["python3", "-", "conf"], cwd=root, check=True,
-                           input=f"import os; os.sysconf = lambda key: {page_size}\n" + script,
-                           text=True)
-            return (root / "conf").read_text()
+            return self.tune(pathlib.Path(tmp), page_size, files, modprobe)
 
     def test_tcp_mem_uses_kernel_pages(self):
         for size, expected in [(4096, "16384 32768 65536"), (65536, "1024 2048 4096")]:
@@ -91,6 +116,130 @@ class KernelTuningTest(unittest.TestCase):
         })
         self.assertNotIn("tcp_congestion_control", custom)
         self.assertNotIn("default_qdisc", custom)
+        self.assertEqual(self.modprobe_calls, [], "no module is loaded for a custom algorithm")
+        self.assertIsNone(self.modules)
+
+    def test_bbr_module_is_loaded_when_the_kernel_lists_only_loaded_algorithms(self):
+        conf = self.generate(4096, {
+            "sys/fs/cgroup/memory.max": "max",
+            "proc/sys/net/ipv4/tcp_available_congestion_control": "reno cubic",
+            "proc/sys/net/ipv4/tcp_congestion_control": "cubic",
+            "proc/sys/net/core/default_qdisc": "fq_codel",
+        }, modprobe=self.MODPROBE_LOADS)
+        self.assertEqual(self.modprobe_calls, ["-q tcp_bbr", "-q sch_fq"])
+        self.assertIn("net.core.default_qdisc = fq\n", conf)
+        self.assertIn("net.ipv4.tcp_congestion_control = bbr\n", conf)
+        self.assertIsNotNone(self.modules)
+        self.assertEqual([line for line in self.modules.splitlines() if not line.startswith("#")],
+                         ["tcp_bbr", "sch_fq"])
+
+    def test_failed_modprobe_keeps_cubic_without_error(self):
+        # A container or a kernel without BBR: nothing changes, nothing fails.
+        conf = self.generate(4096, {
+            "sys/fs/cgroup/memory.max": "max",
+            "proc/sys/net/ipv4/tcp_available_congestion_control": "reno cubic",
+            "proc/sys/net/ipv4/tcp_congestion_control": "cubic",
+            "proc/sys/net/core/default_qdisc": "fq_codel",
+        })
+        self.assertEqual(self.modprobe_calls, ["-q tcp_bbr"])
+        self.assertNotIn("tcp_congestion_control", conf)
+        self.assertNotIn("default_qdisc", conf)
+        self.assertIsNone(self.modules)
+        self.assertIn("net.core.somaxconn = 20000\n", conf)
+
+    def test_second_run_keeps_bbr_and_its_module_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            first = self.tune(root, 4096, {
+                "sys/fs/cgroup/memory.max": "max",
+                "proc/sys/net/ipv4/tcp_available_congestion_control": "reno cubic",
+                "proc/sys/net/ipv4/tcp_congestion_control": "cubic",
+                "proc/sys/net/core/default_qdisc": "fq_codel",
+            }, modprobe=self.MODPROBE_LOADS)
+            first_modules = self.modules
+            # What `sysctl -p` of the first run left behind; an update runs again.
+            second = self.tune(root, 4096, {
+                "proc/sys/net/ipv4/tcp_congestion_control": "bbr",
+                "proc/sys/net/core/default_qdisc": "fq",
+            }, modprobe=self.MODPROBE_LOADS)
+            self.assertEqual(second, first)
+            self.assertEqual(self.modules, first_modules)
+            self.assertIn("net.ipv4.tcp_congestion_control = bbr\n", second)
+
+    def test_module_file_goes_when_bbr_is_no_longer_used(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "modules").write_text("tcp_bbr\nsch_fq\n")
+            conf = self.tune(root, 4096, {
+                "sys/fs/cgroup/memory.max": "max",
+                "proc/sys/net/ipv4/tcp_available_congestion_control": "reno cubic bbr htcp",
+                "proc/sys/net/ipv4/tcp_congestion_control": "htcp",
+                "proc/sys/net/core/default_qdisc": "fq",
+            }, modprobe=self.MODPROBE_LOADS)
+            self.assertNotIn("tcp_congestion_control", conf)
+            self.assertIsNone(self.modules)
+
+    def test_socket_buffer_ceilings_scale_with_ram(self):
+        files = {
+            "sys/fs/cgroup/memory.max": "max",
+            "proc/sys/net/core/rmem_max": "212992",
+            "proc/sys/net/core/wmem_max": "212992",
+        }
+        conf = self.generate(4096, files)
+        self.assertIn("net.core.rmem_max = 4194304\n", conf)
+        self.assertIn("net.core.wmem_max = 4194304\n", conf)
+        small = self.generate(4096, {**files, "proc/meminfo": "MemTotal: 524288 kB"})
+        self.assertIn("net.core.rmem_max = 2097152\n", small)
+        # Only raised: an operator's larger ceiling stays.
+        larger = self.generate(4096, {**files, "proc/sys/net/core/rmem_max": "16777216"})
+        self.assertIn("net.core.rmem_max = 16777216\n", larger)
+        restricted = self.generate(4096, {**files, "sys/fs/cgroup/memory.max": "268435456"})
+        self.assertNotIn("rmem_max", restricted)
+
+
+class UninstallTest(unittest.TestCase):
+    """cmd_uninstall of install.sh against a fake /etc, /var/lib and systemctl."""
+
+    def setUp(self):
+        if not shutil.which("unshare") or subprocess.run(
+                ["unshare", "-Ur", "-m", "true"], capture_output=True).returncode:
+            self.skipTest("unprivileged mount namespaces unavailable")
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self.tmp.name)
+        for name in ("etc/systemd/system", "etc/modules-load.d", "etc/sysctl.d", "bin",
+                     "varlib/mtdd", "commands"):
+            (self.root / name).mkdir(parents=True)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_uninstall_removes_the_module_files(self):
+        etc = self.root / "etc"
+        (etc / "systemd/system/mtdd.service").write_text("[Unit]\n")
+        (etc / "modules-load.d/mtdd-bbr.conf").write_text("tcp_bbr\nsch_fq\n")
+        (etc / "modules-load.d/mtdd-tls.conf").write_text("tls\n")
+        (etc / "modules-load.d/other.conf").write_text("loop\n")
+        systemctl = self.root / "commands/systemctl"
+        systemctl.write_text("#!/bin/sh\nexit 0\n")
+        systemctl.chmod(0o755)
+        env = dict(os.environ, PATH=f"{self.root / 'commands'}:/usr/bin:/bin", TERM="dumb",
+                   MTDD_TEST_ROOT=str(self.root), MTDD_TEST_INSTALLER=str(INSTALLER),
+                   MTDD_INSTALLER_SOURCE_ONLY="1")
+        script = r'''
+set -eu
+mount --bind "$MTDD_TEST_ROOT/etc" /etc
+mount --bind "$MTDD_TEST_ROOT/bin" /usr/local/bin
+mount --bind "$MTDD_TEST_ROOT/varlib" /var/lib
+source "$MTDD_TEST_INSTALLER"
+cmd_uninstall --yes
+'''
+        result = subprocess.run(["unshare", "-Ur", "-m", "bash", "-c", script], env=env,
+                                text=True, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse((etc / "modules-load.d/mtdd-bbr.conf").exists())
+        self.assertFalse((etc / "modules-load.d/mtdd-tls.conf").exists())
+        self.assertTrue((etc / "modules-load.d/other.conf").exists())
+        self.assertFalse((etc / "systemd/system/mtdd.service").exists())
 
 
 class QuietHandler(http.server.SimpleHTTPRequestHandler):

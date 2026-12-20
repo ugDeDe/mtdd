@@ -598,7 +598,15 @@ struct ControlServer::Impl {
                        {"stalled", web->stalled},
                        {"stripe_sockets", web->stripe_sockets},
                        {"stripe_retired", web->stripe_retired},
-                       {"stripe_frozen", web->stripe_frozen}};
+                       {"stripe_frozen", web->stripe_frozen},
+                       {"shells_live", web->shells_live},
+                       {"shells_entered", web->shells_entered}};
+      for (const auto& [name, list] : {std::pair{"shell_returns", &web->shell_returns},
+                                       std::pair{"shell_ends", &web->shell_ends}}) {
+        json counts = json::object();
+        for (const auto& [label, count] : *list) counts[label] = count;
+        data["stats"][name] = std::move(counts);
+      }
       json ends = json::object();
       for (const auto& [reason, count] : web->session_ends) ends[reason] = count;
       data["stats"]["session_ends"] = std::move(ends);
@@ -627,6 +635,23 @@ struct ControlServer::Impl {
       json misses = json::object();
       for (const auto& [reason, count] : web->local_404_reasons) misses[reason] = count;
       data["stats"]["local_404_reasons"] = std::move(misses);
+      // {"ws_4404": {"local": {"found": n, "unknown": n}, "foreign": {"unknown": n}}}
+      json origins = json::object();
+      for (const auto& gone : web->session_gone_origin) origins[gone.request][gone.origin][gone.tombstone] = gone.count;
+      data["stats"]["session_gone_origin"] = std::move(origins);
+      // {"websocket": {"stall": n, ..., "none": n}, "https": {...}}
+      json resumes = json::object();
+      for (const auto& resume : web->resumes) resumes[resume.carrier][resume.why] = resume.count;
+      data["stats"]["resumes"] = std::move(resumes);
+      // {"mtdd_web_session_seconds": {"ws_error": {"le": [...], "counts": [...], "sum": s}}}
+      json histograms = json::object();
+      for (const auto& h : web->histograms) {
+        json le = json::array();
+        for (const auto limit : h.bounds) le.push_back(static_cast<double>(limit) / h.scale);
+        histograms[h.name][h.reason] = {{"le", std::move(le)}, {"counts", h.counts},
+                                        {"sum", static_cast<double>(h.sum) / h.scale}};
+      }
+      data["stats"]["histograms"] = std::move(histograms);
     }
     status = 200;
     send_json(request, status, json{{"data", std::move(data)}});

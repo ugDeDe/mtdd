@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <nlohmann/json_fwd.hpp>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace mtdd {
@@ -106,6 +107,12 @@ struct WebConfig {
     std::string decoy_host{"127.0.0.1"};
     std::uint16_t decoy_port{0};
     std::filesystem::path token_key_path;
+    // This node in a cluster behind one balancer, 1..65535: every token
+    // carries it, so with one token key on all nodes a node tells a token
+    // of another node (a client the balancer moved) from one of its own.
+    // Default: derived from the machine id (default_web_node_id()); 0 only
+    // in a configuration that was not loaded (tokens then carry none).
+    std::uint16_t node_id{0};
     // Native TLS front (stage 4): mtdd ends TLS for the WEB hosts itself with
     // this certificate (PEM chain, key) and moves the session into kernel
     // TLS. Empty = the TLS front (Caddy) behind masking does it. Reloaded when
@@ -113,8 +120,15 @@ struct WebConfig {
     // that and keeps masking.
     std::filesystem::path tls_cert_path;
     std::filesystem::path tls_key_path;
+    // TLS 1.3 session tickets at the native TLS front: a reconnecting client
+    // resumes without the certificate chain. Keys live in memory only.
+    bool tls_session_tickets{true};
     std::chrono::seconds long_poll{25};
     std::chrono::seconds reconnect_grace{120};
+    // A resumable (v2, single carrier) session still without a carrier after
+    // reconnect_grace lets its streams and buffers go and waits as a small
+    // shell until this long after the loss; 0 = off (the session ends).
+    std::chrono::seconds idle_grace{0};
     std::size_t batch_bytes{2U << 20};
     // 0 = no limit (the default: one shared secret may serve tens of
     // thousands of people; memory and max_connections bound the rest).
@@ -478,4 +492,12 @@ std::uint64_t detect_memory_limit_bytes(const std::filesystem::path& root = "/")
 // `memory_bytes`, clamped to 64 MiB..kMaxGlobalBufferBytes; 256 MiB when the
 // memory size is unknown (0).
 std::uint64_t default_global_buffer_bytes(std::uint64_t memory_bytes);
+
+// Default web.node_id: a stable hash (1..65535) of the machine id
+// (`root`/etc/machine-id, else `root`/var/lib/dbus/machine-id), else of the
+// host name. Nodes cloned from one image can share a machine id: give each
+// its own web.node_id then.
+std::uint16_t default_web_node_id(const std::filesystem::path& root = "/");
+// The hash itself, never 0.
+std::uint16_t web_node_id_from(std::string_view identity);
 } // namespace mtdd

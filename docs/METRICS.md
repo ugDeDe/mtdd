@@ -162,7 +162,7 @@ IPv6 считаются по `/64`. «Видели» (`seen`) — адрес п�
 | `idle_timeout` | Нет трафика дольше `idle_timeout_seconds` |
 | `me_lost` | ME-соединение клиента упало или выведено из пула |
 | `backpressure` | Исчерпан бюджет буферов или лимит очереди |
-| `remote_close` | Middle-End прислал `RPC_CLOSE_CONN` |
+| `remote_close` | Middle-End прислал `RPC_CLOSE_CONN`; в Direct — DC закрыл соединение (FIN), и очередь клиента выгружена или истёк `shutdown_timeout_seconds` |
 | `revoked` | Пользователь отключён, удалён или его секрет сменён |
 | `shutdown` | Остановка процесса |
 | `device_limit` | Превышен `max_devices` пользователя |
@@ -215,6 +215,10 @@ IPv6 считаются по `/64`. «Видели» (`seen`) — адрес п�
 | `mtdd_web_rtc_channel_silence_seconds{reason}` | histogram | Сколько браузер молчал к концу канала: время с его последнего датаграммы (STUN или DTLS) по любому пути. Короткая тишина при `stalled` — браузер жив, а данные к нему не доходят (замерзание пути вниз); долгая — клиент пропал (фон, смена сети). Границы 1, 2, 5, 10, 15, 25, 35, 60 с |
 | `mtdd_web_https_resumes_total` | counter | Переходы сессии v2 с WebSocket на HTTPS. Мост использует этот путь, если новые WebSocket не дают прогресса и `https` разрешён в `web.carriers` |
 | `mtdd_web_https_returns_total` | counter | Сессии v2, вернувшиеся с HTTPS на новый WebSocket (фоновая проба моста) |
+| `mtdd_web_session_shells` | gauge | Сессии во второй фазе ожидания (`web.idle_grace_seconds`): без потоков и очередей, ждут возврата моста. В `mtdd_web_sessions` не входят |
+| `mtdd_web_session_shells_total` | counter | Сессии, перешедшие во вторую фазу после `web.reconnect_grace_seconds` без носителя |
+| `mtdd_web_session_shell_returns_total{carrier}` | counter | Возвраты моста во второй фазе: `websocket` или `https`. Эти возвраты учитываются и обычными счётчиками возобновлений (`mtdd_web_ws_resumes_total`, `mtdd_web_resumes_total` и др.), как раньше |
+| `mtdd_web_session_shell_ends_total{reason}` | counter | Оболочки, закончившиеся без возврата: `expired` (прошёл `web.idle_grace_seconds`), `evicted` (вытеснены лимитом оболочек или нехваткой памяти), `refused` (мост вернулся, но слота сессии нет), `other` (отключение пользователя, `DELETE`, ошибка протокола, остановка). Сам конец сессии считает и `mtdd_web_session_ends_total` |
 | `mtdd_web_ws_rotations_total` | counter | Плановые замены WebSocket (`web.rotate_*` и ротация после замерзания); после замерзания мост переподключается как после обрыва, это считает `mtdd_web_ws_resumes_total` |
 | `mtdd_web_native_tls_total` | counter | Соединения собственного TLS-входа WEB |
 | `mtdd_web_h2_connections_total` / `mtdd_web_h2_connections` | counter / gauge | Из них выбравшие HTTP/2 (ALPN, `web.http2`): всего / открыто сейчас |
@@ -230,6 +234,13 @@ IPv6 считаются по `/64`. «Видели» (`seen`) — адрес п�
 | `mtdd_web_local_404_reasons_total{reason}` | counter | Причины локального 404: `session_gone`, `bootstrap_spent`, `ws_taken`, `bad_request`, `leak` |
 | `mtdd_web_ws_errors_total{cause}` | counter | Разбивка завершений `ws_error`: `reset` (ECONNRESET), `timeout` (ETIMEDOUT), `broken_pipe` (EPIPE), `read`, `write`, `hangup` (прочие EPOLLERR/HUP), `h2_stream` (локальный канал HTTP/2), `watch` (ошибка регистрации epoll), `other`. Успешное возобновление не считается завершением |
 | `mtdd_web_session_gone_total{request}` | counter | Разбивка `session_gone` по запросам: `ws_4404` (новый мост, Upgrade и закрытие с кодом 4404), `ws_404`, `up`, `down`, `delete`, `other`. Повторы считаются отдельно |
+| `mtdd_web_session_gone_origin_total{request,origin,tombstone}` | counter | Те же запросы `session_gone`, по происхождению токена и надгробию. `origin`: `local` — токен этого узла (или узла без `web.node_id`), `foreign` — другого узла кластера с общим ключом ([кластер](CONFIG.md#кластер-за-балансировщиком)). `tombstone`: `found` — реактор помнит конец этой сессии (надгробия хранятся 1 ч, до 16384 на реактор, старые вытесняются), `unknown` — не помнит (старше часа, перезапуск, другой реактор/узел или сессии не было). У `foreign` всегда `unknown` |
+| `mtdd_web_session_gone_age_seconds{reason}` | histogram | Для запросов с `tombstone="found"`: сколько прошло от конца сессии до первого такого запроса (один раз на сессию), по причине конца (как в `mtdd_web_session_ends_total`). Границы 3, 10, 30, 60, 300, 600, 1800, 3600 с |
+| `mtdd_web_resumes_total{carrier,why}` | counter | Продолжения сессии после потери носителя: `carrier` — новый носитель (`websocket` — то же, что `mtdd_web_ws_resumes_total`; `https` — то же, что `mtdd_web_https_resumes_total`), `why` — причина, по которой мост бросил прежний, из элемента подпротокола `tproxy-re.<why>.<s>` или заголовка `X-Resume-Why: <why>.<s>`: `stall` (uplink без подтверждения дольше `web.stall_seconds`), `silence` (тишина сервера `long_poll + 10` с), `error`, `closed` (сокет упал или закрылся), `online`, `visible` (страница вернулась в сеть или на передний план), `other` (неизвестная причина), `none` (мост не сообщил: старый мост, расщеплённые сокеты, неверный формат) |
+| `mtdd_web_resume_silence_seconds{why}` | histogram | `s` из той же причины: сколько мост ничего не получал на прежнем носителе. Только сообщённые причины. Границы 1, 2, 5, 10, 15, 25, 35, 60 с |
+| `mtdd_web_resume_gap_seconds{carrier}` | histogram | Перерыв по часам сервера: от потери последнего носителя сессии до нового. `0` — сервер ещё держал старый носитель (мост ушёл первым после своей проверки замерзания или тишины). Границы 0, 1, 2, 5, 10, 30, 60, 120 с |
+| `mtdd_web_session_seconds{reason}` | histogram | Время жизни сессии от создания до конца, по причине конца. Границы 10, 60, 300, 900, 1800, 3600, 14400, 86400 с |
+| `mtdd_web_ws_carrier_seconds{reason}` | histogram | Время жизни одиночного WebSocket-носителя сессии (не расщеплённые сокеты): причина как в `mtdd_web_session_ends_total` — сокет потерян, или `replaced` — его сменил новый носитель (ротация, продолжение, переход на HTTPS или канал WebRTC). Границы 3, 10, 30, 60, 300, 600, 1800, 3600 с |
 
 Подробно о сессиях и причинах — в [web-proxy.md](web-proxy.md#сессия-и-потоки).
 

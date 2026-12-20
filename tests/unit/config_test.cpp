@@ -757,6 +757,26 @@ TEST(Config, WebStallDetectionIsOnByDefaultAndValidates) {
     EXPECT_THROW(mtdd::Config::parse(reversed, "/work"), std::invalid_argument);
 }
 
+TEST(Config, WebIdleGraceIsOffByDefaultAndOutlastsTheReconnectGrace) {
+    auto value = minimal_config();
+    value["web"] = {{"enabled", true}, {"decoy", "127.0.0.1:18081"}};
+    const auto off = mtdd::Config::parse(value, "/work");
+    EXPECT_EQ(off.web.idle_grace.count(), 0);
+    EXPECT_EQ(off.public_view().at("web").at("idle_grace_seconds"), 0);
+    value["web"]["idle_grace_seconds"] = 600;
+    const auto on = mtdd::Config::parse(value, "/work");
+    EXPECT_EQ(on.web.idle_grace.count(), 600);
+    EXPECT_EQ(on.public_view().at("web").at("idle_grace_seconds"), 600);
+    for (const auto& [grace, idle] : std::vector<std::pair<int, int>>{{120, 120}, {120, 60}, {300, 200}, {120, 86401}}) {
+        auto broken = minimal_config();
+        broken["web"] = {{"enabled", true},
+                         {"decoy", "127.0.0.1:18081"},
+                         {"reconnect_grace_seconds", grace},
+                         {"idle_grace_seconds", idle}};
+        EXPECT_THROW(mtdd::Config::parse(broken, "/work"), std::invalid_argument) << grace << " " << idle;
+    }
+}
+
 TEST(Config, WebStripingIsOffByDefaultAndValidates) {
     auto value = minimal_config();
     value["web"] = {{"enabled", true}, {"decoy", "127.0.0.1:18081"}};
@@ -1740,4 +1760,19 @@ TEST_F(ConfigFiles, LoadRejectsSymlinksAndFifos) {
     const auto fifo = directory / "config.fifo";
     ASSERT_EQ(::mkfifo(fifo.c_str(), 0600), 0);
     EXPECT_THROW(mtdd::Config::load(fifo), std::runtime_error);
+}
+
+TEST(Config, WebTlsSessionTicketsAreOnByDefaultAndCanBeTurnedOff) {
+    auto value = minimal_config();
+    value["web"] = {{"enabled", true}, {"decoy", "127.0.0.1:18081"}, {"tls_cert_path", "web.crt"},
+                    {"tls_key_path", "web.key"}};
+    const auto defaults = mtdd::Config::parse(value, "/work");
+    EXPECT_TRUE(defaults.web.tls_session_tickets);
+    EXPECT_EQ(defaults.public_view()["web"]["tls_session_tickets"], true);
+    value["web"]["tls_session_tickets"] = false;
+    const auto off = mtdd::Config::parse(value, "/work");
+    EXPECT_FALSE(off.web.tls_session_tickets);
+    EXPECT_EQ(off.public_view()["web"]["tls_session_tickets"], false);
+    value["web"]["tls_session_tickets"] = "yes";
+    EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
 }

@@ -78,6 +78,10 @@ public:
     }
     void hold_handshake() { hold_handshake_.store(true); }
     bool handshake_waiting() const { return handshake_waiting_.load(); }
+    // The single (non respond_each) answer goes out in one write with an
+    // RPC_CLOSE_CONN for its connection, as a DC that ends the session right
+    // after a large reply: the proxy reads both in one ME read.
+    void close_after_answer() { close_after_answer_.store(true); }
     void release_handshake() {
         hold_handshake_.store(false);
         hold_handshake_.notify_all();
@@ -175,6 +179,10 @@ private:
         if (cipher != nullptr) {
             while (frame.size() % 16 != 0) put32(frame, 4);
             cipher->encrypt(frame);
+        }
+        if (corked_) {
+            append(cork_, frame);
+            return;
         }
         send_all(fd, frame);
     }
@@ -326,7 +334,18 @@ private:
                 write_frame(fd, answer_seq++, ack, &outgoing);
                 if (quick_ack_lead_->count() > 0) sleep_wait(*quick_ack_lead_);
             }
+            const bool close_after = close_after_answer_.load();
+            if (close_after) corked_ = true;
             write_response(fd, answer_seq, observation.conn_id, returned, outgoing);
+            if (close_after) {
+                Bytes close_conn;
+                put32(close_conn, 0x1fcf425dU);
+                append(close_conn, observation.conn_id);
+                write_frame(fd, answer_seq + 1, close_conn, &outgoing);
+                corked_ = false;
+                send_all(fd, cork_);
+                cork_.clear();
+            }
         }
         if (orphan_answers_ != 0) {
             // Deliver answers for conn ids no client owns, then observe whether
@@ -426,6 +445,9 @@ private:
     bool require_sequence_{true};
     std::size_t orphan_answers_{0};
     bool inbound_control_{false};
+    std::atomic<bool> close_after_answer_{false};
+    bool corked_{false};  // write_frame() appends to cork_ instead of sending
+    Bytes cork_;
     // When set, the single (non respond_each) answer is preceded by an
     // RPC_SIMPLE_ACK carrying kFakeMeQuickAck, sent this long before it.
     std::optional<std::chrono::milliseconds> quick_ack_lead_;

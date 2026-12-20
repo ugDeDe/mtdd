@@ -1072,17 +1072,39 @@ class Statistics {
         std::vector<uint64_t> bounds;
         std::vector<uint64_t> counts;  // bounds.size() + 1, not cumulative
         uint64_t sum{0};
+        std::string label{"reason"};  // the label's name; `reason` holds its value
     };
     std::vector<Histogram> rtc_histograms;
     uint64_t stalled{0};            // carrier sockets dropped as frozen
     uint64_t stripe_sockets{0};     // WebSockets that joined a striped session
     uint64_t stripe_retired{0};     // striped sockets closed at their volume limit
     uint64_t stripe_frozen{0};      // striped sockets left with an unacked batch
+    // Idle phase (web.idle_grace_seconds): shells held now, sessions that
+    // became one, returns by carrier and shell ends by reason.
+    uint64_t shells_live{0};
+    uint64_t shells_entered{0};
+    std::vector<std::pair<std::string, uint64_t>> shell_returns, shell_ends;
     // (reason, count): why sessions ended and why a 404 was local.
     std::vector<std::pair<std::string, uint64_t>> session_ends;
     std::vector<std::pair<std::string, uint64_t>> ws_errors;
     std::vector<std::pair<std::string, uint64_t>> session_gone;
     std::vector<std::pair<std::string, uint64_t>> local_404_reasons;
+    // The same gone requests by origin ("local"/"foreign") and tombstone
+    // ("found"/"unknown"); resumes by carrier and the bridge's reason.
+    struct GoneCount {
+        std::string request, origin, tombstone;
+        uint64_t count{0};
+    };
+    std::vector<GoneCount> session_gone_origin;
+    struct ResumeCount {
+        std::string carrier, why;
+        uint64_t count{0};
+    };
+    std::vector<ResumeCount> resumes;
+    // Session, WebSocket and resume histograms (mtdd_web_session_seconds,
+    // ..._ws_carrier_seconds, ..._resume_gap_seconds, ..._resume_silence_seconds,
+    // ..._session_gone_age_seconds), shaped as rtc_histograms.
+    std::vector<Histogram> histograms;
   };
   using WebLister = std::function<WebStats()>;
   void set_web_lister(WebLister lister);

@@ -87,6 +87,14 @@ ssize_t recv_tls(int fd, std::span<std::uint8_t> buffer) {
     return -1;
 }
 
+// A connection handed over as kernel TLS really has the TLS ULP: recv_tls
+// needs the record type the kernel reports only there.
+bool kernel_tls(int fd) {
+    char name[16]{};
+    socklen_t length = sizeof(name) - 1;
+    return ::getsockopt(fd, IPPROTO_TCP, TCP_ULP, name, &length) == 0 && std::string_view(name) == "tls";
+}
+
 constexpr std::uint64_t kListenerTag = 1;
 constexpr std::uint64_t kWakeTag = 2;
 constexpr std::uint64_t kTimerTag = 3;  // coalescing deadlines
@@ -151,6 +159,17 @@ constexpr auto kDecoyIdle = std::chrono::seconds(300);
 constexpr auto kDecoyUploadGrace = std::chrono::seconds(30);
 constexpr auto kBootstrapTtl = std::chrono::seconds(120);
 constexpr auto kTick = std::chrono::milliseconds(250);
+// Idle phase (web.idle_grace_seconds): a session with more unacknowledged
+// downlink batches than this ends instead; at most this many shells per
+// loop (and at most web.max_sessions); shells ended per tick under memory
+// pressure. kShell* index kShellEndNames.
+constexpr std::size_t kShellJournal = 512;
+constexpr std::size_t kMaxShells = 16384;
+constexpr std::size_t kShellEvictPerTick = 64;
+constexpr std::uint8_t kShellExpired = 0, kShellEvicted = 1, kShellRefused = 2, kShellOther = 3;
+// The longest a parked HTTPS poll of a run a WebSocket ended waits for that
+// WebSocket to be used (upgrade()).
+constexpr auto kParkedHandover = std::chrono::seconds(2);
 
 void shrink_if_empty(Bytes& bytes) {
     if (bytes.empty() && bytes.capacity() > kShrinkCapacity) Bytes{}.swap(bytes);
@@ -307,6 +326,9 @@ struct AtomicCounters {
     std::atomic<std::uint64_t> ws_rotations{0};
     std::atomic<std::uint64_t> https_resumes{0};
     std::atomic<std::uint64_t> https_returns{0};
+    std::atomic<std::uint64_t> shells_entered{0};
+    std::array<std::atomic<std::uint64_t>, kResumeCarrierNames.size()> shell_returns{};
+    std::array<std::atomic<std::uint64_t>, kShellEndNames.size()> shell_ends{};
     std::atomic<std::uint64_t> sessions_webrtc{0}, rtc_offers{0}, rtc_established{0}, rtc_fallbacks{0};
     std::atomic<std::uint64_t> rtc_visits{0};
     std::atomic<std::uint64_t> rtc_returns{0}, rtc_path_moves{0};
@@ -342,6 +364,14 @@ struct AtomicCounters {
     std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(SessionEnd::count)> session_ends{};
     std::array<std::atomic<std::uint64_t>, kWsErrorNames.size()> ws_errors{};
     std::array<std::atomic<std::uint64_t>, kGoneRequestNames.size()> session_gone{};
+    std::array<std::array<std::array<std::atomic<std::uint64_t>, kTombstoneNames.size()>, kGoneOriginNames.size()>,
+               kGoneRequestNames.size()> session_gone_origin{};
+    std::array<std::array<std::atomic<std::uint64_t>, kResumeWhyNames.size()>, kResumeCarrierNames.size()> resumes{};
+    std::array<Histogram, kResumeWhyNames.size() - 1> resume_silence_ms{};
+    std::array<Histogram, kResumeCarrierNames.size()> resume_gap_ms{};
+    std::array<Histogram, static_cast<std::size_t>(SessionEnd::count)> session_ms{};
+    std::array<Histogram, kCarrierEndNames.size()> ws_carrier_ms{};
+    std::array<Histogram, static_cast<std::size_t>(SessionEnd::count)> gone_age_ms{};
     std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(Miss::count)> misses{};
 };
 
@@ -527,6 +557,10 @@ struct Loop {
         int ws_rtc_api{-1};           // "tproxy-rtc.<0|1>[l]": kRtcBridgeNames index; -1 unsaid
         int ws_rtc_end{-1};           // "tproxy-rtc-end.<why>.<s>": kRtcBridgeEndNames index
         std::uint32_t ws_rtc_end_silence{0};  // seconds
+        int ws_resume_why{-1};        // "tproxy-re.<why>.<s>": kResumeWhyNames index
+        std::uint32_t ws_resume_silence{0};   // seconds
+        bool foreign{false};          // the token is another node's (web.node_id)
+        Clock::time_point carrier_since{};  // the session's single WebSocket since (ws_carrier_ms)
         std::string ws_protocol;      // the subprotocol item to echo
         // Striping (".s"): one of several sockets of the session.
         bool stripe{false};
@@ -645,10 +679,16 @@ struct Loop {
         bool http_v1{false};
         bool http_v2{false};
         std::uint64_t http_run{0};  // v2: the bridge's latest HTTPS run here
+        Clock::time_point created{};  // for session_ms
         // v2 coalescing: a small downlink waits until then (zero: not held).
         Clock::time_point hold_until{};
         bool closing{false};
         bool pump_queued{false};
+        // Idle phase (web.idle_grace_seconds): no streams, queues or session
+        // slot, only the token and sequence state, since shell_since.
+        bool shell{false};
+        Clock::time_point shell_since{};
+        std::uint8_t shell_end{kShellOther};  // kShellEndNames, if it ends as a shell
     };
 
     struct Capability {
@@ -695,6 +735,9 @@ struct Loop {
             throw std::system_error(errno, std::generic_category(), "cannot bind web.listen");
         }
         listener = std::move(listened.fd);
+        // Accepted sockets inherit it (as on the main listener): WebSocket
+        // frames and small responses go out at once, not behind Nagle.
+        (void)io::set_tcp_nodelay(listener.get());
         if (const auto local = io::local_endpoint(listener.get())) bound_port = local->port;
         epoll.reset(::epoll_create1(EPOLL_CLOEXEC));
         wake.reset(::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC));
@@ -799,6 +842,7 @@ struct Loop {
         publish_queue_bytes(0);
         live_sessions.store(0, std::memory_order_relaxed);
         live_websocket.store(0, std::memory_order_relaxed);
+        live_shells.store(0, std::memory_order_relaxed);
     }
 
     void dispatch(std::uint64_t value, std::uint32_t events, Clock::time_point now) {
@@ -888,7 +932,7 @@ struct Loop {
             conn->last_io = now;
             conn->in = std::move(item.prefix);
             conn->via_h2 = item.via_h2;
-            conn->ktls = item.native || item.ktls;
+            conn->ktls = (item.native || item.ktls) && kernel_tls(conn->fd.get());
             if (!conn->via_h2) arm_user_timeout(conn->fd.get());
             add(conn->fd.get(), tag(kConnKind, conn->id), EPOLLIN | EPOLLRDHUP);
             conn->armed = EPOLLIN | EPOLLRDHUP;
@@ -960,7 +1004,7 @@ struct Loop {
         const auto h2_timeout = std::max<std::chrono::seconds>(
             std::chrono::seconds(60), web.long_poll + std::chrono::seconds(15));
         conn.h2 = std::make_unique<H2>(
-            [](const HttpRequest&) { return false; },
+            [this](const HttpRequest& request) { return h2_carrier(request); },
             [this, &conn](io::UniqueFd fd, Bytes initial, std::span<const std::uint8_t>, const HttpRequest&) {
                 Adopted item;
                 item.fd = std::move(fd);
@@ -979,6 +1023,48 @@ struct Loop {
         drive_h2(conn);
     }
 
+    // An h2 request that may have the wide upload window (H2::IsCarrier): a
+    // WebSocket or an upload of ours with an authentic session token. Only the
+    // MAC is checked (the session may live on another loop); the gateway
+    // still judges the request in full.
+    bool h2_carrier(const HttpRequest& request) const {
+        const std::string* host_header = request.header("host");
+        if (host_header == nullptr) return false;
+        std::string host = lower(*host_header);
+        if (host.size() > 4 && host.compare(host.size() - 4, 4, ":443") == 0) host.resize(host.size() - 4);
+        const std::string_view target = request.target;
+        if (hosts.count(host) == 0 || target.find('?') != std::string_view::npos ||
+            target.substr(0, base.size()) != base) return false;
+        const std::string_view rest = target.substr(base.size());
+        std::string_view token;
+        if (rest == "api/v1/ws" && request.method == "CONNECT") {
+            for (const auto& [name, value] : request.headers) {
+                if (name != "sec-websocket-protocol") continue;
+                std::string_view list = value;
+                while (!list.empty() && token.empty()) {
+                    const auto comma = list.find(',');
+                    std::string_view item = list.substr(0, comma);
+                    while (!item.empty() && (item.front() == ' ' || item.front() == '\t')) item.remove_prefix(1);
+                    while (!item.empty() && (item.back() == ' ' || item.back() == '\t')) item.remove_suffix(1);
+                    if (item.size() == 10 + 43 && item.substr(0, 10) == "tproxy-v1.") token = item.substr(10);
+                    if (item.size() > 10 + 43 + 1 && item.substr(0, 10) == "tproxy-v2." && item[10 + 43] == '.')
+                        token = item.substr(10, 43);
+                    if (comma == std::string_view::npos) break;
+                    list.remove_prefix(comma + 1);
+                }
+            }
+        } else if (rest == "api/v1/up" && (request.method == "POST" || request.method == "PUT")) {
+            const std::string* auth = request.header("authorization");
+            if (auth != nullptr && auth->size() == 7 + 43 && auth->compare(0, 7, "Bearer ") == 0)
+                token = std::string_view(*auth).substr(7);
+        }
+        if (token.size() != 43) return false;
+        const auto raw = base64url_decode(token);
+        if (!raw) return false;
+        const auto info = signer.verify(*raw);
+        return info && info->kind == TokenKind::session;
+    }
+
     void drive_h2(Conn& conn) {
         detail::compact_sent(conn.out, conn.out_offset);
         if (!conn.h2->run(conn.out, conn.h2_more)) {
@@ -988,8 +1074,31 @@ struct Loop {
         flush(conn);
     }
 
+    // Plain recv() on kernel TLS reports close_notify (and any other
+    // non-data record) as an error; recv_tls turns close_notify into EOF.
+    ssize_t recv_from(const Conn& conn, std::span<std::uint8_t> buffer) {
+        return conn.ktls ? recv_tls(conn.fd.get(), buffer) : ::recv(conn.fd.get(), buffer.data(), buffer.size(), 0);
+    }
+
     void on_h2(Conn& conn, std::uint32_t events, Clock::time_point now) {
         if ((events & (EPOLLERR | EPOLLHUP)) != 0) {
+            // Linux still hands out what was queued before the error: pass the
+            // last frames on to their streams (a WebSocket close, a final
+            // upload chunk) before the connection goes.
+            for (int i = 0; i < 64; ++i) {
+                const auto count = recv_from(conn, scratch);
+                if (count > 0) {
+                    conn.last_io = now;
+                    if (!conn.h2->receive(std::span(scratch).first(static_cast<std::size_t>(count)))) break;
+                    continue;
+                }
+                if (count < 0 && errno == EINTR) continue;
+                break;
+            }
+            if (conn.h2) {
+                detail::compact_sent(conn.out, conn.out_offset);
+                (void)conn.h2->run(conn.out, conn.h2_more);
+            }
             drop(conn);
             return;
         }
@@ -998,7 +1107,7 @@ struct Loop {
             if (conn.state == Conn::State::closing) return;
         }
         if ((events & (EPOLLIN | EPOLLRDHUP)) != 0) {
-            const auto count = ::recv(conn.fd.get(), scratch.data(), scratch.size(), 0);
+            const auto count = recv_from(conn, scratch);
             if (count > 0) {
                 conn.last_io = now;
                 if (!conn.h2->receive(std::span(scratch).first(static_cast<std::size_t>(count)))) {
@@ -1032,13 +1141,14 @@ struct Loop {
             return;
         }
         if ((events & (EPOLLERR | EPOLLHUP)) != 0) {
-            if (conn.state == Conn::State::websocket) {
-                int error = 0;
-                socklen_t length = sizeof(error);
-                (void)::getsockopt(conn.fd.get(), SOL_SOCKET, SO_ERROR, &error, &length);
-                conn.ws_error = socket_error(conn, error, WsError::hangup);
+            // Read what the socket still holds first (Linux returns queued
+            // data before the error): the last frames (a WebSocket close, a
+            // final batch, a DELETE) count, and so does the reason they give.
+            if (conn.state == Conn::State::closing) {
+                drop(conn);
+            } else {
+                read_conn(conn, now, true);
             }
-            drop(conn);
             return;
         }
         if ((events & EPOLLOUT) != 0) flush(conn);
@@ -1046,12 +1156,13 @@ struct Loop {
         if ((events & (EPOLLIN | EPOLLRDHUP)) != 0) read_conn(conn, now);
     }
 
-    void read_conn(Conn& conn, Clock::time_point now) {
+    // `hangup`: the socket reported an error or a hangup; whatever it still
+    // holds is processed, then the connection goes unless that ended it.
+    void read_conn(Conn& conn, Clock::time_point now, bool hangup = false) {
         auto& chunk = scratch;
+        int read_error = 0;
         while (conn.in.size() < kMaxConnBuffer) {
-            const ssize_t got = conn.ktls && conn.state == Conn::State::websocket
-                                    ? recv_tls(conn.fd.get(), chunk)
-                                    : ::recv(conn.fd.get(), chunk.data(), chunk.size(), 0);
+            const ssize_t got = recv_from(conn, chunk);
             if (got > 0) {
                 if (conn.state == Conn::State::head && conn.in.empty()) conn.started = now;
                 conn.in.insert(conn.in.end(), chunk.begin(), chunk.begin() + got);
@@ -1071,11 +1182,7 @@ struct Loop {
                 break;
             }
             if (errno == EINTR) continue;
-            if (errno != EAGAIN && errno != EWOULDBLOCK) {
-                conn.ws_error = socket_error(conn, errno, WsError::read);
-                drop(conn);
-                return;
-            }
+            if (errno != EAGAIN && errno != EWOULDBLOCK) read_error = errno;
             break;
         }
         if (conn.state == Conn::State::websocket) {
@@ -1084,6 +1191,21 @@ struct Loop {
             process(conn, now);
         }
         if (conn.state == Conn::State::closing) return;
+        if (read_error != 0) {
+            conn.ws_error = socket_error(conn, read_error, WsError::read);
+            drop(conn);
+            return;
+        }
+        if (hangup) {
+            if (conn.state == Conn::State::websocket) {
+                int error = 0;
+                socklen_t length = sizeof(error);
+                (void)::getsockopt(conn.fd.get(), SOL_SOCKET, SO_ERROR, &error, &length);
+                conn.ws_error = socket_error(conn, error, WsError::hangup);
+            }
+            drop(conn);
+            return;
+        }
         if (conn.read_eof && conn.state != Conn::State::decoy) {
             // The front finished sending; a parked or unfinished request has
             // nobody to answer.
@@ -1228,8 +1350,25 @@ struct Loop {
         silence = seconds;
     }
 
+    // "<why>.<seconds>" (from "tproxy-re." or X-Resume-Why): why the bridge
+    // left its last carrier (kResumeWhyNames, unknown: "other") and its
+    // silence there. Anything malformed is ignored.
+    static void parse_resume_why(std::string_view item, int& why, std::uint32_t& silence) {
+        const auto dot = item.rfind('.');
+        if (dot == std::string_view::npos || dot == 0 || dot > 32) return;
+        const auto digits = item.substr(dot + 1);
+        std::uint32_t seconds = 0;
+        const auto [stop, error] = std::from_chars(digits.data(), digits.data() + digits.size(), seconds);
+        if (digits.empty() || error != std::errc{} || stop != digits.data() + digits.size() || seconds > 999) return;
+        constexpr std::size_t kOther = kResumeWhyNames.size() - 2;
+        const auto known = std::find(kResumeWhyNames.begin(), kResumeWhyNames.begin() + kOther, item.substr(0, dot));
+        why = static_cast<int>(known - kResumeWhyNames.begin());
+        silence = seconds;
+    }
+
     int api_route(Conn& conn, std::string_view rest, std::string_view query) {
         const auto& request = conn.request;
+        conn.foreign = false;
         std::string token;
         if (rest == "api/v1/ws") {
             conn.v2 = false;
@@ -1240,6 +1379,8 @@ struct Loop {
             conn.ws_rtc_api = -1;
             conn.ws_rtc_end = -1;
             conn.ws_rtc_end_silence = 0;
+            conn.ws_resume_why = -1;
+            conn.ws_resume_silence = 0;
             conn.ws_protocol.clear();
             for (const auto& [hdr_name, hdr_value] : request.headers) {
                 if (hdr_name != "sec-websocket-protocol") continue;
@@ -1285,6 +1426,9 @@ struct Loop {
                     } else if (item.starts_with("tproxy-rtc-end.")) {
                         // ...and, after leaving a channel, why.
                         parse_rtc_end(item.substr(15), conn.ws_rtc_end, conn.ws_rtc_end_silence);
+                    } else if (item.starts_with("tproxy-re.")) {
+                        // A resume after a lost carrier says why (never echoed).
+                        parse_resume_why(item.substr(10), conn.ws_resume_why, conn.ws_resume_silence);
                     }
                     if (comma == std::string_view::npos) break;
                     list.remove_prefix(comma + 1);
@@ -1300,12 +1444,20 @@ struct Loop {
         const auto info = signer.verify(*raw);
         if (!info) return kDecoy;
         conn.token = token;
-        if (info->owner != index) {
+        // Another node of the cluster issued it (same token key, its own
+        // web.node_id): the balancer moved its client here, where the session
+        // never was. Answered as an ended session on this loop, whatever its
+        // owner byte (the other node may run more loops). Node 0: a token
+        // without a node id, taken for this node's.
+        conn.foreign = info->node != 0 && web.node_id != 0 && info->node != web.node_id;
+        if (info->owner != index && !conn.foreign) {
             // Another loop owns this session or bootstrap: the connection
-            // moves there with the bytes read so far.
-            if (info->owner >= shared.loops.size()) return kLocal404;
-            conn.handoff = info->owner;
-            return kHandoff;
+            // moves there with the bytes read so far. An owner beyond the
+            // loops (a run with more of them) has nothing here: ended.
+            if (info->owner < shared.loops.size()) {
+                conn.handoff = info->owner;
+                return kHandoff;
+            }
         }
         conn.miss = Miss::bad_request;
         if (!query.empty()) return kLocal404;
@@ -1478,6 +1630,7 @@ struct Loop {
             else if (conn.request.method == "DELETE" && path.ends_with("/api/v1/session"))
                 kind = GoneRequest::delete_session;
             counters.session_gone[static_cast<std::size_t>(kind)].fetch_add(1, std::memory_order_relaxed);
+            count_gone(conn, kind);
             // Only a verified session token can reach this branch. A late
             // request of a superseded HTTPS run also gets 404, but can recover.
             if (kind == GoneRequest::up || kind == GoneRequest::down)
@@ -1514,7 +1667,8 @@ struct Loop {
             respond(conn, std::move(busy), true);
             return;
         }
-        const auto token = base64url(signer.issue(TokenKind::bootstrap, static_cast<std::uint8_t>(index), random));
+        const auto token =
+            base64url(signer.issue(TokenKind::bootstrap, static_cast<std::uint8_t>(index), random, web.node_id));
         const auto expires = now + kBootstrapTtl;
         bootstraps[token] = Bootstrap{who, expires, {}};
         bootstrap_order.emplace_back(expires, token);
@@ -1649,13 +1803,15 @@ struct Loop {
                 return;
             }
             auto session = std::make_unique<SessionEntry>();
-            session->token = base64url(signer.issue(TokenKind::session, static_cast<std::uint8_t>(index), random));
+            session->token =
+                base64url(signer.issue(TokenKind::session, static_cast<std::uint8_t>(index), random, web.node_id));
             session->bootstrap = found->first;
             session->user = bootstrap.who.user;
             session->generation = generation->second;
             session->mode = bootstrap.who.mode;
             client_address(conn, session->peer_ip, session->peer_port);
             session->last_seen = now;
+            session->created = now;
             SessionLimits limits;
             limits.max_streams = web.max_streams_per_session;
             limits.batch_bytes = web.batch_bytes;
@@ -1867,14 +2023,20 @@ struct Loop {
     // The first request of a run takes the session over from its WebSocket,
     // which is dead from the bridge's side whatever the server still holds.
     // Not for a v1 session, a striped one or one on v1 requests.
-    bool take_over_http(const Conn& conn, SessionEntry& session, std::uint64_t run, Clock::time_point now) {
+    enum class Takeover { ok, refused, gone };
+    Takeover take_over_http(Conn& conn, SessionEntry& session, std::uint64_t run, Clock::time_point now) {
         if (!web.https_fallback || session.striped || session.http_v1 ||
             (!session.resumable && session.ws != nullptr)) {
-            return false;
+            return Takeover::refused;
         }
-        if (run < session.http_run || (run == session.http_run && !session.http_v2)) return false;  // ended
+        if (run < session.http_run || (run == session.http_run && !session.http_v2)) return Takeover::refused;  // ended
+        if (!wake_shell(session, 1)) {
+            refuse_shell(conn, session);
+            return Takeover::gone;
+        }
+        const Clock::time_point carrier_lost = session.last_seen;  // with no carrier since then
         session.last_seen = now;
-        if (run == session.http_run) return true;
+        if (run == session.http_run) return Takeover::ok;
         session.http_run = run;
         // From a WebSocket (a channel's end counts as its fallback instead).
         bool from_socket = session.resumable && !session.http_v2;
@@ -1888,21 +2050,32 @@ struct Loop {
 #else
         (void)conn;
 #endif
+        const bool held = session.ws != nullptr;
         if (session.ws != nullptr) {
             Conn& old = *session.ws;
+            carrier_left(old, kCarrierReplaced, now);
             old.session = nullptr;
             session.ws = nullptr;
             drop(old);
         }
-        if (from_socket) counters.https_resumes.fetch_add(1, std::memory_order_relaxed);
+        if (from_socket) {
+            counters.https_resumes.fetch_add(1, std::memory_order_relaxed);
+            // The bridge says why it left its WebSocket (X-Resume-Why).
+            int left_why = -1;
+            std::uint32_t left_silence = 0;
+            if (const std::string* said = conn.request.header("x-resume-why")) {
+                parse_resume_why(*said, left_why, left_silence);
+            }
+            count_resume(1, left_why, left_silence, held ? Clock::duration{} : now - carrier_lost);
+        }
         session.resumable = true;
         session.http_v2 = true;
-        return true;
+        return Takeover::ok;
     }
 
     void uplink_v2(Conn& conn, SessionEntry& session, std::uint64_t run, Clock::time_point now) {
-        if (!take_over_http(conn, session, run, now)) {
-            local_404(conn, true, Miss::ws_taken);
+        if (const auto taken = take_over_http(conn, session, run, now); taken != Takeover::ok) {
+            if (taken == Takeover::refused) local_404(conn, true, Miss::ws_taken);
             return;
         }
         const std::span<const std::uint8_t> body(conn.body_bytes);
@@ -1949,8 +2122,8 @@ struct Loop {
             local_404(conn, true);
             return;
         }
-        if (!take_over_http(conn, session, run, now)) {
-            local_404(conn, true, Miss::ws_taken);
+        if (const auto taken = take_over_http(conn, session, run, now); taken != Takeover::ok) {
+            if (taken == Takeover::refused) local_404(conn, true, Miss::ws_taken);
             return;
         }
         // The newest poll wins; the older one completes with an ACK.
@@ -2031,6 +2204,10 @@ struct Loop {
                 local_404(conn, false, Miss::ws_taken);
                 return;
             }
+            if (!wake_shell(*session, 0)) {
+                refuse_shell(conn, *session);
+                return;
+            }
             if (!session->logic->resume(conn.ws_ack)) {
                 local_404(conn, false);
                 close_session(session->token, SessionEnd::protocol_error);
@@ -2039,6 +2216,7 @@ struct Loop {
             // Every socket was lost and the bridge came back.
             if (session->striped && session->stripes.empty()) {
                 counters.ws_resumes.fetch_add(1, std::memory_order_relaxed);
+                count_resume(0, conn.ws_resume_why, conn.ws_resume_silence, now - session->last_seen);
             }
             counters.stripe_sockets.fetch_add(1, std::memory_order_relaxed);
             session->striped = true;
@@ -2058,6 +2236,10 @@ struct Loop {
             return;
         }
         if (conn.v2 && !conn.stripe) {
+            if (!wake_shell(*session, 0)) {
+                refuse_shell(conn, *session);
+                return;
+            }
             if (!session->logic->resume(conn.ws_ack)) {
                 // The client claims batches it was never sent: nothing
                 // consistent to resume.
@@ -2065,14 +2247,27 @@ struct Loop {
                 close_session(session->token, SessionEnd::protocol_error);
                 return;
             }
+            // A resume (the counts below): why the bridge left (tproxy-re)
+            // and how long the session had no carrier here. A socket the
+            // server still holds is replaced.
+            if (!session->http_v2 && session->resumable && !conn.ws_rotation) {
+                count_resume(0, conn.ws_resume_why, conn.ws_resume_silence,
+                             has_carrier(*session) ? Clock::duration{} : now - session->last_seen);
+            }
+            if (session->ws != nullptr) carrier_left(*session->ws, kCarrierReplaced, now);
 #ifdef MTDD_WEBRTC
             rtc_fall_back(*session, conn.ws_rtc_end, conn.ws_rtc_end_silence, now);
 #endif
             const bool from_http = session->http_v2;
             if (from_http) {
-                // Back from HTTPS: the run ends, a parked poll with an ACK.
+                // Back from HTTPS: the run ends. Its parked poll gets its ACK
+                // once the bridge uses the socket (ws_input) or after
+                // kParkedHandover, not before the 101: a bridge that saw the
+                // poll end first would send one more, refused with a 404
+                // (which an older bridge takes for a failure).
                 session->http_v2 = false;
-                release_parked(*session);
+                if (session->parked != nullptr)
+                    session->parked->deadline = std::min(session->parked->deadline, now + kParkedHandover);
             }
             if (session->ws != nullptr) {
                 Conn& old = *session->ws;
@@ -2134,6 +2329,7 @@ struct Loop {
             return;
         }
         session->ws = &conn;
+        conn.carrier_since = now;
         if (conn.v2) {
             // Everything the client has not acknowledged, in order, then
             // where the uplink stands, so it can drop what was applied.
@@ -2164,6 +2360,7 @@ struct Loop {
         counters.local_404.fetch_add(1, std::memory_order_relaxed);
         counters.misses[static_cast<std::size_t>(Miss::session_gone)].fetch_add(1, std::memory_order_relaxed);
         counters.session_gone[static_cast<std::size_t>(GoneRequest::ws_4404)].fetch_add(1, std::memory_order_relaxed);
+        count_gone(conn, GoneRequest::ws_4404);
         HttpResponse response;
         response.status = 101;
         response.headers = {{"Upgrade", "websocket"},
@@ -2193,7 +2390,7 @@ struct Loop {
         const auto* type = conn.request.header("content-type");
         // From a v2 WebSocket or an HTTPS run of a v2 session.
         if (rtc_sockets.empty() || !session || !((session->ws && session->ws->v2) || session->http_v2) ||
-            session->striped ||
+            session->striped || session->shell ||
             !type || *type != "application/sdp" || conn.body_bytes.empty()) {
             local_404(conn, false);
             return;
@@ -2716,7 +2913,7 @@ struct Loop {
         state.peer->tick(now);
         const bool stalled = state.active && web.stall.count() != 0 && state.last_sent > state.last_acked &&
             now - state.last_progress > web.stall + std::chrono::milliseconds(
-                static_cast<std::int64_t>(session.logic->journal_bytes() / 32));
+                static_cast<std::int64_t>(session.logic->journal_head_bytes() / 32));
         if (state.peer->failed()) {
             rtc_fail(session, now, rtc_reason(state.peer->failure(), RtcEnd::sctp));
             return;
@@ -2791,6 +2988,11 @@ struct Loop {
             }
             session->last_seen = now;
             conn.ping_sent = false;
+            // The bridge has the socket: the ended run's poll goes at the
+            // next tick (housekeeping), never from inside this input.
+            if (session->parked != nullptr && conn.v2 && !conn.stripe && !session->http_v2 &&
+                session->parked->deadline > now)
+                session->parked->deadline = now;
             if (message.opcode == WsOpcode::ping) {
                 if (conn.out.size() - conn.out_offset < kWsOutLimit) {
                     append_ws_frame(conn.out, WsOpcode::pong, message.payload);
@@ -2841,6 +3043,7 @@ struct Loop {
             } else {
                 conn.session = nullptr;
                 session->ws = nullptr;
+                carrier_left(conn, static_cast<std::size_t>(why), Clock::now());
                 session->carrier_end = why;
                 session->last_seen = Clock::now();
             }
@@ -2861,6 +3064,7 @@ struct Loop {
                 std::erase(session->stripes, &conn);
             } else {
                 session->ws = nullptr;
+                carrier_left(conn, static_cast<std::size_t>(why), Clock::now());
             }
             close_session(session->token, why);
         }
@@ -2999,8 +3203,12 @@ struct Loop {
         const std::string token = session.token;
         // Uplink held for room on any socket, then batches kept ahead of a gap.
         for (Conn* conn : std::vector<Conn*>(session.stripes)) {
-            if (conn->ws_has_pending && conn->session == &session) ws_input(*conn, now);
+            if (!conn->ws_has_pending || conn->session != &session) continue;
+            ws_input(*conn, now);
             if (!session_alive(token, session)) return;
+            // Room again: read the socket now, not at the next tick (the
+            // single-socket pump does the same through flush()).
+            if (!conn->ws_has_pending && conn->state == Conn::State::websocket) update(*conn);
         }
         if (session.logic->drain_early() == Session::Uplink::fail) {
             close_session(token, SessionEnd::protocol_error);
@@ -3179,7 +3387,8 @@ struct Loop {
                 session.last_seen = Clock::now();
                 answer_down_v2(conn, session, true);
             }
-        } else if (session.parked != nullptr && session.logic->has_downlink()) {
+        } else if (session.parked != nullptr && !session.parked->http_v2 && session.logic->has_downlink()) {
+            // (A v2 poll held over a run's end waits for its ACK: upgrade().)
             Conn& conn = *session.parked;
             const auto down = session.logic->poll_down(conn.cursor);
             if (down.kind == Session::Down::Kind::batch) {
@@ -3226,12 +3435,164 @@ struct Loop {
         arm_timer(now);
     }
 
+    // --- session telemetry -------------------------------------------------------
+
+    static std::uint64_t to_ms(Clock::duration duration) {
+        return static_cast<std::uint64_t>(
+            std::max<std::int64_t>(0, std::chrono::duration_cast<std::chrono::milliseconds>(duration).count()));
+    }
+
+    // Tombstones of this loop's sessions are keyed by a hash of the token
+    // (FNV-1a: tokens are random, and only authentic ones are looked up).
+    static std::uint64_t tomb_key(std::string_view token) noexcept {
+        std::uint64_t hash = 14695981039346656037ULL;
+        for (const char c : token) {
+            hash ^= static_cast<unsigned char>(c);
+            hash *= 1099511628211ULL;
+        }
+        return hash;
+    }
+
+    // Remembers a session's end for kTombstoneTtl, at most kMaxTombstones
+    // (the oldest go first).
+    void bury(const std::string& token, SessionEnd why, Clock::time_point now) {
+        while (!tomb_order.empty() &&
+               (tomb_order.size() >= kMaxTombstones || now - tomb_order.front().first > kTombstoneTtl)) {
+            const auto [ended, key] = tomb_order.front();
+            tomb_order.pop_front();
+            const auto found = tombstones.find(key);
+            if (found != tombstones.end() && found->second.ended == ended) tombstones.erase(found);
+        }
+        const auto key = tomb_key(token);
+        tombstones[key] = Tombstone{now, why, false};
+        tomb_order.emplace_back(now, key);
+    }
+
+    // A request for a session that is not here, by origin and tombstone;
+    // the first one after a remembered end also counts how long after it.
+    void count_gone(const Conn& conn, GoneRequest kind) {
+        std::size_t tomb = 1;  // unknown
+        if (!conn.foreign) {
+            const auto now = Clock::now();
+            const auto found = tombstones.find(tomb_key(conn.token));
+            if (found != tombstones.end() && now - found->second.ended <= kTombstoneTtl) {
+                tomb = 0;
+                if (!found->second.returned) {
+                    found->second.returned = true;
+                    counters.gone_age_ms[static_cast<std::size_t>(found->second.why)].add(
+                        kRtcLifetimeMs, to_ms(now - found->second.ended));
+                }
+            }
+        }
+        counters.session_gone_origin[static_cast<std::size_t>(kind)][conn.foreign ? 1 : 0][tomb].fetch_add(
+            1, std::memory_order_relaxed);
+    }
+
+    // The session's single WebSocket stops carrying it (once per socket):
+    // a SessionEnd reason or kCarrierReplaced.
+    void carrier_left(Conn& conn, std::size_t why, Clock::time_point now) {
+        if (conn.carrier_since == Clock::time_point{}) return;
+        counters.ws_carrier_ms[why].add(kRtcLifetimeMs, to_ms(now - conn.carrier_since));
+        conn.carrier_since = {};
+    }
+
+    // The session goes on over a new carrier (0 WebSocket, 1 HTTPS) after a
+    // loss: why the bridge left the old one (kResumeWhyNames index, -1
+    // unsaid), its silence there, and the gap without a carrier here.
+    void count_resume(std::size_t carrier, int why, std::uint32_t silence, Clock::duration gap) {
+        const std::size_t reason = why < 0 ? kResumeWhyNames.size() - 1 : static_cast<std::size_t>(why);
+        counters.resumes[carrier][reason].fetch_add(1, std::memory_order_relaxed);
+        if (why >= 0) counters.resume_silence_ms[reason].add(kRtcSilenceMs, std::uint64_t{silence} * 1000);
+        counters.resume_gap_ms[carrier].add(kWebResumeGapMs, to_ms(gap));
+    }
+
+    // A WebSocket, a striped socket or an active channel carries the session.
+    static bool has_carrier(const SessionEntry& session) {
+        if (session.ws != nullptr || !session.stripes.empty()) return true;
+#ifdef MTDD_WEBRTC
+        if (session.rtc_state && session.rtc_state->active) return true;
+#endif
+        return false;
+    }
+
+    // --- idle phase (web.idle_grace_seconds) ---------------------------------
+    // A resumable session without a carrier for web.reconnect_grace becomes
+    // a shell: its streams end, its queues and session slot go, and only the
+    // token and sequence state stay until web.idle_grace after the loss. A
+    // bridge that returns gets the batches it misses (now empty) and CLOSE
+    // for the old streams, and goes on in the same session.
+
+    // v2 single-carrier sessions only: v1 and striped ones end as before.
+    bool can_shell(const SessionEntry& session) const {
+        return web.idle_grace > web.reconnect_grace && session.resumable && !session.striped &&
+               !session.http_v1 && !session.closing && !session.shell;
+    }
+
+    // Why a session no carrier came back for ends (a shell's end too).
+    static SessionEnd idle_end(const SessionEntry& session) {
+        return session.resumable && !session.http_v2 ? session.carrier_end : SessionEnd::https_idle;
+    }
+
+    // False: the session ends instead (too many unacknowledged batches).
+    bool enter_shell(SessionEntry& session, Clock::time_point now) {
+        if (!session.logic->shed(kShellJournal)) return false;  // drops the streams through the hook
+        decltype(session.streams)().swap(session.streams);
+#ifdef MTDD_WEBRTC
+        // Not a live channel (housekeeping skips those): a pending offer.
+        if (session.rtc_state && !session.rtc_state->active) rtc_reset(session, RtcEnd::session_end, now);
+#endif
+        session.hold_until = {};
+        session.shell = true;
+        session.shell_since = session.last_seen;  // the carrier's loss
+        session.shell_end = kShellOther;
+        shells.emplace(session.shell_since, session.token);
+        shared.release_session(session.user);
+        counters.shells_entered.fetch_add(1, std::memory_order_relaxed);
+        const std::size_t cap = web.max_sessions != 0 ? std::min(web.max_sessions, kMaxShells) : kMaxShells;
+        while (shells.size() > cap) end_shell(shells.begin()->second, kShellEvicted);
+        (void)now;
+        return true;
+    }
+
+    void end_shell(std::string token, std::uint8_t why) {
+        const auto found = sessions.find(token);
+        if (found == sessions.end()) return;
+        found->second->shell_end = why;
+        close_session(token, idle_end(*found->second));
+    }
+
+    // A carrier returns (kResumeCarrierNames): the shell takes a session
+    // slot again. False when none is free; the caller ends it (refuse_shell).
+    bool wake_shell(SessionEntry& session, std::size_t carrier) {
+        if (!session.shell) return true;
+        if (!shared.reserve_session(session.user, index)) return false;
+        shells.erase({session.shell_since, session.token});
+        session.shell = false;
+        counters.shell_returns[carrier].fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
+    // The shell ends; the request learns the session is gone (as after its end).
+    void refuse_shell(Conn& conn, SessionEntry& session) {
+        end_shell(session.token, kShellRefused);
+        conn.session = nullptr;
+        if (conn.request.target.ends_with("/api/v1/ws") && conn.v2 && conn.ws_knows_gone) {
+            ws_gone(conn);
+        } else {
+            local_404(conn, false, Miss::session_gone);
+        }
+    }
+
     void close_session(const std::string& token, SessionEnd why) {
         const auto found = sessions.find(token);
         if (found == sessions.end()) return;
         SessionEntry& session = *found->second;
         if (session.closing) return;
         session.closing = true;
+        if (session.shell) {
+            shells.erase({session.shell_since, session.token});
+            counters.shell_ends[session.shell_end].fetch_add(1, std::memory_order_relaxed);
+        }
 #ifdef MTDD_WEBRTC
         if (session.rtc_end_pending) {
             count_rtc_end(RtcEnd::session_end);
@@ -3245,6 +3606,10 @@ struct Loop {
             counters.ws_errors[static_cast<std::size_t>(session.ws_error)].fetch_add(1, std::memory_order_relaxed);
         }
         counters.session_ends[static_cast<std::size_t>(why)].fetch_add(1, std::memory_order_relaxed);
+        const auto ended = Clock::now();
+        counters.session_ms[static_cast<std::size_t>(why)].add(kWebSessionMs, to_ms(ended - session.created));
+        if (session.ws != nullptr) carrier_left(*session.ws, static_cast<std::size_t>(why), ended);
+        if (why != SessionEnd::shutdown) bury(token, why, ended);
         session.logic->close_all();  // drops every stream through the hook
         if (session.parked != nullptr) {
             Conn* conn = session.parked;
@@ -3263,7 +3628,7 @@ struct Loop {
             flush(*conn);
         }
         shared.remove_token(token);
-        shared.release_session(session.user);
+        if (!session.shell) shared.release_session(session.user);
         if (const auto bootstrap = bootstraps.find(session.bootstrap); bootstrap != bootstraps.end()) {
             shared.remove_token(bootstrap->first);
             bootstraps.erase(bootstrap);
@@ -3288,6 +3653,8 @@ struct Loop {
         }
         conn.decoy = std::move(connected.fd);
         conn.decoy_connecting = connected.in_progress;
+        // The site's answers are small and interactive, as on the client side.
+        (void)io::set_tcp_nodelay(conn.decoy.get());
         const bool parsed = parsed_ok && head_bytes >= 4 && head_bytes <= conn.in.size() &&
                             std::equal(conn.in.begin() + static_cast<std::ptrdiff_t>(head_bytes - 4),
                                        conn.in.begin() + static_cast<std::ptrdiff_t>(head_bytes),
@@ -3362,7 +3729,7 @@ struct Loop {
         if ((events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP)) != 0 && !conn.read_eof && !conn.decoy_write_shut) {
             auto& chunk = scratch;
             while (conn.to_decoy.size() - conn.to_decoy_offset < kSpliceBuffer) {
-                const ssize_t got = ::recv(conn.fd.get(), chunk.data(), chunk.size(), 0);
+                const ssize_t got = recv_from(conn, chunk);
                 if (got > 0) {
                     conn.to_decoy.insert(conn.to_decoy.end(), chunk.begin(), chunk.begin() + got);
                     continue;
@@ -3529,6 +3896,9 @@ struct Loop {
                 stripe_detach(*session, conn, conn.end);
             } else if (session->ws == &conn) {
                 session->ws = nullptr;
+                // A standby socket of an active channel was replaced by it.
+                carrier_left(conn, has_carrier(*session) ? kCarrierReplaced : static_cast<std::size_t>(conn.end),
+                             Clock::now());
                 session->ws_error = conn.ws_error;
                 if (session->resumable) {
                     // v2: the bridge reconnects within web.reconnect_grace.
@@ -3541,6 +3911,12 @@ struct Loop {
         }
         if (conn.fd.valid()) {
             (void)::epoll_ctl(epoll.get(), EPOLL_CTL_DEL, conn.fd.get(), nullptr);
+            // TCP_USER_TIMEOUT (arm_user_timeout) also governs the orphaned
+            // socket after close(): restore the kernel default so a peer that
+            // never ACKs our FIN is bounded by tcp_orphan_retries, as the relay
+            // does. A peer that sent its FIN is alive and ACKs ours promptly.
+            if (!conn.via_h2 && web.stall.count() != 0 && !conn.read_eof)
+                (void)io::set_tcp_user_timeout(conn.fd.get(), 0);
             conn.fd.close();
         }
         if (conn.decoy.valid()) {
@@ -3642,28 +4018,43 @@ struct Loop {
         purge_bootstraps(now);
         std::vector<std::string> expired;
         std::vector<std::string> striped;
+        std::vector<std::string> to_shell;
+        std::vector<std::string> shells_due;
         for (auto& [token, session] : sessions) {
 #ifdef MTDD_WEBRTC
             if (session->rtc_state && session->rtc_state->active) continue;
 #endif
+            if (session->shell) {
+                if (now - session->shell_since > web.idle_grace) shells_due.push_back(token);
+                continue;
+            }
             // A parked poll keeps its session (web.long_poll may exceed the grace).
             if (session->ws == nullptr && session->stripes.empty() && session->parked == nullptr &&
                 now - session->last_seen > web.reconnect_grace) {
-                expired.push_back(token);
+                (can_shell(*session) ? to_shell : expired).push_back(token);
             } else if (session->striped && !session->closing) {
                 striped.push_back(token);
             }
         }
         for (const auto& token : striped) stripe_housekeeping(token, now);
+        for (const auto& token : shells_due) end_shell(token, kShellExpired);
+        for (const auto& token : to_shell) {
+            const auto found = sessions.find(token);
+            if (found != sessions.end() && !enter_shell(*found->second, now)) expired.push_back(token);
+        }
+        // Under memory pressure shells go first, oldest first.
+        for (std::size_t n = 0; n < kShellEvictPerTick && !shells.empty() &&
+                                (shared.queue_pressure() || shared.budget_full(index));
+             ++n) {
+            end_shell(shells.begin()->second, kShellEvicted);
+        }
         std::uint64_t queued = 0;
         for (const auto& token : expired) {
             const auto found = sessions.find(token);
             if (found == sessions.end()) continue;
             // v2 HTTPS is resumable too. Its inactivity is not a failure of
             // the WebSocket it replaced (there may never have been one).
-            const auto& session = *found->second;
-            close_session(token, session.resumable && !session.http_v2
-                                     ? session.carrier_end : SessionEnd::https_idle);
+            close_session(token, idle_end(*found->second));
         }
         for (auto& [id, conn_ptr] : conns) {
             Conn& conn = *conn_ptr;
@@ -3714,8 +4105,16 @@ struct Loop {
 #else
                     true;
 #endif
+                // While its uplink waits for room (EPOLLIN off) the bridge
+                // sees neither its send buffer drain nor an ACK: a pulse every
+                // max(1 s, web.stall / 2) keeps its stall watchdog off a
+                // working path (a repeated ACK only confirms again).
+                const bool held = conn.ws_has_pending && web.stall.count() != 0 &&
+                                  now - conn.last_tx >= std::max<Clock::duration>(
+                                      std::chrono::seconds(1),
+                                      std::chrono::duration_cast<std::chrono::milliseconds>(web.stall) / 2);
                 if (data_carrier && ((!conn.stripe && session.logic->ack_due(0)) ||
-                                     now - conn.last_tx >= web.long_poll)) {
+                                     now - conn.last_tx >= web.long_poll || held)) {
                     const auto start = begin_ws_binary(conn.out);
                     session.logic->append_ack(conn.out);
                     finish_ws_binary(conn.out, start);
@@ -3736,7 +4135,8 @@ struct Loop {
                 }
             }
         }
-        live_sessions.store(sessions.size(), std::memory_order_relaxed);
+        live_sessions.store(sessions.size() - std::min(sessions.size(), shells.size()), std::memory_order_relaxed);
+        live_shells.store(shells.size(), std::memory_order_relaxed);
         std::uint64_t websocket = 0;
         for (const auto& [token, session] : sessions) {
             queued += session->logic->queue_bytes();
@@ -3823,6 +4223,9 @@ struct Loop {
     Clock::time_point last_user_refresh{};
     bool shut{false};  // guarded by adopt_mutex for post()
     std::atomic<std::uint64_t> live_sessions{0};
+    std::atomic<std::uint64_t> live_shells{0};
+    // Idle-phase shells of this loop, oldest first (by shell_since).
+    std::set<std::pair<Clock::time_point, std::string>> shells;
     std::uint64_t sampled_bytes{0};
     std::atomic<std::uint64_t> live_websocket{0};
     std::uint64_t next_id{16};
@@ -3831,6 +4234,15 @@ struct Loop {
     std::vector<std::uint64_t> failed_watches;
     std::vector<std::string> pending_pumps;
     std::unordered_map<std::string, std::unique_ptr<SessionEntry>> sessions;
+    // Ended sessions (bury()): ~70 bytes each, so a full table of
+    // kMaxTombstones is about 1.2 MiB per loop.
+    struct Tombstone {
+        Clock::time_point ended{};
+        SessionEnd why{SessionEnd::shutdown};
+        bool returned{false};  // a gone request found it (gone_age_ms counts the first)
+    };
+    std::unordered_map<std::uint64_t, Tombstone> tombstones;
+    std::deque<std::pair<Clock::time_point, std::uint64_t>> tomb_order;  // oldest first
     std::vector<std::pair<std::string, std::uint32_t>> ended_streams;
     std::unordered_map<std::string, Bootstrap> bootstraps;
     std::shared_ptr<const control::UserSnapshot> users_snapshot;
@@ -3916,6 +4328,7 @@ GatewayCounters Gateway::counters() const {
     out.queue_bytes = impl_->shared.queue_bytes.load(std::memory_order_relaxed);
     for (const auto& loop : impl_->shared.loops) {
         out.sessions_live += loop->live_sessions.load(std::memory_order_relaxed);
+        out.shells_live += loop->live_shells.load(std::memory_order_relaxed);
         out.sessions_websocket += loop->live_websocket.load(std::memory_order_relaxed);
     }
     out.streams_live = c.streams_live.load(std::memory_order_relaxed);
@@ -3933,6 +4346,11 @@ GatewayCounters Gateway::counters() const {
     out.ws_rotations = c.ws_rotations.load(std::memory_order_relaxed);
     out.https_resumes = c.https_resumes.load(std::memory_order_relaxed);
     out.https_returns = c.https_returns.load(std::memory_order_relaxed);
+    out.shells_entered = c.shells_entered.load(std::memory_order_relaxed);
+    for (std::size_t i = 0; i < out.shell_returns.size(); ++i)
+        out.shell_returns[i] = c.shell_returns[i].load(std::memory_order_relaxed);
+    for (std::size_t i = 0; i < out.shell_ends.size(); ++i)
+        out.shell_ends[i] = c.shell_ends[i].load(std::memory_order_relaxed);
     out.sessions_webrtc = c.sessions_webrtc.load(std::memory_order_relaxed);
     out.rtc_offers = c.rtc_offers.load(std::memory_order_relaxed);
     out.rtc_established = c.rtc_established.load(std::memory_order_relaxed);
@@ -3979,6 +4397,23 @@ GatewayCounters Gateway::counters() const {
         out.ws_errors[i] = c.ws_errors[i].load(std::memory_order_relaxed);
     for (std::size_t i = 0; i < out.session_gone.size(); ++i)
         out.session_gone[i] = c.session_gone[i].load(std::memory_order_relaxed);
+    for (std::size_t i = 0; i < out.session_gone_origin.size(); ++i) {
+        for (std::size_t j = 0; j < out.session_gone_origin[i].size(); ++j) {
+            for (std::size_t k = 0; k < out.session_gone_origin[i][j].size(); ++k)
+                out.session_gone_origin[i][j][k] = c.session_gone_origin[i][j][k].load(std::memory_order_relaxed);
+        }
+    }
+    for (std::size_t i = 0; i < out.resumes.size(); ++i) {
+        for (std::size_t j = 0; j < out.resumes[i].size(); ++j)
+            out.resumes[i][j] = c.resumes[i][j].load(std::memory_order_relaxed);
+        c.resume_gap_ms[i].load(out.resume_gap_ms[i]);
+    }
+    for (std::size_t i = 0; i < out.resume_silence_ms.size(); ++i) c.resume_silence_ms[i].load(out.resume_silence_ms[i]);
+    for (std::size_t i = 0; i < out.session_ms.size(); ++i) {
+        c.session_ms[i].load(out.session_ms[i]);
+        c.gone_age_ms[i].load(out.gone_age_ms[i]);
+    }
+    for (std::size_t i = 0; i < out.ws_carrier_ms.size(); ++i) c.ws_carrier_ms[i].load(out.ws_carrier_ms[i]);
     return out;
 }
 

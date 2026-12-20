@@ -28,6 +28,8 @@ readonly MTDD_CADDY_SNIPPET=/etc/caddy/mtdd.caddy
 readonly MTDD_CERT_SYNC=/usr/local/bin/mtdd-webcert-sync
 readonly MTDD_CERT_UNIT=mtdd-webcert-sync
 readonly MTDD_TLS_MODULE_CONF=/etc/modules-load.d/mtdd-tls.conf
+# BBR and fq pacing modules loaded by tune_kernel (absent when not used).
+readonly MTDD_BBR_MODULE_CONF=/etc/modules-load.d/mtdd-bbr.conf
 # Selfsteal (--selfsteal): the FakeTLS domain is this server's own; mtdd
 # answers it with its own TLS (own_tls) and a copy of Caddy's certificate.
 readonly MTDD_OWN_TLS=/etc/mtdd/own-tls
@@ -2600,7 +2602,7 @@ cmd_uninstall() {
     rm -f -- "$MTDD_UNIT"
     # Stopping the tuning unit restores exactly the interface values it set.
     systemctl disable --now "$MTDD_NETTUNE_SERVICE" 2>/dev/null || true
-    rm -f -- "$MTDD_NETTUNE_UNIT" "$MTDD_NETTUNE"
+    rm -f -- "$MTDD_NETTUNE_UNIT" "$MTDD_NETTUNE" "$MTDD_BBR_MODULE_CONF"
     # WEB: copies of the certificate and our Caddy sites; Caddy itself stays.
     systemctl disable --now "$MTDD_CERT_UNIT.path" "$MTDD_CERT_UNIT.timer" 2>/dev/null || true
     rm -f -- "/etc/systemd/system/$MTDD_CERT_UNIT".{service,path,timer} "$MTDD_CERT_SYNC" "$MTDD_TLS_MODULE_CONF"
@@ -3882,9 +3884,9 @@ PY
 tune_kernel() {
     local conf=/etc/sysctl.d/99-mtdd-load.conf
     step 'Настраиваю параметры ядра для большого числа клиентов…'
-    install -d -m 0755 /etc/sysctl.d
-    if ! python3 - "$conf" <<'PY'
-import os, sys
+    install -d -m 0755 /etc/sysctl.d "$(dirname "$MTDD_BBR_MODULE_CONF")"
+    if ! python3 - "$conf" "$MTDD_BBR_MODULE_CONF" <<'PY'
+import os, subprocess, sys
 from pathlib import Path
 
 def read(key):
@@ -3954,6 +3956,12 @@ if pages:
     wanted['net.ipv4.tcp_max_orphans'] = ('max', [max(16384, min(ram_mib * 32, 262144))])
     wanted['net.ipv4.tcp_max_tw_buckets'] = ('max', [max(65536, min(ram_mib * 64, 262144))])
     wanted['net.ipv4.tcp_mem'] = ('max', [pages // 16, pages // 8, pages // 4])
+    # Потолок явных SO_RCVBUF/SO_SNDBUF, а не выделение памяти: общие UDP-сокеты
+    # WebRTC просят по 4 МиБ (docs/webrtc-transport.md), а без CAP_NET_ADMIN ядро
+    # урезает их до rmem_max/wmem_max (обычно 208 КиБ). Малым хостам — меньше.
+    buffer_max = 4 << 20 if ram_mib >= 1024 else 2 << 20
+    wanted['net.core.rmem_max'] = ('max', [buffer_max])
+    wanted['net.core.wmem_max'] = ('max', [buffer_max])
 lines = []
 for key, (mode, target) in wanted.items():
     current = read(key)
@@ -3979,23 +3987,54 @@ for key, (mode, target) in wanted.items():
     else:
         value = target if current[0] == 0 else current
     lines.append('%s = %s' % (key, ' '.join(str(v) for v in value)))
-# BBR + fq pacing: включаем только если ядро уже имеет модуль bbr и оператор
-# не выбрал иной нестандартный алгоритм (отличный от cubic/reno).
+# BBR + fq pacing, если оператор не выбрал иной алгоритм, чем cubic/reno (bbr —
+# это наш же выбор с прошлого запуска: строки остаются). В
+# tcp_available_congestion_control видны только загруженные модули, поэтому
+# tcp_bbr сначала подгружаем; без модуля (контейнер, ядро без BBR) остаётся
+# прежний алгоритм. Подгруженные модули пишутся в modules-load.d.
+def load_module(name):
+    try:
+        return subprocess.run(['modprobe', '-q', name], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              timeout=60).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
 avail_cc = read('net.ipv4.tcp_available_congestion_control')
 cur_cc = read('net.ipv4.tcp_congestion_control')
 cur_qdisc = read('net.core.default_qdisc')
-if avail_cc and 'bbr' in avail_cc and cur_cc and cur_cc[0] in ('cubic', 'reno'):
-    if cur_qdisc and cur_qdisc[0] in ('pfifo_fast', 'fq_codel', 'mq', 'noqueue'):
-        lines.append('net.core.default_qdisc = fq')
-    lines.append('net.ipv4.tcp_congestion_control = bbr')
+modules = []
+if avail_cc is not None and cur_cc and cur_cc[0] in ('cubic', 'reno', 'bbr'):
+    if load_module('tcp_bbr'):
+        avail_cc = read('net.ipv4.tcp_available_congestion_control') or avail_cc
+        if 'bbr' in avail_cc:
+            modules.append('tcp_bbr')
+    if 'bbr' in avail_cc:
+        if cur_qdisc and cur_qdisc[0] in ('pfifo_fast', 'fq_codel', 'mq', 'noqueue', 'fq'):
+            if load_module('sch_fq'):
+                modules.append('sch_fq')
+            lines.append('net.core.default_qdisc = fq')
+        lines.append('net.ipv4.tcp_congestion_control = bbr')
 Path(sys.argv[1]).write_text(
     '# Managed by the mtdd installer; capacity limits are floors, FIN timeout and retries are capped.\n' + '\n'.join(lines) + '\n')
+module_conf = Path(sys.argv[2])
+if modules:
+    module_conf.write_text('# Managed by the mtdd installer: BBR and fq pacing for 99-mtdd-load.conf.\n'
+                           + '\n'.join(modules) + '\n')
+else:
+    try:
+        module_conf.unlink()
+    except FileNotFoundError:
+        pass
 PY
     then
         warn 'Не удалось подготовить параметры ядра; продолжаю без них'
         return 0
     fi
     chmod 0644 "$conf"
+    if [[ -f $MTDD_BBR_MODULE_CONF ]]; then
+        chmod 0644 "$MTDD_BBR_MODULE_CONF"
+    fi
     # Контейнеры и песочницы часто запрещают запись в sysctl: это не ошибка.
     if ! sysctl -q -p "$conf" >/dev/null 2>&1; then
         warn 'Часть параметров ядра применить не удалось (контейнер или ограничения хоста)'

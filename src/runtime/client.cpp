@@ -54,6 +54,18 @@ void normalize_sni(std::string_view name, std::string& out) {
     }
 }
 
+// Close reason for EPOLLERR/EPOLLHUP on a client socket, named after the
+// pending socket error as recv()/send() failures are: ETIMEDOUT means the
+// keepalive or TCP_USER_TIMEOUT found a dead peer, any other error a reset.
+control::RelayCloseReason hangup_close_reason(int fd) noexcept {
+    int error = 0;
+    socklen_t length = sizeof(error);
+    if (fd < 0 || ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) != 0) error = 0;
+    if (error == ETIMEDOUT) return control::RelayCloseReason::client_timeout;
+    if (error != 0) return control::RelayCloseReason::client_error;
+    return control::RelayCloseReason::other;
+}
+
 std::uint64_t user_name_hash(std::string_view name) noexcept {
     std::uint64_t hash = 0xcbf29ce484222325ULL;
     for (const char c : name) {
@@ -455,7 +467,20 @@ void Runtime::Impl::handle_client(Client& client, std::uint32_t events, Time now
     const std::uint64_t token = client.token;
     // A reset or a fully closed socket is terminal; a half-close is not.
     if ((events & (EPOLLERR | EPOLLHUP)) != 0) {
-        close_client(token);
+        // Linux hands out the receive queue before the error (recv returns
+        // the queued bytes, then ECONNRESET/ETIMEDOUT): the last request of
+        // a relayed client that came with its reset still goes upstream. A
+        // paused client (EPOLLIN not armed) keeps its pause and loses it.
+        if ((events & EPOLLIN) != 0 && client.phase == Client::Phase::relay) {
+            read_client(client, now);
+            if (clients_.find(token) == clients_.end()) return;  // read error: classified
+            if (client.route == Client::Route::direct &&
+                client.direct_view().flush.pending()) {
+                pump_direct_c2s(client);
+                if (clients_.find(token) == clients_.end()) return;
+            }
+        }
+        close_client(token, hangup_close_reason(client.fd.get()));
         return;
     }
     if ((events & EPOLLIN) != 0) {

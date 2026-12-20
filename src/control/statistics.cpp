@@ -2337,6 +2337,36 @@ std::string Statistics::prometheus_text() const {
     append_metric(out, "mtdd_web_rtc_fallbacks_total", "", web->rtc_fallbacks);
     append_metric(out, "mtdd_web_rtc_returns_total", "", web->rtc_returns);
     append_metric(out, "mtdd_web_rtc_path_moves_total", "", web->rtc_path_moves);
+    // Group histograms by metric name (preserving first-seen order) so each
+    // metric emits a single # TYPE line and contiguous samples.
+    const auto append_histograms = [&out](const std::vector<WebStats::Histogram>& histograms) {
+      std::vector<std::string_view> metric_order;
+      std::unordered_map<std::string_view, std::vector<const WebStats::Histogram*>> grouped;
+      for (const auto& h : histograms) {
+        auto [it, inserted] = grouped.emplace(h.name, std::vector<const WebStats::Histogram*>{});
+        if (inserted) metric_order.push_back(h.name);
+        it->second.push_back(&h);
+      }
+      for (const std::string_view metric_name : metric_order) {
+        out << "# TYPE " << metric_name << " histogram\n";
+        for (const WebStats::Histogram* hp : grouped[metric_name]) {
+          const auto& h = *hp;
+          const double scale = h.scale > 0.0 ? h.scale : 1.0;
+          const std::string reason = (h.label.empty() ? std::string("reason") : h.label) + "=\"" +
+                                     escape_label(h.reason) + "\"";
+          uint64_t total = 0;
+          for (std::size_t i = 0; i < h.counts.size(); ++i) {
+            total += h.counts[i];
+            std::ostringstream le;
+            if (i < h.bounds.size()) le << static_cast<double>(h.bounds[i]) / scale;
+            else le << "+Inf";
+            append_metric(out, h.name + "_bucket", reason + ",le=\"" + le.str() + "\"", total);
+          }
+          out << h.name << "_sum{" << reason << "} " << static_cast<double>(h.sum) / scale << '\n';
+          append_metric(out, h.name + "_count", reason, total);
+        }
+      }
+    };
     // Labelled WebRTC series only where it runs (rtc_paths lists its ports).
     if (!web->rtc_paths.empty()) {
       // "api.embed" -> api="...",embed="..."
@@ -2372,38 +2402,22 @@ std::string Statistics::prometheus_text() const {
       for (const auto& [port, count] : web->rtc_paths)
         append_metric(out, "mtdd_web_rtc_paths_total",
                       "port=\"" + escape_label(port) + "\"", count);
-      // Group histograms by metric name (preserving first-seen order) so each
-      // metric emits a single # TYPE line and contiguous samples.
-      std::vector<std::string_view> metric_order;
-      std::unordered_map<std::string_view, std::vector<const WebStats::Histogram*>> grouped;
-      for (const auto& h : web->rtc_histograms) {
-        auto [it, inserted] = grouped.emplace(h.name, std::vector<const WebStats::Histogram*>{});
-        if (inserted) metric_order.push_back(h.name);
-        it->second.push_back(&h);
-      }
-      for (const std::string_view metric_name : metric_order) {
-        out << "# TYPE " << metric_name << " histogram\n";
-        for (const WebStats::Histogram* hp : grouped[metric_name]) {
-          const auto& h = *hp;
-          const double scale = h.scale > 0.0 ? h.scale : 1.0;
-          const std::string reason = "reason=\"" + escape_label(h.reason) + "\"";
-          uint64_t total = 0;
-          for (std::size_t i = 0; i < h.counts.size(); ++i) {
-            total += h.counts[i];
-            std::ostringstream le;
-            if (i < h.bounds.size()) le << static_cast<double>(h.bounds[i]) / scale;
-            else le << "+Inf";
-            append_metric(out, h.name + "_bucket", reason + ",le=\"" + le.str() + "\"", total);
-          }
-          out << h.name << "_sum{" << reason << "} " << static_cast<double>(h.sum) / scale << '\n';
-          append_metric(out, h.name + "_count", reason, total);
-        }
-      }
+      append_histograms(web->rtc_histograms);
     }
     append_metric(out, "mtdd_web_stalled_total", "", web->stalled);
     append_metric(out, "mtdd_web_stripe_sockets_total", "", web->stripe_sockets);
     append_metric(out, "mtdd_web_stripe_retired_total", "", web->stripe_retired);
     append_metric(out, "mtdd_web_stripe_frozen_total", "", web->stripe_frozen);
+    append_metric(out, "mtdd_web_session_shells", "", web->shells_live);
+    append_metric(out, "mtdd_web_session_shells_total", "", web->shells_entered);
+    for (const auto& [carrier, count] : web->shell_returns) {
+      append_metric(out, "mtdd_web_session_shell_returns_total",
+                    "carrier=\"" + escape_label(carrier) + "\"", count);
+    }
+    for (const auto& [reason, count] : web->shell_ends) {
+      append_metric(out, "mtdd_web_session_shell_ends_total",
+                    "reason=\"" + escape_label(reason) + "\"", count);
+    }
     for (const auto& [reason, count] : web->session_ends) {
       append_metric(out, "mtdd_web_session_ends_total",
                     "reason=\"" + escape_label(reason) + "\"", count);
@@ -2416,10 +2430,22 @@ std::string Statistics::prometheus_text() const {
       append_metric(out, "mtdd_web_session_gone_total",
                     "request=\"" + escape_label(request) + "\"", count);
     }
+    for (const auto& gone : web->session_gone_origin) {
+      append_metric(out, "mtdd_web_session_gone_origin_total",
+                    "request=\"" + escape_label(gone.request) + "\",origin=\"" + escape_label(gone.origin) +
+                        "\",tombstone=\"" + escape_label(gone.tombstone) + "\"",
+                    gone.count);
+    }
+    for (const auto& resume : web->resumes) {
+      append_metric(out, "mtdd_web_resumes_total",
+                    "carrier=\"" + escape_label(resume.carrier) + "\",why=\"" + escape_label(resume.why) + "\"",
+                    resume.count);
+    }
     for (const auto& [reason, count] : web->local_404_reasons) {
       append_metric(out, "mtdd_web_local_404_reasons_total",
                     "reason=\"" + escape_label(reason) + "\"", count);
     }
+    append_histograms(web->histograms);
   }
   // JA4 fingerprints stay in GET /v1/ja4: only aggregates here, never a
   // fingerprint label (a scanner can mint unlimited distinct values).

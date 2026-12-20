@@ -27,7 +27,7 @@ constexpr std::string_view kScript = R"JS((()=>{'use strict';
 const S={token:null,closed:false,started:false,queue:[],queued:0,ws:null,upSeq:0,cursor:0,
  downSeq:0,ackedDown:0,recvSinceAck:0,sent:[],sentBytes:0,wsOpened:false,retryUntil:0,retryDelay:250,next:null,rotateAfter:0,holdUntil:0,stalled:false,
  rtcAttempts:0,rtcAfter:0,rtcStop:null,rtcBackoff:0,loopback:false,rtcEnd:null,tcpTrouble:false,wsTries:0,http:false,
- httpRun:0,httpStop:null,probeDelay:30000,probeTimer:0,backAt:0};
+ httpRun:0,httpStop:null,probeDelay:30000,probeTimer:0,backAt:0,httpsAt:0,retryTimer:0,lost:null,wake:()=>{},offAt:0,stallAfter:0};
 const MAX_PAYLOAD=1048576,MAX_BATCH=1048576,MAX_QUEUED=32*1048576,MAX_SENT=16*1048576,ACK_BYTES=524288;
  const RTC_BATCH=49152,RTC_BUFFER=262144;
  let rtcApi=false;
@@ -55,6 +55,19 @@ const MAX_PAYLOAD=1048576,MAX_BATCH=1048576,MAX_QUEUED=32*1048576,MAX_SENT=16*10
   if(S.rtcEnd){say.push('tproxy-rtc-end.'+S.rtcEnd[0]+'.'+Math.min(999,S.rtcEnd[1]));S.rtcEnd=null;}
   return say;
  };
+ // Why the session left a carrier: [why, when it last heard the server].
+ // A WebSocket that resumes says 'tproxy-re.<why>.<s>', an HTTPS run
+ // X-Resume-Why: '<why>.<s>' (s: seconds of that silence, up to 999).
+ const reason=r=>r[0]+'.'+Math.min(999,Math.max(0,Math.round((Date.now()-r[1])/1000)));
+ // navigator.onLine is only trusted when it says the device is offline,
+ // and for OFF_TRUST ms at most (a WebView may keep saying so).
+ const OFF_TRUST=60000;
+ const offline=()=>{
+  let off=false;try{off=navigator.onLine===false;}catch(e){}
+  if(!off){S.offAt=0;return false;}
+  if(!S.offAt)S.offAt=Date.now();
+  return Date.now()-S.offAt<OFF_TRUST;
+ };
  // Next try after a working channel ends: CFG.rtc[4] (no entry: an older
  // server, CFG.rtc[2]), doubled while channels keep dying within a minute.
  const rtcEnded=lived=>{
@@ -77,6 +90,7 @@ let nonce=null;
 try{history.replaceState(null,'',location.pathname)}catch(e){}
 const STRIPE=!!(CFG.sp&&CFG.sp[0]>=2),CHUNK=4096;
  const teardown=()=>{
+  clearTimeout(S.retryTimer);
   if(S.httpStop)S.httpStop();
   if(S.rtcStop)S.rtcStop();
  if(S.ws){const w=S.ws;S.ws=null;try{w.close()}catch(e){}}
@@ -203,12 +217,19 @@ const startHttps=()=>{
 //
 // Frozen path (CFG.st s, 0 = off): some networks freeze a connection in
 // place, with no RST and no FIN. The server acknowledges every batch within
-// a fraction of a second, so a batch that has waited CFG.st seconds (plus
-// time to drain what is in flight at 32 KB/s), with nothing received
-// meanwhile, means a dead path: the socket is abandoned at once (closing it
-// would wait for a handshake that cannot pass) and a new one resumes the
-// session. From then on the session also rotates by age (CFG.sr, seconds),
-// since that network tends to freeze the next connection too.
+// a fraction of a second, so our oldest batch waiting CFG.st seconds (plus
+// its own size at 32 KB/s: later batches cannot delay it), with nothing
+// received and no bytes leaving the browser's buffer meanwhile, means a
+// stalled path. A new socket then resumes the session next to the old one,
+// which carries on until it opens; CFG.st seconds later the old one is
+// abandoned (closing it would wait for a handshake that cannot pass). From
+// then on the session also rotates by age (CFG.sr, seconds), since that
+// network tends to freeze the next connection too. A server that is not
+// reading (its own backpressure) looks the same to us unless it says so
+// (newer servers repeat their ACK while they hold our bytes unread). For an
+// older one: a batch that waits again after a resume doubles its wait each
+// time (up to 8 * CFG.st), and after a stall resume the next waits
+// STALL_REST ms, so such a session is not resumed over and over.
 const draw=(lo,hi)=>lo+Math.random()*(hi-lo);
 // Padding (CFG.pad, 0 = off): a message shorter than CFG.pad grows to the
 // next power of two from 128. Coalescing (CFG.co ms, 0 = off): a small
@@ -272,15 +293,24 @@ const NO_ACKS={now(){},soon(){}};
 // downlink batch, an ACK of ours) or a carrier stayed open STABLE ms: a
 // socket that opens and dies at once proves nothing, and a path that keeps
 // doing that is not hammered with handshakes. With CFG.hv (HTTPS allowed),
-// the session goes on over HTTPS instead once CFG.hv new sockets failed in
-// a row or the budget is spent.
-const STABLE=10000;
+// the session goes on over HTTPS instead once new sockets kept failing for
+// HTTPS_AFTER ms and at least CFG.hv of them in a row, or the budget is
+// spent: a handover or a radio waking up (a few seconds) stays on
+// WebSocket. While the device says it is offline (for up to OFF_TRUST ms)
+// nothing is spent; the next try comes with 'online' (wake) or after the
+// usual pause.
+const STABLE=10000,HTTPS_AFTER=8000,STALL_REST=30000;
 const reconnect=()=>{
- if(!S.retryUntil){S.retryUntil=Date.now()+60000;S.retryDelay=250;S.wsTries=0;}
- if(CFG.hv&&(++S.wsTries>CFG.hv||Date.now()>S.retryUntil)){startHttpsV2();return;}
- if(Date.now()>S.retryUntil){fail();return;}
+ const now=Date.now(),off=offline();
+ if(!S.retryUntil||off){
+  if(!S.retryUntil)S.retryDelay=250;
+  S.retryUntil=now+60000;S.httpsAt=now+HTTPS_AFTER;S.wsTries=0;
+ }
+ if(CFG.hv&&!off&&((++S.wsTries>CFG.hv&&now>=S.httpsAt)||now>S.retryUntil)){startHttpsV2();return;}
+ if(now>S.retryUntil){fail();return;}
  const d=draw(S.retryDelay/2,S.retryDelay);S.retryDelay=Math.min(S.retryDelay*2,4000);
- setTimeout(()=>{if(!S.closed&&!S.ws&&!S.http)startWs();},d);
+ clearTimeout(S.retryTimer);
+ S.retryTimer=setTimeout(()=>{S.retryTimer=0;if(!S.closed&&!S.ws&&!S.http)startWs();},d);
 };
 // HTTPS after WebSockets (CFG.hv): the same v2 messages, each behind its
 // length (u32, big-endian), in a numbered run ("X-Carrier: v2.<run>"): the
@@ -329,13 +359,15 @@ const startHttpsV2=()=>{
  // The server ends this run before the browser sees the upgrade. A late
  // /up or /down can therefore get 404 before onopen. Keep the queue for
  // the socket; if the upgrade response was lost, reclaim it with a new run.
- let probe=0,confirmed=0,rejected=false;
+ let probe=0,confirmed=0,rejected=false,heard=Date.now();
  const transfer=async(path,init,timeout)=>{
   // Only a request started after a failed probe can prove this run still
   // works. A parked poll released by the upgrade also returns 200.
   const check=S.next?0:probe;
   const reply=await request(path,init,[200],timeout,stop);
-  confirmed=Math.max(confirmed,check);
+  confirmed=Math.max(confirmed,check);heard=Date.now();
+  // The run has been taken over: later requests need not say why.
+  delete auth['X-Resume-Why'];
   return reply;
  };
  const renew=()=>{S.httpStop();startHttpsV2();};
@@ -345,7 +377,7 @@ const startHttpsV2=()=>{
   rejected=true;
   if(!S.next)renew();
  };
- const probeLater=()=>{
+ const probeLater=ms=>{
   clearTimeout(S.probeTimer);
   S.probeTimer=setTimeout(()=>{
    S.probeTimer=0;
@@ -356,11 +388,17 @@ const startHttpsV2=()=>{
     S.probeDelay=Math.min(S.probeDelay*2,PROBE_MAX);
     if(rejected)renew();else probeLater();
    });
-  },draw(S.probeDelay*3/4,S.probeDelay));
+  },ms===undefined?draw(S.probeDelay*3/4,S.probeDelay):ms);
+ };
+ // Back online, or in front after a silence of a poll period (requests in
+ // flight may hang on a dead connection): try a WebSocket at once.
+ S.wake=why=>{
+  if(!stop.aborted&&S.probeTimer&&(why==='online'||Date.now()-heard>CFG.poll*1000))probeLater(0);
  };
  const auth={Authorization:'Bearer '+S.token,'X-Carrier':'v2.'+(++S.httpRun)};
- // Back from a channel: why the bridge left it.
+ // Back from a channel: why the bridge left it. After a lost WebSocket: why.
  if(S.rtcEnd){auth['X-Rtc-End']=S.rtcEnd[0]+'.'+Math.min(999,S.rtcEnd[1]);S.rtcEnd=null;}
+ if(S.lost){auth['X-Resume-Why']=reason(S.lost);S.lost=null;}
  // A copy of a batch we have is skipped: the next poll says where we are.
  const consume=b=>{if(!S.closed)receive(b,NO_ACKS,()=>{});};
  const take=body=>{if(!stop.aborted&&!unframe(body,consume))fail();};
@@ -468,13 +506,13 @@ const startHttpsV2=()=>{
    for(const m of S.sent)m.rtcSent=false;
    pump=pumpRtc;
    // The server speaks at least every poll period: silence means a dead
-   // path. A batch of ours unacknowledged past CFG.st s (plus time to drain
-   // what is in flight at 32 KB/s): a stalled one.
+   // path. Our oldest batch unacknowledged past CFG.st s (plus its own
+   // size at 32 KB/s; later ones cannot delay it): a stalled one.
    watch=setInterval(()=>{
     if(S.ws!==dc)return;
     const now=Date.now();
     if(now-lastRx>(2*CFG.poll+10)*1000)lost('silent');
-    else if(CFG.st&&S.sent.length&&now-progress>CFG.st*1000+S.sentBytes/32)lost('stall');
+    else if(CFG.st&&S.sent.length&&now-progress>CFG.st*1000+S.sent[0].buf.byteLength/32)lost('stall');
    },250);
    pump();
   };
@@ -523,17 +561,20 @@ const startHttpsV2=()=>{
   })();
  };
  // kind: 0 the session's carrier, 1 a planned rotation, 2 back from HTTPS,
- // 3 a silent path. A candidate takes over only once open.
- const startWs=(kind,probeFailed)=>{
+ // 3 a resume next to a suspect socket (`re`: why). A candidate takes over
+ // only once open. A resume says why (tproxy-re): a candidate its own
+ // reason, a new carrier why the last one was lost (none for the first).
+ const startWs=(kind,probeFailed,re)=>{
   const rotating=kind===1,candidate=kind>0;
   let opened=false,ended=false,standby=false,ws,ackTimer=null,pumpTimer=0,watch=null,lastRx=0,lastIo=0,born=0,bytes=0,dueAt=0,busyAt=0;
   let rtcDue=0,buffered=0,handed=0;
   // The downlink position this socket announced: the server replays after it.
-  const announced=S.downSeq;
+  const announced=S.downSeq,why=kind===3?re:kind?null:S.lost;
  const limitBytes=CFG.rot[1]?draw(CFG.rot[0],CFG.rot[1])*1024:Infinity;
  const limitMs=Math.min(CFG.rot[3]?draw(CFG.rot[2],CFG.rot[3])*1000:Infinity,
   S.stalled&&CFG.sr&&CFG.sr[1]?draw(CFG.sr[0],CFG.sr[1])*1000:Infinity);
- try{ws=new WebSocket('wss://'+location.host+api('ws'),['tproxy-v2.'+S.token+'.'+S.downSeq+(rotating?'.r':''),'tproxy-gone'].concat(rtcSay()));}
+ try{ws=new WebSocket('wss://'+location.host+api('ws'),['tproxy-v2.'+S.token+'.'+S.downSeq+(rotating?'.r':''),'tproxy-gone']
+  .concat(rtcSay(),why?['tproxy-re.'+reason(why)]:[]));}
   catch(e){
    if(kind===2)probeFailed();
    else if(candidate)S.rotateAfter=Date.now()+30000;
@@ -557,12 +598,12 @@ const startHttpsV2=()=>{
  // Recovery budget: a carrier that stayed open STABLE ms was a working path.
  const lived=()=>{if(opened&&Date.now()-born>=STABLE)S.retryUntil=0;};
  // A dead path: leave the socket to the browser and resume on a new one.
- const abandon=()=>{
+ const abandon=w=>{
   if(watch){clearInterval(watch);watch=null;}
   if(ackTimer){clearTimeout(ackTimer);ackTimer=null;}
   if(pumpTimer){clearTimeout(pumpTimer);pumpTimer=0;}
   if(S.ws!==ws){try{ws.close()}catch(e){}return;}
-  S.tcpTrouble=true;S.ws=null;
+  S.tcpTrouble=true;S.ws=null;S.lost=[w||'error',lastRx];
   if(S.rtcStop)S.rtcStop();
   try{ws.close()}catch(e){}
   lived();
@@ -590,32 +631,52 @@ const startHttpsV2=()=>{
    if(old){try{old.close()}catch(e){}}
   }else if(S.ws!==ws||S.closed){try{ws.close()}catch(e){}return;}
   // Uplink is ours from now on (a replacement that never opens takes nothing).
-  pump=pumpWs;
+  pump=pumpWs;S.lost=null;
   opened=true;S.wsOpened=true;clearTimeout(timer);
   born=lastIo=lastRx=Date.now();
+  // A resume for a stalled batch: the next one waits STALL_REST ms at least
+  // (a server that reads slowly must not get a resume per batch).
+  if(kind===3&&re[0]==='stall')S.stallAfter=born+STALL_REST;
+  // A batch that made us leave a path waits again: the server may not be
+  // reading it (or this path froze too). It waits longer this time.
+  const head=S.sent[0];if(head&&head.stall){head.stall=0;head.tries=(head.tries||0)+1;}
   for(const m of S.sent){m.at=born;try{ws.send(m.buf);tx(m.buf.byteLength);}catch(e){abandon();return;}}
   // Batches received after this socket announced its position (by the one it
   // replaces) are replayed here unless acknowledged: say where we are.
   if(S.downSeq>announced){S.ackedDown=-1;ackSoon();}
+  // Back online or in front again (wake): a socket that has been silent
+  // that long may be dead without a word; a resume next to it costs little.
+  S.wake=w=>{
+   const now=Date.now();
+   if(S.ws===ws&&!standby&&!S.next&&!S.rtcStop&&now>=S.rotateAfter&&
+      now-lastRx>(w==='online'?ONLINE_QUIET:CFG.poll*1000))startWs(3,0,[w,lastRx]);
+  };
   watch=setInterval(()=>{
    const now=Date.now();
    if(S.ws!==ws){clearInterval(watch);return;}
    // A browser buffer that drains is a moving path; one that only holds
    // bytes is not (a frozen path keeps bufferedAmount above 0 forever).
+   // Bytes that leave an empty buffer only fill the kernel's: no proof.
    const held=ws.bufferedAmount;
-   if(held<buffered+handed)busyAt=now;
+   if(buffered>0&&held>0&&held<buffered+handed)busyAt=now;
    buffered=held;handed=0;
    // The server speaks at least every poll period: silence means a dead path.
-   if(now-lastRx>(2*CFG.poll+10)*1000){abandon();return;}
-   if(CFG.st&&S.sent.length&&now-Math.max(S.sent[0].at,busyAt,lastRx)>CFG.st*1000+S.sentBytes/32){
-    S.stalled=true;abandon();return;
+   if(now-lastRx>(2*CFG.poll+10)*1000){abandon('silence');return;}
+   if(CFG.st&&S.sent.length){
+    const h=S.sent[0],wait=CFG.st*1000*2**Math.min(h.tries||0,3)+h.buf.byteLength/32;
+    const quiet=now-Math.max(h.at,busyAt,lastRx);
+    if(quiet>wait){
+     S.stalled=S.tcpTrouble=true;h.stall=1;
+     if(quiet>wait+CFG.st*1000){abandon('stall');return;}
+     if(!S.next&&!S.rtcStop&&now>=Math.max(S.rotateAfter,S.stallAfter)){startWs(3,0,['stall',lastRx]);return;}
+    }
    }
    if(rtcAvailable&&rtcDue&&!S.rtcStop&&!S.next&&now>=Math.max(rtcDue,S.rtcAfter)&&
       S.rtcAttempts<CFG.rtc[3]){startRtc(host);return;}
    // A reset on the server need not reach the WebView. After a missed
    // heartbeat try a resume alongside the old socket, keeping it usable
    // until the replacement opens or the hard silence watchdog fires.
-   if(!S.rtcStop&&!S.next&&now>=S.rotateAfter&&now-lastRx>(CFG.poll+10)*1000)startWs(3);
+   if(!S.rtcStop&&!S.next&&now>=S.rotateAfter&&now-lastRx>(CFG.poll+10)*1000)startWs(3,0,['silence',lastRx]);
    else if(!S.rtcStop&&rotateDue(now))startWs(1);
   },250);
   pump();
@@ -648,6 +709,8 @@ const startHttpsV2=()=>{
   }
   if(S.ws!==ws)return;
   S.ws=null;
+  // Closed with a code of the server or a front ('closed'), or broken.
+  if(opened)S.lost=[ev&&(ev.code===1000||ev.code===1001||ev.code>=3000)?'closed':'error',lastRx];
   if(S.rtcStop)S.rtcStop();
   lived();
   // A replacement is on its way: it takes over when it opens.
@@ -774,7 +837,8 @@ const startStripes=()=>{
    k.opened=true;S.wsOpened=true;k.openedAt=k.lastRx=k.lastUse=Date.now();pump();
   };
   ws.onmessage=ev=>{if(socks.includes(k))deliver(k,ev.data);};
-  ws.onerror=()=>{};
+  // WebViews can report an error without a close: the socket goes once.
+  ws.onerror=()=>{clearTimeout(timer);leave(k);};
   ws.onclose=ev=>{
    clearTimeout(timer);
    // 4404: the session has ended on the server; the app starts a new one.
@@ -867,6 +931,23 @@ const onApp=ev=>{
  enqueue(d);
 };
 addEventListener('pagehide',()=>{if(!S.closed){S.closed=true;teardown();}});
+// The device is back online, or the page in front again. 'online' clears
+// what failed while the network was gone (backoff, resume cooldown, tries).
+// A session between WebSockets tries at once; a carrier checks itself
+// (S.wake): one silent for ONLINE_QUIET ms after 'online', or for a poll
+// period after 'visible', gets a resume next to it.
+const ONLINE_QUIET=2000;
+const wake=w=>{
+ if(S.closed||!S.token)return;
+ if(w==='online'){
+  const now=Date.now();S.rotateAfter=S.stallAfter=0;S.retryDelay=250;
+  if(S.retryUntil){S.retryUntil=now+60000;S.httpsAt=now+HTTPS_AFTER;S.wsTries=0;}
+ }
+ if(S.ws||S.next||S.http||S.stopStripes||!S.wsOpened){S.wake(w);return;}
+ clearTimeout(S.retryTimer);S.retryTimer=0;startWs();
+};
+try{addEventListener('online',()=>wake('online'));}catch(e){}
+try{document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')wake('visible');});}catch(e){}
 const b=app();
 if(b&&nonce){
  try{b.onmessage=onApp;}catch(e){return;}

@@ -19,6 +19,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 
 namespace mtdd {
 namespace control {
@@ -134,6 +135,53 @@ struct RtcChannelEnd {
     RtcHistogram lifetime_ms, down_bytes, silence_ms;
 };
 
+// Sessions and WebSockets (bounds in ms like the WebRTC ones, same count).
+// Session lifetime, from its creation to its end.
+inline constexpr std::array<std::uint64_t, kRtcBuckets> kWebSessionMs{
+    10'000, 60'000, 300'000, 900'000, 1'800'000, 3'600'000, 14'400'000, 86'400'000};
+// A resume as the server saw it: from losing the session's last carrier to
+// the new one; 0 = the server still held the old one (the bridge left it
+// first, after its own stall or silence check).
+inline constexpr std::array<std::uint64_t, kRtcBuckets> kWebResumeGapMs{
+    0, 1'000, 2'000, 5'000, 10'000, 30'000, 60'000, 120'000};
+// Why the bridge left its last carrier, as the next one says: the
+// WebSocket item "tproxy-re.<why>.<seconds>" or X-Resume-Why on the first
+// request of an HTTPS run; the seconds are its silence there (since it last
+// received a byte). An unknown reason counts as "other"; "none" (the last):
+// not said (an older bridge, a striped socket).
+inline constexpr std::array<const char*, 8> kResumeWhyNames{
+    "stall",    // the uplink went unacknowledged past web.stall_seconds
+    "silence",  // nothing from the server for long_poll + 10 s
+    "error", "closed",  // the socket failed or closed
+    "online", "visible",  // the page came back online or to the foreground
+    "other", "none"};
+inline constexpr std::array<const char*, 2> kResumeCarrierNames{"websocket", "https"};
+// How an idle-phase shell (web.idle_grace_seconds) ended without a return:
+// its time ran out, the shell limit or memory pressure pushed it out, a
+// return found no session slot (web.max_sessions*), or anything else
+// (revoked user, DELETE, protocol error, shutdown).
+inline constexpr std::array<const char*, 4> kShellEndNames{"expired", "evicted", "refused", "other"};
+// session_gone again, by where the token comes from (local: this node, or
+// a node without web.node_id; foreign: another node with the same token
+// key) and whether this loop remembers the session's end (tombstones, kept
+// kTombstoneTtl).
+inline constexpr std::array<const char*, 2> kGoneOriginNames{"local", "foreign"};
+inline constexpr std::array<const char*, 2> kTombstoneNames{"found", "unknown"};
+inline constexpr std::chrono::seconds kTombstoneTtl{3600};
+inline constexpr std::size_t kMaxTombstones = 16384;  // per event loop, the oldest go first
+// ws_carrier_ms: a session's single WebSocket left it for a SessionEnd
+// reason, or (this index) a newer carrier replaced it.
+inline constexpr std::size_t kCarrierReplaced = static_cast<std::size_t>(SessionEnd::count);
+inline constexpr std::array<const char*, kCarrierReplaced + 1> kCarrierEndNames{
+    "ws_closed", "ws_error", "ws_ping_timeout", "ws_protocol", "deleted",
+    "https_idle", "revoked", "protocol_error", "shutdown", "ws_stalled", "replaced"};
+static_assert([] {
+    for (std::size_t i = 0; i < kSessionEndNames.size(); ++i) {
+        if (std::string_view(kSessionEndNames[i]) != kCarrierEndNames[i]) return false;
+    }
+    return true;
+}(), "kCarrierEndNames starts with kSessionEndNames");
+
 struct GatewayCounters {
     std::uint64_t bridge_pages{0};
     std::uint64_t sessions_created{0};
@@ -155,6 +203,13 @@ struct GatewayCounters {
     std::uint64_t ws_rotations{0};  // v2 WebSockets replaced as planned (web.rotate_*)
     std::uint64_t https_resumes{0};  // v2 sessions continued over HTTPS after their WebSockets failed
     std::uint64_t https_returns{0};  // ...and back on a WebSocket from HTTPS
+    // Idle phase (web.idle_grace_seconds): shells held now (not in
+    // sessions_live), sessions that became one, returns by carrier
+    // (kResumeCarrierNames) and ends without a return (kShellEndNames).
+    std::uint64_t shells_live{0};
+    std::uint64_t shells_entered{0};
+    std::array<std::uint64_t, kResumeCarrierNames.size()> shell_returns{};
+    std::array<std::uint64_t, kShellEndNames.size()> shell_ends{};
     std::uint64_t sessions_webrtc{0};
     std::uint64_t rtc_offers{0};       // SDP offers accepted
     std::uint64_t rtc_established{0};  // channels that became the session's carrier
@@ -185,6 +240,21 @@ struct GatewayCounters {
     std::array<std::uint64_t, kWsErrorNames.size()> ws_errors{};
     std::array<std::uint64_t, kGoneRequestNames.size()> session_gone{};
     std::array<std::uint64_t, static_cast<std::size_t>(Miss::count)> misses{};
+    // The same requests as session_gone, by origin and tombstone.
+    std::array<std::array<std::array<std::uint64_t, kTombstoneNames.size()>, kGoneOriginNames.size()>,
+               kGoneRequestNames.size()> session_gone_origin{};
+    // Resumes by carrier (kResumeCarrierNames: their sums are ws_resumes and
+    // https_resumes) and the bridge's reason; its silence by reason (said
+    // ones only) and the server's gap by carrier.
+    std::array<std::array<std::uint64_t, kResumeWhyNames.size()>, kResumeCarrierNames.size()> resumes{};
+    std::array<RtcHistogram, kResumeWhyNames.size() - 1> resume_silence_ms{};
+    std::array<RtcHistogram, kResumeCarrierNames.size()> resume_gap_ms{};
+    // Session lifetimes by end reason; single WebSocket carriers by why they
+    // left (kCarrierEndNames); for gone requests that found a tombstone, the
+    // time since that end, by its reason (once per ended session).
+    std::array<RtcHistogram, static_cast<std::size_t>(SessionEnd::count)> session_ms{};
+    std::array<RtcHistogram, kCarrierEndNames.size()> ws_carrier_ms{};
+    std::array<RtcHistogram, static_cast<std::size_t>(SessionEnd::count)> gone_age_ms{};
 };
 
 // One frozen-path check of a carrier socket (TCP_INFO fields). The kernel

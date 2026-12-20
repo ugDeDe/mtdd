@@ -545,6 +545,65 @@ void Session::close_all() {
     }
 }
 
+bool Session::shed(std::size_t max_journal) {
+    if (journal_.size() > max_journal) return false;
+    // Streams the client may still think open: the live ones, and those
+    // whose CLOSE waits in a queue or in a batch about to lose its frames.
+    std::set<std::uint32_t> ids;
+    for (const auto& [id, stream] : streams_) ids.insert(id);
+    for (const auto* queue : {&urgent_down_, &bulk_down_}) {
+        for (const auto& item : *queue) {
+            if (item.type == FrameType::close) ids.insert(item.stream);
+        }
+    }
+    for (const auto& sent : journal_) {
+        const auto bytes = std::span<const std::uint8_t>(sent.bytes);
+        if (bytes.size() < kMessageBatchHeader) continue;
+        const std::size_t pad = (static_cast<std::size_t>(bytes[17]) << 8) | bytes[18];
+        auto frames = bytes.subspan(kMessageBatchHeader, bytes.size() - kMessageBatchHeader - pad);
+        while (!frames.empty()) {
+            FrameView frame;
+            std::size_t used = 0;
+            if (parse_frame(frames, frame, used) != FrameStatus::ok) break;
+            if (frame.type == FrameType::close) ids.insert(frame.stream);
+            frames = frames.subspan(used);
+        }
+    }
+    close_all();
+    streams_ = {};
+    urgent_down_ = {};
+    bulk_down_ = {};
+    downlink_pending_ = 0;
+    early_ = {};
+    early_bytes_ = 0;
+    inflight_ = {};
+    orphans_ = 0;
+    // The same batches, empty: header (seq and the ack it carried), padding.
+    journal_bytes_ = 0;
+    for (auto& sent : journal_) {
+        std::vector<std::uint8_t> empty(sent.bytes.begin(), sent.bytes.begin() + 17);
+        empty.reserve(kMessageBatchHeader + padding_for(kMessageBatchHeader, limits_.pad_bucket_max));
+        empty.push_back(0);
+        empty.push_back(0);
+        pad_message(empty, 0, 17, limits_.pad_bucket_max);
+        sent.bytes = std::move(empty);
+        sent.carrier = 0;
+        sent.orphaned = false;
+        journal_bytes_ += sent.bytes.size();
+    }
+    for (const auto id : ids) queue_frame(FrameType::close, id, {});
+    while (has_downlink()) journal_message();
+    // A replayed uplink batch names recent streams only.
+    constexpr std::size_t kKeepTombstones = 256;
+    const std::size_t keep = std::max(kKeepTombstones, ids.size());
+    while (closed_order_.size() > keep) {
+        closed_.erase(closed_order_.front());
+        closed_order_.pop_front();
+    }
+    closed_order_.shrink_to_fit();
+    return true;
+}
+
 void Session::remember_closed(std::uint32_t stream) {
     if (closed_.insert(stream).second) closed_order_.push_back(stream);
     while (closed_order_.size() > limits_.tombstones) {

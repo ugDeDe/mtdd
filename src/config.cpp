@@ -438,6 +438,37 @@ std::uint64_t default_global_buffer_bytes(std::uint64_t memory_bytes) {
     return std::clamp<std::uint64_t>(memory_bytes / 4, 64ULL << 20, kMaxGlobalBufferBytes);
 }
 
+std::uint16_t web_node_id_from(std::string_view identity) {
+    // FNV-1a under a label: an application-specific value, never the machine
+    // id itself (which systemd asks to keep private).
+    std::uint32_t hash = 2166136261U;
+    const auto mix = [&hash](std::string_view text) {
+        for (const char c : text) {
+            hash ^= static_cast<unsigned char>(c);
+            hash *= 16777619U;
+        }
+    };
+    mix("mtdd-web-node-id\n");
+    mix(identity);
+    return static_cast<std::uint16_t>(1U + hash % 65535U);
+}
+
+std::uint16_t default_web_node_id(const std::filesystem::path& root) {
+    for (const char* name : {"etc/machine-id", "var/lib/dbus/machine-id"}) {
+        std::ifstream file(root / name);
+        std::string line;
+        if (!file || !std::getline(file, line)) continue;
+        const auto first = line.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos) continue;
+        line = line.substr(first, line.find_last_not_of(" \t\r\n") - first + 1);
+        // systemd's placeholder before the first boot completes.
+        if (line != "uninitialized") return web_node_id_from(line);
+    }
+    std::array<char, 256> host{};
+    if (::gethostname(host.data(), host.size() - 1) == 0 && host[0] != '\0') return web_node_id_from(host.data());
+    return web_node_id_from({});
+}
+
 namespace {
 
 bool web_base_path(const std::string& path) {
@@ -499,10 +530,12 @@ void parse_web(const nlohmann::json& value, Config& config, const std::filesyste
     if (!value.is_object()) throw std::invalid_argument("web must be an object");
     const std::set<std::string> allowed{
         "enabled", "listen", "trusted_proxies", "hosts", "base_path", "carrier", "carriers", "http2", "users", "decoy",
-        "token_key_path", "tls_cert_path", "tls_key_path", "long_poll_seconds", "reconnect_grace_seconds", "batch_bytes",
+        "token_key_path", "tls_cert_path", "tls_key_path", "long_poll_seconds", "reconnect_grace_seconds", "idle_grace_seconds",
+        "batch_bytes",
+        "tls_session_tickets",
         "max_sessions", "queue_high_water_bytes", "max_sessions_per_user", "max_streams_per_session", "rotate_kib_min", "rotate_kib_max",
         "rotate_seconds_min", "rotate_seconds_max", "pad_bucket_max_bytes", "coalesce_ms", "stall_seconds",
-        "stall_rotate_seconds_min", "stall_rotate_seconds_max", "stripes", "stripe_kib_min", "stripe_kib_max",
+        "stall_rotate_seconds_min", "stall_rotate_seconds_max", "stripes", "stripe_kib_min", "stripe_kib_max", "node_id",
         "stripe_resend_ms", "rtc_listen", "rtc_public_ip", "rtc_delay_seconds", "rtc_probe_ms",
         "rtc_standby_seconds", "rtc_retry_seconds", "rtc_return_seconds", "rtc_attempts", "rtc_buffer_kib", "max_rtc_associations",
         "max_rtc_associations_per_user"};
@@ -578,13 +611,20 @@ void parse_web(const nlohmann::json& value, Config& config, const std::filesyste
     if (value.contains("tls_key_path")) web.tls_key_path = resolve(base, text(value, "tls_key_path", ""));
     if (web.tls_cert_path.empty() != web.tls_key_path.empty())
         throw std::invalid_argument("web.tls_cert_path and web.tls_key_path go together");
+    // Only the native TLS front issues tickets; elsewhere the key is inert.
+    web.tls_session_tickets = boolean(value, "tls_session_tickets", true);
     web.long_poll = std::chrono::seconds(number(value, "long_poll_seconds", 25, 5, 60));
     web.reconnect_grace = std::chrono::seconds(number(value, "reconnect_grace_seconds", 120, 10, 3600));
+    web.idle_grace = std::chrono::seconds(number(value, "idle_grace_seconds", 0, 0, 86400));
+    if (web.idle_grace.count() != 0 && web.idle_grace <= web.reconnect_grace)
+        throw std::invalid_argument("web.idle_grace_seconds must be 0 or more than web.reconnect_grace_seconds");
     web.batch_bytes = number(value, "batch_bytes", 2U << 20, 64U * 1024U, 2U << 20);
     web.max_sessions = number(value, "max_sessions", 0, 0, 1000000);
     web.queue_high_water_bytes = number(value, "queue_high_water_bytes", 0, 0, kMaxGlobalBufferBytes);
     web.max_sessions_per_user = number(value, "max_sessions_per_user", 0, 0, 1000000);
     web.max_streams_per_session = number(value, "max_streams_per_session", 64, 1, 1024);
+    web.node_id = value.contains("node_id") ? static_cast<std::uint16_t>(number(value, "node_id", 1, 1, 65535))
+                                            : default_web_node_id();
     // A range whose max defaults to its min; 0 is off, otherwise at least `floor`.
     const auto range = [&](const char* min_key, const char* max_key, std::uint64_t floor, std::uint64_t ceiling,
                            std::uint64_t default_min, std::uint64_t default_max,
@@ -1293,13 +1333,16 @@ nlohmann::json Config::public_view() const {
           {"token_key_path", web.token_key_path.string()},
           {"tls_cert_path", web.tls_cert_path.string()},
           {"tls_key_path", web.tls_key_path.string()},
+          {"tls_session_tickets", web.tls_session_tickets},
           {"long_poll_seconds", web.long_poll.count()},
           {"reconnect_grace_seconds", web.reconnect_grace.count()},
+          {"idle_grace_seconds", web.idle_grace.count()},
           {"batch_bytes", web.batch_bytes},
           {"max_sessions", web.max_sessions},
           {"queue_high_water_bytes", web.queue_high_water_bytes},
           {"max_sessions_per_user", web.max_sessions_per_user},
           {"max_streams_per_session", web.max_streams_per_session},
+          {"node_id", web.node_id},
           {"rotate_kib_min", web.rotate_kib_min},
           {"rotate_kib_max", web.rotate_kib_max},
           {"rotate_seconds_min", web.rotate_seconds_min.count()},

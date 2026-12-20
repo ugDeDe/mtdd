@@ -522,9 +522,13 @@ void Runtime::Impl::finish_direct_eof(Time now) {
         const bool drained = (!client.out || client.out->empty()) &&
                              client.s2c_wire.empty() && client.c2s.empty() &&
                              !client.direct_backlog();
-        if (drained || client.close_requested ||
-            now >= client.direct().eof_at + config_.shutdown_timeout) {
-            close_client(token);
+        if (client.close_requested) {
+            close_client(token);  // keeps the reason of whoever requested it
+        } else if (drained || now >= client.direct().eof_at + config_.shutdown_timeout) {
+            // The DC ended the session (its FIN), as RPC_CLOSE_CONN does on
+            // the ME route. Its tail was not cut: this waited for the
+            // client's queue to drain, up to shutdown_timeout.
+            close_client(token, control::RelayCloseReason::remote_close);
         } else {
             remaining.push_back(token);
         }

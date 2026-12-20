@@ -448,6 +448,12 @@ int serve(const mtdd::Config& config, const std::filesystem::path& config_path) 
             out.stripe_sockets = c.stripe_sockets;
             out.stripe_retired = c.stripe_retired;
             out.stripe_frozen = c.stripe_frozen;
+            out.shells_live = c.shells_live;
+            out.shells_entered = c.shells_entered;
+            for (std::size_t i = 0; i < c.shell_returns.size(); ++i)
+                out.shell_returns.emplace_back(mtdd::web::kResumeCarrierNames[i], c.shell_returns[i]);
+            for (std::size_t i = 0; i < c.shell_ends.size(); ++i)
+                out.shell_ends.emplace_back(mtdd::web::kShellEndNames[i], c.shell_ends[i]);
             for (std::size_t i = 0; i < c.session_ends.size(); ++i) {
                 out.session_ends.emplace_back(mtdd::web::kSessionEndNames[i], c.session_ends[i]);
             }
@@ -460,6 +466,38 @@ int serve(const mtdd::Config& config, const std::filesystem::path& config_path) 
             for (std::size_t i = 0; i < c.misses.size(); ++i) {
                 out.local_404_reasons.emplace_back(mtdd::web::kMissNames[i], c.misses[i]);
             }
+            for (std::size_t i = 0; i < c.session_gone_origin.size(); ++i) {
+                for (std::size_t j = 0; j < c.session_gone_origin[i].size(); ++j) {
+                    for (std::size_t k = 0; k < c.session_gone_origin[i][j].size(); ++k) {
+                        if (j == 1 && k == 0) continue;  // another node's session leaves no tombstone here
+                        out.session_gone_origin.push_back({mtdd::web::kGoneRequestNames[i], mtdd::web::kGoneOriginNames[j],
+                                                           mtdd::web::kTombstoneNames[k], c.session_gone_origin[i][j][k]});
+                    }
+                }
+            }
+            for (std::size_t i = 0; i < c.resumes.size(); ++i) {
+                for (std::size_t j = 0; j < c.resumes[i].size(); ++j) {
+                    out.resumes.push_back({mtdd::web::kResumeCarrierNames[i], mtdd::web::kResumeWhyNames[j], c.resumes[i][j]});
+                }
+            }
+            const auto web_histograms = [&out](const char* name, const char* label, const auto& names,
+                                               const auto& bounds, const auto& shapes) {
+                for (std::size_t i = 0; i < shapes.size(); ++i) {
+                    out.histograms.push_back({name, names[i], 1000.0, {bounds.begin(), bounds.end()},
+                                              {shapes[i].counts.begin(), shapes[i].counts.end()}, shapes[i].sum,
+                                              label});
+                }
+            };
+            web_histograms("mtdd_web_session_seconds", "reason", mtdd::web::kSessionEndNames,
+                           mtdd::web::kWebSessionMs, c.session_ms);
+            web_histograms("mtdd_web_ws_carrier_seconds", "reason", mtdd::web::kCarrierEndNames,
+                           mtdd::web::kRtcLifetimeMs, c.ws_carrier_ms);
+            web_histograms("mtdd_web_resume_gap_seconds", "carrier", mtdd::web::kResumeCarrierNames,
+                           mtdd::web::kWebResumeGapMs, c.resume_gap_ms);
+            web_histograms("mtdd_web_resume_silence_seconds", "why", mtdd::web::kResumeWhyNames,
+                           mtdd::web::kRtcSilenceMs, c.resume_silence_ms);
+            web_histograms("mtdd_web_session_gone_age_seconds", "reason", mtdd::web::kSessionEndNames,
+                           mtdd::web::kRtcLifetimeMs, c.gone_age_ms);
             return out;
         });
     }
@@ -503,6 +541,8 @@ int main(int argc, char** argv) {
         const auto config = mtdd::Config::load(args.path);
         if (args.check) {
             std::cout << "configuration valid (syntax and static limits only)\n";
+            // Nodes of a WEB cluster sharing a token key must differ here.
+            if (config.web.enabled) std::cout << "web.node_id " << config.web.node_id << '\n';
             return 0;
         }
         CurlGlobalGuard curl_global;

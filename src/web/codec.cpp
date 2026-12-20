@@ -239,10 +239,12 @@ std::array<std::uint8_t, 32> token_mac(const std::array<std::uint8_t, 32>& key,
 
 }  // namespace
 
-Token TokenSigner::issue(TokenKind kind, std::uint8_t owner, const RandomBytes& random) const {
+Token TokenSigner::issue(TokenKind kind, std::uint8_t owner, const RandomBytes& random, std::uint16_t node) const {
     Token token{};
     token[0] = static_cast<std::uint8_t>(kind);
     token[1] = owner;
+    token[2] = static_cast<std::uint8_t>(node >> 8);
+    token[3] = static_cast<std::uint8_t>(node);
     random(std::span<std::uint8_t>(token).subspan(4, 12));
     const auto mac = token_mac(key_, std::span<const std::uint8_t>(token).first(16));
     std::copy_n(mac.begin(), 16, token.begin() + 16);
@@ -257,7 +259,8 @@ std::optional<TokenInfo> TokenSigner::verify(std::span<const std::uint8_t> token
         token[0] != static_cast<std::uint8_t>(TokenKind::session)) {
         return std::nullopt;
     }
-    return TokenInfo{static_cast<TokenKind>(token[0]), token[1]};
+    return TokenInfo{static_cast<TokenKind>(token[0]), token[1],
+                     static_cast<std::uint16_t>((token[2] << 8) | token[3])};
 }
 
 }  // namespace mtdd::web
