@@ -28,6 +28,7 @@
 // tcp_info from the kernel UAPI header: glibc's <netinet/tcp.h> (2.39, Ubuntu
 // 24.04 / CI) lacks tcpi_notsent_bytes.
 #include <linux/tcp.h>
+#include <linux/tls.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
@@ -52,12 +53,39 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#ifndef SOL_TLS
+#define SOL_TLS 282
+#endif
+
 namespace mtdd::web {
 
 namespace {
 
 using Clock = std::chrono::steady_clock;
 using Bytes = std::vector<std::uint8_t>;
+
+// With plain recv(), kTLS reports non-data records as a read error. Treat
+// close_notify like FIN, but never pass alerts or handshake bytes to the WS parser.
+ssize_t recv_tls(int fd, std::span<std::uint8_t> buffer) {
+    iovec iov{buffer.data(), buffer.size()};
+    alignas(cmsghdr) unsigned char control[CMSG_SPACE(1)];
+    msghdr msg{};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control;
+    msg.msg_controllen = sizeof(control);
+    const auto got = ::recvmsg(fd, &msg, 0);
+    if (got <= 0) return got;
+    const auto* type = CMSG_FIRSTHDR(&msg);
+    if (!(msg.msg_flags & MSG_CTRUNC) && type && type->cmsg_level == SOL_TLS &&
+        type->cmsg_type == TLS_GET_RECORD_TYPE && type->cmsg_len == CMSG_LEN(1)) {
+        constexpr unsigned char application_data = 23, alert = 21, close_notify = 0;
+        if (*CMSG_DATA(type) == application_data) return got;
+        if (*CMSG_DATA(type) == alert && got == 2 && buffer[1] == close_notify) return 0;
+    }
+    errno = EPROTO;
+    return -1;
+}
 
 constexpr std::uint64_t kListenerTag = 1;
 constexpr std::uint64_t kWakeTag = 2;
@@ -457,6 +485,7 @@ struct Loop {
         bool read_eof{false};
         bool h2_more{false};  // H2 has output beyond what `out` took
         bool via_h2{false};   // a stream of an h2 connection (socketpair)
+        bool ktls{false};
         bool ws_h2_live{false};  // counted in websockets_h2_live
         std::unique_ptr<H2> h2;
         std::uint32_t armed{0};
@@ -824,6 +853,7 @@ struct Loop {
         io::Endpoint peer;
         Bytes prefix;  // request bytes another loop already read
         bool native{false};
+        bool ktls{false};   // retained across loop handoffs, unlike the admission count
         bool h2{false};  // ALPN chose h2
         bool via_h2{false};  // one stream of an h2 connection
     };
@@ -858,6 +888,7 @@ struct Loop {
             conn->last_io = now;
             conn->in = std::move(item.prefix);
             conn->via_h2 = item.via_h2;
+            conn->ktls = item.native || item.ktls;
             if (!conn->via_h2) arm_user_timeout(conn->fd.get());
             add(conn->fd.get(), tag(kConnKind, conn->id), EPOLLIN | EPOLLRDHUP);
             conn->armed = EPOLLIN | EPOLLRDHUP;
@@ -884,6 +915,7 @@ struct Loop {
         item.peer = io::Endpoint{conn.peer_ip, conn.peer_port};
         item.prefix = std::move(conn.in);
         item.via_h2 = conn.via_h2;
+        item.ktls = conn.ktls;
         conn.in.clear();
         drop(conn);
         counters.handoffs.fetch_add(1, std::memory_order_relaxed);
@@ -1017,7 +1049,9 @@ struct Loop {
     void read_conn(Conn& conn, Clock::time_point now) {
         auto& chunk = scratch;
         while (conn.in.size() < kMaxConnBuffer) {
-            const ssize_t got = ::recv(conn.fd.get(), chunk.data(), chunk.size(), 0);
+            const ssize_t got = conn.ktls && conn.state == Conn::State::websocket
+                                    ? recv_tls(conn.fd.get(), chunk)
+                                    : ::recv(conn.fd.get(), chunk.data(), chunk.size(), 0);
             if (got > 0) {
                 if (conn.state == Conn::State::head && conn.in.empty()) conn.started = now;
                 conn.in.insert(conn.in.end(), chunk.begin(), chunk.begin() + got);
@@ -1434,6 +1468,7 @@ struct Loop {
     }
 
     void local_404(Conn& conn, bool keep_alive, Miss why = Miss::bad_request) {
+        HttpResponse response;
         if (why == Miss::session_gone) {
             const std::string_view path = conn.request.target;
             GoneRequest kind = GoneRequest::other;
@@ -1443,10 +1478,13 @@ struct Loop {
             else if (conn.request.method == "DELETE" && path.ends_with("/api/v1/session"))
                 kind = GoneRequest::delete_session;
             counters.session_gone[static_cast<std::size_t>(kind)].fetch_add(1, std::memory_order_relaxed);
+            // Only a verified session token can reach this branch. A late
+            // request of a superseded HTTPS run also gets 404, but can recover.
+            if (kind == GoneRequest::up || kind == GoneRequest::down)
+                response.headers.emplace_back("X-Session-Gone", "1");
         }
         counters.local_404.fetch_add(1, std::memory_order_relaxed);
         counters.misses[static_cast<std::size_t>(why)].fetch_add(1, std::memory_order_relaxed);
-        HttpResponse response;
         response.status = 404;
         if (conn.state == Conn::State::head || conn.state == Conn::State::body) {
             // The rest of a refused request (its body) is not read.

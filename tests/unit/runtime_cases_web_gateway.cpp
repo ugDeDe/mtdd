@@ -1245,6 +1245,7 @@ TEST(WebGateway, WebSocketV2SessionReturnsFromHttps) {
     ASSERT_TRUE(send_all(front.fd(), up_wire(1, batch2)));
     ASSERT_TRUE(read_response(front.fd(), late, front.carry()));
     EXPECT_EQ(late.status, 404);
+    EXPECT_FALSE(late.headers.contains("x-session-gone"));
     const Bytes third(300, 0x21);
     ASSERT_TRUE(send_all(back_fd, ws_client_frame(0x2, v2_batch(3, last_seq, frame_bytes(FrameType::data, 5,
                                                                                          stream.next_bytes(third))))));
@@ -1519,6 +1520,11 @@ TEST(WebGateway, WebSocketV2SessionEndsWhenNoSocketReturns) {
     EXPECT_EQ(h.gateway->counters().misses[static_cast<std::size_t>(mtdd::web::Miss::session_gone)], 1U);
     EXPECT_EQ(h.gateway->counters().session_gone[static_cast<std::size_t>(
                   mtdd::web::GoneRequest::ws_4404)], 1U);
+    Response expired;
+    ASSERT_TRUE(front.request("POST", "/api/v1/down", {{"Authorization", "Bearer " + token},
+                              {"X-Carrier", "v2.1"}, {"X-Down-Ack", "0"}}, {}, expired));
+    EXPECT_EQ(expired.status, 404);
+    EXPECT_EQ(expired.headers["x-session-gone"], "1");
     // An older bridge (no "tproxy-gone") gets the plain 404: a 101 would
     // look like a working socket to it and it would retry at once.
     int status = 0;
@@ -1851,7 +1857,7 @@ void run_bridge_under_node(const std::string& carrier, const std::string& bounda
     if (scenario == "resume") {
         EXPECT_EQ(h.gateway->counters().ws_resumes, 1U);
     }
-    if (scenario.starts_with("https-after-ws")) {
+    if (scenario.starts_with("https-after-ws") || scenario == "lost-first-upgrade") {
         EXPECT_EQ(h.gateway->counters().ws_resumes, 0U);
         EXPECT_EQ(h.gateway->counters().https_resumes, 1U);
     }
@@ -2256,6 +2262,10 @@ TEST(WebGateway, BridgeScriptPadsAndCoalesces) { run_bridge_under_node("websocke
 
 TEST(WebGateway, BridgeScriptGoesOnOverHttpsWhenWebSocketsFail) {
     run_bridge_under_node("websocket", "webview", "https-after-ws");
+}
+
+TEST(WebGateway, BridgeScriptRecoversWhenTheFirstUpgradeResponseIsLost) {
+    run_bridge_under_node("websocket", "webview", "lost-first-upgrade");
 }
 
 TEST(WebGateway, BridgeScriptGoesOnOverHttpsWhenFailedSocketsReportOnlyAnError) {

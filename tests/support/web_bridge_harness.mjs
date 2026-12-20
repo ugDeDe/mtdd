@@ -78,7 +78,15 @@ globalThis.WebSocket = class extends RealWebSocket {
     this.handler = null;
     this.carried = 0;  // message bytes both ways
     this.received = 0;  // from the server
-    this.addEventListener('open', () => { carrier = 'websocket'; });
+    this.addEventListener('open', (event) => {
+      carrier = 'websocket';
+      if (scenario === 'lost-first-upgrade') {
+        // The gateway committed the upgrade, but the WebView never saw 101.
+        event.stopImmediatePropagation();
+        this.frozen = true;
+        this.onerror();
+      }
+    });
     this.addEventListener('message', (event) => {
       if (this.frozen || !this.handler) return;
       this.carried += event.data.byteLength;
@@ -194,6 +202,9 @@ const echo = async (expected) => {
   plain = plain.subarray(4 + length);
 };
 await echo(payload);
+if (scenario === 'lost-first-upgrade' && (!v2Requests || sockets.length !== 1)) {
+  fail('expected the first echo on HTTPS v2 after a lost upgrade');
+}
 if (scenario === 'shape') {
   // A short message, then time for the bridge's ACK timer.
   const tiny = crypto.randomBytes(40);

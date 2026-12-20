@@ -63,10 +63,11 @@ struct TlsResponse {
 
 class TlsClient {
 public:
-    TlsClient(std::uint16_t port, const char* sni, const char* alpn = "http/1.1") {
+    TlsClient(std::uint16_t port, const char* sni, const char* alpn = "http/1.1", const Bytes& prefix = {}) {
         ctx_ = SSL_CTX_new(TLS_client_method());
         SSL_CTX_set_min_proto_version(ctx_, TLS1_3_VERSION);
         fd_ = connect_loopback(port);
+        if (!prefix.empty() && !send_all(fd_, prefix)) return;
         ssl_ = SSL_new(ctx_);
         SSL_set_fd(ssl_, fd_);
         if (sni != nullptr) SSL_set_tlsext_host_name(ssl_, sni);
@@ -86,6 +87,7 @@ public:
     TlsClient(const TlsClient&) = delete;
     TlsClient& operator=(const TlsClient&) = delete;
     bool connected() const { return connected_; }
+    bool send_close_notify() { return SSL_shutdown(ssl_) >= 0; }
 
     std::string_view negotiated_alpn() const {
         const unsigned char* protocol = nullptr;
@@ -110,6 +112,10 @@ public:
     }
 
     bool read_exact(std::span<std::uint8_t> bytes) {
+        const auto buffered = std::min(bytes.size(), carry_.size());
+        std::copy_n(carry_.begin(), buffered, bytes.begin());
+        carry_.erase(carry_.begin(), carry_.begin() + static_cast<std::ptrdiff_t>(buffered));
+        bytes = bytes.subspan(buffered);
         while (!bytes.empty()) {
             std::size_t count = 0;
             if (SSL_read_ex(ssl_, bytes.data(), bytes.size(), &count) != 1 || count == 0) return false;
@@ -190,6 +196,7 @@ struct TlsHarness {
     std::uint8_t modes;
     // hello_pace_burst for the test (0 = off).
     std::uint32_t pace_burst{0};
+    bool proxy_protocol{false};
     Daemon daemon{1, true, [this](mtdd::Config& config) {
                       config.direct_fallback_enabled = true;
                       config.direct_fallback_dcs = {2};
@@ -206,6 +213,8 @@ struct TlsHarness {
                       config.web.tls_cert_path = cert;
                       config.web.tls_key_path = key;
                       config.web.http2 = true;
+                      config.proxy_protocol = proxy_protocol;
+                      if (proxy_protocol) config.web.reconnect_grace = 1s;
                       config.hello_pace_burst = pace_burst;
                       config.hello_pace_refill = std::chrono::seconds(30);
                       config.hello_pace_wait_max = std::chrono::milliseconds(400);
@@ -213,8 +222,9 @@ struct TlsHarness {
     std::unique_ptr<mtdd::web::Gateway> gateway;
     bool active{false};
 
-    explicit TlsHarness(std::uint8_t modes_in = mtdd::kModeEe | mtdd::kModeWeb, std::uint32_t pace = 0)
-        : modes(modes_in), pace_burst(pace) {
+    explicit TlsHarness(std::uint8_t modes_in = mtdd::kModeEe | mtdd::kModeWeb, std::uint32_t pace = 0,
+                        bool proxy = false)
+        : modes(modes_in), pace_burst(pace), proxy_protocol(proxy) {
         EXPECT_TRUE(daemon.services.add_user("alice", std::string(kSecretHex)));
         EXPECT_TRUE(wait_for([&] { return daemon.services.metadata->snapshot() != nullptr; }, 3s));
         mtdd::Config config = daemon.services.config;
@@ -286,6 +296,49 @@ TEST(WebTls, BridgeAndSessionThroughKernelTls) {
     TlsResponse site;
     (void)client.request("GET", "/robots.txt", {}, {}, site);
     EXPECT_TRUE(wait_for([&] { return h.site.accepted() >= 1; }, 3000ms));
+}
+
+TEST(WebTls, ProxyV2WebSocketCloseNotifyIsNotAReadError) {
+    if (!mtdd::detail::ktls_supported()) GTEST_SKIP() << "kernel TLS unavailable (modprobe tls)";
+    TlsHarness h(mtdd::kModeWeb, 0, true);
+    ASSERT_TRUE(h.active);
+    const auto header = mtdd::protocol::encode_proxy_v2(mtdd::protocol::Endpoint::v4({192, 0, 2, 31}, 43210),
+                                                        mtdd::protocol::Endpoint::v4({192, 0, 2, 32}, 443));
+    TlsClient client(h.daemon.port(), kTlsHost, "http/1.1", header);
+    ASSERT_TRUE(client.connected());
+    TlsResponse page, created, upgraded;
+    ASSERT_TRUE(client.request("GET", "/?bridge=" + dd_capability(), {}, {}, page));
+    const std::string html(page.body.begin(), page.body.end());
+    std::smatch match;
+    ASSERT_TRUE(std::regex_search(html, match, std::regex("bootstrap:\"([A-Za-z0-9_-]{43})\"")));
+    ASSERT_TRUE(client.request("POST", "/api/v1/session", {{"Authorization", "Bearer " + match[1].str()}},
+                               frame_of(mtdd::web::FrameType::hello, 0, Bytes{1}), created));
+    ASSERT_EQ(created.status, 200);
+    const auto protocol = "tproxy-v2." + created.headers.at("x-session-token") + ".0";
+    ASSERT_TRUE(client.request("GET", "/api/v1/ws", {{"Upgrade", "websocket"}, {"Connection", "Upgrade"},
+                                {"Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="}, {"Sec-WebSocket-Version", "13"},
+                                {"Sec-WebSocket-Protocol", protocol}}, {}, upgraded));
+    ASSERT_EQ(upgraded.status, 101);
+    // Both application data (the initial ACK and a pong) and TLS alerts
+    // must be handled correctly after the upgrade.
+    std::array<std::uint8_t, 2> head{};
+    ASSERT_TRUE(client.read_exact(head));
+    ASSERT_EQ(head[0], 0x82);
+    ASSERT_LT(head[1], 126);
+    Bytes ack(head[1]);
+    ASSERT_TRUE(client.read_exact(ack));
+    ASSERT_TRUE(client.write_all(Bytes{0x89, 0x80, 1, 2, 3, 4}));
+    ASSERT_TRUE(client.read_exact(head));
+    ASSERT_EQ(head[0], 0x8a);
+    ASSERT_TRUE(client.send_close_notify());
+    using End = mtdd::web::SessionEnd;
+    ASSERT_TRUE(wait_for([&] {
+        const auto ends = h.gateway->counters().session_ends;
+        return ends[static_cast<std::size_t>(End::ws_closed)] + ends[static_cast<std::size_t>(End::ws_error)] == 1;
+    }, 5000ms));
+    const auto counters = h.gateway->counters();
+    EXPECT_EQ(counters.session_ends[static_cast<std::size_t>(End::ws_closed)], 1U);
+    EXPECT_EQ(counters.ws_errors[static_cast<std::size_t>(mtdd::web::WsError::read)], 0U);
 }
 
 TEST(WebTls, AcmeAndForeignNamesStillGoToMasking) {

@@ -175,6 +175,68 @@ test('successful rotation replays only unacknowledged uplink and takes ownership
   assert.equal(old.sent.length, 2);
 });
 
+test('one missed heartbeat starts a parallel resume before the silence timeout', async () => {
+  const b = await bridge();
+  const old = b.sockets[0];
+  old.open();
+  old.receive(batch(1));
+  await b.clock.advance(34000);
+  assert.equal(b.sockets.length, 1);
+  await b.clock.advance(1500);
+  assert.equal(b.sockets.length, 2);
+  const next = b.sockets[1];
+  assert.match(next.protocols[0], /\.1$/, 'resume, not a planned rotation');
+  assert.equal(old.closed, false);
+  b.send(frame(2, [10]));
+  assert.equal(sequence(old.sent.at(-1)), 1);
+  next.open();
+  assert.equal(old.closed, true);
+  assert.deepEqual(next.sent.map(sequence), [1]);
+  assert.equal(failed(b), false);
+});
+
+test('a late heartbeat keeps the original socket usable if the parallel resume fails', async () => {
+  const b = await bridge();
+  const original = b.sockets[0];
+  original.open();
+  await b.clock.advance(36000);
+  assert.equal(b.sockets.length, 2);
+  original.receive(ack(0));
+  b.sockets[1].close();
+  for (let i = 0; i < 3; i++) {
+    await b.clock.advance(25000);
+    original.receive(ack(0));
+  }
+  assert.equal(b.sockets.length, 2);
+  assert.equal(original.closed, false);
+  b.send(frame(2, [22]));
+  assert.equal(sequence(original.sent.at(-1)), 1);
+});
+
+test('a failed parallel resume cannot postpone the hard silence watchdog', async () => {
+  const b = await bridge();
+  b.sockets[0].open();
+  await b.clock.advance(59000);
+  assert.equal(b.sockets.length, 2);
+  assert.ok(b.sockets[1].closed);
+  assert.equal(b.sockets[0].closed, false);
+  await b.clock.advance(2000);
+  assert.ok(b.sockets[0].closed);
+  assert.equal(b.sockets.length, 3);
+});
+
+test('a replaced WebView socket that never emits close leaves no watchdog behind', async () => {
+  const b = await bridge();
+  const old = b.sockets[0];
+  old.open();
+  old.onclose = null;
+  await b.clock.advance(35500);
+  b.sockets[1].open();
+  b.send(JSON.stringify({ t: 'close' }));
+  await b.clock.advance(1000);
+  assert.equal(b.clock.timers.size, 0);
+});
+
 test('a frozen positive bufferedAmount is abandoned within the stall budget', async () => {
   const b = await bridge();
   const old = b.sockets[0];
@@ -250,7 +312,21 @@ test('closing the app during rotation closes the candidate too', async () => {
   await b.clock.advance(1000);
   b.send(JSON.stringify({ t: 'close' }));
   assert.ok(b.sockets.every(s => s.closed));
+  assert.equal(b.requests.filter(r => r.init.method === 'DELETE').length, 1);
 });
+
+for (const sp of [[0, 0, 0, 0], [2, 64, 128, 2000]]) {
+  test(`server close 4404 stops recovery without deleting a gone session (stripes ${sp[0]})`, async () => {
+    const b = await bridge({ hv: 3, sp });
+    const ws = b.sockets[0];
+    ws.open();
+    ws.onclose({ code: 4404 });
+    await b.clock.advance(60000);
+    assert.ok(failed(b));
+    assert.equal(b.requests.length, 1, 'only the session create');
+    assert.equal(b.sockets.length, sp[0] || 1);
+  });
+}
 
 test('session-body timeout retries the identical bootstrap and HELLO', async () => {
   let attempts = 0;
@@ -346,7 +422,12 @@ test('a lost socket that carried data comes back at once', async () => {
   b.sockets[1].open();
   b.send(frame(2, [20]));
   b.sockets[1].receive(ack(2));
-  await b.clock.advance(70000);
+  // Keep the connection alive so the explicit close below, not the
+  // silence watchdog, triggers the second reconnect.
+  for (let i = 0; i < 3; ++i) {
+    await b.clock.advance(23000);
+    b.sockets[1].receive(ack(2));
+  }
   b.sockets[1].close();
   await b.clock.advance(250);
   assert.equal(b.sockets.length, 3);
@@ -402,6 +483,39 @@ const httpsServer = firstDown => (url, init, requests, clock) => {
   }
   return new Promise(resolve => clock.add(() => resolve(response({}, framed([ack(0)]))), 25000));
 };
+
+test('a lost first upgrade stays on v2 and can return from HTTPS', async () => {
+  const b = await bridge({ hv: 3 }, httpsServer(null));
+  b.send(frame(2, [10]));
+  b.sockets[0].onerror();
+  await settle();
+  const up = b.requests.find(r => r.url.endsWith('/up'));
+  assert.equal(up.init.headers['X-Carrier'], 'v2.1');
+  assert.equal(sequence(unframed(up.init.body)[0]), 1);
+  await b.clock.advance(30000);
+  assert.equal(b.sockets.length, 2);
+  const back = b.sockets[1];
+  back.open();
+  b.send(frame(2, [20]));
+  assert.deepEqual(back.sent.map(sequence), [2]);
+  assert.equal(failed(b), false);
+});
+
+test('an established WebSocket reporting only an error resumes without the silence timeout', async () => {
+  const b = await bridge({ hv: 3 });
+  const first = b.sockets[0];
+  first.open();
+  b.send(frame(2, [10]));
+  first.onerror();
+  await b.clock.advance(300);
+  assert.equal(first.closed, true);
+  assert.equal(b.sockets.length, 2);
+  b.sockets[1].open();
+  first.onclose({ code: 1006 });
+  await b.clock.advance(500);
+  assert.equal(b.sockets.length, 2);
+  assert.deepEqual(b.sockets[1].sent.map(sequence), [1]);
+});
 
 test('WebSockets that keep failing hand the session to HTTPS where it stands', async () => {
   const b = await bridge({ hv: 3 }, httpsServer([batch(1), batch(2, 1)]));
@@ -476,6 +590,88 @@ test('a WebSocket tried from HTTPS takes the session back and ends the run', asy
   assert.deepEqual(back.sent.filter(m => new DataView(m).getUint8(0) === 1).map(sequence).slice(-1), [2],
     'new batches go over the socket');
   assert.equal(failed(b), false);
+});
+
+test('a late HTTPS rejection before WebSocket open preserves the session and pending batch', async () => {
+  const b = await bridge({ hv: 3 }, url => {
+    if (url.endsWith('/up')) return response({}, undefined, 404);
+  });
+  await onHttps(b);
+  await b.clock.advance(30000);
+  const back = b.sockets.at(-1);
+  b.send(frame(2, [30]));
+  await settle();
+  assert.equal(failed(b), false);
+  back.open();
+  back.receive(ack(1));
+  b.send(frame(2, [40]));
+  assert.deepEqual(back.sent.map(sequence), [1, 2]);
+  assert.ok(!b.requests.some(r => r.init.method === 'DELETE'));
+});
+
+for (const order of ['before', 'after']) {
+  test(`lost upgrade response: HTTPS rejection ${order} probe failure restarts one run`, async () => {
+    let rejectPoll;
+    const server = httpsServer(null);
+    const b = await bridge({ hv: 3 }, (url, init, ...args) => {
+      if (url.endsWith('/down') && init.headers['X-Carrier'] === 'v2.1') {
+        return new Promise(resolve => { rejectPoll = () => resolve(response({}, undefined, 404)); });
+      }
+      return server(url, init, ...args);
+    });
+    await onHttps(b);
+    await b.clock.advance(30000);
+    const back = b.sockets.at(-1);
+    if (order === 'after') back.close();
+    rejectPoll();
+    await settle();
+    if (order === 'before') back.close();
+    await settle();
+    assert.equal(failed(b), false);
+    assert.deepEqual(b.requests.filter(r => r.url.endsWith('/down')).map(r => r.init.headers['X-Carrier']),
+      ['v2.1', 'v2.2']);
+    b.send(frame(2, [42]));
+    await settle();
+    assert.equal(b.requests.at(-1).init.headers['X-Carrier'], 'v2.2');
+  });
+}
+
+test('a gone session without a WebSocket probe still fails immediately', async () => {
+  const b = await bridge({ hv: 3 }, url => {
+    if (url.endsWith('/down')) return response({}, undefined, 404);
+  });
+  await onHttps(b);
+  assert.equal(failed(b), true);
+  assert.equal(b.requests.filter(r => r.url.endsWith('/down')).length, 1);
+});
+
+test('a confirmed expired session during a probe is neither reclaimed nor deleted', async () => {
+  const b = await bridge({ hv: 3 }, url => {
+    if (url.endsWith('/up')) return response({ 'X-Session-Gone': '1' }, undefined, 404);
+  });
+  await onHttps(b);
+  await b.clock.advance(30000);
+  b.send(frame(2, [10]));
+  await b.clock.advance(15000);
+  assert.equal(failed(b), true);
+  assert.ok(b.sockets.at(-1).closed);
+  assert.ok(!b.requests.some(r => r.init.method === 'DELETE' || r.init.headers['X-Carrier'] === 'v2.2'));
+});
+
+test('a successful HTTPS request after a failed probe rules out a lost upgrade', async () => {
+  let uploads = 0;
+  const b = await bridge({ hv: 3 }, url => {
+    if (url.endsWith('/up')) return ++uploads === 1 ? response({}, framed([ack(1)])) : response({}, undefined, 404);
+  });
+  await onHttps(b);
+  await b.clock.advance(30000);
+  b.sockets.at(-1).close();
+  b.send(frame(2, [10]));
+  await settle();
+  b.send(frame(2, [20]));
+  await settle();
+  assert.equal(failed(b), true);
+  assert.equal(uploads, 2);
 });
 
 test('tries from HTTPS that fail wait longer each time and HTTPS carries on', async () => {

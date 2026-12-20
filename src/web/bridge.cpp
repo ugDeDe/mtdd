@@ -40,7 +40,11 @@ const MAX_PAYLOAD=1048576,MAX_BATCH=1048576,MAX_QUEUED=32*1048576,MAX_SENT=16*10
  const HTTPS_FALLBACK=CFG.hf!==0,RTC_FALLBACK=!!CFG.rtc&&CFG.rtc[5]===1;
  const rtcWanted=()=>rtcAvailable&&(!RTC_FALLBACK||S.tcpTrouble);
  const rtcDueAt=()=>Date.now()+(RTC_FALLBACK?0:CFG.rtc[0]);
- const noWebSocket=()=>{if(HTTPS_FALLBACK)startHttps();else reconnect();};
+ // A missing first 101 does not mean the server never accepted the socket.
+ // Stay on the same sequence space and allow a later WebSocket probe.
+ const noWebSocket=()=>{
+  if(!HTTPS_FALLBACK)reconnect();else if(CFG.hv)startHttpsV2();else startHttps();
+ };
  // Offered WebRTC, the bridge tells the server whether this document has the
  // API and, with a trailing 'l', that it runs framed by Desktop's loopback page.
  // After the bridge left a channel, the next socket also says why and how
@@ -82,6 +86,7 @@ const STRIPE=!!(CFG.sp&&CFG.sp[0]>=2),CHUNK=4096;
   try{fetch(api('session'),Object.assign({},OPTS,{method:'DELETE',headers:{Authorization:'Bearer '+t},keepalive:true})).catch(()=>{})}catch(e){}}
 };
 const fail=()=>{if(S.closed)return;S.closed=true;control({t:'status',state:'failed'});teardown();};
+const sessionGone=()=>{S.token=null;fail();}; // the server confirmed there is nothing to DELETE
 // Splits a batch into whole frames; false when it is malformed.
 const split=(buf,each)=>{
  const v=new DataView(buf);let p=0;
@@ -123,7 +128,7 @@ const enqueue=buf=>{
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 // One carrier request with bounded retries: network errors and 408/429/
 // 502/503/504 are retried with backoff inside a 90 s budget, honouring
-// Retry-After; any other status ends the session. The attempt's timer also
+// Retry-After; any other failure is passed to the carrier. The timer also
 // covers the body (a path can freeze after the headers) and never runs past
 // the budget. `stop` (an AbortSignal) ends it early. Resolves to {r, body}.
 const request=async(path,init,ok,timeoutMs,stop)=>{
@@ -146,8 +151,12 @@ const request=async(path,init,ok,timeoutMs,stop)=>{
    r=await settled(fetch(api(path),Object.assign({},OPTS,init,{signal:ctl.signal})));
    if(ok.includes(r.status))body=await settled(r.arrayBuffer());
   }catch(e){r=null;}finally{clearTimeout(timer);if(stop)stop.removeEventListener('abort',halt);}
+  if(stop&&stop.aborted)throw new Error('closed');
   if(r&&ok.includes(r.status))return{r,body};
-  if(r&&![408,429,502,503,504].includes(r.status))throw new Error('status '+r.status);
+  if(r&&r.status===404&&(path==='up'||path==='down')&&r.headers.get('X-Session-Gone')==='1'){
+   sessionGone();throw new Error('session gone');
+  }
+  if(r&&![408,429,502,503,504].includes(r.status))throw Object.assign(new Error('status '+r.status),{status:r.status});
   let wait=delay;
   if(r){const after=Number(r.headers.get('Retry-After'));if(after>0)wait=Math.min(after*1000,5000);}
   if(Date.now()+wait>deadline)throw new Error('timeout');
@@ -286,15 +295,6 @@ const reconnect=()=>{
 // or a return that does not last PROBE_PROOF, up to 10 min). Once open it
 // takes the session over, as a rotation does, and the HTTPS run ends.
 const UP_BODY=1048576,PROBE_MIN=30000,PROBE_MAX=600000,PROBE_PROOF=120000;
-const probeLater=failed=>{
- if(failed)S.probeDelay=Math.min(S.probeDelay*2,PROBE_MAX);
- clearTimeout(S.probeTimer);
- S.probeTimer=setTimeout(()=>{
-  S.probeTimer=0;
-  if(!S.http||S.closed)return;
-  if(S.next||S.rtcStop)probeLater(false);else startWs(2);
- },draw(S.probeDelay*3/4,S.probeDelay));
-};
 const framed=list=>{
  let n=0;for(const b of list)n+=4+b.byteLength;
  const out=new Uint8Array(n),v=new DataView(out.buffer);let o=0;
@@ -326,6 +326,38 @@ const startHttpsV2=()=>{
  let tick=0;
  const end=()=>{S.http=false;S.httpStop=null;clearTimeout(S.probeTimer);S.probeTimer=0;clearInterval(tick);run.abort();};
  S.httpStop=()=>{if(S.rtcStop)S.rtcStop();end();};
+ // The server ends this run before the browser sees the upgrade. A late
+ // /up or /down can therefore get 404 before onopen. Keep the queue for
+ // the socket; if the upgrade response was lost, reclaim it with a new run.
+ let probe=0,confirmed=0,rejected=false;
+ const transfer=async(path,init,timeout)=>{
+  // Only a request started after a failed probe can prove this run still
+  // works. A parked poll released by the upgrade also returns 200.
+  const check=S.next?0:probe;
+  const reply=await request(path,init,[200],timeout,stop);
+  confirmed=Math.max(confirmed,check);
+  return reply;
+ };
+ const renew=()=>{S.httpStop();startHttpsV2();};
+ const httpError=e=>{
+  if(stop.aborted||S.closed)return;
+  if(e.status!==404||probe===confirmed){fail();return;}
+  rejected=true;
+  if(!S.next)renew();
+ };
+ const probeLater=()=>{
+  clearTimeout(S.probeTimer);
+  S.probeTimer=setTimeout(()=>{
+   S.probeTimer=0;
+   if(stop.aborted||S.closed)return;
+   if(S.next||S.rtcStop){probeLater();return;}
+   ++probe;
+   startWs(2,()=>{
+    S.probeDelay=Math.min(S.probeDelay*2,PROBE_MAX);
+    if(rejected)renew();else probeLater();
+   });
+  },draw(S.probeDelay*3/4,S.probeDelay));
+ };
  const auth={Authorization:'Bearer '+S.token,'X-Carrier':'v2.'+(++S.httpRun)};
  // Back from a channel: why the bridge left it.
  if(S.rtcEnd){auth['X-Rtc-End']=S.rtcEnd[0]+'.'+Math.min(999,S.rtcEnd[1]);S.rtcEnd=null;}
@@ -345,32 +377,32 @@ const startHttpsV2=()=>{
  }
  let busy=false;
  pump=async()=>{
-  if(busy||S.closed||stop.aborted)return;busy=true;
+  if(busy||S.closed||stop.aborted||rejected)return;busy=true;
   try{
-   while(!S.closed&&!stop.aborted&&(S.sent.length||S.queue.length)){
+   while(!S.closed&&!stop.aborted&&!rejected&&(S.sent.length||S.queue.length)){
     if(!S.sent.length){const buf=batchOf(takeBatch());S.sent.push({seq:S.upSeq,buf,at:Date.now()});S.sentBytes+=buf.byteLength;}
     let n=0,k=0;
     while(k<S.sent.length&&(k===0||n+S.sent[k].buf.byteLength<=UP_BODY)){n+=S.sent[k].buf.byteLength;k++;}
     const last=S.sent[k-1].seq;
-    const{body}=await request('up',{method:'POST',body:framed(S.sent.slice(0,k).map(m=>m.buf)),
-     headers:Object.assign({'Content-Type':'application/octet-stream'},auth)},[200],15000+n/32,stop);
+    const{body}=await transfer('up',{method:'POST',body:framed(S.sent.slice(0,k).map(m=>m.buf)),
+     headers:Object.assign({'Content-Type':'application/octet-stream'},auth)},15000+n/32);
     take(body);
     // The server acknowledges whatever it took.
     if(!S.closed&&!stop.aborted&&S.sent.length&&S.sent[0].seq<=last){fail();return;}
    }
-  }catch(e){if(!stop.aborted)fail();}finally{busy=false;}
+  }catch(e){httpError(e);}finally{busy=false;}
   if(S.queue.length&&!S.closed)pump();
  };
  (async()=>{
-  while(!S.closed&&!stop.aborted){
+  while(!S.closed&&!stop.aborted&&!rejected){
    try{
-    const{body}=await request('down',{method:'POST',headers:Object.assign({'X-Down-Ack':String(S.downSeq)},auth)},
-     [200],CFG.poll*1000+15000,stop);
+    const{body}=await transfer('down',{method:'POST',headers:Object.assign({'X-Down-Ack':String(S.downSeq)},auth)},
+     CFG.poll*1000+15000);
     take(body);
-   }catch(e){if(!stop.aborted)fail();return;}
+   }catch(e){httpError(e);return;}
   }
  })();
- probeLater(false);
+ probeLater();
  pump();
 };
  // WebRTC DataChannel (CFG.rtc), set up by the session's carrier `from`: a
@@ -490,9 +522,9 @@ const startHttpsV2=()=>{
    }catch(e){lost();}
   })();
  };
- // kind: 0 the session's carrier, 1 a planned rotation, 2 back from HTTPS;
- // the last two take over once open.
- const startWs=kind=>{
+ // kind: 0 the session's carrier, 1 a planned rotation, 2 back from HTTPS,
+ // 3 a silent path. A candidate takes over only once open.
+ const startWs=(kind,probeFailed)=>{
   const rotating=kind===1,candidate=kind>0;
   let opened=false,ended=false,standby=false,ws,ackTimer=null,pumpTimer=0,watch=null,lastRx=0,lastIo=0,born=0,bytes=0,dueAt=0,busyAt=0;
   let rtcDue=0,buffered=0,handed=0;
@@ -502,7 +534,12 @@ const startHttpsV2=()=>{
  const limitMs=Math.min(CFG.rot[3]?draw(CFG.rot[2],CFG.rot[3])*1000:Infinity,
   S.stalled&&CFG.sr&&CFG.sr[1]?draw(CFG.sr[0],CFG.sr[1])*1000:Infinity);
  try{ws=new WebSocket('wss://'+location.host+api('ws'),['tproxy-v2.'+S.token+'.'+S.downSeq+(rotating?'.r':''),'tproxy-gone'].concat(rtcSay()));}
-  catch(e){if(kind===2)probeLater(true);if(candidate)return;if(S.wsOpened)reconnect();else noWebSocket();return;}
+  catch(e){
+   if(kind===2)probeFailed();
+   else if(candidate)S.rotateAfter=Date.now()+30000;
+   else if(S.wsOpened)reconnect();else noWebSocket();
+   return;
+  }
  ws.binaryType='arraybuffer';
  if(candidate)S.next=ws;else S.ws=ws;
  const io=n=>{bytes+=n;lastIo=Date.now();};
@@ -562,7 +599,7 @@ const startHttpsV2=()=>{
   if(S.downSeq>announced){S.ackedDown=-1;ackSoon();}
   watch=setInterval(()=>{
    const now=Date.now();
-   if(S.ws!==ws)return;
+   if(S.ws!==ws){clearInterval(watch);return;}
    // A browser buffer that drains is a moving path; one that only holds
    // bytes is not (a frozen path keeps bufferedAmount above 0 forever).
    const held=ws.bufferedAmount;
@@ -575,7 +612,11 @@ const startHttpsV2=()=>{
    }
    if(rtcAvailable&&rtcDue&&!S.rtcStop&&!S.next&&now>=Math.max(rtcDue,S.rtcAfter)&&
       S.rtcAttempts<CFG.rtc[3]){startRtc(host);return;}
-   if(!S.rtcStop&&rotateDue(now))startWs(1);
+   // A reset on the server need not reach the WebView. After a missed
+   // heartbeat try a resume alongside the old socket, keeping it usable
+   // until the replacement opens or the hard silence watchdog fires.
+   if(!S.rtcStop&&!S.next&&now>=S.rotateAfter&&now-lastRx>(CFG.poll+10)*1000)startWs(3);
+   else if(!S.rtcStop&&rotateDue(now))startWs(1);
   },250);
   pump();
  };
@@ -585,20 +626,20 @@ const startHttpsV2=()=>{
   if(receive(ev.data,{now:sendAck,soon:ackSoon},()=>{})&&!rtcDue&&rtcWanted())rtcDue=rtcDueAt();
  };
  ws.onmessage=ev=>{if(!standby)consume(ev);};
- // Some WebSocket implementations report a connection that never opened
- // with an error alone, without a close: that ends the socket as well.
- ws.onerror=()=>{if(!opened)closed();};
+ // WebViews can report an error without a close. Retire the carrier once
+ // even if the close event arrives after its replacement has opened.
+ ws.onerror=()=>{closed();try{ws.close()}catch(e){}};
  ws.onclose=ev=>closed(ev);
  const closed=ev=>{
   if(ended||standby)return;  // once; under a channel: its end decides
   ended=true;
   clearTimeout(timer);if(watch)clearInterval(watch);if(ackTimer)clearTimeout(ackTimer);if(pumpTimer){clearTimeout(pumpTimer);pumpTimer=0;}
   // 4404: the session has ended on the server; the app starts a new one.
-  if(ev&&ev.code===4404&&(S.ws===ws||S.next===ws)){if(S.next===ws)S.next=null;fail();return;}
+  if(ev&&ev.code===4404&&(S.ws===ws||S.next===ws)){if(S.next===ws)S.next=null;sessionGone();return;}
   if(S.next===ws){
    S.next=null;
    // A try from HTTPS that never opened: HTTPS carries on, the next waits longer.
-   if(kind===2){probeLater(true);return;}
+   if(kind===2){probeFailed();return;}
    // A replacement that never opened: the current socket carries on (the
    // next attempt waits for a new due time), or, if it is gone, reconnect.
    S.rotateAfter=Date.now()+30000;
@@ -737,7 +778,7 @@ const startStripes=()=>{
   ws.onclose=ev=>{
    clearTimeout(timer);
    // 4404: the session has ended on the server; the app starts a new one.
-   if(ev&&ev.code===4404&&socks.includes(k)){fail();return;}
+   if(ev&&ev.code===4404&&socks.includes(k)){sessionGone();return;}
    if(!detach(k)||S.closed)return;
    gone(k);
   };
