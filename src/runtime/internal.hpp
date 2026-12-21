@@ -1878,6 +1878,9 @@ struct Runtime::Impl {
         me,
         listener,
         wake,
+        // One-shot CLOCK_MONOTONIC timerfd so epoll_wait can sleep with
+        // timeout=-1 instead of churning a kernel hrtimer + WRMSR per wait.
+        timer,
         // Cross-thread hand-off queue (inbox_): WEB proxy logical streams.
         inbox,
         // The WEB gateway's event loop run by this reactor (WebLoopDriver).
@@ -2735,6 +2738,7 @@ struct Runtime::Impl {
     void handle_event(const Target& target, std::uint32_t events, Time now);
     void process_deadlines(Time now);
     int wait_timeout_ms(Time now) const;
+    int arm_wait_timer(Time now, int timeout_ms);
     void housekeeping(Time now);
     void apply_shared_ad_tag();
 
@@ -3469,14 +3473,18 @@ struct Runtime::Impl {
     };
     std::unique_ptr<HybridReactor> ring_;
     io::UniqueFd wake_;
+    io::UniqueFd timer_fd_;
     io::UniqueFd listener_;
     io::UniqueFd signal_;
     std::uint64_t listener_token_{0};
     std::uint64_t wake_token_{0};
+    std::uint64_t timer_token_{0};
     std::uint64_t signal_token_{0};
     std::uint32_t listener_events_{0};
     std::uint32_t wake_events_{0};
+    std::uint32_t timer_events_{0};
     std::uint32_t signal_events_{0};
+    Time timer_armed_deadline_{Time::max()};
     // WEB stream hand-offs from other threads (post_web_stream). The eventfd
     // is created in setup() and never replaced, so posting needs no lock on it.
     io::UniqueFd inbox_fd_;

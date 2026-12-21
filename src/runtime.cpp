@@ -7,6 +7,7 @@
 #include <signal.h>
 #include <sys/eventfd.h>
 #include <sys/signalfd.h>
+#include <sys/timerfd.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -508,6 +509,10 @@ void Runtime::Impl::setup() {
     add_fixed(Kind::listener, listener_.get(), EPOLLIN, listener_events_, listener_token_);
     add_fixed(Kind::wake, wake_.get(), EPOLLIN, wake_events_, wake_token_);
     add_fixed(Kind::inbox, inbox_fd_.get(), EPOLLIN, inbox_events_, inbox_token_);
+    if (const int tfd = ::timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC); tfd >= 0) {
+        timer_fd_.reset(tfd);
+        add_fixed(Kind::timer, timer_fd_.get(), EPOLLIN, timer_events_, timer_token_);
+    }
 
     // signalfd only works for signals that are actually blocked by the process.
     // The leader blocks SIGINT/SIGTERM before creating threads. When a test or a
@@ -808,9 +813,10 @@ void Runtime::Impl::run() {
             const Time wait_from = ran_periodic ? Clock::now() : now;
             ++loop_stats_.epoll_wait;
             if (timeout == 0) ++loop_stats_.epoll_zero_timeout;
+            const int epoll_timeout = ring_ ? timeout : arm_wait_timer(now, timeout);
             const int count = ring_ ? wait_ring(events, timeout)
                                     : ::epoll_wait(epoll_.get(), events.data(),
-                                                   static_cast<int>(events.size()), timeout);
+                                                   static_cast<int>(events.size()), epoll_timeout);
             if (count < 0) {
                 const int error = errno;
                 if (error == EINTR) {
@@ -1136,6 +1142,25 @@ int Runtime::Impl::wait_timeout_ms(Time now) const {
     return static_cast<int>(std::min<std::int64_t>(count, 250));
 }
 
+int Runtime::Impl::arm_wait_timer(Time now, int timeout_ms) {
+    if (timeout_ms <= 0 || !timer_fd_.valid()) return timeout_ms;
+    const Time desired = now + std::chrono::milliseconds(timeout_ms);
+    if (timer_armed_deadline_ != Time::max() && timer_armed_deadline_ > now &&
+        desired >= timer_armed_deadline_) {
+        // Keep the already-armed kernel hrtimer so epoll_wait(timeout=-1)
+        // skips schedule_hrtimeout_range / rb_erase / WRMSR on busy loops.
+        return -1;
+    }
+    itimerspec spec{};
+    spec.it_value.tv_sec = timeout_ms / 1000;
+    spec.it_value.tv_nsec = static_cast<long>(timeout_ms % 1000) * 1'000'000L;
+    if (::timerfd_settime(timer_fd_.get(), 0, &spec, nullptr) == 0) {
+        timer_armed_deadline_ = desired;
+        return -1;
+    }
+    return timeout_ms;
+}
+
 void Runtime::Impl::handle_event(const Target& target, std::uint32_t events, Time now) {
     switch (target.kind) {
     case Kind::listener:
@@ -1152,6 +1177,16 @@ void Runtime::Impl::handle_event(const Target& target, std::uint32_t events, Tim
         // peers, not only itself.
         request_stop();
         begin_shutdown(now);
+        break;
+    }
+    case Kind::timer: {
+        std::uint64_t expirations = 0;
+        ssize_t read = 0;
+        do {
+            read = ::read(timer_fd_.get(), &expirations, sizeof(expirations));
+        } while (read < 0 && errno == EINTR);
+        (void)read;
+        timer_armed_deadline_ = Time::max();
         break;
     }
     case Kind::web_loop:
