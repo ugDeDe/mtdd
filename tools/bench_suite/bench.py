@@ -206,8 +206,8 @@ def main():
         "masking": False,
     }
     extra = json.loads(a.config_extra)
-    if extra.keys() - {"me_clients_per_writer", "me_connections_per_dc"}:
-        raise ValueError("only ME writer settings can be overridden")
+    if extra.keys() - {"me_clients_per_writer", "me_connections_per_dc", "reactor_backend"}:
+        raise ValueError("only ME writer settings or reactor_backend can be overridden")
     config.update(extra)
     (run / "config.json").write_text(json.dumps(config, indent=2))
     for name in ("proxy-secret.hex", "me-secret.bin", "users.json", "config.json"):

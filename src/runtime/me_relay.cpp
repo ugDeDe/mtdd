@@ -111,6 +111,16 @@ bool Runtime::Impl::push_me_frame(MeConn& me, std::vector<std::uint8_t>&& frame)
 
 void Runtime::Impl::pump_me_out(MeConn& me) {
     if (!me.out) return;
+    if (me.ring_send_pending) return;
+    if (ring_ && ring_->direct_relay && me.fd.valid() && me.state == MeConn::State::ready) {
+        if (!me.fast_out.empty() || !me.out->empty()) {
+            if (start_ring_me_send(me)) {
+                reaccount(me);
+                update_me_interest(me);
+                return;
+            }
+        }
+    }
     if (!me.fast_out.empty()) {
         // CBC stream order: fast_out, then out, then frames. Keep the
         // unsent suffix in place across EPOLLOUT, even on repeated EAGAIN.

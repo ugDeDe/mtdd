@@ -453,7 +453,7 @@ io::FlushResult Runtime::Impl::flush_client_out(Client& client) {
 }
 
 void Runtime::Impl::pump_client_out(Client& client, Time now) {
-    if (!client.out) return;
+    if (!client.out || client.ring_send_pending) return;
     if (client.burst) {
         auto& burst = *client.burst;
         while (burst.s2c_offset < burst.s2c_wire.size()) {
@@ -660,7 +660,33 @@ bool Runtime::Impl::finish_s2c_batch(Client& client, bool write_now, Time now) {
             if (pending.empty()) fast_path_sent_all = true;
             else fast_path_blocked = true;
         } else if (write_now && client.out->empty() && !client.has_s2c_wire() &&
-                   client.chop_left == 0) {
+                   client.chop_left == 0 && ring_ && ring_->direct_relay &&
+                   !client.ring_send_pending && client.fd.valid() && !client.pipe &&
+                   !client.web_stream && !flush_remote_tail) {
+            if (start_ring_send(client, stamp)) {
+                reaccount(client);
+                return true;
+            }
+            // Fall through to synchronous ::send if ring slot/SQ unavailable.
+            const ssize_t sent = ::send(client.fd.get(), pending.data(), pending.size(),
+                                        MSG_NOSIGNAL | MSG_DONTWAIT);
+            if (sent > 0) {
+                pending = pending.subspan(static_cast<std::size_t>(sent));
+                touch(client, stamp);
+                if (pending.empty()) fast_path_sent_all = true;
+                else fast_path_blocked = true;
+            } else if (sent == 0 || errno == EAGAIN || errno == EWOULDBLOCK) {
+                fast_path_blocked = true;
+            } else if (errno != EINTR) {
+                const int error = errno;
+                release();
+                close_client(token, error == ETIMEDOUT
+                                        ? control::RelayCloseReason::client_timeout
+                                        : control::RelayCloseReason::client_error);
+                return false;
+            }
+        } else if (write_now && client.out->empty() && !client.has_s2c_wire() &&
+                   client.chop_left == 0 && !client.ring_send_pending) {
             // Nothing queued ahead: send straight from the batch instead of
             // copying every byte into the queue first. Only the unsent tail
             // (EAGAIN/partial write) is queued, and EPOLLOUT covers it.
@@ -723,9 +749,10 @@ bool Runtime::Impl::finish_s2c_batch(Client& client, bool write_now, Time now) {
         reaccount(client);
         return !client.close_requested;
     }
-    // When a prior batch already hit backpressure, more answers arriving
-    // from ME should not probe the same socket before its writable event.
-    if (fast_path_blocked || (!client.pipe && (client.armed & EPOLLOUT) != 0)) {
+    // When a prior batch already hit backpressure (or an async ring send is in
+    // flight), do not probe the socket synchronously before completion.
+    if (fast_path_blocked || client.ring_send_pending ||
+        (!client.pipe && (client.armed & EPOLLOUT) != 0)) {
         reaccount(client);
         update_client_interest(client);
         return true;
@@ -1125,7 +1152,7 @@ void Runtime::Impl::close_client(std::uint64_t token, bool record_pending_handsh
     if (client.fd.valid() && config_.client_ack_timeout.count() > 0 && !client.read_eof) {
         (void)io::set_tcp_user_timeout(client.fd.get(), 0);
     }
-    if (ring_ && client.ring_read) retire_ring_read(client);
+    if (ring_) retire_client_ring_ops(client);
     client.fd.close();
     if (client.pipe) {
         // The port hears about it at the end of this iteration; until then

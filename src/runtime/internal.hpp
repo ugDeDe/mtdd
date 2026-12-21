@@ -2248,6 +2248,7 @@ struct Runtime::Impl {
         bool handshake_pending : 1 {false};
         bool ring_read : 1 {false};
         bool ring_expiring : 1 {false};
+        bool ring_send_pending : 1 {false};
         // Unread on purpose until its hello_hold deadline (hello_hold_*_ms).
         bool hello_hold : 1 {false};
         // Input arrived while the ServerHello was held: EPOLLIN is dropped
@@ -2529,6 +2530,8 @@ struct Runtime::Impl {
         std::size_t accounted{0};
         bool attempted{false};
         bool failure_deferred{false};
+        bool ring_recv_pending{false};
+        bool ring_send_pending{false};
         // Client requests were staged into `out` during this reactor
         // iteration; the socket write happens once in flush_pending_me()
         // before the next epoll_wait (one sendmsg for many small requests).
@@ -2838,6 +2841,16 @@ struct Runtime::Impl {
     int wait_ring(std::span<epoll_event> events, int timeout);
     void finish_ring_read(io::ReactorRing::Completion completion, Time now);
     void retire_ring_read(Client& client);
+    bool start_ring_send(Client& client, Time now);
+    bool start_ring_me_send(MeConn& me);
+    void finish_ring_send(std::uint64_t tag, const io::ReactorRing::Completion& completion, Time now);
+    void retire_client_ring_ops(Client& client);
+    bool arm_ring_me_recv(MeConn& me);
+    void finish_ring_me_recv(std::uint64_t tag, const io::ReactorRing::Completion& completion, Time now);
+    void retire_me_ring_ops(MeConn& me);
+    int acquire_fixed_file(std::uint64_t owner_token, int fd) noexcept;
+    void release_fixed_file(std::uint64_t owner_token) noexcept;
+    void shutdown_ring();
     // `peer` is the address accept4() returned; nullopt falls back to
     // getpeername().
     // `web_stream`: a WEB proxy logical stream (start_web_stream), adopted
@@ -3397,14 +3410,61 @@ struct Runtime::Impl {
         using Ring = io::ReactorRing;
         static constexpr auto buffer_bytes = Ring::buffer_count * Ring::buffer_size;
         static constexpr std::uint64_t poll_tag = 2;
+        static constexpr std::uint64_t kSendTagBase = 1ULL << 62;
+        static constexpr std::uint64_t kMeRecvTagBase = 2ULL << 62;
+        static constexpr std::uint64_t kTagKindMask = 3ULL << 62;
+        static constexpr std::uint32_t kMaxFixedFiles = 4096;
+
+        struct RingSend {
+            std::uint64_t tag{0};
+            std::uint64_t client_token{0};
+            std::uint32_t gen{1};
+            int result{0};
+            bool has_result{false};
+            bool client_released{false};
+            bool is_me{false};
+            bool zc{false};
+            bool in_use{false};
+            protocol::UninitBytes buf;
+        };
+        struct RingMeRecv {
+            std::uint64_t tag{0};
+            std::uint64_t me_token{0};
+            std::uint32_t gen{1};
+            bool in_use{false};
+            protocol::UninitBytes buf;
+        };
+        struct RetiredFd {
+            std::uint64_t tag1{0};
+            std::uint64_t tag2{0};
+            std::uint64_t owner_token{0};
+            io::UniqueFd fd;
+        };
+
         bool poll_pending{false};
         bool accepting{false};
         bool cancelling{false};
         bool want_accept{false};
+        bool direct_relay{false};
+        bool send_zc{false};
+        bool fixed_files{false};
         std::size_t reading{0};
-        std::vector<std::pair<std::uint64_t, io::UniqueFd>> retired;
+        std::size_t pending_sends{0};
+        std::size_t pending_me_recvs{0};
+        std::size_t send_bytes{0};
+        std::size_t me_recv_bytes{0};
+        std::vector<RingSend> sends;
+        std::vector<std::uint32_t> free_sends;
+        std::vector<RingMeRecv> me_recvs;
+        std::vector<std::uint32_t> free_me_recvs;
+        std::vector<std::uint32_t> free_fixed_files;
+        std::unordered_map<std::uint64_t, std::uint32_t> fixed_file_slot;
+        std::unordered_map<std::uint64_t, std::uint64_t> client_send_tag;
+        std::unordered_map<std::uint64_t, std::uint64_t> me_send_tag;
+        std::unordered_map<std::uint64_t, std::uint64_t> me_recv_tag;
+        std::vector<RetiredFd> retired;
         std::vector<Ring::Completion> paused;
-        // Destroy the ring on its issuer thread before releasing retired fds.
+        // Destroy the ring on its issuer thread before releasing retired fds and buffers.
         Ring io;
     };
     std::unique_ptr<HybridReactor> ring_;

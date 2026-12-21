@@ -295,7 +295,7 @@ void Runtime::Impl::log_budget_pressure(Time now) {
 }
 
 std::size_t Runtime::Impl::shared_bytes() const noexcept {
-    return (ring_ ? HybridReactor::buffer_bytes : 0U) +
+    return (ring_ ? HybridReactor::buffer_bytes + ring_->send_bytes + ring_->me_recv_bytes : 0U) +
            read_buffer_.capacity() + plain_buffer_.capacity() + frame_buffer_.capacity() +
            wire_buffer_.capacity() + to_me_buffer_.capacity() + me_encode_buffer_.capacity() +
            s2c_single_batch_.capacity() + s2c_batch_pool_bytes_ + spare_hellos_bytes_;
@@ -511,10 +511,10 @@ void Runtime::Impl::begin_shutdown(Time now) {
     }
     stats_.set_ready(worker_index_, false);
     shutdown_deadline_ = now + config_.shutdown_timeout;
-    // Only handshakes can have a ring read. They close below; established
-    // relays already belong to epoll and continue to drain normally.
+    // Tear down ring ops (hello reads, in-flight client sends, ME receives)
+    // and return active relay sockets to epoll so shutdown drains cleanly.
     if (ring_) {
-        ring_.reset();
+        shutdown_ring();
         reaccount_shared();
     }
     if (listener_.valid()) {

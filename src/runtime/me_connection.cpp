@@ -44,6 +44,7 @@ void Runtime::Impl::connect_me(MeConn& me, Time now) {
     clear_me_first_replies(me);
     if (me.fd.valid()) {
         if (me.armed != 0) set_interest(me.token, me.fd.get(), me.armed, 0);
+        if (ring_) retire_me_ring_ops(me);
         me.fd.close();
         me.armed = 0;
     }
@@ -263,6 +264,7 @@ void Runtime::Impl::fail_me(MeConn& me, Time now, control::MeEvent reason) {
 
     if (me.fd.valid()) {
         if (me.armed != 0) set_interest(me.token, me.fd.get(), me.armed, 0);
+        if (ring_) retire_me_ring_ops(me);
         me.fd.close();
     }
     me.armed = 0;
@@ -305,6 +307,7 @@ void Runtime::Impl::shutdown_me(MeConn& me) {
     me.unanswered_pings = 0;
     if (me.fd.valid()) {
         if (me.armed != 0) set_interest(me.token, me.fd.get(), me.armed, 0);
+        if (ring_) retire_me_ring_ops(me);
         me.fd.close();
     }
     me.armed = 0;

@@ -63,14 +63,18 @@ inline constexpr std::uint8_t op_nop = 0;
 inline constexpr std::uint8_t op_poll_add = 6;
 inline constexpr std::uint8_t op_accept = 13;
 inline constexpr std::uint8_t op_async_cancel = 14;
+inline constexpr std::uint8_t op_send = 26;
 inline constexpr std::uint8_t op_recv = 27;
+inline constexpr std::uint8_t op_send_zc = 47;
 
 // Sqe::flags.
+inline constexpr std::uint8_t sqe_fixed_file = 1U << 0;
 inline constexpr std::uint8_t sqe_buffer_select = 1U << 5;
 
 // Sqe::ioprio of ACCEPT and RECV.
 inline constexpr std::uint16_t accept_multishot = 1U << 0;
 inline constexpr std::uint16_t recvsend_poll_first = 1U << 0;
+inline constexpr std::uint16_t recv_multishot = 1U << 1;
 
 // Sqe::op_flags of ASYNC_CANCEL. The default key is user_data (Sqe::addr).
 inline constexpr std::uint32_t cancel_all = 1U << 0;
@@ -79,6 +83,7 @@ inline constexpr std::uint32_t cancel_any = 1U << 2;
 // Cqe::flags.
 inline constexpr std::uint32_t cqe_buffer = 1U << 0;
 inline constexpr std::uint32_t cqe_more = 1U << 1;
+inline constexpr std::uint32_t cqe_notif = 1U << 3;
 inline constexpr unsigned cqe_buffer_shift = 16;
 
 // mmap() offsets of the ring regions.
@@ -87,8 +92,12 @@ inline constexpr std::int64_t off_cq_ring = 0x8000000;
 inline constexpr std::int64_t off_sqes = 0x10000000;
 
 // io_uring_register() opcodes.
+inline constexpr unsigned register_files_update = 6;
 inline constexpr unsigned register_probe = 8;
+inline constexpr unsigned register_files2 = 13;
 inline constexpr unsigned register_pbuf_ring = 22;
+
+inline constexpr std::uint32_t rsrc_register_sparse = 1U << 0;
 
 inline constexpr std::uint16_t probe_op_supported = 1U << 0;
 
@@ -188,6 +197,22 @@ struct BufReg {
     std::uint32_t resv[6];
 };
 
+// struct io_uring_rsrc_register (IORING_REGISTER_FILES2 with SPARSE).
+struct RsrcRegister {
+    std::uint32_t nr;
+    std::uint32_t flags;
+    std::uint64_t resv2;
+    std::uint64_t data;
+    std::uint64_t tags;
+};
+
+// struct io_uring_files_update (IORING_REGISTER_FILES_UPDATE).
+struct FilesUpdate {
+    std::uint32_t offset;
+    std::uint32_t resv;
+    std::uint64_t fds;
+};
+
 // struct __kernel_timespec.
 struct KernelTimespec {
     std::int64_t tv_sec;
@@ -222,6 +247,12 @@ static_assert(sizeof(ProbeOp) == 8);
 static_assert(sizeof(BufRingEntry) == 16);
 static_assert(offsetof(BufRingEntry, resv) == 14);
 static_assert(sizeof(BufReg) == 40);
+static_assert(sizeof(RsrcRegister) == 32);
+static_assert(offsetof(RsrcRegister, data) == 16);
+static_assert(offsetof(RsrcRegister, tags) == 24);
+static_assert(sizeof(FilesUpdate) == 16);
+static_assert(offsetof(FilesUpdate, offset) == 0);
+static_assert(offsetof(FilesUpdate, fds) == 8);
 static_assert(sizeof(KernelTimespec) == 16);
 static_assert(sizeof(GeteventsArg) == 24);
 static_assert(offsetof(GeteventsArg, ts) == 16);

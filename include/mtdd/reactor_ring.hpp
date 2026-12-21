@@ -21,6 +21,7 @@ public:
         int result;
         bool more;
         int buffer_id;  // -1 when no provided buffer was consumed
+        bool notif{false};
     };
 
     ReactorRing();
@@ -28,9 +29,19 @@ public:
     ReactorRing(const ReactorRing&) = delete;
     ReactorRing& operator=(const ReactorRing&) = delete;
 
+    [[nodiscard]] bool has_send() const noexcept;
+    [[nodiscard]] bool has_send_zc() const noexcept;
+    bool register_fixed_files(std::uint32_t capacity) noexcept;
+    bool update_fixed_file(std::uint32_t slot, int fd) noexcept;
+
     void poll_readable(int fd, std::uint64_t tag);
     void accept(int fd, std::uint64_t tag);
-    void receive(int fd, std::uint64_t tag);
+    void receive(int fd, std::uint64_t tag, int fixed_slot = -1);
+    void receive_multishot(int fd, std::uint64_t tag, int fixed_slot = -1);
+    void receive_into(int fd, std::uint8_t* buf, std::size_t len, std::uint64_t tag,
+                      int fixed_slot = -1);
+    void send_from(int fd, const std::uint8_t* buf, std::size_t len, std::uint64_t tag,
+                   bool zero_copy = false, int fixed_slot = -1);
     void cancel(std::uint64_t tag);
     void submit();
     std::size_t wait(std::span<Completion> completions, int timeout_ms);

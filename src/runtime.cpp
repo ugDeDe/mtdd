@@ -924,7 +924,7 @@ void Runtime::Impl::remove_target(std::uint64_t token) {
     slot.occupied = false;
     slot.target = Target{};
     ++slot.generation;
-    if (slot.generation == 0) slot.generation = 1;
+    if (slot.generation == 0 || (slot.generation & 0xc0000000U) != 0) slot.generation = 1;
     try {
         target_free_.push_back(idx);
     } catch (...) {
@@ -964,7 +964,7 @@ bool Runtime::Impl::set_interest(std::uint64_t token, int fd, std::uint32_t& arm
 
 void Runtime::Impl::update_client_interest(Client& client) {
     if (client.token == 0) return;
-    if (client.ring_read) return;  // the first recv owns the socket until its CQE
+    if (client.ring_read && client.phase != Client::Phase::relay) return;  // the first recv owns the socket until its CQE
     if (client.phase == Client::Phase::fallback) {
         update_fallback_client_interest(client);
         return;
@@ -989,14 +989,33 @@ void Runtime::Impl::update_client_interest(Client& client) {
     // nothing meanwhile, so an armed bit stays in place (saving an epoll_ctl
     // pair per held hello). A client that does send reaches
     // client_may_read(), which marks it and drops the bit then.
-    if (!client.read_eof && !client.draining && !client.budget_paused &&
+    const bool want_read = !client.read_eof && !client.draining && !client.budget_paused &&
         !client.close_requested && !rate_paused && !client.c2s_backpressured &&
         !client.hello_hold && !client.tls_front_done &&
         (client.held_server_hello_empty() ||
-         (!client.held_input_seen && (client.armed & EPOLLIN) != 0))) {
-        desired |= EPOLLIN;
+         (!client.held_input_seen && (client.armed & EPOLLIN) != 0));
+    if (want_read) {
+        if (ring_ && ring_->direct_relay && client.phase == Client::Phase::relay &&
+            !client.pipe && !client.web_stream && client.fd.valid() &&
+            budget_allows(detail::kClientReadReservation)) {
+            if (!client.ring_read && ring_->reading < 2048U) {
+                const int fixed_slot = acquire_fixed_file(client.token, client.fd.get());
+                ring_->io.receive_multishot(client.fd.get(), client.token, fixed_slot);
+                ++ring_->reading;
+                client.ring_read = true;
+            }
+            if (client.ring_read) {
+                desired &= ~static_cast<std::uint32_t>(EPOLLRDHUP);
+            } else {
+                desired |= EPOLLIN;
+            }
+        } else if (!client.ring_read) {
+            desired |= EPOLLIN;
+        }
+    } else if (client.ring_read) {
+        desired &= ~static_cast<std::uint32_t>(EPOLLRDHUP);
     }
-    if (client_wants_write(client)) desired |= EPOLLOUT;
+    if (client_wants_write(client) && !client.ring_send_pending) desired |= EPOLLOUT;
     if (client.pipe) {
         // A socketless WEB stream: no epoll. The gateway pushes input; once
         // the stream takes input again after refusing some, its port hears
@@ -1043,8 +1062,12 @@ void Runtime::Impl::update_me_interest(MeConn& me) {
         // While the relay budget refused a read, neither unread data nor a
         // level-triggered FIN bit may keep the reactor spinning. The 150 ms
         // housekeeping tick retries the unpause and re-arms the mask.
-        if (!me.budget_paused) desired |= EPOLLIN | EPOLLRDHUP;
-        if (me.has_pending_out()) desired |= EPOLLOUT;
+        const bool ring_owns_read =
+            ring_ && ring_->direct_relay && me.state == MeConn::State::ready &&
+            !me.budget_paused && !me.failure_deferred &&
+            (me.ring_recv_pending || arm_ring_me_recv(me));
+        if (!me.budget_paused && !ring_owns_read) desired |= EPOLLIN | EPOLLRDHUP;
+        if (me.has_pending_out() && !me.ring_send_pending) desired |= EPOLLOUT;
     }
     if (!set_interest(me.token, me.fd.get(), me.armed, desired)) defer_me_failure(me);
 }
