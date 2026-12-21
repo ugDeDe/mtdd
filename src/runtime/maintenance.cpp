@@ -295,7 +295,8 @@ void Runtime::Impl::log_budget_pressure(Time now) {
 }
 
 std::size_t Runtime::Impl::shared_bytes() const noexcept {
-    return read_buffer_.capacity() + plain_buffer_.capacity() + frame_buffer_.capacity() +
+    return (ring_ ? HybridReactor::buffer_bytes : 0U) +
+           read_buffer_.capacity() + plain_buffer_.capacity() + frame_buffer_.capacity() +
            wire_buffer_.capacity() + to_me_buffer_.capacity() + me_encode_buffer_.capacity() +
            s2c_single_batch_.capacity() + s2c_batch_pool_bytes_ + spare_hellos_bytes_;
 }
@@ -510,6 +511,12 @@ void Runtime::Impl::begin_shutdown(Time now) {
     }
     stats_.set_ready(worker_index_, false);
     shutdown_deadline_ = now + config_.shutdown_timeout;
+    // Only handshakes can have a ring read. They close below; established
+    // relays already belong to epoll and continue to drain normally.
+    if (ring_) {
+        ring_.reset();
+        reaccount_shared();
+    }
     if (listener_.valid()) {
         set_interest(listener_token_, listener_.get(), listener_events_, 0);
         listener_.close();

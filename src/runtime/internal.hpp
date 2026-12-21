@@ -10,6 +10,7 @@
 #include "mtdd/io.hpp"
 #include "mtdd/metadata.hpp"
 #include "mtdd/protocol.hpp"
+#include "mtdd/reactor_ring.hpp"
 #include "mtdd/runtime.hpp"
 #include "tls_front.hpp"
 #include "mtdd/runtime_support.hpp"
@@ -2245,6 +2246,8 @@ struct Runtime::Impl {
         bool connection_counted : 1 {false};
         bool metrics_counted : 1 {false};
         bool handshake_pending : 1 {false};
+        bool ring_read : 1 {false};
+        bool ring_expiring : 1 {false};
         // Unread on purpose until its hello_hold deadline (hello_hold_*_ms).
         bool hello_hold : 1 {false};
         // Input arrived while the ServerHello was held: EPOLLIN is dropped
@@ -2829,6 +2832,12 @@ struct Runtime::Impl {
     // Clients
     // ------------------------------------------------------------------
     void accept_clients(Time now);
+    bool adopt_socket(io::UniqueFd fd, std::optional<io::Endpoint> peer, Time now, bool eager);
+    void start_ring();
+    void sync_ring_accept();
+    int wait_ring(std::span<epoll_event> events, int timeout);
+    void finish_ring_read(io::ReactorRing::Completion completion, Time now);
+    void retire_ring_read(Client& client);
     // `peer` is the address accept4() returned; nullopt falls back to
     // getpeername().
     // `web_stream`: a WEB proxy logical stream (start_web_stream), adopted
@@ -3384,6 +3393,21 @@ struct Runtime::Impl {
     std::vector<std::array<std::uint8_t, 32>> x25519_pool_;
 
     io::UniqueFd epoll_;
+    struct HybridReactor {
+        using Ring = io::ReactorRing;
+        static constexpr auto buffer_bytes = Ring::buffer_count * Ring::buffer_size;
+        static constexpr std::uint64_t poll_tag = 2;
+        bool poll_pending{false};
+        bool accepting{false};
+        bool cancelling{false};
+        bool want_accept{false};
+        std::size_t reading{0};
+        std::vector<std::pair<std::uint64_t, io::UniqueFd>> retired;
+        std::vector<Ring::Completion> paused;
+        // Destroy the ring on its issuer thread before releasing retired fds.
+        Ring io;
+    };
+    std::unique_ptr<HybridReactor> ring_;
     io::UniqueFd wake_;
     io::UniqueFd listener_;
     io::UniqueFd signal_;

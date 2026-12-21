@@ -202,6 +202,8 @@ inline constexpr std::uint64_t kMaxShapingRateKbps = 100'000'000;
 inline constexpr std::uint64_t kMinShapingBurstKib = 16;
 inline constexpr std::uint64_t kMaxShapingBurstKib = 1024 * 1024;
 
+enum class ReactorBackend { epoll, io_uring, automatic };
+
 struct Config {
     std::string proxy_host{"127.0.0.1"};
     std::uint16_t proxy_port{14443};
@@ -297,6 +299,8 @@ struct Config {
     // me_config_path set and this empty, no IPv6 list is used.
     std::filesystem::path me_config_v6_path;
     std::uint32_t workers{0};
+    // Startup only. "auto" tries io_uring and falls back to epoll on setup failure.
+    ReactorBackend reactor_backend{ReactorBackend::epoll};
     // Zero means unlimited; set a positive value to enforce a global cap.
     std::uint32_t max_connections{0};
     // Pin reactors within the process affinity mask, preferring separate

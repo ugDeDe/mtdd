@@ -940,6 +940,18 @@ void Runtime::Impl::on_client_deadline(Client& client, Time now) {
         return;
     }
     if (client.deadline_kind == Client::DeadlineKind::hello_masking) {
+        if (ring_ && client.ring_read) {
+            // A receive can race this deadline. Let the completion deliver
+            // any bytes it took before switching the socket to fallback.
+            if (!client.ring_expiring) {
+                client.ring_expiring = true;
+                ring_->io.cancel(token);
+                deadlines_.set(token, client.accepted_at + config_.handshake_timeout);
+            } else {
+                close_client(token);
+            }
+            return;
+        }
         if (client.phase == Client::Phase::tls_hello && masking_enabled()) {
             // A silent or partial ClientHello: hand what arrived to the real
             // site, whose own timeouts and close the visitor then sees. A
@@ -1113,6 +1125,7 @@ void Runtime::Impl::close_client(std::uint64_t token, bool record_pending_handsh
     if (client.fd.valid() && config_.client_ack_timeout.count() > 0 && !client.read_eof) {
         (void)io::set_tcp_user_timeout(client.fd.get(), 0);
     }
+    if (ring_ && client.ring_read) retire_ring_read(client);
     client.fd.close();
     if (client.pipe) {
         // The port hears about it at the end of this iteration; until then

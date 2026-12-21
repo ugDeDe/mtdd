@@ -10,6 +10,7 @@
   "masking": true,
   "users_path": "runtime/users.json",
   "workers": 0,
+  "reactor_backend": "epoll",
   "cpu_affinity": true,
   "worker_cpus": "",
   "max_frame_bytes": 2097152,

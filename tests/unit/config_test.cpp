@@ -290,6 +290,34 @@ TEST(Config, RejectsUnboundedAndMistypedLimits) {
     EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
 }
 
+TEST(Config, ReactorBackendDefaultsToEpollAndReportsConfiguredMode) {
+    EXPECT_EQ(mtdd::Config{}.reactor_backend, mtdd::ReactorBackend::epoll);
+    auto value = minimal_config();
+    const auto defaults = mtdd::Config::parse(value, "/work");
+    EXPECT_EQ(defaults.reactor_backend, mtdd::ReactorBackend::epoll);
+    EXPECT_EQ(defaults.public_view().at("reactor_backend"), "epoll");
+
+    const auto check = [&](const char* name, mtdd::ReactorBackend expected) {
+        value["reactor_backend"] = name;
+        const auto config = mtdd::Config::parse(value, "/work");
+        EXPECT_EQ(config.reactor_backend, expected);
+        EXPECT_EQ(config.public_view().at("reactor_backend"), name);
+    };
+    check("epoll", mtdd::ReactorBackend::epoll);
+    check("io_uring", mtdd::ReactorBackend::io_uring);
+    check("auto", mtdd::ReactorBackend::automatic);
+}
+
+TEST(Config, ReactorBackendRejectsUnknownNamesAndNonStrings) {
+    auto value = minimal_config();
+    const auto invalid = nlohmann::json::array({"", "EPOLL", "automatic", "io-uring", "auto ",
+                                               nullptr, false, 1, nlohmann::json::array(), nlohmann::json::object()});
+    for (const auto& backend : invalid) {
+        value["reactor_backend"] = backend;
+        EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument) << backend;
+    }
+}
+
 TEST(Config, WorkerCountAutoByDefaultAndExplicitlyBounded) {
     EXPECT_EQ(mtdd::Config::parse(minimal_config(), "/work").workers, 0U);
     for (const auto workers : {1U, 2U, 4U}) {

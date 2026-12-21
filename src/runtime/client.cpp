@@ -228,53 +228,12 @@ void Runtime::Impl::accept_clients(Time now) {
             break;
         }
         ++accepted_now;
-        // Reserve one process-wide connection slot before counting the socket as
-        // accepted; a socket refused by the global cap is a rejection, not an
-        // accepted-and-immediately-closed connection. Each reactor also keeps
-        // its own clients_ bound, but only the shared reservation enforces the
-        // configured global limit.
-        if (!shared_->try_connection(config_.max_connections)) {
-            stats_.connection_rejected(control::RejectReason::overload);
-            ::close(fd);
-            break;
-        }
-        stats_.connection_accepted(worker_index_);
-        auto& accepted = shared_->accepted_per_worker[worker_index_];
-        accepted.store(accepted.load(std::memory_order_relaxed) + 1U,
-                       std::memory_order_relaxed);
-        Client* client = nullptr;
-        try {
-            io::UniqueFd owned{fd};
-            control::RejectReason failure = control::RejectReason::overload;
-            client = make_client(
-                std::move(owned), now, failure,
-                io::endpoint_from_address(&address, static_cast<std::size_t>(length)));
-            if (client == nullptr) {
-                // `overload` is reserved for capacity/admission limits. An
-                // accepted socket without a usable peer address (reset before
-                // accept) is reported as `other`, not as overload.
-                stats_.connection_rejected(failure);
-                stats_.connection_closed(worker_index_);
-                shared_->release_connection();
-                continue;
-            }
-            client->connection_counted = true;
-        } catch (const std::exception&) {
-            stats_.connection_closed(worker_index_);
-            shared_->release_connection();
-            continue;
-        }
         // A backlog often already has data. Limit eager handshakes per turn
         // so a connect burst cannot monopolize an established relay's reactor.
         constexpr std::size_t kEagerReads = 8;
-        if (client->hello_hold || accepted_now > kEagerReads) continue;
-        const auto token = client->token;
-        try {
-            handle_client(*client, EPOLLIN, now);
-        } catch (const std::exception&) {
-            // The client owns the connection slot from here on.
-            close_client(token);
-        }
+        io::UniqueFd owned{fd};
+        auto peer = io::endpoint_from_address(&address, static_cast<std::size_t>(length));
+        if (!adopt_socket(std::move(owned), std::move(peer), now, accepted_now <= kEagerReads)) break;
     }
     if (drained) {
         accept_burst_ = 1;
@@ -285,6 +244,40 @@ void Runtime::Impl::accept_clients(Time now) {
         accept_full_round_ = wait_round_;
     }
     update_listener_interest();
+}
+
+bool Runtime::Impl::adopt_socket(io::UniqueFd fd, std::optional<io::Endpoint> peer,
+                                 Time now, bool eager) {
+    // Both accept paths share the same process-wide reservation and accounting.
+    if (!shared_->try_connection(config_.max_connections)) {
+        stats_.connection_rejected(control::RejectReason::overload);
+        return false;
+    }
+    stats_.connection_accepted(worker_index_);
+    auto& accepted = shared_->accepted_per_worker[worker_index_];
+    accepted.store(accepted.load(std::memory_order_relaxed) + 1U, std::memory_order_relaxed);
+    Client* client = nullptr;
+    try {
+        control::RejectReason failure = control::RejectReason::overload;
+        client = make_client(std::move(fd), now, failure, std::move(peer));
+        if (!client) stats_.connection_rejected(failure);
+    } catch (const std::exception&) {
+        // make_client unwinds the handshake slot; we still own the connection.
+    }
+    if (!client) {
+        stats_.connection_closed(worker_index_);
+        shared_->release_connection();
+        return true;
+    }
+    client->connection_counted = true;
+    if (client->hello_hold || !eager) return true;
+    const auto token = client->token;
+    try {
+        handle_client(*client, EPOLLIN, now);
+    } catch (const std::exception&) {
+        close_client(token);
+    }
+    return true;
 }
 
 Runtime::Impl::Client* Runtime::Impl::make_client(io::UniqueFd fd, Time now,
@@ -414,7 +407,17 @@ Runtime::Impl::Client* Runtime::Impl::make_client(io::UniqueFd fd, Time now,
             arm_hello_deadlines(*raw, now);
         }
         reaccount(*raw);
-        update_client_interest(*raw);
+        // The first receive may read ahead only where the normal ClientHello
+        // parser permits it. PROXY and native TLS require exact boundaries.
+        if (ring_ && !web_stream && !raw->hello_hold && !config_.proxy_protocol &&
+            !shared_->web_tls && !shared_->own_tls && ring_->reading < io::ReactorRing::buffer_count &&
+            budget_allows(detail::kClientReadReservation)) {
+            ring_->io.receive(raw->fd.get(), token);
+            ++ring_->reading;
+            raw->ring_read = true;
+        } else {
+            update_client_interest(*raw);
+        }
         if (!config_.proxy_protocol || web_stream) admit_client_peer(*raw, now);
     } catch (...) {
         // close_client() is safe here: handshake accounting is still pending and

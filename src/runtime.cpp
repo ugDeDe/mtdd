@@ -549,6 +549,7 @@ void Runtime::Impl::run() {
     if (started_.exchange(true, std::memory_order_relaxed)) return;
     std::exception_ptr fatal;
     try {
+        start_ring();
         Time now = Clock::now();
         poll_users(now);
         poll_metadata(now);
@@ -807,8 +808,9 @@ void Runtime::Impl::run() {
             const Time wait_from = ran_periodic ? Clock::now() : now;
             ++loop_stats_.epoll_wait;
             if (timeout == 0) ++loop_stats_.epoll_zero_timeout;
-            const int count = ::epoll_wait(epoll_.get(), events.data(),
-                                           static_cast<int>(events.size()), timeout);
+            const int count = ring_ ? wait_ring(events, timeout)
+                                    : ::epoll_wait(epoll_.get(), events.data(),
+                                                   static_cast<int>(events.size()), timeout);
             if (count < 0) {
                 const int error = errno;
                 if (error == EINTR) {
@@ -873,6 +875,7 @@ void Runtime::Impl::run() {
     }
     // Finalization must run on every path, including fatal errors, so that
     // clients/counters/barrier reach a consistent terminal state.
+    ring_.reset();
     try {
         finalize();
     } catch (...) {
@@ -961,6 +964,7 @@ bool Runtime::Impl::set_interest(std::uint64_t token, int fd, std::uint32_t& arm
 
 void Runtime::Impl::update_client_interest(Client& client) {
     if (client.token == 0) return;
+    if (client.ring_read) return;  // the first recv owns the socket until its CQE
     if (client.phase == Client::Phase::fallback) {
         update_fallback_client_interest(client);
         return;
@@ -1064,6 +1068,10 @@ void Runtime::Impl::update_listener_interest() {
           shared_->connections.load(std::memory_order_relaxed) <
               config_.max_connections));
     const std::uint32_t desired = accept ? EPOLLIN : std::uint32_t{0};
+    if (ring_) {
+        ring_->want_accept = accept;
+        return;
+    }
     if (listener_.valid()) {
         if (!set_interest(listener_token_, listener_.get(), listener_events_, desired)) {
             throw syscall_error("epoll_ctl listener");

@@ -773,7 +773,8 @@ Config Config::parse(const nlohmann::json& value, const std::filesystem::path& b
         "proxy_host", "proxy_port", "public_host", "public_port", "control_host", "control_port", "allow_remote_control",
         "me_stall_reserve", "me_media_spare", "me_output_progress",
         "api_token_env", "tls_domain", "ad_tag", "users_path", "revoked_secrets_retention_days", "me_config_path", "me_secret_path",
-        "workers", "worker_cpus", "me_wait_limit", "max_connections", "max_handshakes", "max_frame_bytes", "connection_queue_bytes",
+        "workers", "reactor_backend", "worker_cpus", "me_wait_limit", "max_connections", "max_handshakes",
+        "max_frame_bytes", "connection_queue_bytes",
         "global_buffer_bytes", "handshake_timeout_seconds", "client_clock_skew_seconds", "idle_timeout_seconds", "shutdown_timeout_seconds",
         "server_hello_delay_min_ms", "server_hello_delay_max_ms", "server_hello_delay_auto",
         "s2c_padding_max_bytes", "server_hello_chop_bytes", "server_hello_chop_limit_bytes", "server_hello_split", "hello_masking_timeout_ms", "hello_throttle_scan_interval_ms", "hello_hold_min_ms", "hello_hold_max_ms", "hello_pace_burst", "hello_pace_refill_ms", "hello_pace_wait_max_ms", "relay_max_age_min_seconds",
@@ -941,6 +942,11 @@ Config Config::parse(const nlohmann::json& value, const std::filesystem::path& b
             throw std::invalid_argument("usage state must use a separate file");
     }
     config.workers = static_cast<std::uint32_t>(number(value, "workers", 0, 0, 256));
+    const auto backend = text(value, "reactor_backend", "epoll");
+    if (backend == "epoll") config.reactor_backend = ReactorBackend::epoll;
+    else if (backend == "io_uring") config.reactor_backend = ReactorBackend::io_uring;
+    else if (backend == "auto") config.reactor_backend = ReactorBackend::automatic;
+    else throw std::invalid_argument("reactor_backend must be \"epoll\", \"io_uring\" or \"auto\"");
     // An explicit empty list selects the same automatic placement as omission.
     if (value.contains("worker_cpus") && value.at("worker_cpus") != "") {
         config.worker_cpus = text(value, "worker_cpus", "");
@@ -1262,6 +1268,9 @@ nlohmann::json Config::public_view() const {
         {"me_ipv6", me_ipv6 == MeIpv6::off ? "off" : me_ipv6 == MeIpv6::on ? "on" : "auto"},
         {"me_config_v6_path", me_config_v6_path.string()},
         {"workers", workers},
+        {"reactor_backend", reactor_backend == ReactorBackend::epoll      ? "epoll"
+                            : reactor_backend == ReactorBackend::io_uring ? "io_uring"
+                                                                          : "auto"},
         {"cpu_affinity", cpu_affinity},
         {"worker_cpus", worker_cpus},
         {"me_wait_limit", me_wait_limit},
