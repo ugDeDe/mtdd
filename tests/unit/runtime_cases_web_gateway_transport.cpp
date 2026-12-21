@@ -3,6 +3,7 @@
 
 #include "mtdd/web.hpp"
 #include "mtdd/web_gateway.hpp"
+#include "mtdd/web_session.hpp"
 
 #include <dirent.h>
 #include <netinet/tcp.h>
@@ -202,17 +203,29 @@ struct HeldStreams {
             return data.size();
         }
         void input_eof() override {}
-        void output_ready() override {}
+        void output_ready() override {
+            if (tail_pending) {
+                tail_pending = false;
+                port.push(Bytes{0x71});
+            }
+        }
         void close() override { closed = true; }
         HeldStreams& owner;
         mtdd::WebStreamPort& port;
         bool refused{false};
         bool closed{false};
+        bool tail_pending{false};
     };
 
     // On the gateway loop's reactor (deps.open).
     mtdd::WebStream* open(mtdd::WebStreamPort& port) {
         streams.push_back(std::make_unique<Stream>(*this, port));
+        if (fill_downlink.load()) {
+            // Fill the shared budget, including the interactive reserve.
+            // Each backend still has one byte waiting for output_ready().
+            while (const auto room = port.room()) port.push(Bytes(room, 0x42));
+            streams.back()->tail_pending = true;
+        }
         return streams.back().get();
     }
     // On the reactor, after the gateway's tick: a resumed core asks for input.
@@ -226,6 +239,7 @@ struct HeldStreams {
     }
 
     std::atomic<bool> resume{false};
+    std::atomic<bool> fill_downlink{false};
     std::atomic<std::uint64_t> taken{0};
     std::vector<std::unique_ptr<Stream>> streams;  // reactor thread only
 };
@@ -370,6 +384,78 @@ std::uint64_t ends_of(const mtdd::web::Gateway& gateway, End why) {
 }
 
 }  // namespace
+
+TEST(WebGatewayTransport, ParkedCursorPollGetsTheFullGraceAfterDeliveringData) {
+    Gw gw([](mtdd::WebConfig& web) { web.reconnect_grace = 1s; }, true);
+    const auto token = gw.session();
+    ASSERT_FALSE(token.empty());
+    mtdd::io::UniqueFd front(connect_loopback(gw.gateway->port()));
+    ASSERT_TRUE(front.valid());
+    Bytes carry;
+    Bytes up = relay_frame(FrameType::open, 1);
+    append(up, relay_frame(FrameType::data, 1, Bytes{0x42}));
+    Reply reply;
+    ASSERT_TRUE(http_request(front.get(), carry, "POST", "/api/v1/up",
+                             {{"Authorization", "Bearer " + token}, {"X-Up-Seq", "1"}}, up, reply));
+    ASSERT_EQ(reply.status, 204);
+    const auto poll = bytes_of(std::string("POST /api/v1/down HTTP/1.1\r\nHost: ") + kHost +
+                               "\r\nAuthorization: Bearer " + token + "\r\nX-Down-Cursor: 0\r\nContent-Length: 0\r\n\r\n");
+    ASSERT_TRUE(send_all(front.get(), poll));
+    pollfd pending{front.get(), POLLIN, 0};
+    ASSERT_EQ(::poll(&pending, 1, 1300), 0) << "the backend still holds the uplink";
+    gw.held.resume.store(true);  // the resulting WINDOW completes the parked poll
+    ASSERT_TRUE(read_reply(front.get(), reply, carry));
+    ASSERT_EQ(reply.status, 200);
+    ASSERT_EQ(reply.headers["x-down-cursor"], "1");
+    const auto window = reply.body;
+
+    // Let housekeeping sweep between the response and a lost-response retry.
+    EXPECT_FALSE(wait_for([&] { return ends_of(*gw.gateway, End::https_idle) != 0; }, 500ms));
+    ASSERT_TRUE(send_all(front.get(), poll));
+    ASSERT_TRUE(read_reply(front.get(), reply, carry));
+    EXPECT_EQ(reply.status, 200);
+    EXPECT_EQ(reply.body, window);
+}
+
+TEST(WebGatewayTransport, HttpsTakeoverAckWakesWebSocketBackendsBlockedByTheReplayJournal) {
+    Gw gw({}, true);
+    gw.held.fill_downlink.store(true);
+    const auto token = gw.session();
+    ASSERT_FALSE(token.empty());
+    Bytes carry;
+    mtdd::io::UniqueFd socket(open_ws(gw.gateway->port(), "tproxy-v2." + token + ".0", carry));
+    ASSERT_TRUE(socket.valid());
+    Bytes opens;
+    constexpr auto count = 1 + mtdd::web::kInteractiveReserve / mtdd::web::kInteractiveBytes;
+    for (std::uint32_t id = 1; id <= count; ++id) append(opens, relay_frame(FrameType::open, id));
+    ASSERT_TRUE(send_all(socket.get(), masked_frame(0x2, batch_v2(1, opens))));
+
+    // Receive the whole journal but leave it unacknowledged until /down.
+    std::size_t received = 0;
+    std::uint64_t seq = 0;
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (received < mtdd::web::SessionLimits{}.downlink_bytes) {
+        std::uint8_t opcode = 0;
+        Bytes payload;
+        ASSERT_TRUE(next_frame(socket.get(), carry, opcode, payload, deadline));
+        if (opcode != 0x2 || payload.empty() || payload[0] != mtdd::web::kMessageBatch) continue;
+        ASSERT_GT(payload.size(), mtdd::web::kMessageBatchHeader);
+        ++seq;
+        received += payload.size() - mtdd::web::kMessageBatchHeader;
+    }
+
+    mtdd::io::UniqueFd front(connect_loopback(gw.gateway->port()));
+    ASSERT_TRUE(front.valid());
+    Bytes http_carry;
+    Reply reply;
+    ASSERT_TRUE(http_request(front.get(), http_carry, "POST", "/api/v1/down",
+                             {{"Authorization", "Bearer " + token}, {"X-Carrier", "v2.1"},
+                              {"X-Down-Ack", std::to_string(seq)}}, {}, reply));
+    ASSERT_EQ(reply.status, 200);
+    ASSERT_EQ(reply.body.size(), 4 + mtdd::web::kMessageBatchHeader + count * (mtdd::web::kFrameHeaderBytes + 1));
+    EXPECT_EQ(reply.body[4], mtdd::web::kMessageBatch);
+    EXPECT_EQ(reply.body.back(), 0x71);
+}
 
 // While the uplink waits for room the gateway reads nothing, so the bridge
 // sees no progress; an ACK every max(1 s, web.stall / 2) keeps its stall

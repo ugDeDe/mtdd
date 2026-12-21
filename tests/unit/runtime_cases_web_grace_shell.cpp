@@ -503,6 +503,69 @@ bool gone_over_ws(std::uint16_t port, const std::string& token) {
 
 }  // namespace
 
+TEST(WebGraceShell, OtherCarriersCannotStealASingleSocketReplayDuringReconnect) {
+    Harness h([](mtdd::WebConfig& web) { web.stripes = 2; });
+    Front front(h.gateway->port());
+    Live live;
+    ASSERT_TRUE(start_live(h, front, live));
+    // Wait for the close reply: the gateway has detached the socket, but
+    // its unacknowledged batches still belong to the single-socket journal.
+    ASSERT_TRUE(send_all(live.fd, ws_client_frame(0x8, {})));
+    std::uint8_t opcode = 0;
+    Bytes payload;
+    do {
+        ASSERT_TRUE(read_ws_frame(live.fd, live.carry, opcode, payload));
+    } while (opcode != 0x8);
+    ::close(live.fd);
+
+    const auto auth = "Bearer " + live.token;
+    Response up, down;
+    ASSERT_TRUE(front.request("POST", "/api/v1/up", {{"Authorization", auth}, {"X-Up-Seq", "2"}}, {}, up));
+    EXPECT_EQ(up.status, 404);
+    EXPECT_FALSE(up.headers.contains("x-session-gone"));
+    ASSERT_TRUE(front.request("POST", "/api/v1/down", {{"Authorization", auth}, {"X-Down-Cursor", "0"}}, {}, down));
+    EXPECT_EQ(down.status, 404);
+    Bytes carry;
+    int status = 0;
+    mtdd::io::UniqueFd stripe(open_v2(h.gateway->port(), live.token, 0, carry, &status, ".s"));
+    EXPECT_EQ(status, 404);
+    EXPECT_EQ(h.gateway->counters().misses[idx(mtdd::web::Miss::ws_taken)], 3U);
+
+    mtdd::io::UniqueFd resumed(open_v2(h.gateway->port(), live.token, 0, carry));
+    ASSERT_TRUE(resumed.valid());
+    V2Message message;
+    for (std::uint64_t seq = 1; seq <= live.last_seq; ++seq) {
+        ASSERT_TRUE(read_v2(resumed.get(), carry, message));
+        EXPECT_EQ(message.seq, seq);
+        EXPECT_FALSE(message.frames.empty());
+    }
+    ASSERT_TRUE(read_v2(resumed.get(), carry, message));
+    EXPECT_EQ(message.kind, 0x02);
+    EXPECT_EQ(message.ack, 1U);
+    EXPECT_EQ(h.gateway->counters().ws_resumes, 1U);
+}
+
+TEST(WebGraceShell, AnHttpsCursorSessionKeepsItsSequenceAcrossRejectedV2Upgrades) {
+    Harness h([](mtdd::WebConfig& web) { web.stripes = 2; });
+    Front front(h.gateway->port());
+    const auto token = h.session(front);
+    ASSERT_FALSE(token.empty());
+    const auto auth = "Bearer " + token;
+    Response up;
+    ASSERT_TRUE(front.request("POST", "/api/v1/up", {{"Authorization", auth}, {"X-Up-Seq", "1"}}, {}, up));
+    ASSERT_EQ(up.status, 204);
+    for (const auto* suffix : {"", ".s"}) {
+        Bytes carry;
+        int status = 0;
+        mtdd::io::UniqueFd socket(open_v2(h.gateway->port(), token, 0, carry, &status, suffix));
+        EXPECT_EQ(status, 404) << suffix;
+    }
+    ASSERT_TRUE(front.request("POST", "/api/v1/up", {{"Authorization", auth}, {"X-Up-Seq", "2"}}, {}, up));
+    EXPECT_EQ(up.status, 204);
+    EXPECT_EQ(up.headers["x-up-ack"], "2");
+    EXPECT_EQ(h.gateway->counters().misses[idx(mtdd::web::Miss::ws_taken)], 2U);
+}
+
 TEST(WebGraceShell, LegacyRequestsCannotUseAnIdleV2SessionWithoutReacquiringItsSlot) {
     Harness h([](mtdd::WebConfig& web) {
         web.reconnect_grace = 1s;

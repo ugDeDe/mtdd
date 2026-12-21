@@ -1890,12 +1890,13 @@ struct Loop {
             local_404(conn, true);
             return;
         }
-        // Only a v2 takeover can restore a shell's slot and replay state.
-        if (session->http_v2 || session->shell) {
+        // The sequence belongs to v2 even between carriers and in a shell.
+        // A late v1 request must not advance it or end the session.
+        if (session->resumable) {
             local_404(conn, true, Miss::ws_taken);
             return;
         }
-        if (!session->http_v1 && !session->striped) {
+        if (!session->http_v1) {
             session->logic->set_batch_limits(web.batch_bytes, kMaxRelayData);
         }
         session->http_v1 = true;
@@ -1931,11 +1932,11 @@ struct Loop {
             local_404(conn, true);
             return;
         }
-        if (session->http_v2 || session->shell) {
+        if (session->resumable) {
             local_404(conn, true, Miss::ws_taken);
             return;
         }
-        if (!session->http_v1 && !session->striped) {
+        if (!session->http_v1) {
             session->logic->set_batch_limits(web.batch_bytes, kMaxRelayData);
         }
         session->http_v1 = true;
@@ -2129,6 +2130,7 @@ struct Loop {
         }
         // The newest poll wins; the older one completes with an ACK.
         release_parked(session);
+        const bool had_journal = session.logic->journal_size() != 0;
         if (!session.logic->resume(*ack)) {
             // Acknowledges a batch never sent: nothing consistent to resume.
             close_session(session.token, SessionEnd::protocol_error);
@@ -2146,6 +2148,9 @@ struct Loop {
         conn.deadline = now + web.long_poll;
         session.parked = &conn;
         update(conn);
+        // The ACK emptied the journal. A backend waiting for that room
+        // may be the only source of new data for this poll.
+        if (had_journal) queue_pump(session);
     }
 
     // What the client has not acknowledged, then new batches, about
@@ -2193,6 +2198,10 @@ struct Loop {
             local_404(conn, false);
             return;
         }
+        if (conn.v2 && session->http_v1) {
+            local_404(conn, false, Miss::ws_taken);
+            return;
+        }
         // Striped: one more socket next to the others (up to web.stripes plus
         // room for replacements, capped at 2 * web.stripes total including retiring).
         // Never mixed with a single-socket carrier.
@@ -2200,13 +2209,11 @@ struct Loop {
             const std::size_t active_stripes = static_cast<std::size_t>(std::count_if(
                 session->stripes.begin(), session->stripes.end(),
                 [](const Conn* s) { return !s->retired; }));
-            if (web.stripes < 2 || session->ws != nullptr || session->http_v2 ||
+            // A detached single-socket journal needs a full replay. Stripes
+            // resend only batches orphaned by a previous stripe.
+            if (web.stripes < 2 || session->ws != nullptr || (session->resumable && !session->striped) ||
                 active_stripes >= web.stripes + 2 || session->stripes.size() >= 2 * web.stripes) {
                 local_404(conn, false, Miss::ws_taken);
-                return;
-            }
-            if (!wake_shell(*session, 0)) {
-                refuse_shell(conn, *session);
                 return;
             }
             if (!session->logic->resume(conn.ws_ack)) {
@@ -3395,6 +3402,7 @@ struct Loop {
             if (down.kind == Session::Down::Kind::batch) {
                 session.parked = nullptr;
                 conn.session = nullptr;
+                session.last_seen = Clock::now();
                 answer_down(conn, down);
             }
         }
