@@ -3208,18 +3208,18 @@ struct Loop {
 
     void pump_stripes(SessionEntry& session) {
         const auto now = Clock::now();
-        const std::string token = session.token;
+        PumpGuard guard(active_pumps, &session);
         // Uplink held for room on any socket, then batches kept ahead of a gap.
         for (Conn* conn : std::vector<Conn*>(session.stripes)) {
             if (!conn->ws_has_pending || conn->session != &session) continue;
             ws_input(*conn, now);
-            if (!session_alive(token, session)) return;
+            if (!guard.alive() || session.closing) return;
             // Room again: read the socket now, not at the next tick (the
             // single-socket pump does the same through flush()).
             if (!conn->ws_has_pending && conn->state == Conn::State::websocket) update(*conn);
         }
         if (session.logic->drain_early() == Session::Uplink::fail) {
-            close_session(token, SessionEnd::protocol_error);
+            close_session(session.token, SessionEnd::protocol_error);
             return;
         }
         // A socket over its limit (uplink counts too) takes no more and
@@ -3253,7 +3253,7 @@ struct Loop {
         for (Conn* conn : touched) {
             if (conn->state == Conn::State::websocket) flush(*conn);
         }
-        if (session_alive(token, session)) close_retired(session, now);
+        if (guard.alive() && !session.closing) close_retired(session, now);
     }
 
     // --- streams -----------------------------------------------------------------
@@ -3310,7 +3310,7 @@ struct Loop {
 #endif
         if (session.pump_queued) return;
         session.pump_queued = true;
-        pending_pumps.push_back(session.token);
+        pending_pumps.push_back(&session);
     }
 
     // Client DATA straight into the core while nothing is queued before it
@@ -3341,7 +3341,7 @@ struct Loop {
         for (auto& [id, stream] : session.streams) {
             if (stream.port->stream != nullptr && !session.logic->uplink(id).empty()) write_stream(session, id);
         }
-        const std::string token = session.token;
+        PumpGuard guard(active_pumps, &session);
 #ifdef MTDD_WEBRTC
         if (session.rtc_state && session.rtc_state->active) {
             rtc_down(session, Clock::now());
@@ -3408,8 +3408,7 @@ struct Loop {
         }
         // The carrier may have ended the session; otherwise the downlink just
         // moved, so the core may send what waited for room.
-        const auto found = sessions.find(token);
-        if (found == sessions.end() || found->second.get() != &session || session.closing) return;
+        if (!guard.alive() || session.closing) return;
         for (auto& [id, stream] : session.streams) {
             Port& port = *stream.port;
             if (port.starved && port.stream != nullptr && session.logic->downlink_room(id) > 0) {
@@ -3641,6 +3640,17 @@ struct Loop {
         if (const auto bootstrap = bootstraps.find(session.bootstrap); bootstrap != bootstraps.end()) {
             shared.remove_token(bootstrap->first);
             bootstraps.erase(bootstrap);
+        }
+        if (session.pump_queued) {
+            std::replace(pending_pumps.begin(), pending_pumps.end(), &session,
+                         static_cast<SessionEntry*>(nullptr));
+            for (std::vector<SessionEntry*>* batch : active_reaps) {
+                std::replace(batch->begin(), batch->end(), &session,
+                             static_cast<SessionEntry*>(nullptr));
+            }
+        }
+        for (ActivePump* guard : active_pumps) {
+            if (guard->session == &session) guard->alive = false;
         }
         sessions.erase(found);
     }
@@ -3952,14 +3962,15 @@ struct Loop {
                 session.logic->backend_closed(id);
                 queue_pump(session);
             }
-            std::vector<std::string> tokens;
-            tokens.swap(pending_pumps);
-            for (const auto& token : tokens) {
-                const auto found = sessions.find(token);
-                if (found == sessions.end()) continue;
-                found->second->pump_queued = false;
-                pump(*found->second);
+            std::vector<SessionEntry*> batch;
+            batch.swap(pending_pumps);
+            active_reaps.push_back(&batch);
+            for (SessionEntry* session : batch) {
+                if (session == nullptr) continue;
+                session->pump_queued = false;
+                pump(*session);
             }
+            active_reaps.pop_back();
         }
         // Dropping one carrier can flush another, so consume by value.
         while (!failed_watches.empty()) {
@@ -4241,7 +4252,25 @@ struct Loop {
     std::unordered_map<std::uint64_t, std::unique_ptr<Conn>> conns;
     std::vector<std::uint64_t> dead;
     std::vector<std::uint64_t> failed_watches;
-    std::vector<std::string> pending_pumps;
+    struct ActivePump {
+        SessionEntry* session;
+        bool alive{true};
+    };
+    struct PumpGuard {
+        std::vector<ActivePump*>& stack;
+        ActivePump entry;
+        PumpGuard(std::vector<ActivePump*>& stack_in, SessionEntry* target)
+            : stack(stack_in), entry{target, true} {
+            stack.push_back(&entry);
+        }
+        ~PumpGuard() { stack.pop_back(); }
+        PumpGuard(const PumpGuard&) = delete;
+        PumpGuard& operator=(const PumpGuard&) = delete;
+        bool alive() const noexcept { return entry.alive; }
+    };
+    std::vector<ActivePump*> active_pumps;
+    std::vector<std::vector<SessionEntry*>*> active_reaps;
+    std::vector<SessionEntry*> pending_pumps;
     std::unordered_map<std::string, std::unique_ptr<SessionEntry>> sessions;
     // Ended sessions (bury()): ~70 bytes each, so a full table of
     // kMaxTombstones is about 1.2 MiB per loop.
