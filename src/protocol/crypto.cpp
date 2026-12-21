@@ -18,6 +18,7 @@
 #include <vector>
 
 #if defined(__x86_64__) || defined(__i386__)
+#include <cpuid.h>
 #include <immintrin.h>
 #endif
 
@@ -1343,10 +1344,15 @@ const Ed25519DualTableAvx2& ed25519_dual_table_avx2() {
         for (std::size_t k = 0; k < 8; ++k) {
           auto& d = dst[i][k].v;
           const auto& s = from[i][k];
-          for (std::size_t j = 0; j < 5; ++j) d[j] = s.y_plus_x.v[j];
-          for (std::size_t j = 0; j < 5; ++j) d[5 + j] = s.y_minus_x.v[j];
-          for (std::size_t j = 0; j < 5; ++j) d[10 + j] = s.xy2d.v[j];
-          d[15] = 0;
+          // One vector per field element, with the three tails in the fourth vector.
+          for (std::size_t j = 0; j < 4; ++j) {
+            d[j] = s.y_plus_x.v[j];
+            d[4 + j] = s.y_minus_x.v[j];
+            d[8 + j] = s.xy2d.v[j];
+          }
+          d[12] = s.y_plus_x.v[4];
+          d[13] = s.y_minus_x.v[4];
+          d[14] = s.xy2d.v[4];
         }
       }
     };
@@ -1421,9 +1427,9 @@ __attribute__((target("avx2,bmi2"))) inline Fe fe_mul_lazy(const Fe& a, const Fe
   return r;
 }
 
-__attribute__((target("avx2,bmi2"))) inline GePrecomp select_precomp_avx2(
+__attribute__((target("avx2,bmi2"))) inline void select_precomp_avx2(
     const std::array<std::array<GePrecompAvx2, 8>, 32>& table, std::size_t pos, std::int8_t b,
-    GePrecomp& neg_t) noexcept {
+    GePrecomp& t, Fe& neg_xy2d) noexcept {
   const std::uint8_t bu = static_cast<std::uint8_t>(b);
   const std::uint64_t bneg = static_cast<std::uint64_t>(bu >> 7u);
   const std::uint8_t neg_mask_u8 = static_cast<std::uint8_t>(0u - bneg);
@@ -1433,10 +1439,12 @@ __attribute__((target("avx2,bmi2"))) inline GePrecomp select_precomp_avx2(
   const __m256i vbabs = _mm256_set1_epi64x(static_cast<long long>(babs));
   const __m256i zmask = _mm256_cmpeq_epi64(vbabs, _mm256_setzero_si256());
   __m256i acc0 = _mm256_and_si256(zmask, _mm256_set_epi64x(0, 0, 0, 1));
-  __m256i acc1 = _mm256_and_si256(zmask, _mm256_set_epi64x(0, 0, 1, 0));
+  __m256i acc1 = acc0;
   __m256i acc2 = _mm256_setzero_si256();
   __m256i acc3 = _mm256_setzero_si256();
 
+  // Scan all eight entries; unrolling makes each comparison and load offset constant.
+#pragma GCC unroll 8
   for (std::uint8_t k = 1; k <= 8; ++k) {
     const __m256i m = _mm256_cmpeq_epi64(vbabs, _mm256_set1_epi64x(static_cast<long long>(k)));
     const std::uint64_t* const ptr = table[pos][k - 1].v.data();
@@ -1447,34 +1455,46 @@ __attribute__((target("avx2,bmi2"))) inline GePrecomp select_precomp_avx2(
   }
 
   alignas(32) std::array<std::uint64_t, 16> raw{};
-  _mm256_store_si256(reinterpret_cast<__m256i*>(raw.data() + 0), acc0);
-  _mm256_store_si256(reinterpret_cast<__m256i*>(raw.data() + 4), acc1);
+  // For a negative digit swap Y+X and Y-X in registers, then negate xy2d below.
+  const std::uint64_t nmask = 0u - bneg;
+  const __m256i sign = _mm256_set1_epi64x(-static_cast<long long>(bneg));
+  const __m256i swap = _mm256_and_si256(sign, _mm256_xor_si256(acc0, acc1));
+  _mm256_store_si256(reinterpret_cast<__m256i*>(raw.data() + 0), _mm256_xor_si256(acc0, swap));
+  _mm256_store_si256(reinterpret_cast<__m256i*>(raw.data() + 4), _mm256_xor_si256(acc1, swap));
   _mm256_store_si256(reinterpret_cast<__m256i*>(raw.data() + 8), acc2);
   _mm256_store_si256(reinterpret_cast<__m256i*>(raw.data() + 12), acc3);
 
-  GePrecomp t{};
-  for (std::size_t j = 0; j < 5; ++j) t.y_plus_x.v[j] = raw[j];
-  for (std::size_t j = 0; j < 5; ++j) t.y_minus_x.v[j] = raw[5 + j];
-  for (std::size_t j = 0; j < 5; ++j) t.xy2d.v[j] = raw[10 + j];
-  fast_zero(raw.data(), raw.size() * sizeof(std::uint64_t));
-
-  neg_t = GePrecomp{t.y_minus_x, t.y_plus_x, fe_neg(t.xy2d)};
-  const std::uint64_t nmask = 0u - bneg;
-  for (std::size_t i = 0; i < 5; ++i) {
-    t.y_plus_x.v[i] ^= nmask & (t.y_plus_x.v[i] ^ neg_t.y_plus_x.v[i]);
-    t.y_minus_x.v[i] ^= nmask & (t.y_minus_x.v[i] ^ neg_t.y_minus_x.v[i]);
-    t.xy2d.v[i] ^= nmask & (t.xy2d.v[i] ^ neg_t.xy2d.v[i]);
+  for (std::size_t j = 0; j < 4; ++j) {
+    t.y_plus_x.v[j] = raw[j];
+    t.y_minus_x.v[j] = raw[4 + j];
+    t.xy2d.v[j] = raw[8 + j];
   }
-  return t;
+  const auto tail_swap = nmask & (raw[12] ^ raw[13]);
+  t.y_plus_x.v[4] = raw[12] ^ tail_swap;
+  t.y_minus_x.v[4] = raw[13] ^ tail_swap;
+  t.xy2d.v[4] = raw[14];
+  neg_xy2d = fe_neg(t.xy2d);
+  fe_cmov(t.xy2d, neg_xy2d, nmask);
+  fast_zero(raw.data(), raw.size() * sizeof(std::uint64_t));
 }
 
-__attribute__((target("avx2,bmi2"))) inline GeP1P1 ge_madd_lazy(
+__attribute__((target("avx2,bmi2"), always_inline)) inline GeP1P1 ge_madd_lazy(
     const GeP3& p, const GePrecomp& q) noexcept {
   const Fe a = fe_mul_lazy(fe_add_lazy(p.Y, p.X), q.y_plus_x);
   const Fe b = fe_mul_lazy(fe_sub_lazy(p.Y, p.X), q.y_minus_x);
   const Fe c = fe_mul_lazy(q.xy2d, p.T);
   const Fe d_val = fe_add_lazy(p.Z, p.Z);
   return GeP1P1{fe_sub_lazy(a, b), fe_add_lazy(a, b), fe_add_lazy(d_val, c), fe_sub_lazy(d_val, c)};
+}
+
+__attribute__((target("avx2,bmi2"), always_inline)) inline void ge_madd_assign_lazy(
+    GeP3& h, const GePrecomp& t) noexcept {
+  const GeP1P1 r = ge_madd_lazy(h, t);
+  // All inputs now live in r; write back directly without copying a temporary GeP3.
+  h.X = fe_mul_lazy(r.X, r.T);
+  h.Y = fe_mul_lazy(r.Y, r.Z);
+  h.Z = fe_mul_lazy(r.Z, r.T);
+  h.T = fe_mul_lazy(r.X, r.Y);
 }
 
 __attribute__((target("avx2,bmi2"))) void x25519_num_den_avx2(
@@ -1501,20 +1521,16 @@ __attribute__((target("avx2,bmi2"))) void x25519_num_den_avx2(
   const auto& dual = ed25519_dual_table_avx2();
   GeP3 h{fe_zero(), fe_one(), fe_one(), fe_zero()};
   GePrecomp t{};
-  GePrecomp neg_t{};
+  Fe neg_xy2d{};
   for (std::size_t i = 0; i < 32; ++i) {
-    t = select_precomp_avx2(dual.odd, i, digits[2 * i + 1], neg_t);
-    const GeP1P1 r = ge_madd_lazy(h, t);
-    h = GeP3{fe_mul_lazy(r.X, r.T), fe_mul_lazy(r.Y, r.Z), fe_mul_lazy(r.Z, r.T),
-             fe_mul_lazy(r.X, r.Y)};
+    select_precomp_avx2(dual.odd, i, digits[2 * i + 1], t, neg_xy2d);
+    ge_madd_assign_lazy(h, t);
   }
   for (std::size_t i = 0; i < 31; ++i) {
-    t = select_precomp_avx2(dual.even, i, digits[2 * i], neg_t);
-    const GeP1P1 r = ge_madd_lazy(h, t);
-    h = GeP3{fe_mul_lazy(r.X, r.T), fe_mul_lazy(r.Y, r.Z), fe_mul_lazy(r.Z, r.T),
-             fe_mul_lazy(r.X, r.Y)};
+    select_precomp_avx2(dual.even, i, digits[2 * i], t, neg_xy2d);
+    ge_madd_assign_lazy(h, t);
   }
-  t = select_precomp_avx2(dual.even, 31, digits[62], neg_t);
+  select_precomp_avx2(dual.even, 31, digits[62], t, neg_xy2d);
   const GeP1P1 last = ge_madd_lazy(h, t);
   const Fe y = fe_mul_lazy(last.Y, last.Z);
   const Fe z = fe_mul_lazy(last.Z, last.T);
@@ -1524,7 +1540,748 @@ __attribute__((target("avx2,bmi2"))) void x25519_num_den_avx2(
   secure_zero(e);
   secure_zero(digits.data(), digits.size());
   secure_zero(&t, sizeof(t));
-  secure_zero(&neg_t, sizeof(neg_t));
+  secure_zero(&neg_xy2d, sizeof(neg_xy2d));
+  secure_zero(&h, sizeof(h));
+}
+
+// Radix-2^64 path for CPUs with BMI2 (mulx) and ADX (adcx/adox). A field
+// element is four 64-bit limbs holding any value below 2^256 (not necessarily
+// below p); 2^256 == 38 (mod p) folds overflow back in. Arithmetic is
+// straight-line asm, so there are no secret-dependent branches or addresses.
+bool cpu_has_x25519_adx() {
+  static const bool supported = [] {
+    if (__builtin_cpu_supports("avx2") == 0 || __builtin_cpu_supports("bmi2") == 0) {
+      return false;
+    }
+    unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
+    if (__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx) == 0) return false;
+    return (ebx & (1u << 19)) != 0;  // CPUID.(EAX=7,ECX=0):EBX.ADX
+  }();
+  return supported;
+}
+
+struct Fe64 {
+  std::array<std::uint64_t, 4> v{};
+};
+
+// (a + b) mod 2^256 with the carry folded back as 38; result < 2^256.
+inline Fe64 fe64_add(const Fe64& a, const Fe64& b) noexcept {
+  std::uint64_t r0 = a.v[0], r1 = a.v[1], r2 = a.v[2], r3 = a.v[3], t = 0;
+  __asm__(
+      "addq 0(%[b]), %[r0]\n\t"
+      "adcq 8(%[b]), %[r1]\n\t"
+      "adcq 16(%[b]), %[r2]\n\t"
+      "adcq 24(%[b]), %[r3]\n\t"
+      "sbbq %[t], %[t]\n\t"
+      "andl $38, %k[t]\n\t"
+      "addq %[t], %[r0]\n\t"
+      "adcq $0, %[r1]\n\t"
+      "adcq $0, %[r2]\n\t"
+      "adcq $0, %[r3]\n\t"
+      "sbbq %[t], %[t]\n\t"
+      "andl $38, %k[t]\n\t"
+      "addq %[t], %[r0]\n\t"
+      : [r0] "+&r"(r0), [r1] "+&r"(r1), [r2] "+&r"(r2), [r3] "+&r"(r3), [t] "=&r"(t)
+      : [b] "r"(b.v.data()), "m"(b.v)
+      : "cc");
+  return Fe64{{r0, r1, r2, r3}};
+}
+
+// (a - b) mod 2^256 with the borrow folded back as -38; result < 2^256.
+inline Fe64 fe64_sub(const Fe64& a, const Fe64& b) noexcept {
+  std::uint64_t r0 = a.v[0], r1 = a.v[1], r2 = a.v[2], r3 = a.v[3], t = 0;
+  __asm__(
+      "subq 0(%[b]), %[r0]\n\t"
+      "sbbq 8(%[b]), %[r1]\n\t"
+      "sbbq 16(%[b]), %[r2]\n\t"
+      "sbbq 24(%[b]), %[r3]\n\t"
+      "sbbq %[t], %[t]\n\t"
+      "andl $38, %k[t]\n\t"
+      "subq %[t], %[r0]\n\t"
+      "sbbq $0, %[r1]\n\t"
+      "sbbq $0, %[r2]\n\t"
+      "sbbq $0, %[r3]\n\t"
+      "sbbq %[t], %[t]\n\t"
+      "andl $38, %k[t]\n\t"
+      "subq %[t], %[r0]\n\t"
+      : [r0] "+&r"(r0), [r1] "+&r"(r1), [r2] "+&r"(r2), [r3] "+&r"(r3), [t] "=&r"(t)
+      : [b] "r"(b.v.data()), "m"(b.v)
+      : "cc");
+  return Fe64{{r0, r1, r2, r3}};
+}
+
+// a * b, reduced to below 2^256. Rows 1..3 of the 4x4 schoolbook product run
+// two independent carry chains (adcx on CF for low halves, adox on OF for high
+// halves); the high 256 bits are then multiplied by 38 and folded in.
+inline Fe64 fe64_mul(const Fe64& a, const Fe64& b) noexcept {
+  std::array<std::uint64_t, 3> low{};
+  std::uint64_t ra = 0, rb = 0, rc = 0, rd = 0, re = 0, lo = 0, hi = 0, z = 0;
+  __asm__(
+      // Row 0: r0..r4 = a * b0 in A, B, C, D, E.
+      "movq 0(%[b]), %%rdx\n\t"
+      "mulxq 0(%[a]), %[A], %[B]\n\t"
+      "mulxq 8(%[a]), %[lo], %[C]\n\t"
+      "addq %[lo], %[B]\n\t"
+      "mulxq 16(%[a]), %[lo], %[D]\n\t"
+      "adcq %[lo], %[C]\n\t"
+      "mulxq 24(%[a]), %[lo], %[E]\n\t"
+      "adcq %[lo], %[D]\n\t"
+      "adcq $0, %[E]\n\t"
+      "movq %[A], 0(%[t])\n\t"
+      // Row 1: r1..r5 in B, C, D, E, A.
+      "movq 8(%[b]), %%rdx\n\t"
+      "xorl %k[z], %k[z]\n\t"
+      "mulxq 0(%[a]), %[lo], %[hi]\n\t"
+      "adcxq %[lo], %[B]\n\t"
+      "adoxq %[hi], %[C]\n\t"
+      "mulxq 8(%[a]), %[lo], %[hi]\n\t"
+      "adcxq %[lo], %[C]\n\t"
+      "adoxq %[hi], %[D]\n\t"
+      "mulxq 16(%[a]), %[lo], %[hi]\n\t"
+      "adcxq %[lo], %[D]\n\t"
+      "adoxq %[hi], %[E]\n\t"
+      "mulxq 24(%[a]), %[lo], %[A]\n\t"
+      "adcxq %[lo], %[E]\n\t"
+      "adoxq %[z], %[A]\n\t"
+      "adcxq %[z], %[A]\n\t"
+      "movq %[B], 8(%[t])\n\t"
+      // Row 2: r2..r6 in C, D, E, A, B.
+      "movq 16(%[b]), %%rdx\n\t"
+      "xorl %k[z], %k[z]\n\t"
+      "mulxq 0(%[a]), %[lo], %[hi]\n\t"
+      "adcxq %[lo], %[C]\n\t"
+      "adoxq %[hi], %[D]\n\t"
+      "mulxq 8(%[a]), %[lo], %[hi]\n\t"
+      "adcxq %[lo], %[D]\n\t"
+      "adoxq %[hi], %[E]\n\t"
+      "mulxq 16(%[a]), %[lo], %[hi]\n\t"
+      "adcxq %[lo], %[E]\n\t"
+      "adoxq %[hi], %[A]\n\t"
+      "mulxq 24(%[a]), %[lo], %[B]\n\t"
+      "adcxq %[lo], %[A]\n\t"
+      "adoxq %[z], %[B]\n\t"
+      "adcxq %[z], %[B]\n\t"
+      "movq %[C], 16(%[t])\n\t"
+      // Row 3: r3..r7 in D, E, A, B, C.
+      "movq 24(%[b]), %%rdx\n\t"
+      "xorl %k[z], %k[z]\n\t"
+      "mulxq 0(%[a]), %[lo], %[hi]\n\t"
+      "adcxq %[lo], %[D]\n\t"
+      "adoxq %[hi], %[E]\n\t"
+      "mulxq 8(%[a]), %[lo], %[hi]\n\t"
+      "adcxq %[lo], %[E]\n\t"
+      "adoxq %[hi], %[A]\n\t"
+      "mulxq 16(%[a]), %[lo], %[hi]\n\t"
+      "adcxq %[lo], %[A]\n\t"
+      "adoxq %[hi], %[B]\n\t"
+      "mulxq 24(%[a]), %[lo], %[C]\n\t"
+      "adcxq %[lo], %[B]\n\t"
+      "adoxq %[z], %[C]\n\t"
+      "adcxq %[z], %[C]\n\t"
+      // Fold: r0..r3 + 38 * (r4..r7) with r4 = E, r5 = A, r6 = B, r7 = C.
+      "movl $38, %%edx\n\t"
+      "xorl %k[z], %k[z]\n\t"
+      "mulxq %[E], %[lo], %[E]\n\t"
+      "adcxq 0(%[t]), %[lo]\n\t"
+      "movq %[lo], 0(%[t])\n\t"
+      "mulxq %[A], %[lo], %[A]\n\t"
+      "adcxq 8(%[t]), %[lo]\n\t"
+      "adoxq %[E], %[lo]\n\t"
+      "movq %[lo], 8(%[t])\n\t"
+      "mulxq %[B], %[lo], %[B]\n\t"
+      "adcxq 16(%[t]), %[lo]\n\t"
+      "adoxq %[A], %[lo]\n\t"
+      "movq %[lo], 16(%[t])\n\t"
+      "mulxq %[C], %[lo], %[C]\n\t"
+      "adcxq %[D], %[lo]\n\t"
+      "adoxq %[B], %[lo]\n\t"
+      "adcxq %[z], %[C]\n\t"
+      "adoxq %[z], %[C]\n\t"
+      // C < 2^7 is the remaining top word; fold it, then the final carry.
+      "imulq $38, %[C], %[C]\n\t"
+      "movq 0(%[t]), %[D]\n\t"
+      "movq 8(%[t]), %[E]\n\t"
+      "movq 16(%[t]), %[A]\n\t"
+      "addq %[C], %[D]\n\t"
+      "adcq %[z], %[E]\n\t"
+      "adcq %[z], %[A]\n\t"
+      "adcq %[z], %[lo]\n\t"
+      "sbbq %[B], %[B]\n\t"
+      "andl $38, %k[B]\n\t"
+      "addq %[B], %[D]\n\t"
+      : [A] "=&r"(ra), [B] "=&r"(rb), [C] "=&r"(rc), [D] "=&r"(rd), [E] "=&r"(re),
+        [lo] "=&r"(lo), [hi] "=&r"(hi), [z] "=&r"(z)
+      : [a] "r"(a.v.data()), [b] "r"(b.v.data()), [t] "r"(low.data())
+      : "rdx", "cc", "memory");
+  return Fe64{{rd, re, ra, lo}};
+}
+
+inline void fe64_cmov(Fe64& dst, const Fe64& src, std::uint64_t mask) noexcept {
+  for (std::size_t i = 0; i < 4; ++i) dst.v[i] ^= mask & (dst.v[i] ^ src.v[i]);
+}
+
+Fe64 fe64_from_fe(const Fe& a) noexcept {
+  const auto bytes = fe_tobytes(a);
+  Fe64 r{};
+  for (std::size_t i = 0; i < 4; ++i) {
+    for (std::size_t b = 0; b < 8; ++b) {
+      r.v[i] |= static_cast<std::uint64_t>(bytes[i * 8 + b]) << (8 * b);
+    }
+  }
+  return r;
+}
+
+inline Fe fe_from_fe64(const Fe64& a) noexcept {
+  Fe r{{a.v[0] & kMask51, ((a.v[0] >> 51) | (a.v[1] << 13)) & kMask51,
+        ((a.v[1] >> 38) | (a.v[2] << 26)) & kMask51, ((a.v[2] >> 25) | (a.v[3] << 39)) & kMask51,
+        (a.v[3] >> 12) & kMask51}};
+  r.v[0] += (a.v[3] >> 63) * 19;  // bit 255: 2^255 == 19 (mod p)
+  return r;
+}
+
+// Canonical y+x, y-x, xy2d as 4-limb words: 96 bytes, three AVX2 vectors.
+struct alignas(32) GePrecomp64 {
+  std::array<std::uint64_t, 12> v{};
+};
+
+struct Ed25519DualTable64 {
+  std::array<std::array<GePrecomp64, 8>, 32> even{};
+  std::array<std::array<GePrecomp64, 8>, 32> odd{};
+};
+
+const Ed25519DualTable64& ed25519_dual_table64() {
+  static const Ed25519DualTable64 table = [] {
+    const auto& src = ed25519_dual_table();
+    Ed25519DualTable64 out{};
+    auto copy_half = [](std::array<std::array<GePrecomp64, 8>, 32>& dst,
+                        const Ed25519BaseTable& from) {
+      for (std::size_t i = 0; i < 32; ++i) {
+        for (std::size_t k = 0; k < 8; ++k) {
+          const Fe64 parts[3] = {fe64_from_fe(from[i][k].y_plus_x),
+                                 fe64_from_fe(from[i][k].y_minus_x),
+                                 fe64_from_fe(from[i][k].xy2d)};
+          for (std::size_t f = 0; f < 3; ++f) {
+            for (std::size_t j = 0; j < 4; ++j) dst[i][k].v[4 * f + j] = parts[f].v[j];
+          }
+        }
+      }
+    };
+    copy_half(out.even, src.even);
+    copy_half(out.odd, src.odd);
+    return out;
+  }();
+  return table;
+}
+
+struct GePrecompFe64 {
+  Fe64 y_plus_x, y_minus_x, xy2d;
+};
+
+// Constant-time lookup of b * table[pos] for b in [-8, 8]: every entry is
+// loaded and masked, and a negative digit swaps y+x/y-x and negates xy2d.
+__attribute__((target("avx2"), noinline)) void select_precomp64(
+    const std::array<std::array<GePrecomp64, 8>, 32>& table, std::size_t pos, std::int8_t b,
+    GePrecompFe64& t) noexcept {
+  const std::uint8_t bu = static_cast<std::uint8_t>(b);
+  const std::uint64_t bneg = static_cast<std::uint64_t>(bu >> 7u);
+  const std::uint8_t neg_mask_u8 = static_cast<std::uint8_t>(0u - bneg);
+  const std::uint8_t babs =
+      static_cast<std::uint8_t>((bu ^ neg_mask_u8) + static_cast<std::uint8_t>(bneg));
+
+  const __m256i vbabs = _mm256_set1_epi64x(static_cast<long long>(babs));
+  const __m256i zmask = _mm256_cmpeq_epi64(vbabs, _mm256_setzero_si256());
+  __m256i acc0 = _mm256_and_si256(zmask, _mm256_set_epi64x(0, 0, 0, 1));
+  __m256i acc1 = acc0;
+  __m256i acc2 = _mm256_setzero_si256();
+#pragma GCC unroll 8
+  for (std::uint8_t k = 1; k <= 8; ++k) {
+    const __m256i m = _mm256_cmpeq_epi64(vbabs, _mm256_set1_epi64x(static_cast<long long>(k)));
+    const auto* const ptr = reinterpret_cast<const __m256i*>(table[pos][k - 1].v.data());
+    acc0 = _mm256_or_si256(acc0, _mm256_and_si256(m, _mm256_load_si256(ptr + 0)));
+    acc1 = _mm256_or_si256(acc1, _mm256_and_si256(m, _mm256_load_si256(ptr + 1)));
+    acc2 = _mm256_or_si256(acc2, _mm256_and_si256(m, _mm256_load_si256(ptr + 2)));
+  }
+  const __m256i sign = _mm256_set1_epi64x(-static_cast<long long>(bneg));
+  const __m256i swap = _mm256_and_si256(sign, _mm256_xor_si256(acc0, acc1));
+  _mm256_storeu_si256(reinterpret_cast<__m256i*>(t.y_plus_x.v.data()),
+                      _mm256_xor_si256(acc0, swap));
+  _mm256_storeu_si256(reinterpret_cast<__m256i*>(t.y_minus_x.v.data()),
+                      _mm256_xor_si256(acc1, swap));
+  _mm256_storeu_si256(reinterpret_cast<__m256i*>(t.xy2d.v.data()), acc2);
+  const Fe64 neg = fe64_sub(Fe64{}, t.xy2d);
+  fe64_cmov(t.xy2d, neg, 0u - bneg);
+}
+
+struct GeP3Fe64 {
+  Fe64 X, Y, Z, T;
+};
+struct GeP1P1Fe64 {
+  Fe64 X, Y, Z, T;
+};
+
+inline GeP1P1Fe64 ge_madd64(const GeP3Fe64& p, const GePrecompFe64& q) noexcept {
+  const Fe64 a = fe64_mul(fe64_add(p.Y, p.X), q.y_plus_x);
+  const Fe64 b = fe64_mul(fe64_sub(p.Y, p.X), q.y_minus_x);
+  const Fe64 c = fe64_mul(q.xy2d, p.T);
+  const Fe64 d_val = fe64_add(p.Z, p.Z);
+  return GeP1P1Fe64{fe64_sub(a, b), fe64_add(a, b), fe64_add(d_val, c), fe64_sub(d_val, c)};
+}
+
+__attribute__((target("avx2"))) inline void ge_madd_assign64(
+    GeP3Fe64& h, const std::array<std::array<GePrecomp64, 8>, 32>& table, std::size_t pos,
+    std::int8_t digit, GePrecompFe64& t) noexcept {
+  select_precomp64(table, pos, digit, t);
+  const GeP1P1Fe64 r = ge_madd64(h, t);
+  h.X = fe64_mul(r.X, r.T);
+  h.Y = fe64_mul(r.Y, r.Z);
+  h.Z = fe64_mul(r.Z, r.T);
+  h.T = fe64_mul(r.X, r.Y);
+}
+
+__attribute__((target("avx2"))) void x25519_num_den_adx(
+    std::span<const std::uint8_t, 32> private_key, Fe& num, Fe& den) noexcept {
+  std::array<std::uint8_t, 32> e{};
+  std::memcpy(e.data(), private_key.data(), e.size());
+  e[0] &= 248u;
+  e[31] &= 127u;
+  e[31] |= 64u;
+
+  std::array<std::int8_t, 64> digits{};
+  for (std::size_t i = 0; i < 32; ++i) {
+    digits[2 * i] = static_cast<std::int8_t>(e[i] & 0x0fu);
+    digits[2 * i + 1] = static_cast<std::int8_t>(e[i] >> 4u);
+  }
+  std::int32_t carry = 0;
+  for (std::size_t i = 0; i < 63; ++i) {
+    const std::int32_t val = static_cast<std::int32_t>(digits[i]) + carry;
+    carry = (val + 8) >> 4;
+    digits[i] = static_cast<std::int8_t>(val - (carry << 4));
+  }
+  digits[63] = static_cast<std::int8_t>(static_cast<std::int32_t>(digits[63]) + carry);
+
+  const auto& dual = ed25519_dual_table64();
+  GeP3Fe64 h{Fe64{}, Fe64{{1, 0, 0, 0}}, Fe64{{1, 0, 0, 0}}, Fe64{}};
+  GePrecompFe64 t{};
+  for (std::size_t i = 0; i < 32; ++i) ge_madd_assign64(h, dual.odd, i, digits[2 * i + 1], t);
+  for (std::size_t i = 0; i < 31; ++i) ge_madd_assign64(h, dual.even, i, digits[2 * i], t);
+  select_precomp64(dual.even, 31, digits[62], t);
+  // Only Y and Z of the last P3 are needed for u = (Z + Y) / (Z - Y).
+  GeP1P1Fe64 last = ge_madd64(h, t);
+  const Fe y = fe_from_fe64(fe64_mul(last.Y, last.Z));
+  const Fe z = fe_from_fe64(fe64_mul(last.Z, last.T));
+  num = fe_add(z, y);
+  den = fe_sub(z, y);
+
+  secure_zero(e);
+  secure_zero(digits.data(), digits.size());
+  secure_zero(&t, sizeof(t));
+  secure_zero(&last, sizeof(last));
+  secure_zero(&h, sizeof(h));
+}
+
+// 4-key AVX2 radix-2^25.5 path: runs four independent fixed-base Ed25519
+// scalar multiplications in parallel across the four 64-bit lanes of __m256i.
+// Requires only AVX2 (no BMI2 or ADX). Table lookups load all eight entries
+// per row and select with register-only vpermd + masking (constant-time).
+bool cpu_has_avx2() {
+  static const bool supported = (__builtin_cpu_supports("avx2") != 0);
+  return supported;
+}
+
+constexpr std::uint64_t kMask26 = (1ULL << 26) - 1;
+constexpr std::uint64_t kMask25 = (1ULL << 25) - 1;
+constexpr std::array<std::uint64_t, 10> kTwoP10{
+    0x7ffffdaULL, 0x3fffffeULL, 0x7fffffeULL, 0x3fffffeULL, 0x7fffffeULL,
+    0x3fffffeULL, 0x7fffffeULL, 0x3fffffeULL, 0x7fffffeULL, 0x3fffffeULL,
+};
+
+struct alignas(32) Ed25519RowX4 {
+  std::array<std::array<std::uint32_t, 8>, 10> y_plus_x{};
+  std::array<std::array<std::uint32_t, 8>, 10> y_minus_x{};
+  std::array<std::array<std::uint32_t, 8>, 10> xy2d{};
+};
+
+struct Ed25519DualTableX4 {
+  std::array<Ed25519RowX4, 32> even{};
+  std::array<Ed25519RowX4, 32> odd{};
+};
+
+std::array<std::uint32_t, 10> fe_to_canon_fe10(const Fe& a) noexcept {
+  const auto bytes = fe_tobytes(a);
+  std::array<std::uint64_t, 4> w{};
+  for (std::size_t i = 0; i < 4; ++i) {
+    for (std::size_t b = 0; b < 8; ++b) {
+      w[i] |= static_cast<std::uint64_t>(bytes[i * 8 + b]) << (8 * b);
+    }
+  }
+  return {{
+      static_cast<std::uint32_t>(w[0] & kMask26),
+      static_cast<std::uint32_t>((w[0] >> 26) & kMask25),
+      static_cast<std::uint32_t>(((w[0] >> 51) | (w[1] << 13)) & kMask26),
+      static_cast<std::uint32_t>((w[1] >> 13) & kMask25),
+      static_cast<std::uint32_t>((w[1] >> 38) & kMask26),
+      static_cast<std::uint32_t>(w[2] & kMask25),
+      static_cast<std::uint32_t>((w[2] >> 25) & kMask26),
+      static_cast<std::uint32_t>(((w[2] >> 51) | (w[3] << 13)) & kMask25),
+      static_cast<std::uint32_t>((w[3] >> 12) & kMask26),
+      static_cast<std::uint32_t>((w[3] >> 38) & kMask25),
+  }};
+}
+
+const Ed25519DualTableX4& ed25519_dual_table_x4() {
+  static const Ed25519DualTableX4 table = [] {
+    const auto& src = ed25519_dual_table();
+    Ed25519DualTableX4 out{};
+    auto fill_half = [](std::array<Ed25519RowX4, 32>& dst, const Ed25519BaseTable& from) {
+      for (std::size_t i = 0; i < 32; ++i) {
+        for (std::size_t k = 0; k < 8; ++k) {
+          const auto ypx = fe_to_canon_fe10(from[i][k].y_plus_x);
+          const auto ymx = fe_to_canon_fe10(from[i][k].y_minus_x);
+          const auto xyd = fe_to_canon_fe10(from[i][k].xy2d);
+          for (std::size_t j = 0; j < 10; ++j) {
+            dst[i].y_plus_x[j][k] = ypx[j];
+            dst[i].y_minus_x[j][k] = ymx[j];
+            dst[i].xy2d[j][k] = xyd[j];
+          }
+        }
+      }
+    };
+    fill_half(out.even, src.even);
+    fill_half(out.odd, src.odd);
+    return out;
+  }();
+  return table;
+}
+
+struct Fe10x4 {
+  __m256i v[10]{};
+};
+
+struct GeP3X4 {
+  Fe10x4 X, Y, Z, T;
+};
+
+struct GeP1P1X4 {
+  Fe10x4 X, Y, Z, T;
+};
+
+struct GePrecompX4 {
+  Fe10x4 y_plus_x, y_minus_x, xy2d;
+};
+
+__attribute__((target("avx2"), always_inline)) inline Fe10x4 fe10x4_zero() noexcept {
+  const __m256i z = _mm256_setzero_si256();
+  return Fe10x4{{z, z, z, z, z, z, z, z, z, z}};
+}
+
+__attribute__((target("avx2"), always_inline)) inline Fe10x4 fe10x4_one() noexcept {
+  const __m256i z = _mm256_setzero_si256();
+  return Fe10x4{{_mm256_set1_epi64x(1), z, z, z, z, z, z, z, z, z}};
+}
+
+__attribute__((target("avx2"), always_inline)) inline Fe10x4 fe10x4_add(
+    const Fe10x4& a, const Fe10x4& b) noexcept {
+  Fe10x4 r{};
+  for (std::size_t j = 0; j < 10; ++j) r.v[j] = _mm256_add_epi64(a.v[j], b.v[j]);
+  return r;
+}
+
+__attribute__((target("avx2"), always_inline)) inline Fe10x4 fe10x4_sub(
+    const Fe10x4& a, const Fe10x4& b) noexcept {
+  Fe10x4 r{};
+  for (std::size_t j = 0; j < 10; ++j) {
+    const __m256i bias = _mm256_set1_epi64x(static_cast<long long>(kTwoP10[j]));
+    r.v[j] = _mm256_sub_epi64(_mm256_add_epi64(a.v[j], bias), b.v[j]);
+  }
+  return r;
+}
+
+__attribute__((target("avx2"), always_inline)) inline __m256i mul19_u64(__m256i x) noexcept {
+  // Exact 64-bit x * 19 = (x << 4) + (x << 1) + x (safe for values >= 2^32).
+  return _mm256_add_epi64(_mm256_add_epi64(_mm256_slli_epi64(x, 4), _mm256_slli_epi64(x, 1)), x);
+}
+
+// Row-wise 10x10 schoolbook multiply in radix 2^25.5 for four keys in parallel.
+// Iterates over b[j] so the 10 accumulators t[0..9] fit in YMM registers and
+// avoids spilling dozens of intermediate products.
+// Preconditions: a limbs <= 4*2^26 (even) / <= 4*2^25 (odd),
+//                b limbs <= 3*2^26 (even) / <= 3*2^25 (odd).
+// Guarantees: all _mm256_mul_epu32 operands < 2^32, all accumulators < 2^63,
+//             and output limbs <= 2^26 (even) / <= 2^25 (odd).
+__attribute__((target("avx2"), noinline)) void fe10x4_mul_into(
+    Fe10x4& out, const Fe10x4& a, const Fe10x4& b) noexcept {
+  const __m256i v19 = _mm256_set1_epi64x(19);
+  __m256i t[10];
+  // j = 0: initialize t[0..9] = a[0..9] * b[0].
+  {
+    const __m256i b0 = b.v[0];
+#pragma GCC unroll 10
+    for (std::size_t i = 0; i < 10; ++i) t[i] = _mm256_mul_epu32(a.v[i], b0);
+  }
+  // j = 1..9: accumulate into t[(i + j) % 10].
+  // For odd j and odd i, multiply by 2 (b_2 <= 3*2^26, b_38 <= 57*2^26 < 2^32).
+  // For i + j >= 10, multiply by 19 (b_19 <= 57*2^26 < 2^32).
+#pragma GCC unroll 9
+  for (std::size_t j = 1; j < 10; ++j) {
+    const __m256i bj = b.v[j];
+    const __m256i bj_19 = _mm256_mul_epu32(bj, v19);
+    const std::size_t wrap = 10 - j;
+    if ((j & 1u) == 0u) {
+#pragma GCC unroll 10
+      for (std::size_t i = 0; i < wrap; ++i) {
+        t[i + j] = _mm256_add_epi64(t[i + j], _mm256_mul_epu32(a.v[i], bj));
+      }
+#pragma GCC unroll 10
+      for (std::size_t i = wrap; i < 10; ++i) {
+        t[i - wrap] = _mm256_add_epi64(t[i - wrap], _mm256_mul_epu32(a.v[i], bj_19));
+      }
+    } else {
+      const __m256i bj_2 = _mm256_add_epi64(bj, bj);
+      const __m256i bj_38 = _mm256_add_epi64(bj_19, bj_19);
+#pragma GCC unroll 10
+      for (std::size_t i = 0; i < wrap; ++i) {
+        const __m256i mul_b = (i & 1u) ? bj_2 : bj;
+        t[i + j] = _mm256_add_epi64(t[i + j], _mm256_mul_epu32(a.v[i], mul_b));
+      }
+#pragma GCC unroll 10
+      for (std::size_t i = wrap; i < 10; ++i) {
+        const __m256i mul_b = (i & 1u) ? bj_38 : bj_19;
+        t[i - wrap] = _mm256_add_epi64(t[i - wrap], _mm256_mul_epu32(a.v[i], mul_b));
+      }
+    }
+    // Keep accumulators t[0..9] live in YMM registers row-by-row instead of
+    // letting the scheduler hoist all 100 multiplies and spill to stack.
+    __asm__(""
+            : "+x"(t[0]), "+x"(t[1]), "+x"(t[2]), "+x"(t[3]), "+x"(t[4]), "+x"(t[5]), "+x"(t[6]),
+              "+x"(t[7]), "+x"(t[8]), "+x"(t[9]));
+  }
+
+  __m256i t0 = t[0], t1 = t[1], t2 = t[2], t3 = t[3], t4 = t[4];
+  __m256i t5 = t[5], t6 = t[6], t7 = t[7], t8 = t[8], t9 = t[9];
+
+  // Two parallel half-chains: [0->1->2->3->4->5] and [5->6->7->8->9->0].
+  const __m256i m26 = _mm256_set1_epi64x(static_cast<long long>(kMask26));
+  const __m256i m25 = _mm256_set1_epi64x(static_cast<long long>(kMask25));
+  __m256i c0 = _mm256_srli_epi64(t0, 26);
+  t0 = _mm256_and_si256(t0, m26);
+  t1 = _mm256_add_epi64(t1, c0);
+  __m256i c5 = _mm256_srli_epi64(t5, 25);
+  t5 = _mm256_and_si256(t5, m25);
+  t6 = _mm256_add_epi64(t6, c5);
+
+  __m256i c1 = _mm256_srli_epi64(t1, 25);
+  t1 = _mm256_and_si256(t1, m25);
+  t2 = _mm256_add_epi64(t2, c1);
+  __m256i c6 = _mm256_srli_epi64(t6, 26);
+  t6 = _mm256_and_si256(t6, m26);
+  t7 = _mm256_add_epi64(t7, c6);
+
+  const __m256i c2 = _mm256_srli_epi64(t2, 26);
+  t2 = _mm256_and_si256(t2, m26);
+  t3 = _mm256_add_epi64(t3, c2);
+  const __m256i c7 = _mm256_srli_epi64(t7, 25);
+  t7 = _mm256_and_si256(t7, m25);
+  t8 = _mm256_add_epi64(t8, c7);
+
+  const __m256i c3 = _mm256_srli_epi64(t3, 25);
+  t3 = _mm256_and_si256(t3, m25);
+  t4 = _mm256_add_epi64(t4, c3);
+  const __m256i c8 = _mm256_srli_epi64(t8, 26);
+  t8 = _mm256_and_si256(t8, m26);
+  t9 = _mm256_add_epi64(t9, c8);
+
+  const __m256i c4 = _mm256_srli_epi64(t4, 26);
+  t4 = _mm256_and_si256(t4, m26);
+  t5 = _mm256_add_epi64(t5, c4);
+  const __m256i c9 = _mm256_srli_epi64(t9, 25);
+  t9 = _mm256_and_si256(t9, m25);
+  t0 = _mm256_add_epi64(t0, mul19_u64(c9));
+
+  // Merge boundaries so every limb is <= 2^26 (even) / <= 2^25 (odd).
+  c5 = _mm256_srli_epi64(t5, 25);
+  t5 = _mm256_and_si256(t5, m25);
+  t6 = _mm256_add_epi64(t6, c5);
+  c0 = _mm256_srli_epi64(t0, 26);
+  t0 = _mm256_and_si256(t0, m26);
+  t1 = _mm256_add_epi64(t1, c0);
+
+  c6 = _mm256_srli_epi64(t6, 26);
+  t6 = _mm256_and_si256(t6, m26);
+  t7 = _mm256_add_epi64(t7, c6);
+  c1 = _mm256_srli_epi64(t1, 25);
+  t1 = _mm256_and_si256(t1, m25);
+  t2 = _mm256_add_epi64(t2, c1);
+
+  out.v[0] = t0;
+  out.v[1] = t1;
+  out.v[2] = t2;
+  out.v[3] = t3;
+  out.v[4] = t4;
+  out.v[5] = t5;
+  out.v[6] = t6;
+  out.v[7] = t7;
+  out.v[8] = t8;
+  out.v[9] = t9;
+}
+
+// Constant-time lookup across all 8 entries of `row` for four keys at once.
+// Digits must be in [-8, 8]. Uses register-only vpermd (no secret-dependent
+// loads or branches), handles digit 0 as identity (1, 1, 0), and for negative
+// digits swaps y+x/y-x and replaces xy2d with 2*p - xy2d.
+__attribute__((target("avx2"), always_inline)) inline void select_precomp_x4(
+    const Ed25519RowX4& row, const std::array<std::int8_t, 4>& d, GePrecompX4& t) noexcept {
+  std::array<int, 8> idx{};
+  std::array<int, 8> nz{};
+  std::array<int, 8> z1{};
+  std::array<int, 8> neg{};
+  for (std::size_t l = 0; l < 4; ++l) {
+    const std::uint8_t bu = static_cast<std::uint8_t>(d[l]);
+    const std::uint8_t bneg = static_cast<std::uint8_t>(bu >> 7u);
+    const std::uint8_t neg_u8 = static_cast<std::uint8_t>(0u - bneg);
+    const std::uint8_t babs = static_cast<std::uint8_t>((bu ^ neg_u8) + bneg);
+    const std::uint32_t is_nz = static_cast<std::uint32_t>(-static_cast<std::int32_t>(babs)) >> 31u;
+    const std::uint32_t nz_mask = 0u - is_nz;
+    const std::uint32_t neg_mask = 0u - static_cast<std::uint32_t>(bneg);
+    idx[2 * l] = static_cast<int>((babs - 1u) & 7u);
+    nz[2 * l] = static_cast<int>(nz_mask);
+    z1[2 * l] = static_cast<int>(1u - is_nz);
+    neg[2 * l] = static_cast<int>(neg_mask);
+    neg[2 * l + 1] = static_cast<int>(neg_mask);
+  }
+  const __m256i vidx = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(idx.data()));
+  const __m256i vnz = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(nz.data()));
+  const __m256i vz1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(z1.data()));
+  const __m256i vneg = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(neg.data()));
+
+#pragma GCC unroll 10
+  for (std::size_t j = 0; j < 10; ++j) {
+    const __m256i rypx =
+        _mm256_load_si256(reinterpret_cast<const __m256i*>(row.y_plus_x[j].data()));
+    const __m256i rymx =
+        _mm256_load_si256(reinterpret_cast<const __m256i*>(row.y_minus_x[j].data()));
+    const __m256i rxyd = _mm256_load_si256(reinterpret_cast<const __m256i*>(row.xy2d[j].data()));
+
+    __m256i ypx = _mm256_and_si256(vnz, _mm256_permutevar8x32_epi32(rypx, vidx));
+    __m256i ymx = _mm256_and_si256(vnz, _mm256_permutevar8x32_epi32(rymx, vidx));
+    const __m256i xyd = _mm256_and_si256(vnz, _mm256_permutevar8x32_epi32(rxyd, vidx));
+    if (j == 0) {
+      ypx = _mm256_or_si256(ypx, vz1);
+      ymx = _mm256_or_si256(ymx, vz1);
+    }
+    const __m256i sw = _mm256_and_si256(vneg, _mm256_xor_si256(ypx, ymx));
+    t.y_plus_x.v[j] = _mm256_xor_si256(ypx, sw);
+    t.y_minus_x.v[j] = _mm256_xor_si256(ymx, sw);
+    const __m256i neg_xyd =
+        _mm256_sub_epi64(_mm256_set1_epi64x(static_cast<long long>(kTwoP10[j])), xyd);
+    t.xy2d.v[j] = _mm256_xor_si256(xyd, _mm256_and_si256(vneg, _mm256_xor_si256(xyd, neg_xyd)));
+  }
+}
+
+__attribute__((target("avx2"), always_inline)) inline void ge_madd_x4_into(
+    GeP1P1X4& r, const GeP3X4& p, const GePrecompX4& q) noexcept {
+  const Fe10x4 ypx = fe10x4_add(p.Y, p.X);
+  const Fe10x4 ymx = fe10x4_sub(p.Y, p.X);
+  Fe10x4 a{};
+  Fe10x4 b{};
+  Fe10x4 c{};
+  fe10x4_mul_into(a, ypx, q.y_plus_x);
+  fe10x4_mul_into(b, ymx, q.y_minus_x);
+  fe10x4_mul_into(c, p.T, q.xy2d);
+  const Fe10x4 d_val = fe10x4_add(p.Z, p.Z);
+  r.X = fe10x4_sub(a, b);
+  r.Y = fe10x4_add(a, b);
+  r.Z = fe10x4_add(d_val, c);
+  r.T = fe10x4_sub(d_val, c);
+}
+
+__attribute__((target("avx2"), always_inline)) inline void ge_madd_assign_x4(
+    GeP3X4& h, const Ed25519RowX4& row, const std::array<std::int8_t, 4>& d,
+    GePrecompX4& t) noexcept {
+  select_precomp_x4(row, d, t);
+  GeP1P1X4 r{};
+  ge_madd_x4_into(r, h, t);
+  // r.T can reach 4*2^26 (even limbs), so keep r.T in operand `a` (never x19).
+  fe10x4_mul_into(h.X, r.T, r.X);
+  fe10x4_mul_into(h.Y, r.Z, r.Y);
+  fe10x4_mul_into(h.Z, r.T, r.Z);
+  fe10x4_mul_into(h.T, r.X, r.Y);
+}
+
+__attribute__((target("avx2"), always_inline)) inline Fe extract_fe_from_fe10x4(
+    const Fe10x4& x, std::size_t lane) noexcept {
+  alignas(32) std::array<std::uint64_t, 4> limbs[10]{};
+  for (std::size_t j = 0; j < 10; ++j) {
+    _mm256_store_si256(reinterpret_cast<__m256i*>(limbs[j].data()), x.v[j]);
+  }
+  return Fe{{
+      limbs[0][lane] + (limbs[1][lane] << 26),
+      limbs[2][lane] + (limbs[3][lane] << 26),
+      limbs[4][lane] + (limbs[5][lane] << 26),
+      limbs[6][lane] + (limbs[7][lane] << 26),
+      limbs[8][lane] + (limbs[9][lane] << 26),
+  }};
+}
+
+__attribute__((target("avx2"))) void x25519_num_den_x4_avx2(
+    const std::array<std::span<const std::uint8_t, 32>, 4>& private_keys, std::array<Fe, 4>& nums,
+    std::array<Fe, 4>& dens) noexcept {
+  std::array<std::array<std::uint8_t, 32>, 4> e{};
+  std::array<std::array<std::int8_t, 64>, 4> digits{};
+  for (std::size_t l = 0; l < 4; ++l) {
+    std::memcpy(e[l].data(), private_keys[l].data(), 32);
+    e[l][0] &= 248u;
+    e[l][31] &= 127u;
+    e[l][31] |= 64u;
+    for (std::size_t i = 0; i < 32; ++i) {
+      digits[l][2 * i] = static_cast<std::int8_t>(e[l][i] & 0x0fu);
+      digits[l][2 * i + 1] = static_cast<std::int8_t>(e[l][i] >> 4u);
+    }
+    std::int32_t carry = 0;
+    for (std::size_t i = 0; i < 63; ++i) {
+      const std::int32_t val = static_cast<std::int32_t>(digits[l][i]) + carry;
+      carry = (val + 8) >> 4;
+      digits[l][i] = static_cast<std::int8_t>(val - (carry << 4));
+    }
+    digits[l][63] = static_cast<std::int8_t>(static_cast<std::int32_t>(digits[l][63]) + carry);
+  }
+
+  const auto& dual = ed25519_dual_table_x4();
+  GeP3X4 h{fe10x4_zero(), fe10x4_one(), fe10x4_one(), fe10x4_zero()};
+  GePrecompX4 t{};
+  for (std::size_t i = 0; i < 32; ++i) {
+    const std::array<std::int8_t, 4> d{digits[0][2 * i + 1], digits[1][2 * i + 1],
+                                       digits[2][2 * i + 1], digits[3][2 * i + 1]};
+    ge_madd_assign_x4(h, dual.odd[i], d, t);
+  }
+  for (std::size_t i = 0; i < 31; ++i) {
+    const std::array<std::int8_t, 4> d{digits[0][2 * i], digits[1][2 * i], digits[2][2 * i],
+                                       digits[3][2 * i]};
+    ge_madd_assign_x4(h, dual.even[i], d, t);
+  }
+  const std::array<std::int8_t, 4> dlast{digits[0][62], digits[1][62], digits[2][62],
+                                         digits[3][62]};
+  select_precomp_x4(dual.even[31], dlast, t);
+  GeP1P1X4 last{};
+  ge_madd_x4_into(last, h, t);
+  Fe10x4 y4{};
+  Fe10x4 z4{};
+  fe10x4_mul_into(y4, last.Z, last.Y);
+  fe10x4_mul_into(z4, last.T, last.Z);
+  for (std::size_t l = 0; l < 4; ++l) {
+    Fe y = extract_fe_from_fe10x4(y4, l);
+    Fe z = extract_fe_from_fe10x4(z4, l);
+    nums[l] = fe_add(z, y);
+    dens[l] = fe_sub(z, y);
+    secure_zero(&y, sizeof(y));
+    secure_zero(&z, sizeof(z));
+  }
+
+  secure_zero(e.data(), sizeof(e));
+  secure_zero(digits.data(), sizeof(digits));
+  secure_zero(&t, sizeof(t));
+  secure_zero(&last, sizeof(last));
+  secure_zero(&y4, sizeof(y4));
+  secure_zero(&z4, sizeof(z4));
   secure_zero(&h, sizeof(h));
 }
 #else
@@ -1536,6 +2293,10 @@ __attribute__((target("avx2,bmi2"))) void x25519_num_den_avx2(
 // skips the final X/T multiplications).
 void x25519_num_den(std::span<const std::uint8_t, 32> private_key, Fe& num, Fe& den) noexcept {
 #if MTDD_HAVE_AVX2_BMI2_X25519
+  if (cpu_has_x25519_adx()) {
+    x25519_num_den_adx(private_key, num, den);
+    return;
+  }
   if (cpu_has_avx2_bmi2()) {
     x25519_num_den_avx2(private_key, num, den);
     return;
@@ -1636,19 +2397,40 @@ void x25519_public_key_batch(std::span<const std::array<std::uint8_t, 32>> priva
   std::array<std::uint8_t, kChunk> is_zero{};
   for (std::size_t base = 0; base < n; base += kChunk) {
     const std::size_t m = std::min(kChunk, n - base);
-    Fe acc = fe_one();
-    for (std::size_t i = 0; i < m; ++i) {
+    std::size_t i = 0;
+#if MTDD_HAVE_AVX2_BMI2_X25519
+    if (cpu_has_avx2()) {
+      for (; i + 4 <= m; i += 4) {
+        const std::array<std::span<const std::uint8_t, 32>, 4> keys4{
+            private_keys[base + i + 0], private_keys[base + i + 1], private_keys[base + i + 2],
+            private_keys[base + i + 3]};
+        std::array<Fe, 4> n4{};
+        std::array<Fe, 4> d4{};
+        x25519_num_den_x4_avx2(keys4, n4, d4);
+        for (std::size_t l = 0; l < 4; ++l) {
+          nums[i + l] = n4[l];
+          dens[i + l] = d4[l];
+        }
+        secure_zero(n4.data(), sizeof(n4));
+        secure_zero(d4.data(), sizeof(d4));
+      }
+    }
+#endif
+    for (; i < m; ++i) {
       x25519_num_den(private_keys[base + i], nums[i], dens[i]);
-      prefix[i] = acc;
-      const bool z = fe_is_zero(dens[i]);
-      is_zero[i] = z ? 1 : 0;
-      Fe factor = dens[i];
+    }
+    Fe acc = fe_one();
+    for (std::size_t j = 0; j < m; ++j) {
+      prefix[j] = acc;
+      const bool z = fe_is_zero(dens[j]);
+      is_zero[j] = z ? 1 : 0;
+      Fe factor = dens[j];
       fe_cmov(factor, fe_one(), z ? ~std::uint64_t{0} : std::uint64_t{0});
       acc = fe_mul(acc, factor);
     }
     Fe inv = fe_invert(acc);
-    for (std::size_t i = m; i > 0; --i) {
-      const std::size_t idx = i - 1;
+    for (std::size_t k = m; k > 0; --k) {
+      const std::size_t idx = k - 1;
       const std::uint64_t zmask = is_zero[idx] ? ~std::uint64_t{0} : std::uint64_t{0};
       Fe inv_d = fe_mul(inv, prefix[idx]);
       Fe factor = dens[idx];
