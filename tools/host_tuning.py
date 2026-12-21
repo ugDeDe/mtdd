@@ -23,6 +23,7 @@ import json
 import math
 import os
 import re
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -422,6 +423,20 @@ def queue_state(net, prefix, keys):
     return queues
 
 
+def active_qdisc(host, name):
+    if host.root != Path("/"):
+        return None
+    try:
+        out = subprocess.check_output(
+            ["tc", "qdisc", "show", "dev", name],
+            stderr=subprocess.DEVNULL, text=True, timeout=3,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = re.search(r"^qdisc\s+(\S+)\s+\S+\s+root\b", out, re.MULTILINE)
+    return match.group(1) if match else None
+
+
 def interface_state(host, name, interrupts):
     net = host.path("sys/class/net") / name
     if not net.is_dir():
@@ -433,6 +448,7 @@ def interface_state(host, name, interrupts):
         "driver": driver,
         "virtio": (driver or "").startswith("virtio") or device_name.startswith("virtio"),
         "numa_node": int(numa) if numa and numa.lstrip("-").isdigit() and int(numa) >= 0 else None,
+        "qdisc": active_qdisc(host, name),
         "rx": queue_state(net, "rx-", ("rps_cpus", "rps_flow_cnt")),
         "tx": queue_state(net, "tx-", ("xps_cpus",)),
         "napi_defer_hard_irqs": host.number("sys/class/net/%s/napi_defer_hard_irqs" % name),
@@ -875,9 +891,18 @@ def advise(report, args, allowed, nodes, quota_ceil=None):
     if cc in ("cubic", "reno"):
         advice.append("TCP %s: BBR и fq включает install.sh (tune_kernel), если модуль tcp_bbr есть"
                       % cc)
-    elif cc == "bbr" and qdisc is not None and qdisc != "fq":
-        advice.append("TCP bbr при default_qdisc=%s: для pacing BBR обычно нужен fq (install.sh ставит fq)"
-                      % qdisc)
+    elif cc == "bbr":
+        if qdisc is not None and qdisc != "fq":
+            advice.append("TCP bbr при default_qdisc=%s: для pacing BBR обычно нужен fq (install.sh ставит fq)"
+                          % qdisc)
+        for name, nic in report["interfaces"].items():
+            live_qdisc = nic.get("qdisc")
+            if live_qdisc is not None and live_qdisc != "fq":
+                advice.append(
+                    "%s: активный qdisc=%s при TCP bbr (default_qdisc=%s применяется только к новым "
+                    "интерфейсам): выполните tc qdisc replace dev %s root fq"
+                    % (name, live_qdisc, qdisc or "?", name)
+                )
     ram = report["memory"]["total_bytes"]
     if ram:
         buf_target = 4 * MIB if ram >= 1024 * MIB else 2 * MIB
@@ -1002,9 +1027,11 @@ def print_text(report, out):
         if nic.get("napi_defer_hard_irqs") is not None or nic.get("gro_flush_timeout") is not None:
             napi = ", NAPI defer=%s gro_flush=%s" % (nic.get("napi_defer_hard_irqs"),
                                                      nic.get("gro_flush_timeout"))
-        w("%s: драйвер %s%s, RX %d, TX %d, NUMA %s%s, IRQ %s\n"
+        qdisc_text = (", qdisc=%s" % nic["qdisc"]) if nic.get("qdisc") else ""
+        w("%s: драйвер %s%s, RX %d, TX %d, NUMA %s%s%s, IRQ %s\n"
           % (name, nic["driver"] or "?", " (virtio)" if nic["virtio"] else "", len(nic["rx"]),
-             len(nic["tx"]), nic["numa_node"] if nic["numa_node"] is not None else "-", napi,
+             len(nic["tx"]), nic["numa_node"] if nic["numa_node"] is not None else "-",
+             qdisc_text, napi,
              ", ".join("%s→%s" % (i, s["effective"] or "?") for i, s in nic["irq"].items()) or "-"))
     w("irqbalance: %s\n" % ("работает" if report["irqbalance"] else "не найден"))
     w("cpuidle (только чтение):\n")

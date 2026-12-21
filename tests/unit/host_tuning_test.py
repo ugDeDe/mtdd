@@ -368,6 +368,27 @@ class HostTuningTest(unittest.TestCase):
         self.assertFalse(old_report["io_uring"]["available"])
         self.assertIn("≥ 5.1", " ".join(old_report["advice"]))
 
+    def test_live_qdisc_mismatch_with_bbr_is_reported(self):
+        self.write("proc/sys/net/ipv4/tcp_congestion_control", "bbr")
+        self.write("proc/sys/net/core/default_qdisc", "fq")
+        net = "sys/class/net/eth0"
+        (self.root / net / "queues/rx-0").mkdir(parents=True)
+        (self.root / net / "device").mkdir(parents=True)
+        self.write(net + "/device/irq", "0")
+        with patch.object(tuning, "active_qdisc", return_value="fq_codel"):
+            report = self.run_tool("--interface", "eth0")
+            text = self.run_tool("--interface", "eth0", text=True)
+        self.assertEqual(report["interfaces"]["eth0"]["qdisc"], "fq_codel")
+        self.assertIn("tc qdisc replace dev eth0 root fq", " ".join(report["advice"]))
+        self.assertIn("qdisc=fq_codel", text)
+        live_host = tuning.Host(Path("/"), "self")
+        with patch.object(
+            tuning.subprocess,
+            "check_output",
+            return_value="qdisc fq_codel 0: root refcnt 2 limit 10240p\n",
+        ):
+            self.assertEqual(tuning.active_qdisc(live_host, "eth0"), "fq_codel")
+
         self.write("proc/sys/kernel/osrelease", "6.6.10")
         self.write("proc/sys/kernel/io_uring_disabled", "1")
         dis1 = self.run_tool()
