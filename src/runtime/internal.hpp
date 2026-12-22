@@ -657,6 +657,8 @@ private:
 // exactly one reactor, which is deterministic while workers == 1. Tests that
 // need a specific reactor use the per-reactor hook below.
 void set_direct_event_throw_for_test(int count);
+// The next `count` ring reads find no buffer budget.
+void set_ring_read_refusals_for_test(int count);
 bool consume_direct_event_throw_for_test();
 void set_remote_close_push_failure_for_test(int count);
 bool consume_remote_close_push_failure_for_test();
@@ -3478,7 +3480,10 @@ struct Runtime::Impl {
         std::unordered_map<std::uint64_t, std::uint64_t> me_send_tag;
         std::unordered_map<std::uint64_t, std::uint64_t> me_recv_tag;
         std::vector<RetiredFd> retired;
+        // Client reads waiting for buffer budget, oldest first; `resuming` is
+        // the previous list while wait_ring() goes through it.
         std::vector<Ring::Completion> paused;
+        std::vector<Ring::Completion> resuming;
         // Reaped but not dispatched yet, from `ready_next` on. A member, so that
         // settle_ring_send_now() can look for one result ahead of its turn.
         std::vector<Ring::Completion> ready;

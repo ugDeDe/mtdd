@@ -1,6 +1,7 @@
 #include "internal.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -13,6 +14,13 @@
 namespace mtdd {
 
 namespace {
+
+std::atomic<int> ring_read_refusals_for_test{0};
+
+bool consume_ring_read_refusal_for_test() noexcept {
+    if (ring_read_refusals_for_test.load(std::memory_order_relaxed) <= 0) return false;
+    return ring_read_refusals_for_test.fetch_sub(1, std::memory_order_relaxed) > 0;
+}
 
 bool env_flag(const char* name, bool fallback) noexcept {
     const char* value = std::getenv(name);
@@ -41,6 +49,10 @@ void keep_for_kernel(protocol::UninitBytes&& buffer) noexcept {
 
 }  // namespace
 
+void detail::set_ring_read_refusals_for_test(int count) {
+    ring_read_refusals_for_test.store(count, std::memory_order_relaxed);
+}
+
 Runtime::Impl::HybridReactor::~HybridReactor() {
     for (; ready_next < ready.size(); ++ready_next) {
         const auto& cqe = ready[ready_next];
@@ -64,6 +76,7 @@ void Runtime::Impl::start_ring() {
         auto candidate = std::make_unique<HybridReactor>();
         candidate->retired.reserve(io::ReactorRing::buffer_count);
         candidate->paused.reserve(io::ReactorRing::buffer_count);
+        candidate->resuming.reserve(io::ReactorRing::buffer_count);
         // Direct proactor relay (multishot client recv, client/ME async send,
         // ME 256 KiB recv, sparse fixed files) is opt-in: loopback A/B showed
         // hybrid beats epoll on hs1 (+4.5%) and matches tp100_1, whereas direct
@@ -712,15 +725,25 @@ void Runtime::Impl::finish_ring_read(io::ReactorRing::Completion completion, Tim
     auto& ring = *ring_;
     const auto token = completion.tag;
     Client* client = find_client(token);
-    if (client && completion.result > 0 && !budget_allows(detail::kClientReadReservation)) {
-        // Keep the selected buffer charged to the fixed ring, not an
-        // unbounded per-client staging queue. Never submit two reads per token.
-        if (!client->handshake_budget_stalled) {
+    if (client) {
+        // A multishot read posts one completion per buffer: once one of them
+        // waits for budget, the client's later ones, its EOF and errors
+        // included, wait behind it. They are parts of one stream.
+        const bool behind = std::any_of(ring.paused.begin(), ring.paused.end(),
+                                        [token](const auto& cqe) { return cqe.tag == token; });
+        const bool refused = !behind && completion.result > 0 &&
+                             (!budget_allows(detail::kClientReadReservation) ||
+                              consume_ring_read_refusal_for_test());
+        if (refused && !client->handshake_budget_stalled) {
             note_budget_refusal(control::BudgetRefusal::client_read);
             client->handshake_budget_stalled = true;
         }
-        ring.paused.push_back(completion);
-        return;
+        if (behind || refused) {
+            // Keep the selected buffer charged to the fixed ring, not an
+            // unbounded per-client staging queue. Never submit two reads per token.
+            ring.paused.push_back(completion);
+            return;
+        }
     }
     if (!completion.more) --ring.reading;
     if (!client) {
@@ -787,15 +810,12 @@ void Runtime::Impl::finish_ring_read(io::ReactorRing::Completion completion, Tim
 int Runtime::Impl::wait_ring(std::span<epoll_event> events, int timeout) {
     auto& ring = *ring_;
     if (!ring.paused.empty()) {
+        // Oldest first. What still finds no budget goes back in the same order.
         const auto now = Clock::now();
-        for (std::size_t i = ring.paused.size(); i-- > 0;) {
-            const auto cqe = ring.paused[i];
-            if (find_client(cqe.tag) && !budget_allows(detail::kClientReadReservation)) continue;
-            ring.paused[i] = ring.paused.back();
-            ring.paused.pop_back();
-            finish_ring_read(cqe, now);
-            timeout = 0;
-        }
+        ring.resuming.swap(ring.paused);
+        for (const auto& cqe : ring.resuming) finish_ring_read(cqe, now);
+        if (ring.paused.size() < ring.resuming.size()) timeout = 0;
+        ring.resuming.clear();
     }
     sync_ring_accept();
     if (!ring.poll_pending) {

@@ -276,3 +276,35 @@ TEST(ReactorDirect, RemoteCloseFollowsEveryAnswerInOrder) {
         EXPECT_EQ(daemon.services.stats.snapshot().relay_closes_total[reason], 1U);
     }
 }
+
+// A read that finds no buffer budget waits, and what the client sent after it
+// must not overtake it.
+TEST(ReactorDirect, ReadsRefusedForBudgetKeepStreamOrder) {
+    if (!ring_available()) GTEST_SKIP() << "io_uring unavailable";
+    const DirectEnv env{false};
+    constexpr int kCount = 6;
+    FakeMe me{me_secret(), kCount, 0ms, 1, 0ms, 0ms, true, 0, 30000};
+    Daemon daemon(me.port(), true, [](mtdd::Config& config) { require_ring(config); });
+    ASSERT_TRUE(daemon.services.add_user("alice", std::string(kSecretHex)));
+    ASSERT_TRUE(wait_for([&] { return daemon.services.stats.ready(); }, 4s));
+    TestClient client(daemon.port(), secret_bytes());
+    ASSERT_TRUE(client.send_hello());
+    ASSERT_TRUE(client.start_obfuscation(2));
+    Bytes answer;
+    ASSERT_TRUE(client.send_message(burst_payload(0)));
+    ASSERT_TRUE(client.read_message(answer));  // the ring reads this client now
+    Bytes upload(200U * 1024U);  // many ring buffers
+    for (std::size_t i = 0; i < upload.size(); ++i) {
+        upload[i] = static_cast<std::uint8_t>(i * 7 + i / 251);
+    }
+    for (int i = 1; i < kCount; ++i) {
+        mtdd::detail::set_ring_read_refusals_for_test(i);
+        ASSERT_TRUE(client.send_message_chunked(upload));
+        ASSERT_TRUE(client.read_message(answer)) << "upload " << i << " was reordered";
+    }
+    mtdd::detail::set_ring_read_refusals_for_test(0);
+    ASSERT_EQ(me.future().wait_for(10s), std::future_status::ready);
+    const auto seen = me.future().get();
+    EXPECT_TRUE(seen.ok);
+    EXPECT_EQ(seen.inner, upload);
+}
