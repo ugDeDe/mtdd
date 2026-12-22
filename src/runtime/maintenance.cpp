@@ -541,11 +541,13 @@ void Runtime::Impl::begin_shutdown(Time now) {
     }
     stats_.set_ready(worker_index_, false);
     shutdown_deadline_ = now + config_.shutdown_timeout;
-    // Tear down ring ops (hello reads, in-flight client sends, ME receives)
-    // and return active relay sockets to epoll so shutdown drains cleanly.
+    // The ring keeps running until the loop ends: ME reads and client sends in
+    // flight carry stream bytes, and only their completions tell which. Stop
+    // the accept while its descriptor number is still ours.
     if (ring_) {
-        shutdown_ring();
-        reaccount_shared();
+        ring_->want_accept = false;
+        sync_ring_accept();
+        ring_->io.submit();
     }
     if (listener_.valid()) {
         set_interest(listener_token_, listener_.get(), listener_events_, 0);
@@ -581,6 +583,7 @@ void Runtime::Impl::begin_shutdown(Time now) {
             continue;
         }
         client.draining = true;
+        if (client.ring_read) ring_->io.cancel(token);  // a draining client is not read
         update_client_interest(client);
         pump_client_out(client, now);
         const auto again = clients_.find(token);
@@ -639,6 +642,7 @@ void Runtime::Impl::shutdown_pump(Time now) {
             current->second->direct_view().fin_pending && !current->second->direct_view().eof;
         const bool drained = (!current->second->out || current->second->out->empty()) &&
                              current->second->s2c_wire_empty() &&
+                             !current->second->ring_send_pending &&
                              current->second->c2s.empty() && !current->second->awaiting_reply &&
                              !current->second->direct_backlog() &&
                              !direct_tail;

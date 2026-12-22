@@ -19,7 +19,8 @@
 // by a later wait(), in order. A multishot accept cannot post through that
 // list: it then ends, and its last CQE (more == false) may carry a socket.
 //
-// Shutdown. The destructor forgets SQEs it never submitted, cancels every
+// Shutdown. close(), or else the destructor, forgets SQEs it never submitted,
+// cancels every
 // request still in flight (IORING_ASYNC_CANCEL_ANY, the multishot accept
 // included) and reaps until each one has posted its final CQE, closing
 // accepted sockets that wait() never returned. Only then are the rings and
@@ -44,6 +45,7 @@
 #include <chrono>
 #include <stdexcept>
 #include <system_error>
+#include <utility>
 
 namespace mtdd::io {
 
@@ -204,6 +206,7 @@ struct ReactorRing::Impl {
     bool has_send{false};
     bool has_send_zc{false};
     std::uint32_t fixed_files_cap{0};
+    bool closed{false};
 };
 
 ReactorRing::Impl::Impl() {
@@ -452,6 +455,7 @@ void ReactorRing::Impl::publish_buffers(std::uint16_t count) noexcept {
 }
 
 void ReactorRing::Impl::shutdown() noexcept {
+    if (std::exchange(closed, true)) return;
     // SQEs the kernel never consumed are simply forgotten.
     const std::uint32_t consumed = load_acquire(*sq_head);
     inflight -= std::min<std::size_t>(inflight, sq_local_tail - consumed);
@@ -512,6 +516,11 @@ ReactorRing::ReactorRing() : impl_(std::make_unique<Impl>()) {}
 
 ReactorRing::~ReactorRing() {
     if (impl_) impl_->shutdown();
+}
+
+bool ReactorRing::close() noexcept {
+    impl_->shutdown();
+    return impl_->inflight == 0;
 }
 
 void ReactorRing::poll_readable(int fd, std::uint64_t tag) {

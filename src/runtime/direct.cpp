@@ -523,8 +523,8 @@ void Runtime::Impl::finish_direct_eof(Time now) {
         Client& client = *live;
         if (client.route != Client::Route::direct || !client.direct().eof) continue;
         const bool drained = (!client.out || client.out->empty()) &&
-                             client.s2c_wire_empty() && client.c2s.empty() &&
-                             !client.direct_backlog();
+                             client.s2c_wire_empty() && !client.ring_send_pending &&
+                             client.c2s.empty() && !client.direct_backlog();
         if (client.close_requested) {
             close_client(token);  // keeps the reason of whoever requested it
         } else if (drained || now >= client.direct().eof_at + config_.shutdown_timeout) {

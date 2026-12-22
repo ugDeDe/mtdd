@@ -5,6 +5,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <list>
+#include <mutex>
+#include <new>
 #include <system_error>
 
 namespace mtdd {
@@ -23,7 +26,34 @@ std::uint64_t make_ring_tag(std::uint64_t base, std::uint32_t gen, std::uint32_t
     return base | (static_cast<std::uint64_t>(gen & 0x3fffffffU) << 32) | slot;
 }
 
+// Memory the kernel may still read or write after its ring is gone: a SEND_ZC
+// keeps using its pages until the peer acknowledges them. Freed, they would be
+// reused and the peer would get other bytes. Kept for the rest of the process.
+void keep_for_kernel(protocol::UninitBytes&& buffer) noexcept {
+    static std::mutex mutex;
+    static auto* const kept = new (std::nothrow) std::list<protocol::UninitBytes>;
+    try {
+        const std::lock_guard lock{mutex};
+        if (kept) kept->push_back(std::move(buffer));
+    } catch (...) {
+    }
+}
+
 }  // namespace
+
+Runtime::Impl::HybridReactor::~HybridReactor() {
+    for (; ready_next < ready.size(); ++ready_next) {
+        const auto& cqe = ready[ready_next];
+        if (cqe.tag == Ring::accept_tag && cqe.result >= 0) io::UniqueFd dropped{cqe.result};
+    }
+    if (io.close()) return;
+    for (auto& entry : sends) {
+        if (entry.in_use) keep_for_kernel(std::move(entry.buf));
+    }
+    for (auto& entry : me_recvs) {
+        if (entry.in_use) keep_for_kernel(std::move(entry.buf));
+    }
+}
 
 void Runtime::Impl::start_ring() {
     if (config_.reactor_backend == ReactorBackend::epoll) return;
@@ -173,7 +203,9 @@ void Runtime::Impl::retire_me_ring_ops(MeConn& me) {
 
 bool Runtime::Impl::start_ring_send(Client& client, Time now) {
     (void)now;
-    if (!ring_ || !ring_->direct_relay || !client.burst || client.burst->s2c_batch.empty()) {
+    // While stopping, writes are synchronous: nothing may wait for a later submit.
+    if (!ring_ || !ring_->direct_relay || stopping_ || !client.burst ||
+        client.burst->s2c_batch.empty()) {
         return false;
     }
     if (!client.fd.valid() || client.ring_send_pending) return false;
@@ -224,7 +256,9 @@ bool Runtime::Impl::start_ring_send(Client& client, Time now) {
 }
 
 bool Runtime::Impl::start_ring_me_send(MeConn& me) {
-    if (!ring_ || !ring_->direct_relay || !me.fd.valid() || me.ring_send_pending) return false;
+    if (!ring_ || !ring_->direct_relay || stopping_ || !me.fd.valid() || me.ring_send_pending) {
+        return false;
+    }
     auto& ring = *ring_;
     const bool from_fast = !me.fast_out.empty();
     if (!from_fast && (!me.out || me.out->empty())) return false;
@@ -358,9 +392,10 @@ void Runtime::Impl::settle_client_send(std::uint64_t token, std::uint64_t tag, i
             if (result > 0) touch(*client, now);
             const auto sent = static_cast<std::size_t>(std::max(result, 0));
             if (!requeue_client_send(*client, data.subspan(std::min(sent, data.size())))) {
+                // Now, not deferred: with these bytes gone nothing queued
+                // behind them may be written any more.
                 stats_.add_backpressure(control::Direction::server_to_client);
-                note_close(*client, control::RelayCloseReason::backpressure);
-                defer_close(token);
+                close_client(token, control::RelayCloseReason::backpressure);
             } else {
                 update_client_interest(*client);
             }
@@ -622,27 +657,55 @@ void Runtime::Impl::finish_ring_me_recv(std::uint64_t tag,
     if (MeConn* live = find_me(me_token)) update_me_interest(*live);
 }
 
-void Runtime::Impl::shutdown_ring() {
-    if (!ring_) return;
-    // Destroy the ring first so every in-flight kernel op completes/cancels
-    // before buffers or retired fds are released.
-    ring_.reset();
-    for (auto& [token, client] : clients_) {
-        (void)token;
-        if (!client) continue;
-        client->ring_read = false;
-        client->ring_expiring = false;
-        client->ring_send_pending = false;
-    }
-    for (auto& [dc, pool] : me_pool_) {
-        (void)dc;
-        for (auto& me : pool.conns) {
-            if (!me) continue;
-            me->ring_recv_pending = false;
-            me->ring_send_pending = false;
-            if (me->fd.valid() && me->state == MeConn::State::ready) update_me_interest(*me);
+// Reaps one batch behind the completions already waiting for dispatch, handing
+// prepared SQEs to the kernel first.
+std::size_t Runtime::Impl::pull_ring_completions(int timeout) {
+    auto& ring = *ring_;
+    ring.ready.reserve(ring.ready.size() + detail::kEpollBatch);
+    std::array<io::ReactorRing::Completion, detail::kEpollBatch> entries;
+    const auto count = ring.io.wait(entries, timeout);
+    ring.ready.insert(ring.ready.end(), entries.begin(),
+                      entries.begin() + static_cast<std::ptrdiff_t>(count));
+    return count;
+}
+
+// Settles one ring send ahead of the completions before it, which stay queued
+// in order. Sends are MSG_DONTWAIT, so the kernel answers at submission and
+// this never sleeps. False if it did not take the request yet.
+bool Runtime::Impl::settle_ring_send_now(std::uint64_t tag, Time now) {
+    auto& ring = *ring_;
+    std::size_t at = ring.ready_next;
+    do {
+        for (; at < ring.ready.size(); ++at) {
+            if (ring.ready[at].tag != tag) continue;
+            const auto cqe = ring.ready[at];
+            ring.ready[at].tag = 0;  // skipped by the dispatch loop
+            finish_ring_send(tag, cqe, now);
+            return true;
         }
+    } while (pull_ring_completions(0) != 0);
+    return false;
+}
+
+// The event loop has ended. ME frames handed to the ring come back first, so
+// that finalize() can write what is left of them.
+void Runtime::Impl::stop_ring() noexcept {
+    if (!ring_) return;
+    try {
+        ring_->direct_relay = false;
+        ring_->io.submit();
+        std::vector<std::uint64_t> tags;
+        tags.reserve(ring_->me_send_tag.size());
+        for (const auto& [token, tag] : ring_->me_send_tag) {
+            (void)token;
+            tags.push_back(tag);
+        }
+        const Time now = Clock::now();
+        for (const std::uint64_t tag : tags) (void)settle_ring_send_now(tag, now);
+    } catch (...) {
+        // A broken ring: whatever it still holds is lost with it.
     }
+    ring_.reset();
 }
 
 void Runtime::Impl::finish_ring_read(io::ReactorRing::Completion completion, Time now) {
@@ -739,51 +802,45 @@ int Runtime::Impl::wait_ring(std::span<epoll_event> events, int timeout) {
         ring.io.poll_readable(epoll_.get(), HybridReactor::poll_tag);
         ring.poll_pending = true;
     }
-    std::array<io::ReactorRing::Completion, detail::kEpollBatch> entries;
-    const auto count = ring.io.wait(entries, timeout);
+    if (ring.ready_next < ring.ready.size()) timeout = 0;  // left by settle_ring_send_now()
+    (void)pull_ring_completions(timeout);
     const auto now = Clock::now();
-    std::size_t next = 0;
-    try {
-        while (next < count) {
-            const auto cqe = entries[next++];
-            if (cqe.tag == 0) continue;
-            if (cqe.tag == HybridReactor::poll_tag) {
-                ring.poll_pending = false;
-                if (cqe.result < 0 && cqe.result != -EINTR) {
-                    throw std::system_error(-cqe.result, std::generic_category(), "ring poll epoll");
-                }
-            } else if (cqe.tag == io::ReactorRing::accept_tag) {
-                if (!cqe.more) ring.accepting = ring.cancelling = false;
-                if (cqe.result >= 0) {
-                    io::UniqueFd fd{cqe.result};
-                    if (ring.want_accept) adopt_socket(std::move(fd), std::nullopt, now, false);
-                    else stats_.connection_rejected(control::RejectReason::overload);
-                } else if (cqe.result == -EINVAL || cqe.result == -EOPNOTSUPP) {
-                    throw std::system_error(-cqe.result, std::generic_category(), "ring accept");
-                } else if (cqe.result != -ECANCELED && cqe.result != -EINTR &&
-                           cqe.result != -EAGAIN && cqe.result != -ECONNABORTED) {
-                    accept_fd_paused_until_ = now + std::chrono::milliseconds(100);
-                }
-                update_listener_interest();
-            } else if ((cqe.tag & HybridReactor::kTagKindMask) == HybridReactor::kSendTagBase) {
-                finish_ring_send(cqe.tag, cqe, now);
-            } else if ((cqe.tag & HybridReactor::kTagKindMask) == HybridReactor::kMeRecvTagBase) {
-                finish_ring_me_recv(cqe.tag, cqe, now);
-            } else {
-                finish_ring_read(cqe, now);
+    const bool dispatched = ring.ready_next < ring.ready.size();
+    // Dispatch may append (settle_ring_send_now). If it throws, the reactor ends
+    // and ~HybridReactor() closes the accepted sockets nobody received.
+    while (ring.ready_next < ring.ready.size()) {
+        const auto cqe = ring.ready[ring.ready_next++];
+        if (cqe.tag == 0) continue;
+        if (cqe.tag == HybridReactor::poll_tag) {
+            ring.poll_pending = false;
+            if (cqe.result < 0 && cqe.result != -EINTR) {
+                throw std::system_error(-cqe.result, std::generic_category(), "ring poll epoll");
             }
-        }
-    } catch (...) {
-        // wait() transferred ownership of the entire batch, even on failure
-        // halfway through dispatch. The ring destructor only sees later CQEs.
-        for (; next < count; ++next) {
-            if (entries[next].tag == io::ReactorRing::accept_tag && entries[next].result >= 0) {
-                io::UniqueFd dropped{entries[next].result};
+        } else if (cqe.tag == io::ReactorRing::accept_tag) {
+            if (!cqe.more) ring.accepting = ring.cancelling = false;
+            if (cqe.result >= 0) {
+                io::UniqueFd fd{cqe.result};
+                if (ring.want_accept) adopt_socket(std::move(fd), std::nullopt, now, false);
+                else stats_.connection_rejected(control::RejectReason::overload);
+            } else if (ring.want_accept &&
+                       (cqe.result == -EINVAL || cqe.result == -EOPNOTSUPP)) {
+                throw std::system_error(-cqe.result, std::generic_category(), "ring accept");
+            } else if (cqe.result != -ECANCELED && cqe.result != -EINTR &&
+                       cqe.result != -EAGAIN && cqe.result != -ECONNABORTED) {
+                accept_fd_paused_until_ = now + std::chrono::milliseconds(100);
             }
+            update_listener_interest();
+        } else if ((cqe.tag & HybridReactor::kTagKindMask) == HybridReactor::kSendTagBase) {
+            finish_ring_send(cqe.tag, cqe, now);
+        } else if ((cqe.tag & HybridReactor::kTagKindMask) == HybridReactor::kMeRecvTagBase) {
+            finish_ring_me_recv(cqe.tag, cqe, now);
+        } else {
+            finish_ring_read(cqe, now);
         }
-        throw;
     }
-    if (count != 0) reaccount_shared();
+    ring.ready.clear();
+    ring.ready_next = 0;
+    if (dispatched) reaccount_shared();
     if (ring.poll_pending) return 0;
     return ::epoll_wait(epoll_.get(), events.data(), static_cast<int>(events.size()), 0);
 }

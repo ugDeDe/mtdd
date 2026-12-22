@@ -137,19 +137,21 @@ TEST(ReactorHybrid, PartialClientHelloWithRingReadForwardsBytesToSite) {
 
 namespace {
 
+struct DirectEnv {
+    explicit DirectEnv(bool zero_copy) {
+        ::setenv("MTDD_IO_URING_DIRECT_RELAY", "1", 1);
+        ::setenv("MTDD_IO_URING_SEND_ZC", zero_copy ? "1" : "0", 1);
+    }
+    ~DirectEnv() {
+        ::unsetenv("MTDD_IO_URING_DIRECT_RELAY");
+        ::unsetenv("MTDD_IO_URING_SEND_ZC");
+    }
+};
+
 // A reader with a small window, so most sends are short, while answers keep
 // coming. Returns how many arrive intact and in order.
 int read_slowly(bool zero_copy) {
-    struct Env {
-        explicit Env(bool zc) {
-            ::setenv("MTDD_IO_URING_DIRECT_RELAY", "1", 1);
-            ::setenv("MTDD_IO_URING_SEND_ZC", zc ? "1" : "0", 1);
-        }
-        ~Env() {
-            ::unsetenv("MTDD_IO_URING_DIRECT_RELAY");
-            ::unsetenv("MTDD_IO_URING_SEND_ZC");
-        }
-    } env{zero_copy};
+    const DirectEnv env{zero_copy};
     constexpr std::size_t kAnswer = 48U * 1024U;
     constexpr int kCount = 16;
     FakeMe me{me_secret(), 100000, 0ms, 1, 0ms, 0ms, true, kAnswer, 30000};
@@ -189,4 +191,88 @@ TEST(ReactorDirect, ShortSendsKeepStreamOrderForSlowReader) {
 TEST(ReactorDirect, ShortZeroCopySendsKeepStreamOrderForSlowReader) {
     if (!ring_available()) GTEST_SKIP() << "io_uring unavailable";
     EXPECT_EQ(read_slowly(true), 16);
+}
+
+namespace {
+
+// Stops the proxy while answers for several clients stream through it and
+// expects each client to see whole answers up to a clean end, and at least one:
+// draining waits for it, unless the shared ME stream lost bytes. The stop lands
+// at a different point of the flow each round.
+void stop_mid_stream(bool zero_copy) {
+    const DirectEnv env{zero_copy};
+    constexpr std::size_t kAnswer = 48U * 1024U;
+    constexpr int kClients = 12;
+    constexpr int kRequests = 5;  // their answers fit one client's queue
+    for (int round = 0; round < 10; ++round) {
+        FakeMe me{me_secret(), kClients * kRequests, 0ms, 1, 0ms, 0ms, true, kAnswer, 30000};
+        me.answer_at_once();
+        Daemon daemon(me.port(), true, [](mtdd::Config& config) {
+            require_ring(config);
+            config.shutdown_timeout = 5s;
+        });
+        ASSERT_TRUE(daemon.services.add_user("alice", std::string(kSecretHex)));
+        ASSERT_TRUE(wait_for([&] { return daemon.services.stats.ready(); }, 4s));
+        std::vector<Bytes> requests;
+        for (int i = 0; i < kRequests; ++i) {
+            requests.push_back(burst_payload(static_cast<std::size_t>(i)));
+        }
+        std::vector<std::unique_ptr<TestClient>> clients;
+        for (int i = 0; i < kClients; ++i) {
+            auto& client = *clients.emplace_back(
+                std::make_unique<TestClient>(daemon.port(), secret_bytes()));
+            ASSERT_TRUE(client.send_hello(0, static_cast<std::uint8_t>(i + 1)));
+            ASSERT_TRUE(client.start_obfuscation(2));
+            ASSERT_TRUE(client.send_bulk_messages(requests));
+        }
+        Bytes answer;
+        ASSERT_TRUE(clients.front()->read_message(answer)) << "round " << round;
+        std::this_thread::sleep_for(round * 500us);
+        std::thread stopper([&] { daemon.stop(); });
+        for (int i = 0; i < kClients; ++i) {
+            // The first client has read its first answer already.
+            EXPECT_GE(clients[static_cast<std::size_t>(i)]->read_to_end(kAnswer), i == 0 ? 0 : 1)
+                << "round " << round << ", client " << i << " (-1: cut or reordered)";
+        }
+        stopper.join();
+    }
+}
+
+}  // namespace
+
+TEST(ReactorDirect, StopMidStreamKeepsAnswersWhole) {
+    if (!ring_available()) GTEST_SKIP() << "io_uring unavailable";
+    stop_mid_stream(false);
+}
+
+TEST(ReactorDirect, StopMidStreamKeepsZeroCopyAnswersWhole) {
+    if (!ring_available()) GTEST_SKIP() << "io_uring unavailable";
+    stop_mid_stream(true);
+}
+
+// The DC closes the session right behind its last answer, while the ring may
+// still hold the send of an earlier one.
+TEST(ReactorDirect, RemoteCloseFollowsEveryAnswerInOrder) {
+    if (!ring_available()) GTEST_SKIP() << "io_uring unavailable";
+    constexpr std::size_t kAnswer = 8U * 1024U;
+    constexpr int kCount = 12;
+    for (const bool zero_copy : {false, true}) {
+        const DirectEnv env{zero_copy};
+        FakeMe me{me_secret(), kCount, 0ms, 1, 0ms, 0ms, true, kAnswer, 30000};
+        me.close_after_answer();
+        Daemon daemon(me.port(), true, [](mtdd::Config& config) { require_ring(config); });
+        ASSERT_TRUE(daemon.services.add_user("alice", std::string(kSecretHex)));
+        ASSERT_TRUE(wait_for([&] { return daemon.services.stats.ready(); }, 4s));
+        TestClient client(daemon.port(), secret_bytes());
+        ASSERT_TRUE(client.send_hello());
+        ASSERT_TRUE(client.start_obfuscation(2));
+        std::vector<Bytes> requests;
+        for (int i = 0; i < kCount; ++i) {
+            requests.push_back(burst_payload(static_cast<std::size_t>(i)));
+        }
+        ASSERT_TRUE(client.send_bulk_messages(requests));
+        EXPECT_EQ(client.read_to_end(kAnswer), kCount) << "zero_copy " << zero_copy;
+        const auto reason = static_cast<std::size_t>(mtdd::control::RelayCloseReason::remote_close);
+        EXPECT_EQ(daemon.services.stats.snapshot().relay_closes_total[reason], 1U);
+    }
 }

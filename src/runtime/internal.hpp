@@ -2850,6 +2850,8 @@ struct Runtime::Impl {
     void start_ring();
     void sync_ring_accept();
     int wait_ring(std::span<epoll_event> events, int timeout);
+    std::size_t pull_ring_completions(int timeout);
+    bool settle_ring_send_now(std::uint64_t tag, Time now);
     void finish_ring_read(io::ReactorRing::Completion completion, Time now);
     void retire_ring_read(Client& client);
     bool start_ring_send(Client& client, Time now);
@@ -2864,7 +2866,7 @@ struct Runtime::Impl {
     void retire_me_ring_ops(MeConn& me);
     int acquire_fixed_file(std::uint64_t owner_token, int fd) noexcept;
     void release_fixed_file(std::uint64_t owner_token) noexcept;
-    void shutdown_ring();
+    void stop_ring() noexcept;
     // `peer` is the address accept4() returned; nullopt falls back to
     // getpeername().
     // `web_stream`: a WEB proxy logical stream (start_web_stream), adopted
@@ -3477,8 +3479,17 @@ struct Runtime::Impl {
         std::unordered_map<std::uint64_t, std::uint64_t> me_recv_tag;
         std::vector<RetiredFd> retired;
         std::vector<Ring::Completion> paused;
+        // Reaped but not dispatched yet, from `ready_next` on. A member, so that
+        // settle_ring_send_now() can look for one result ahead of its turn.
+        std::vector<Ring::Completion> ready;
+        std::size_t ready_next{0};
         // Destroy the ring on its issuer thread before releasing retired fds and buffers.
         Ring io;
+
+        HybridReactor() = default;
+        HybridReactor(const HybridReactor&) = delete;
+        HybridReactor& operator=(const HybridReactor&) = delete;
+        ~HybridReactor();
     };
     std::unique_ptr<HybridReactor> ring_;
     io::UniqueFd wake_;

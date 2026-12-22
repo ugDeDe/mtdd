@@ -44,6 +44,10 @@ public:
                    bool zero_copy = false, int fixed_slot = -1);
     void cancel(std::uint64_t tag);
     void submit();
+    // Cancels and reaps everything still in flight, for at most a second.
+    // False: the kernel may still use memory given to send_from() or
+    // receive_into(), so the caller must keep it. The ring is unusable after.
+    [[nodiscard]] bool close() noexcept;
     std::size_t wait(std::span<Completion> completions, int timeout_ms);
     std::span<const std::uint8_t> buffer(int id) const noexcept;
     void recycle(int id) noexcept;

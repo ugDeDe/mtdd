@@ -881,7 +881,7 @@ void Runtime::Impl::run() {
     }
     // Finalization must run on every path, including fatal errors, so that
     // clients/counters/barrier reach a consistent terminal state.
-    ring_.reset();
+    stop_ring();
     try {
         finalize();
     } catch (...) {

@@ -573,6 +573,24 @@ bool Runtime::Impl::finish_s2c_batch(Client& client, bool write_now, Time now) {
     const Time stamp = now != Time{} ? now : Clock::now();
     const bool flush_remote_tail = write_now && client.close_requested &&
         client.close_reason == control::RelayCloseReason::remote_close;
+    if (flush_remote_tail && client.ring_send_pending) {
+        // The writes below must follow the send still in the ring: take its
+        // result now, which puts any unsent tail back at the head of the queue.
+        if (ring_) {
+            const auto send = ring_->client_send_tag.find(token);
+            if (send != ring_->client_send_tag.end()) {
+                (void)settle_ring_send_now(send->second, stamp);
+            }
+        }
+        if (find_client(token) == nullptr) return false;
+        if (client.ring_send_pending) {
+            // Not even submitted. Cut the stream here rather than reorder it.
+            client.me_output_extended_burst = false;
+            release_s2c_batch(client);
+            reaccount(client);
+            return true;
+        }
+    }
     if (flush_remote_tail && !client.pipe && client.out && client.chop_left == 0) {
         // A reassembled ME frame can exceed one ME read. Drain only the bytes
         // already buffered for this client, in order, and stop on a short

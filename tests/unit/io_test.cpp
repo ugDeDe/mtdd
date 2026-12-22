@@ -1594,6 +1594,51 @@ TEST(ReactorRingTest, DestructorCancelsEveryArmedRequestPromptly) {
     EXPECT_TRUE(plain.valid());
 }
 
+TEST(ReactorRingTest, CloseSaysWhetherTheKernelStillUsesCallerMemory) {
+    std::string why;
+    auto ring = try_make_ring(why);
+    if (!ring) GTEST_SKIP() << why;
+    int fds[2];
+    ASSERT_TRUE(make_socketpair(fds));
+    UniqueFd reader(fds[0]);
+    UniqueFd writer(fds[1]);
+    std::vector<std::uint8_t> memory(1U << 20);
+    ring->receive_into(reader.get(), memory.data(), memory.size(), 42);
+    ring->submit();
+    EXPECT_TRUE(ring->close()) << "a cancelled receive has let go of its buffer";
+    EXPECT_TRUE(ring->close());
+
+    ring = try_make_ring(why);
+    ASSERT_TRUE(ring);
+    if (!ring->has_send_zc()) GTEST_SKIP() << "no SEND_ZC";
+    auto listener = listen_tcp("127.0.0.1", 0);
+    ASSERT_TRUE(listener.ok());
+    const auto bound = local_endpoint(listener.fd.get());
+    ASSERT_TRUE(bound.has_value());
+    const UniqueFd silent = connect_loopback(bound->port);  // never reads
+    ASSERT_TRUE(silent.valid());
+    pollfd entry{listener.fd.get(), POLLIN, 0};
+    ASSERT_EQ(::poll(&entry, 1, 2000), 1);
+    const UniqueFd peer(::accept4(listener.fd.get(), nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC));
+    ASSERT_TRUE(peer.valid());
+    // Zero-copy sends until the socket is full: the last bytes wait in the send
+    // queue, still in this memory.
+    int result = 1;
+    for (std::uint64_t tag = 100; result > 0 && tag < 200; ++tag) {
+        ring->send_from(peer.get(), memory.data(), memory.size(), tag, true);
+        std::array<RingCompletion, 4> out{};
+        result = 0;
+        for (int tries = 0; result == 0 && tries < 100; ++tries) {
+            const std::size_t count = ring->wait(out, 20);
+            for (std::size_t i = 0; i < count; ++i) {
+                if (out[i].tag == tag && !out[i].notif) result = out[i].result;
+            }
+        }
+    }
+    ASSERT_EQ(result, -EAGAIN);
+    if (ring->close()) GTEST_SKIP() << "this kernel copied the unsent bytes";
+}
+
 TEST(ReactorRingTest, RejectsReservedTagsWithoutQueueingAnything) {
     std::string why;
     auto ring = try_make_ring(why);

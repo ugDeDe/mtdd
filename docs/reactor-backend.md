@@ -36,6 +36,11 @@ flags when `reactor_backend` is `"io_uring"` or `"auto"`:
 - `MTDD_IO_URING_SEND_ZC=1` (default `0`): enable pipelined `IORING_OP_SEND_ZC`
   for client writes ≥ 16 KiB (auto-disables on `-EOPNOTSUPP`).
 
+On shutdown the ring keeps running while connections drain, so reads and sends
+already in flight still reach their stream; new writes are synchronous. With
+`SEND_ZC`, exit can take up to one second longer while the kernel waits for slow
+clients to acknowledge.
+
 ### Loopback A/B Summary (Linux 7.2.9, Ryzen 7 6800H, `tp100_1`)
 
 | Mode | `rx` (Gb/s) | Thread `CPU-s/GiB` | `cpu2` `user` / `sys` / `softirq` | Notes |

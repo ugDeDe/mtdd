@@ -775,7 +775,8 @@ void Runtime::Impl::MeSink::on_remote_close(const detail::ConnId& id) {
         // write answers decoded before this close, outside the ME decoder.
         note_close(client, control::RelayCloseReason::remote_close);
         impl->defer_close(client.token);
-        if (!client.in_s2c_batch && impl->client_wants_write(client)) {
+        if (!client.in_s2c_batch &&
+            (client.ring_send_pending || impl->client_wants_write(client))) {
             // A close can arrive on its own after an earlier read left bytes
             // queued. This client still needs the end-of-read flush.
             impl->s2c_batch_tokens_.push_back(client.token);

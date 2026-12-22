@@ -519,6 +519,44 @@ public:
         }
     }
 
+    // Reads until the proxy ends the stream. Returns the number of complete
+    // messages, all of `size` bytes, or -1 if the stream broke, ended inside a
+    // message or stayed open.
+    int read_to_end(std::size_t size, int timeout_ms = 10000) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        Bytes wire;
+        Bytes chunk(256U << 10);
+        while (true) {
+            const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  deadline - std::chrono::steady_clock::now())
+                                  .count();
+            pollfd entry{fd_, POLLIN, 0};
+            if (left <= 0 || ::poll(&entry, 1, static_cast<int>(left)) <= 0) return -1;
+            const ssize_t got = ::recv(fd_, chunk.data(), chunk.size(), 0);
+            if (got < 0) return -1;
+            if (got == 0) break;
+            wire.insert(wire.end(), chunk.begin(), chunk.begin() + got);
+        }
+        std::size_t at = 0;
+        const std::size_t decrypted = s2c_plain_.size();
+        for (std::size_t length = 0; at < wire.size(); at += 5 + length) {
+            if (wire.size() - at < 5 || wire[at] != 0x17) return -1;
+            length = (static_cast<std::size_t>(wire[at + 3]) << 8) | wire[at + 4];
+            if (wire.size() - at - 5 < length) return -1;
+            const auto body = wire.begin() + static_cast<std::ptrdiff_t>(at + 5);
+            s2c_plain_.insert(s2c_plain_.end(), body, body + static_cast<std::ptrdiff_t>(length));
+        }
+        s2c_->apply(std::span<std::uint8_t>(s2c_plain_).subspan(decrypted));
+        int messages = 0;
+        for (at = 0; at < s2c_plain_.size(); ++messages) {
+            if (s2c_plain_.size() - at < 4) return -1;
+            const std::size_t length = rd32(s2c_plain_, at);
+            if (length - length % 4 != size || s2c_plain_.size() - at - 4 < length) return -1;
+            at += 4 + length;
+        }
+        return messages;
+    }
+
     const Bytes& hello_bytes() const { return hello_; }
     // Bodies of post-handshake ApplicationData records read so far, and quick
     // ack words decoded from them.

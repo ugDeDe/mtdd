@@ -145,14 +145,15 @@ void Runtime::Impl::finish_eof_clients(Time now, bool force) {
                 client->route == Client::Route::direct && client->direct_view().fd.valid() &&
                 !client->direct_view().eof;
             const bool drained = client->c2s.empty() && !client_wants_write(*client) &&
-                                 !client->awaiting_reply && !direct_open &&
+                                 !client->ring_send_pending && !client->awaiting_reply && !direct_open &&
                                  !client->direct_backlog();
             // Nothing left to deliver except a hoped-for ME reply: the peer has
             // closed its side, so wait only a short grace instead of the full
             // shutdown_timeout. Each such client holds a socket in CLOSE_WAIT
             // and a conn id on the shared ME writer.
             const bool reply_only = client->awaiting_reply && client->c2s.empty() &&
-                                    !client_wants_write(*client) && !direct_open &&
+                                    !client_wants_write(*client) &&
+                                    !client->ring_send_pending && !direct_open &&
                                     !client->direct_backlog();
             const Time expiry =
                 client->read_eof_at + (reply_only ? std::min<std::chrono::nanoseconds>(

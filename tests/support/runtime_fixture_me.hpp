@@ -80,8 +80,12 @@ public:
     bool handshake_waiting() const { return handshake_waiting_.load(); }
     // The single (non respond_each) answer goes out in one write with an
     // RPC_CLOSE_CONN for its connection, as a DC that ends the session right
-    // after a large reply: the proxy reads both in one ME read.
+    // after a large reply: the proxy reads both in one ME read. With
+    // respond_each this applies to the last answer.
     void close_after_answer() { close_after_answer_.store(true); }
+    // respond_each: every answer goes out together after the last request, so
+    // the proxy, not this fake, is what the stream waits for.
+    void answer_at_once() { answer_at_once_.store(true); }
     void release_handshake() {
         hold_handshake_.store(false);
         hold_handshake_.notify_all();
@@ -203,6 +207,24 @@ private:
         write_frame(fd, seq, response, &outgoing);
     }
 
+    void write_answer_and_close(int fd, std::int32_t seq, const ConnId& conn_id,
+                                const std::array<std::uint8_t, 8>& data,
+                                mtdd::protocol::crypto::AesCbc& outgoing) {
+        corked_ = true;
+        write_response(fd, seq, conn_id, data, outgoing);
+        Bytes close_conn;
+        put32(close_conn, 0x1fcf425dU);
+        append(close_conn, conn_id);
+        write_frame(fd, seq + 1, close_conn, &outgoing);
+        uncork(fd);
+    }
+
+    void uncork(int fd) {
+        corked_ = false;
+        send_all(fd, cork_);
+        cork_.clear();
+    }
+
     std::unique_ptr<mtdd::protocol::crypto::AesCbc>
     make_cipher(const A32& key, const A16& iv) {
         return std::make_unique<mtdd::protocol::crypto::AesCbc>(key, iv);
@@ -315,9 +337,16 @@ private:
             ++data_frames;
             ++observation.frames;
             if (respond_each_) {
+                if (answer_at_once_.load()) corked_ = true;
                 const std::array<std::uint8_t, 8> returned{0xaa, 0xbb, 0xcc, 0xdd,
                                                            0x11, 0x22, 0x33, 0x44};
-                write_response(fd, response_seq, frame_conn, returned, outgoing);
+                if (data_frames == frames_expected_ && close_after_answer_.load()) {
+                    write_answer_and_close(fd, response_seq, frame_conn, returned, outgoing);
+                    ++response_seq;
+                } else {
+                    write_response(fd, response_seq, frame_conn, returned, outgoing);
+                    if (corked_ && data_frames == frames_expected_) uncork(fd);
+                }
                 ++response_seq;
             }
         }
@@ -334,17 +363,10 @@ private:
                 write_frame(fd, answer_seq++, ack, &outgoing);
                 if (quick_ack_lead_->count() > 0) sleep_wait(*quick_ack_lead_);
             }
-            const bool close_after = close_after_answer_.load();
-            if (close_after) corked_ = true;
-            write_response(fd, answer_seq, observation.conn_id, returned, outgoing);
-            if (close_after) {
-                Bytes close_conn;
-                put32(close_conn, 0x1fcf425dU);
-                append(close_conn, observation.conn_id);
-                write_frame(fd, answer_seq + 1, close_conn, &outgoing);
-                corked_ = false;
-                send_all(fd, cork_);
-                cork_.clear();
+            if (close_after_answer_.load()) {
+                write_answer_and_close(fd, answer_seq, observation.conn_id, returned, outgoing);
+            } else {
+                write_response(fd, answer_seq, observation.conn_id, returned, outgoing);
             }
         }
         if (orphan_answers_ != 0) {
@@ -446,6 +468,7 @@ private:
     std::size_t orphan_answers_{0};
     bool inbound_control_{false};
     std::atomic<bool> close_after_answer_{false};
+    std::atomic<bool> answer_at_once_{false};
     bool corked_{false};  // write_frame() appends to cork_ instead of sending
     Bytes cork_;
     // When set, the single (non respond_each) answer is preceded by an
