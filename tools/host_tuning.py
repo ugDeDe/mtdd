@@ -423,6 +423,22 @@ def queue_state(net, prefix, keys):
     return queues
 
 
+def parse_qdiscs(text):
+    """Root qdisc of `tc qdisc show dev X` and, for mq, its per-queue leaves in queue order."""
+    rows = re.findall(r"^qdisc\s+(\S+)\s+([0-9a-f]*:)\s+(?:dev\s+\S+\s+)?"
+                      r"(?:(root)\b|parent\s+([0-9a-f]*):([0-9a-f]+)\b)", text, re.MULTILINE)
+    root = next((row for row in rows if row[2]), None)
+    if root is None:
+        return None
+    major = int(root[1][:-1] or "0", 16)
+    leaves = []
+    if root[0] == "mq":
+        # Class ids are hexadecimal; an auto-created mq (0:) prints them as ":a".
+        leaves = sorted((int(minor, 16), kind) for kind, _, is_root, parent, minor in rows
+                        if not is_root and int(parent or "0", 16) == major)
+    return {"root": root[0], "handle": root[1], "leaves": [kind for _, kind in leaves]}
+
+
 def active_qdisc(host, name):
     if host.root != Path("/"):
         return None
@@ -433,8 +449,7 @@ def active_qdisc(host, name):
         )
     except (OSError, subprocess.SubprocessError):
         return None
-    match = re.search(r"^qdisc\s+(\S+)\s+\S+\s+root\b", out, re.MULTILINE)
-    return match.group(1) if match else None
+    return parse_qdiscs(out)
 
 
 def interface_state(host, name, interrupts):
@@ -443,12 +458,15 @@ def interface_state(host, name, interrupts):
         return None
     irqs, driver, device_name = nic_irqs(host, net, name, interrupts)
     numa = read_file(net / "device" / "numa_node")
+    qdisc = active_qdisc(host, name) or {"root": None, "handle": None, "leaves": []}
     state = {
         "physical": (net / "device").exists(),
         "driver": driver,
         "virtio": (driver or "").startswith("virtio") or device_name.startswith("virtio"),
         "numa_node": int(numa) if numa and numa.lstrip("-").isdigit() and int(numa) >= 0 else None,
-        "qdisc": active_qdisc(host, name),
+        "qdisc": qdisc["root"],
+        "qdisc_handle": qdisc["handle"],
+        "qdisc_leaves": qdisc["leaves"],
         "rx": queue_state(net, "rx-", ("rps_cpus", "rps_flow_cnt")),
         "tx": queue_state(net, "tx-", ("xps_cpus",)),
         "napi_defer_hard_irqs": host.number("sys/class/net/%s/napi_defer_hard_irqs" % name),
@@ -875,6 +893,45 @@ def boot_time(host):
     return None
 
 
+def fq_leaves_command(name, nic):
+    """Shell command giving every TX queue its own fq, below the live mq when it is addressable."""
+    handle, create = nic["qdisc_handle"], ""
+    if nic["qdisc"] != "mq" or handle in ("0:", ":"):
+        # The kernel refuses to change the qdisc kind under the same handle.
+        handle = "2:" if handle == "1:" else "1:"
+        create = "tc qdisc replace dev %s root handle %s mq && " % (name, handle)
+    return ("%sfor i in $(seq 1 %d); do tc qdisc replace dev %s parent %s$(printf %%x $i) fq; done"
+            % (create, len(nic["tx"]) or len(nic["qdisc_leaves"]), name, handle))
+
+
+def qdisc_advice(name, nic, bbr, default_qdisc):
+    live, leaves, queues = nic["qdisc"], nic["qdisc_leaves"], len(nic["tx"])
+    if live == "fq":
+        if queues > 1:
+            return ("%s: корневой fq один на все TX-очереди (%d), и все CPU ждут одну его блокировку: "
+                    "верните mq с fq на каждой очереди: %s"
+                    % (name, queues, fq_leaves_command(name, nic)))
+        return None
+    # mqprio/taprio have per-queue leaves of their own; noqueue has nothing to pace.
+    if not bbr or live in (None, "noqueue", "noop", "mqprio", "taprio"):
+        return None
+    if live == "mq":
+        other = sorted(set(leaves) - {"fq"})
+        if not other or not set(other) <= {"pfifo_fast", "fq_codel"}:
+            return None  # paced already, or shaped per queue on purpose
+        return ("%s: под mq работают очереди %s при TCP bbr (default_qdisc=%s применяется только к новым "
+                "qdisc): замените их на fq, а mq в корне оставьте: %s"
+                % (name, ", ".join(other), default_qdisc or "?", fq_leaves_command(name, nic)))
+    if queues > 1:
+        return ("%s: корневой qdisc=%s один на все TX-очереди (%d) с общей блокировкой; похоже на "
+                "намеренную настройку, менять ли её — решать оператору" % (name, live, queues))
+    if live in ("pfifo_fast", "fq_codel"):
+        return ("%s: активный qdisc=%s при TCP bbr (default_qdisc=%s применяется только к новым "
+                "интерфейсам): выполните tc qdisc replace dev %s root fq"
+                % (name, live, default_qdisc or "?", name))
+    return None
+
+
 def advise(report, args, allowed, nodes, quota_ceil=None):
     advice, mtdd, net = report["advice"], report["mtdd"], report["sysctl"]
     effective = mtdd["effective_backlog"]
@@ -895,14 +952,10 @@ def advise(report, args, allowed, nodes, quota_ceil=None):
         if qdisc is not None and qdisc != "fq":
             advice.append("TCP bbr при default_qdisc=%s: для pacing BBR обычно нужен fq (install.sh ставит fq)"
                           % qdisc)
-        for name, nic in report["interfaces"].items():
-            live_qdisc = nic.get("qdisc")
-            if live_qdisc is not None and live_qdisc != "fq":
-                advice.append(
-                    "%s: активный qdisc=%s при TCP bbr (default_qdisc=%s применяется только к новым "
-                    "интерфейсам): выполните tc qdisc replace dev %s root fq"
-                    % (name, live_qdisc, qdisc or "?", name)
-                )
+    for name, nic in report["interfaces"].items():
+        message = qdisc_advice(name, nic, cc == "bbr", qdisc)
+        if message:
+            advice.append(message)
     ram = report["memory"]["total_bytes"]
     if ram:
         buf_target = 4 * MIB if ram >= 1024 * MIB else 2 * MIB
@@ -1028,6 +1081,10 @@ def print_text(report, out):
             napi = ", NAPI defer=%s gro_flush=%s" % (nic.get("napi_defer_hard_irqs"),
                                                      nic.get("gro_flush_timeout"))
         qdisc_text = (", qdisc=%s" % nic["qdisc"]) if nic.get("qdisc") else ""
+        if nic.get("qdisc") == "mq":
+            leaves = nic["qdisc_leaves"]
+            qdisc_text += " (%s)" % (", ".join("%s×%d" % (kind, leaves.count(kind))
+                                               for kind in sorted(set(leaves))) or "очереди неизвестны")
         w("%s: драйвер %s%s, RX %d, TX %d, NUMA %s%s%s, IRQ %s\n"
           % (name, nic["driver"] or "?", " (virtio)" if nic["virtio"] else "", len(nic["rx"]),
              len(nic["tx"]), nic["numa_node"] if nic["numa_node"] is not None else "-",

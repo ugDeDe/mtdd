@@ -375,7 +375,8 @@ class HostTuningTest(unittest.TestCase):
         (self.root / net / "queues/rx-0").mkdir(parents=True)
         (self.root / net / "device").mkdir(parents=True)
         self.write(net + "/device/irq", "0")
-        with patch.object(tuning, "active_qdisc", return_value="fq_codel"):
+        with patch.object(tuning, "active_qdisc",
+                          return_value={"root": "fq_codel", "handle": "0:", "leaves": []}):
             report = self.run_tool("--interface", "eth0")
             text = self.run_tool("--interface", "eth0", text=True)
         self.assertEqual(report["interfaces"]["eth0"]["qdisc"], "fq_codel")
@@ -387,7 +388,8 @@ class HostTuningTest(unittest.TestCase):
             "check_output",
             return_value="qdisc fq_codel 0: root refcnt 2 limit 10240p\n",
         ):
-            self.assertEqual(tuning.active_qdisc(live_host, "eth0"), "fq_codel")
+            self.assertEqual(tuning.active_qdisc(live_host, "eth0"),
+                             {"root": "fq_codel", "handle": "0:", "leaves": []})
 
         self.write("proc/sys/kernel/osrelease", "6.6.10")
         self.write("proc/sys/kernel/io_uring_disabled", "1")
@@ -493,6 +495,79 @@ class HostTuningTest(unittest.TestCase):
                    "lo 00000000 00000000 0001 0 0 0 00000000\n"
                    "eth0 00000000 0101A8C0 0003 0 0 0 00000000\n")
         self.assertEqual(tuning.default_route_ifaces(tuning.Host(self.root)), ["eth0"])
+
+    def test_parse_qdiscs_takes_only_direct_mq_children_in_hex_order(self):
+        text = ("qdisc mq 8001: root \n"
+                "qdisc fq_codel 0: parent 8001:10 limit 10240p flows 1024\n"
+                "qdisc pfifo_fast 0: parent 8001:a bands 3\n"
+                "qdisc fq 8005: parent 8001:9 limit 10000p\n"
+                "qdisc netem 8006: parent 8005:1 limit 1000\n"
+                "qdisc ingress ffff: parent ffff:fff1 ---------------- \n")
+        self.assertEqual(tuning.parse_qdiscs(text), {
+            "root": "mq", "handle": "8001:", "leaves": ["fq", "pfifo_fast", "fq_codel"]})
+        self.assertEqual(
+            tuning.parse_qdiscs("qdisc mq 0: root \nqdisc fq_codel 0: parent :a limit 1p\n"
+                                "qdisc fq 0: parent :1 limit 1p\nqdisc clsact ffff: parent ffff:fff1 \n"),
+            {"root": "mq", "handle": "0:", "leaves": ["fq", "fq_codel"]})
+        self.assertEqual(
+            tuning.parse_qdiscs("qdisc htb 1: root refcnt 9 r2q 10\nqdisc fq 10: parent 1:10 limit 1p\n"),
+            {"root": "htb", "handle": "1:", "leaves": []})
+        self.assertIsNone(tuning.parse_qdiscs("qdisc clsact ffff: parent ffff:fff1 \n"))
+
+    def qdisc_advice(self, root, tx, handle="0:", leaves=(), bbr=True):
+        nic = {"qdisc": root, "qdisc_handle": handle, "qdisc_leaves": list(leaves),
+               "tx": {"tx-%d" % i: {} for i in range(tx)}}
+        return tuning.qdisc_advice("eth0", nic, bbr, "fq")
+
+    def test_qdisc_advice_is_silent_when_nothing_should_change(self):
+        for root, tx, leaves in (("fq", 1, []), ("fq", 0, []), ("mq", 16, ["fq"] * 16), ("mq", 16, []),
+                                 ("noqueue", 1, []), ("noqueue", 4, []), ("htb", 1, []),
+                                 ("cake", 1, []), ("mqprio", 4, []), (None, 4, [])):
+            with self.subTest(root=root, tx=tx):
+                self.assertIsNone(self.qdisc_advice(root, tx, leaves=leaves))
+        self.assertIsNone(self.qdisc_advice("mq", 2, leaves=["fq_codel"] * 2, bbr=False))
+
+    def test_qdisc_advice_replaces_mq_leaves_but_not_root(self):
+        leaves = ["fq"] * 15 + ["fq_codel"]
+        loop = "for i in $(seq 1 16); do tc qdisc replace dev eth0 parent %s$(printf %%x $i) fq; done"
+        advice = self.qdisc_advice("mq", 16, "0:", leaves)
+        self.assertTrue(advice.endswith(
+            ": tc qdisc replace dev eth0 root handle 1: mq && " + loop % "1:"), advice)
+        advice = self.qdisc_advice("mq", 16, "8001:", leaves)
+        self.assertTrue(advice.endswith(": " + loop % "8001:"), advice)
+        self.assertNotIn("root", advice)
+
+    def test_qdisc_advice_splits_multiqueue_root_fq_for_any_congestion_control(self):
+        for bbr in (True, False):
+            advice = self.qdisc_advice("fq", 12, "8002:", bbr=bbr)
+            self.assertIn("блокировку", advice)
+            self.assertIn("root handle 1: mq && for i in $(seq 1 12); do", advice)
+        # Reusing the handle of the live fq would be rejected by the kernel.
+        advice = self.qdisc_advice("fq", 12, "1:")
+        self.assertIn("root handle 2: mq && ", advice)
+        self.assertIn("parent 2:$(printf %x $i) fq", advice)
+
+    def test_qdisc_advice_keeps_root_fq_for_single_queue_and_respects_shaping(self):
+        for root in ("pfifo_fast", "fq_codel"):
+            self.assertIn("tc qdisc replace dev eth0 root fq", self.qdisc_advice(root, 1))
+        for root in ("htb", "tbf", "hfsc", "cake"):
+            advice = self.qdisc_advice(root, 8)
+            self.assertIn("оператору", advice)
+            self.assertNotIn("tc qdisc", advice)
+
+    def test_mq_leaves_are_reported_and_root_fq_is_flagged_without_bbr(self):
+        net = self.single_queue_nic()
+        self.write(net + "/queues/tx-1/xps_cpus", "00")
+        self.write("proc/sys/net/ipv4/tcp_congestion_control", "cubic")
+        with patch.object(tuning, "active_qdisc",
+                          return_value={"root": "mq", "handle": "0:", "leaves": ["fq", "fq_codel"]}):
+            nic = self.run_tool()["interfaces"]["eth0"]
+            text = self.run_tool(text=True)
+        self.assertEqual((nic["qdisc"], nic["qdisc_leaves"]), ("mq", ["fq", "fq_codel"]))
+        self.assertIn("qdisc=mq (fq×1, fq_codel×1)", text)
+        with patch.object(tuning, "active_qdisc",
+                          return_value={"root": "fq", "handle": "8001:", "leaves": []}):
+            self.assertIn("seq 1 2", " ".join(self.run_tool()["advice"]))
 
 
 if __name__ == "__main__":
