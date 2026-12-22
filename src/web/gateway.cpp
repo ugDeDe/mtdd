@@ -15,6 +15,7 @@
 #include "bridge.hpp"
 #include "h2.hpp"
 #include "send_buffer.hpp"
+#include "tls_record.hpp"
 #include "mtdd/control.hpp"
 #include "mtdd/protocol.hpp"
 #include "mtdd/web_session.hpp"
@@ -28,7 +29,6 @@
 // tcp_info from the kernel UAPI header: glibc's <netinet/tcp.h> (2.39, Ubuntu
 // 24.04 / CI) lacks tcpi_notsent_bytes.
 #include <linux/tcp.h>
-#include <linux/tls.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
@@ -53,10 +53,6 @@
 #include <unordered_map>
 #include <unordered_set>
 
-#ifndef SOL_TLS
-#define SOL_TLS 282
-#endif
-
 namespace mtdd::web {
 
 namespace {
@@ -76,12 +72,10 @@ ssize_t recv_tls(int fd, std::span<std::uint8_t> buffer) {
     msg.msg_controllen = sizeof(control);
     const auto got = ::recvmsg(fd, &msg, 0);
     if (got <= 0) return got;
-    const auto* type = CMSG_FIRSTHDR(&msg);
-    if (!(msg.msg_flags & MSG_CTRUNC) && type && type->cmsg_level == SOL_TLS &&
-        type->cmsg_type == TLS_GET_RECORD_TYPE && type->cmsg_len == CMSG_LEN(1)) {
-        constexpr unsigned char application_data = 23, alert = 21, close_notify = 0;
-        if (*CMSG_DATA(type) == application_data) return got;
-        if (*CMSG_DATA(type) == alert && got == 2 && buffer[1] == close_notify) return 0;
+    switch (detail::tls_read_kind(msg, buffer.first(static_cast<std::size_t>(got)))) {
+        case detail::TlsRead::data: return got;
+        case detail::TlsRead::close_notify: return 0;
+        case detail::TlsRead::other: break;
     }
     errno = EPROTO;
     return -1;
