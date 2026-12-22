@@ -205,7 +205,6 @@ struct ReactorRing::Impl {
     std::size_t inflight{0};
     bool has_send{false};
     bool has_send_zc{false};
-    std::uint32_t fixed_files_cap{0};
     bool closed{false};
 };
 
@@ -539,69 +538,39 @@ void ReactorRing::accept(int fd, std::uint64_t tag) {
 bool ReactorRing::has_send() const noexcept { return impl_->has_send; }
 bool ReactorRing::has_send_zc() const noexcept { return impl_->has_send_zc; }
 
-bool ReactorRing::register_fixed_files(std::uint32_t capacity) noexcept {
-    if (capacity == 0 || impl_->fixed_files_cap != 0) return false;
-    abi::RsrcRegister reg{};
-    reg.nr = capacity;
-    reg.flags = abi::rsrc_register_sparse;
-    const int result = abi::sys_register(impl_->ring_fd.get(), abi::register_files2, &reg,
-                                         static_cast<unsigned>(sizeof(reg)));
-    if (result < 0) return false;
-    impl_->fixed_files_cap = capacity;
-    return true;
-}
-
-bool ReactorRing::update_fixed_file(std::uint32_t slot, int fd) noexcept {
-    if (slot >= impl_->fixed_files_cap) return false;
-    const std::int32_t raw = fd;
-    abi::FilesUpdate update{};
-    update.offset = slot;
-    update.fds = reinterpret_cast<std::uintptr_t>(&raw);
-    const int result =
-        abi::sys_register(impl_->ring_fd.get(), abi::register_files_update, &update, 1);
-    return result == 1;
-}
-
-void ReactorRing::receive(int fd, std::uint64_t tag, int fixed_slot) {
+void ReactorRing::receive(int fd, std::uint64_t tag) {
     check_tag(tag);
-    const bool use_fixed = fixed_slot >= 0 && static_cast<std::uint32_t>(fixed_slot) < impl_->fixed_files_cap;
-    abi::Sqe& sqe = impl_->prepare(abi::op_recv, use_fixed ? fixed_slot : fd, tag);
-    sqe.flags = abi::sqe_buffer_select | (use_fixed ? abi::sqe_fixed_file : std::uint8_t{0});
+    abi::Sqe& sqe = impl_->prepare(abi::op_recv, fd, tag);
+    sqe.flags = abi::sqe_buffer_select;
     sqe.ioprio = abi::recvsend_poll_first;
     sqe.len = static_cast<std::uint32_t>(buffer_size);
     sqe.buf_group = kBufferGroup;
 }
 
-void ReactorRing::receive_multishot(int fd, std::uint64_t tag, int fixed_slot) {
+void ReactorRing::receive_multishot(int fd, std::uint64_t tag) {
     check_tag(tag);
-    const bool use_fixed = fixed_slot >= 0 && static_cast<std::uint32_t>(fixed_slot) < impl_->fixed_files_cap;
-    abi::Sqe& sqe = impl_->prepare(abi::op_recv, use_fixed ? fixed_slot : fd, tag);
-    sqe.flags = abi::sqe_buffer_select | (use_fixed ? abi::sqe_fixed_file : std::uint8_t{0});
+    abi::Sqe& sqe = impl_->prepare(abi::op_recv, fd, tag);
+    sqe.flags = abi::sqe_buffer_select;
     sqe.ioprio = abi::recvsend_poll_first | abi::recv_multishot;
     sqe.len = 0;
     sqe.buf_group = kBufferGroup;
 }
 
-void ReactorRing::receive_into(int fd, std::uint8_t* buf, std::size_t len, std::uint64_t tag,
-                               int fixed_slot) {
+void ReactorRing::receive_into(int fd, std::uint8_t* buf, std::size_t len, std::uint64_t tag) {
     check_tag(tag);
     if (len > 0xFFFFFFFFU) throw std::invalid_argument("ReactorRing::receive_into(): len overflow");
-    const bool use_fixed = fixed_slot >= 0 && static_cast<std::uint32_t>(fixed_slot) < impl_->fixed_files_cap;
-    abi::Sqe& sqe = impl_->prepare(abi::op_recv, use_fixed ? fixed_slot : fd, tag);
-    if (use_fixed) sqe.flags |= abi::sqe_fixed_file;
+    abi::Sqe& sqe = impl_->prepare(abi::op_recv, fd, tag);
     sqe.ioprio = abi::recvsend_poll_first;
     sqe.addr = reinterpret_cast<std::uintptr_t>(buf);
     sqe.len = static_cast<std::uint32_t>(len);
 }
 
 void ReactorRing::send_from(int fd, const std::uint8_t* buf, std::size_t len, std::uint64_t tag,
-                            bool zero_copy, int fixed_slot) {
+                            bool zero_copy) {
     check_tag(tag);
     if (len > 0xFFFFFFFFU) throw std::invalid_argument("ReactorRing::send_from(): len overflow");
-    const bool use_fixed = fixed_slot >= 0 && static_cast<std::uint32_t>(fixed_slot) < impl_->fixed_files_cap;
     const std::uint8_t op = (zero_copy && impl_->has_send_zc) ? abi::op_send_zc : abi::op_send;
-    abi::Sqe& sqe = impl_->prepare(op, use_fixed ? fixed_slot : fd, tag);
-    if (use_fixed) sqe.flags |= abi::sqe_fixed_file;
+    abi::Sqe& sqe = impl_->prepare(op, fd, tag);
     sqe.addr = reinterpret_cast<std::uintptr_t>(buf);
     sqe.len = static_cast<std::uint32_t>(len);
     sqe.op_flags = static_cast<std::uint32_t>(MSG_NOSIGNAL | MSG_DONTWAIT);

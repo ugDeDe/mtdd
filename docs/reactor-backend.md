@@ -25,14 +25,19 @@ setup; it does not switch backends after a runtime error.
 
 By default, `"io_uring"` and `"auto"` run in hybrid mode (only handshake reads
 and listening-socket accepts use `io_uring`, while established relays stay on
-`epoll`). Direct relay I/O (`IORING_RECV_MULTISHOT` + `PBUF_RING` for relay
-clients, direct 256 KiB `IORING_OP_RECV` for ME sockets, async `IORING_OP_SEND`
-for client `s2c_batch` and ME writes, sparse `IORING_REGISTER_FILES2` fixed
-files, and optional pipelined `IORING_OP_SEND_ZC`) is controlled by environment
-flags when `reactor_backend` is `"io_uring"` or `"auto"`:
+`epoll`). In direct mode small messages of established clients go through the
+ring as well: `IORING_RECV_MULTISHOT` with provided buffers for clients,
+`IORING_OP_RECV` for ME sockets, `IORING_OP_SEND` for writes up to 8 KiB.
+
+Bulk data does not. A larger write is made at once, while its bytes are still in
+the CPU cache; a socket that fills a whole receive buffer (4 KiB for a client,
+32 KiB for ME) is read by `epoll` until 16 reads in a row are below 4 KiB.
+Queued in the ring, bulk data left the cache before the kernel copied it, which
+cost more than the system call it saved.
+
+Direct mode is controlled by environment flags when `reactor_backend` is `"io_uring"` or `"auto"`:
 
 - `MTDD_IO_URING_DIRECT_RELAY=1` (default `0`): enable direct relay I/O.
-- `MTDD_IO_URING_FIXED_FILES=0` (default `1`): disable sparse fixed-file slots.
 - `MTDD_IO_URING_SEND_ZC=1` (default `0`): enable pipelined `IORING_OP_SEND_ZC`
   for client writes ≥ 16 KiB (auto-disables on `-EOPNOTSUPP`).
 
@@ -41,15 +46,22 @@ already in flight still reach their stream; new writes are synchronous. With
 `SEND_ZC`, exit can take up to one second longer while the kernel waits for slow
 clients to acknowledge.
 
-### Loopback A/B Summary (Linux 7.2.9, Ryzen 7 6800H, `tp100_1`)
+### Loopback A/B (Linux 7.2.9, Ryzen 7 6800H, one reactor)
 
-| Mode | `rx` (Gb/s) | Thread `CPU-s/GiB` | `cpu2` `user` / `sys` / `softirq` | Notes |
-|---|---:|---:|---|---|
-| `epoll` (default) | **13.45–13.70** | 0.515–0.530 | `29.9% / 52.1% / 17.6%` | Lowest `sys` on loopback |
-| `io_uring` hybrid | **13.70** | **0.514** | — | **`hs1` +4.5%** (28.3k vs 27.1k hs/s) |
-| `direct_relay=1` (`SEND`) | 12.21–12.46 | 0.569–0.584 | `27.7% / 55.3% / 16.4%` | `recvfrom` −99.9%, `epoll_wait` −99.7%; `fixed_files` +2.0% |
-| `direct_relay=1` (`SEND_ZC`) | 10.98–11.40 | 0.445–0.446 | `19.4% / 37.5% / 42.7%` | Loopback shifts +25.1 pp into `softirq` (`zerocopy` unpin) |
+CPU per unit of work against `epoll`, medians of four paired rounds. Single runs
+differ by up to 20%, so treat a few percent as equal.
 
-Keep `"epoll"` as the default; test `MTDD_IO_URING_DIRECT_RELAY=1` and
-`MTDD_IO_URING_SEND_ZC=1` on real physical NICs where hardware TX zero-copy
-avoids loopback `softirq` unpinning overhead.
+| Load | Direct before | Direct now |
+|---|---:|---:|
+| Download, 100 clients, 64 KiB answers | +6.5% | +0.7% |
+| Upload, 100 clients, 64 KiB messages | +17.3% | −0.1% |
+| Handshakes | +5.0% | −1.5% |
+| 1 KiB messages, 40,000/s | +4.5% | −3.8% |
+| 1 KiB messages, 10,000/s | −10.2% | −8.2% |
+
+"Before" queued bulk data in the ring too. `SEND_ZC` was not repeated: loopback
+copies zero-copy sends, so only a real NIC can show its effect.
+
+System calls are about 1% of the CPU time for media and 3–4% for small messages;
+encryption, copying and the TCP stack take the rest. Removing them cannot give
+more than that. Keep `"epoll"` as the default.

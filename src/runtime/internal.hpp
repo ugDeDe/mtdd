@@ -349,8 +349,8 @@ struct ClientLifecycleTelemetry {
 
 ClientLifecycleTelemetry& client_lifecycle_telemetry() noexcept;
 
-// Upper bound on recycled Client objects kept for reuse. Each object is 712 B,
-// so the freelist costs at most ~5.6 MiB and is additionally bounded by
+// Upper bound on recycled Client objects kept for reuse. Each object is about
+// 500 B, so the freelist costs at most ~4 MiB and is additionally bounded by
 // config.max_connections.
 inline constexpr std::size_t kMaxPooledClients = 8192;
 
@@ -659,7 +659,8 @@ private:
 // need a specific reactor use the per-reactor hook below.
 void set_direct_event_throw_for_test(int count);
 // The next `count` ring reads find no buffer budget.
-void set_ring_read_refusals_for_test(int count);
+// Returns how many refusals of the previous call were left.
+int set_ring_read_refusals_for_test(int count);
 bool consume_direct_event_throw_for_test();
 void set_remote_close_push_failure_for_test(int count);
 bool consume_remote_close_push_failure_for_test();
@@ -2209,6 +2210,7 @@ struct Runtime::Impl {
         // Bytes of the first answer still to leave chopped
         // (server_hello_chop_bytes); 0 = written normally.
         std::uint32_t chop_left{0};
+        std::uint32_t ring_send_slot{0};  // valid while ring_send_pending
         std::uint32_t max_devices{0};   // user's policy, 0 = unlimited
 
         // 2-byte aligned fields.
@@ -2237,6 +2239,7 @@ struct Runtime::Impl {
         detail::TlsTemplate tls_template{detail::TlsTemplate::other};
         std::uint8_t zero_key_frames{0};  // frames with auth_key_id 0 (key exchange)
         std::uint8_t watch_frames{0};
+        std::uint8_t ring_quiet_reads{0};
         std::uint8_t device_scan_left{0};  // messages still inspected for a key
         // Media shaping classes this connection belongs to, fixed when its DC
         // is known (signed DC < 0 selected by the rule's dcs), indexed like
@@ -2262,6 +2265,8 @@ struct Runtime::Impl {
         bool ring_read : 1 {false};
         bool ring_expiring : 1 {false};
         bool ring_send_pending : 1 {false};
+        // Uploading in bulk: read by epoll, see ring_goes_quiet().
+        bool ring_bulk : 1 {false};
         // Unread on purpose until its hello_hold deadline (hello_hold_*_ms).
         bool hello_hold : 1 {false};
         // Input arrived while the ServerHello was held: EPOLLIN is dropped
@@ -2545,6 +2550,10 @@ struct Runtime::Impl {
         bool failure_deferred{false};
         bool ring_recv_pending{false};
         bool ring_send_pending{false};
+        bool ring_bulk{false};  // as Client::ring_bulk
+        std::uint8_t ring_quiet_reads{0};
+        std::uint32_t ring_recv_slot{0};  // valid while ring_recv_pending
+        std::uint32_t ring_send_slot{0};  // valid while ring_send_pending
         // Client requests were staged into `out` during this reactor
         // iteration; the socket write happens once in flush_pending_me()
         // before the next epoll_wait (one sendmsg for many small requests).
@@ -2866,8 +2875,19 @@ struct Runtime::Impl {
     std::size_t pull_ring_completions(int timeout);
     bool settle_ring_send_now(std::uint64_t tag, Time now);
     void finish_ring_read(io::ReactorRing::Completion completion, Time now);
-    void retire_ring_read(Client& client);
     bool start_ring_send(Client& client, Time now);
+    // After a read of `bytes` in bulk mode: true once the flow has calmed down
+    // and the ring should read this socket again.
+    template <class Peer>
+    static bool ring_goes_quiet(Peer& peer, std::size_t bytes) noexcept {
+        if (!peer.ring_bulk) return false;
+        peer.ring_quiet_reads = bytes < HybridReactor::kQuietRead
+            ? static_cast<std::uint8_t>(peer.ring_quiet_reads + 1) : std::uint8_t{0};
+        if (peer.ring_quiet_reads < HybridReactor::kQuietReads) return false;
+        peer.ring_bulk = false;
+        peer.ring_quiet_reads = 0;
+        return true;
+    }
     bool start_ring_me_send(MeConn& me);
     void finish_ring_send(std::uint64_t tag, const io::ReactorRing::Completion& completion, Time now);
     bool requeue_client_send(Client& client, std::span<const std::uint8_t> tail);
@@ -2877,8 +2897,6 @@ struct Runtime::Impl {
     bool arm_ring_me_recv(MeConn& me);
     void finish_ring_me_recv(std::uint64_t tag, const io::ReactorRing::Completion& completion, Time now);
     void retire_me_ring_ops(MeConn& me);
-    int acquire_fixed_file(std::uint64_t owner_token, int fd) noexcept;
-    void release_fixed_file(std::uint64_t owner_token) noexcept;
     void stop_ring() noexcept;
     // `peer` is the address accept4() returned; nullopt falls back to
     // getpeername().
@@ -3442,7 +3460,16 @@ struct Runtime::Impl {
         static constexpr std::uint64_t kSendTagBase = 1ULL << 62;
         static constexpr std::uint64_t kMeRecvTagBase = 2ULL << 62;
         static constexpr std::uint64_t kTagKindMask = 3ULL << 62;
-        static constexpr std::uint32_t kMaxFixedFiles = 4096;
+        // The ring carries small messages, where the system call is a real part
+        // of the cost. A larger write is made at once while its bytes are in
+        // the CPU cache: queued, they would leave it before the kernel copies
+        // them, which costs more than the call.
+        static constexpr std::size_t kMaxSend = 8U * 1024U;
+        static constexpr std::size_t kZeroCopySend = 16U * 1024U;
+        static constexpr std::size_t kMeRecv = detail::kReadBatch;
+        // Bulk mode ends after this many reads in a row below the size.
+        static constexpr std::size_t kQuietRead = 4U * 1024U;
+        static constexpr std::uint8_t kQuietReads = 16;
 
         struct RingSend {
             std::uint64_t tag{0};
@@ -3462,10 +3489,11 @@ struct Runtime::Impl {
             bool in_use{false};
             protocol::UninitBytes buf;
         };
+        // A closed socket that requests in the ring still name. It stays open
+        // until both have posted their final completion.
         struct RetiredFd {
             std::uint64_t tag1{0};
             std::uint64_t tag2{0};
-            std::uint64_t owner_token{0};
             io::UniqueFd fd;
         };
 
@@ -3475,7 +3503,6 @@ struct Runtime::Impl {
         bool want_accept{false};
         bool direct_relay{false};
         bool send_zc{false};
-        bool fixed_files{false};
         std::size_t reading{0};
         std::size_t pending_sends{0};
         std::size_t pending_me_recvs{0};
@@ -3485,11 +3512,6 @@ struct Runtime::Impl {
         std::vector<std::uint32_t> free_sends;
         std::vector<RingMeRecv> me_recvs;
         std::vector<std::uint32_t> free_me_recvs;
-        std::vector<std::uint32_t> free_fixed_files;
-        std::unordered_map<std::uint64_t, std::uint32_t> fixed_file_slot;
-        std::unordered_map<std::uint64_t, std::uint64_t> client_send_tag;
-        std::unordered_map<std::uint64_t, std::uint64_t> me_send_tag;
-        std::unordered_map<std::uint64_t, std::uint64_t> me_recv_tag;
         std::vector<RetiredFd> retired;
         // Client reads waiting for buffer budget, oldest first; `resuming` is
         // the previous list while wait_ring() goes through it.
@@ -3506,6 +3528,8 @@ struct Runtime::Impl {
         HybridReactor(const HybridReactor&) = delete;
         HybridReactor& operator=(const HybridReactor&) = delete;
         ~HybridReactor();
+        // `tag` has posted its final completion.
+        void release_retired(std::uint64_t tag) noexcept;
     };
     std::unique_ptr<HybridReactor> ring_;
     io::UniqueFd wake_;

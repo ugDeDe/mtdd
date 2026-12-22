@@ -349,6 +349,7 @@ void Runtime::Impl::handle_me(MeConn& me, std::uint32_t events, Time now) {
         return;
     }
     if ((events & (EPOLLHUP | EPOLLRDHUP)) != 0) {
+        if (me.ring_recv_pending) return;  // the ring hands over the tail, then the end
         if (me.state == MeConn::State::handshaking || me.state == MeConn::State::ready) {
             // A FIN only says no more bytes will arrive. Read what is already
             // queued first (read_me calls fail_me itself on recv()==0); failing
@@ -376,8 +377,10 @@ void Runtime::Impl::handle_me(MeConn& me, std::uint32_t events, Time now) {
     }
     if (me.state == MeConn::State::backoff) return;
     if ((events & EPOLLIN) != 0) {
+        const std::uint64_t rx_before = me.rx_bytes;
         read_me(me, now);
         if (me.state != MeConn::State::handshaking && me.state != MeConn::State::ready) return;
+        if (ring_goes_quiet(me, me.rx_bytes - rx_before)) update_me_interest(me);
     }
     if ((events & EPOLLOUT) != 0) {
         pump_me_out(me);
@@ -396,6 +399,7 @@ void Runtime::Impl::handle_me(MeConn& me, std::uint32_t events, Time now) {
 
 void Runtime::Impl::read_me(MeConn& me, Time now) {
     if (!me.session || !me.fd.valid()) return;
+    if (me.ring_recv_pending) return;  // as in read_client()
     // Answers decoded below are coalesced per client; write them on every exit
     // path, including a failure of this ME connection.
     const Time saved_now = me_read_now_;

@@ -597,6 +597,9 @@ bool Runtime::Impl::client_may_read(Client& client, Time now) {
 }
 
 void Runtime::Impl::read_client(Client& client, Time now) {
+    // The event was collected before the ring took over this socket, whose
+    // read may already hold the bytes in front of those left in the kernel.
+    if (client.ring_read) return;
     if (!client_may_read(client, now)) return;
     const std::uint64_t token = client.token;
     std::size_t read_batch = client_relay_read_batch(client);
@@ -701,6 +704,7 @@ void Runtime::Impl::read_client(Client& client, Time now) {
             return;
         }
     }
+    (void)ring_goes_quiet(client, total);
     reaccount(client);
     update_client_interest(client);
 }

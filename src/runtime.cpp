@@ -1002,25 +1002,17 @@ void Runtime::Impl::update_client_interest(Client& client) {
          (!client.held_input_seen && (client.armed & EPOLLIN) != 0));
     if (want_read) {
         if (ring_ && ring_->direct_relay && client.phase == Client::Phase::relay &&
-            !client.pipe && !client.web_stream && client.fd.valid() &&
+            !client.ring_read && !client.ring_bulk && ring_->reading < 2048U && !client.pipe &&
+            !client.web_stream && client.fd.valid() &&
             budget_allows(detail::kClientReadReservation)) {
-            if (!client.ring_read && ring_->reading < 2048U) {
-                const int fixed_slot = acquire_fixed_file(client.token, client.fd.get());
-                ring_->io.receive_multishot(client.fd.get(), client.token, fixed_slot);
-                ++ring_->reading;
-                client.ring_read = true;
-            }
-            if (client.ring_read) {
-                desired &= ~static_cast<std::uint32_t>(EPOLLRDHUP);
-            } else {
-                desired |= EPOLLIN;
-            }
-        } else if (!client.ring_read) {
-            desired |= EPOLLIN;
+            ring_->io.receive_multishot(client.fd.get(), client.token);
+            ++ring_->reading;
+            client.ring_read = true;
         }
-    } else if (client.ring_read) {
-        desired &= ~static_cast<std::uint32_t>(EPOLLRDHUP);
+        if (!client.ring_read) desired |= EPOLLIN;
     }
+    // A read in the ring reports the end of the stream itself.
+    if (client.ring_read) desired &= ~static_cast<std::uint32_t>(EPOLLRDHUP);
     if (client_wants_write(client) && !client.ring_send_pending) desired |= EPOLLOUT;
     if (client.pipe) {
         // A socketless WEB stream: no epoll. The gateway pushes input; once

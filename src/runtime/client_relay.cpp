@@ -576,12 +576,7 @@ bool Runtime::Impl::finish_s2c_batch(Client& client, bool write_now, Time now) {
     if (flush_remote_tail && client.ring_send_pending) {
         // The writes below must follow the send still in the ring: take its
         // result now, which puts any unsent tail back at the head of the queue.
-        if (ring_) {
-            const auto send = ring_->client_send_tag.find(token);
-            if (send != ring_->client_send_tag.end()) {
-                (void)settle_ring_send_now(send->second, stamp);
-            }
-        }
+        if (ring_) (void)settle_ring_send_now(ring_->sends[client.ring_send_slot].tag, stamp);
         if (find_client(token) == nullptr) return false;
         if (client.ring_send_pending) {
             // Not even submitted. Cut the stream here rather than reorder it.
