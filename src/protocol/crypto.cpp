@@ -3576,6 +3576,62 @@ __attribute__((target("aes,sse2"))) void aes256_cbc_encrypt_aesni(
   _mm_storeu_si128(reinterpret_cast<__m128i*>(iv), state);
 }
 
+// CBC streams encrypted side by side. The round keys lie row by row across the
+// lanes, so one base register reaches all of them.
+struct CbcLanes {
+  static constexpr std::size_t kCount = 8;
+
+  __m128i keys[15][kCount];
+  __m128i state[kCount];
+  std::uint8_t* data[kCount];
+  std::size_t left[kCount];
+
+  void load(std::size_t lane, const std::uint8_t* rk_bytes, const std::uint8_t* iv,
+            std::span<std::uint8_t> bytes) noexcept {
+    for (std::size_t r = 0; r < 15; ++r) std::memcpy(&keys[r][lane], rk_bytes + r * 16, 16);
+    std::memcpy(&state[lane], iv, 16);
+    data[lane] = bytes.data();
+    left[lane] = bytes.size();
+  }
+
+  void move(std::size_t from, std::size_t to) noexcept {
+    for (auto& row : keys) row[to] = row[from];
+    state[to] = state[from];
+    data[to] = data[from];
+    left[to] = left[from];
+  }
+};
+
+template <std::size_t... I>
+__attribute__((target("aes,sse2"))) void cbc_encrypt_lanes(CbcLanes& lanes, std::size_t len,
+                                                           std::index_sequence<I...>) noexcept {
+  __m128i s[] = {lanes.state[I]...};
+  std::uint8_t* const data[] = {lanes.data[I]...};
+  for (std::size_t off = 0; off < len; off += 16) {
+    ((s[I] = _mm_xor_si128(
+          s[I], _mm_loadu_si128(reinterpret_cast<const __m128i*>(data[I] + off)))), ...);
+    ((s[I] = _mm_xor_si128(s[I], lanes.keys[0][I])), ...);
+    for (std::size_t r = 1; r < 14; ++r) ((s[I] = _mm_aesenc_si128(s[I], lanes.keys[r][I])), ...);
+    ((s[I] = _mm_aesenclast_si128(s[I], lanes.keys[14][I])), ...);
+    (_mm_storeu_si128(reinterpret_cast<__m128i*>(data[I] + off), s[I]), ...);
+  }
+  ((lanes.state[I] = s[I], lanes.data[I] += len, lanes.left[I] -= len), ...);
+}
+
+// Encrypts `len` bytes in each of the first `count` lanes.
+void cbc_encrypt_lanes(CbcLanes& lanes, std::size_t count, std::size_t len) noexcept {
+  switch (count) {
+    case 1: return cbc_encrypt_lanes(lanes, len, std::make_index_sequence<1>{});
+    case 2: return cbc_encrypt_lanes(lanes, len, std::make_index_sequence<2>{});
+    case 3: return cbc_encrypt_lanes(lanes, len, std::make_index_sequence<3>{});
+    case 4: return cbc_encrypt_lanes(lanes, len, std::make_index_sequence<4>{});
+    case 5: return cbc_encrypt_lanes(lanes, len, std::make_index_sequence<5>{});
+    case 6: return cbc_encrypt_lanes(lanes, len, std::make_index_sequence<6>{});
+    case 7: return cbc_encrypt_lanes(lanes, len, std::make_index_sequence<7>{});
+    default: return cbc_encrypt_lanes(lanes, len, std::make_index_sequence<8>{});
+  }
+}
+
 __attribute__((target("vaes,avx2,aes,sse2"))) void aes256_cbc_decrypt_vaes(
     const std::uint8_t* drk_bytes, std::uint8_t iv[16], const std::uint8_t* in,
     std::uint8_t* out, std::size_t len) noexcept {
@@ -4282,6 +4338,61 @@ void AesCbc::encrypt(std::span<const std::uint8_t> src, std::span<std::uint8_t> 
   int out_len = 0;
   if (EVP_EncryptUpdate(ctx_, dst.data(), &out_len, src.data(), size) != 1 || out_len != size) {
     fail("aes-256-cbc encrypt");
+  }
+}
+
+void AesCbc::encrypt_many(std::span<Job> jobs) noexcept {
+  for (Job& job : jobs) job.done = false;
+#if MTDD_HAVE_AESNI
+  if (jobs.size() > 1 && cpu_has_aesni()) {
+    CbcLanes lanes;
+    std::array<AesCbc*, CbcLanes::kCount> owner;
+    std::size_t active = 0;
+    // Puts the next job into `lane`; false when none is left.
+    const auto fill = [&](std::size_t lane) {
+      while (!jobs.empty()) {
+        Job& job = jobs.front();
+        jobs = jobs.subspan(1);
+        if (job.data.size() % 16 != 0) continue;
+        try {
+          job.cipher->ensure(1);
+        } catch (...) {
+          continue;
+        }
+        job.done = true;
+        if (job.data.empty()) continue;
+        owner[lane] = job.cipher;
+        lanes.load(lane, job.cipher->round_keys_.data(), job.cipher->iv_.data(), job.data);
+        return true;
+      }
+      return false;
+    };
+    while (active < CbcLanes::kCount && fill(active)) ++active;
+    while (active != 0) {
+      cbc_encrypt_lanes(lanes, active, *std::min_element(lanes.left, lanes.left + active));
+      for (std::size_t lane = 0; lane < active;) {
+        if (lanes.left[lane] != 0) {
+          ++lane;
+          continue;
+        }
+        std::memcpy(owner[lane]->iv_.data(), &lanes.state[lane], 16);
+        if (fill(lane)) continue;
+        if (lane != --active) {
+          lanes.move(active, lane);
+          owner[lane] = owner[active];
+        }
+      }
+    }
+    fast_zero(&lanes, sizeof(lanes));
+    return;
+  }
+#endif
+  for (Job& job : jobs) {
+    try {
+      job.cipher->encrypt(job.data);
+      job.done = true;
+    } catch (...) {
+    }
   }
 }
 

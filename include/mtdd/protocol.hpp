@@ -285,6 +285,20 @@ class AesCbc {
   void decrypt(std::span<const std::uint8_t> src, std::span<std::uint8_t> dst);
   void wipe();
 
+  // One stream's part of an encrypt_many() call.
+  struct Job {
+    AesCbc* cipher{nullptr};
+    std::span<std::uint8_t> data;  // encrypted in place; size() % 16 == 0
+    bool done{false};              // set by encrypt_many(); false: not encrypted
+  };
+  // Encrypts for several streams at once; the bytes are those of encrypt() on
+  // each. A block of a CBC stream has to wait for the one before it, so one
+  // stream leaves most of the AES throughput of a core unused, while blocks of
+  // different streams run side by side. Jobs start in the order given: with
+  // the longest first the least is left to run alone. A cipher may appear only
+  // once.
+  static void encrypt_many(std::span<Job> jobs) noexcept;
+
  private:
   void ensure(int requested);
 

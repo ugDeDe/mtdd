@@ -219,6 +219,75 @@ TEST(Crypto, AesCbcOutOfPlaceDecryptMatchesInPlace) {
 }
 
 
+TEST(Crypto, AesCbcEncryptManyAgreesWithOneByOne) {
+  std::mt19937 rng(7);
+  const auto fill = [&](std::span<std::uint8_t> out) {
+    for (auto& byte : out) byte = static_cast<std::uint8_t>(rng());
+  };
+  for (std::size_t streams = 0; streams <= 20; ++streams) {
+    std::vector<crypto::AesCbc> one, many;
+    for (std::size_t i = 0; i < streams; ++i) {
+      A32 key{};
+      A16 iv{};
+      fill(key);
+      fill(iv);
+      one.emplace_back(key, iv);
+      many.emplace_back(key, iv);
+    }
+    // Every call continues the streams where the one before left them.
+    for (int round = 0; round < 6; ++round) {
+      std::vector<Bytes> expected(streams), actual(streams);
+      std::vector<crypto::AesCbc::Job> jobs;
+      for (std::size_t i = 0; i < streams; ++i) {
+        // Equal sizes, a mix with empty ones, and one stream far longer than the rest.
+        const std::size_t blocks = round == 0 ? 9 : (round == 1 && i == 1) ? 3000 : rng() % 40;
+        actual[i].resize(blocks * 16 + 1);  // unaligned data below
+        fill(actual[i]);
+        expected[i] = actual[i];
+        one[i].encrypt(std::span(expected[i]).subspan(1));
+        jobs.push_back({&many[i], std::span(actual[i]).subspan(1)});
+      }
+      if (round == 5) {
+        for (auto& job : jobs) job.cipher->encrypt(job.data);
+      } else {
+        crypto::AesCbc::encrypt_many(jobs);
+        for (const auto& job : jobs) EXPECT_TRUE(job.done);
+      }
+      ASSERT_EQ(actual, expected) << streams << " streams, round " << round;
+    }
+  }
+}
+
+TEST(Crypto, AesCbcEncryptManyLeavesOutUnusableJobs) {
+  const A32 key{1};
+  const A16 iv{2};
+  for (const std::size_t usable : {0U, 1U, 7U, 12U}) {
+    crypto::AesCbc wiped(key, iv), decrypting(key, iv), uneven(key, iv);
+    wiped.wipe();
+    Bytes block(16);
+    decrypting.decrypt(block);
+    Bytes a(32, 0xa1), b(32, 0xb2), c(33, 0xc3);
+    std::vector<crypto::AesCbc::Job> jobs{{&wiped, a}, {&decrypting, b}, {&uneven, c}};
+    std::vector<crypto::AesCbc> ciphers;
+    std::vector<Bytes> data(usable, Bytes(48, 0x5a));
+    for (std::size_t i = 0; i < usable; ++i) ciphers.emplace_back(key, iv);
+    for (std::size_t i = 0; i < usable; ++i) {
+      jobs.insert(jobs.begin() + static_cast<std::ptrdiff_t>(i % 3), {&ciphers[i], data[i]});
+    }
+    crypto::AesCbc::encrypt_many(jobs);
+    Bytes expected(48, 0x5a);
+    crypto::AesCbc(key, iv).encrypt(expected);
+    for (const auto& out : data) EXPECT_EQ(out, expected);
+    for (const auto& job : jobs) {
+      EXPECT_EQ(job.done, job.cipher != &wiped && job.cipher != &decrypting &&
+                              job.cipher != &uneven);
+    }
+    EXPECT_EQ(a, Bytes(32, 0xa1));
+    EXPECT_EQ(b, Bytes(32, 0xb2));
+    EXPECT_EQ(c, Bytes(33, 0xc3));
+  }
+}
+
 TEST(Crypto, AesStreamingUnalignedFourBlockKnownAnswers) {
   const auto key = arr<32>(from_hex("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4"));
   const auto plain = from_hex(
