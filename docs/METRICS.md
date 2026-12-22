@@ -118,7 +118,7 @@ IPv6 считаются по `/64`. «Видели» (`seen`) — адрес п�
 | `mtdd_unique_ips_seen` | gauge | Уникальные адреса онлайн, учтённые при рукопожатии |
 | `mtdd_unique_ips_active` | gauge | Уникальные адреса онлайн, прошедшие порог трафика |
 | `mtdd_unique_ips_min_bytes` | gauge | Текущий порог `unique_ip_min_bytes` |
-| `mtdd_unique_ips_estimate{period}` | gauge | Оценка HyperLogLog (≈1 %) уникальных адресов за текущий календарный `hour`/`day`/`week` |
+| `mtdd_unique_ips_estimate{period}` | gauge | Оценка HyperLogLog (погрешность ≈3 %) уникальных адресов за текущий календарный `hour`/`day`/`week`. Адреса, которые уже на связи, засчитываются в новый период за первые секунды (до 10) |
 | `mtdd_unique_ips_active_estimate{period}` | gauge | То же только для адресов, прошедших порог трафика |
 | `mtdd_unique_ips_period_start_seconds{period}` | gauge | Начало текущего периода, Unix-время |
 | `mtdd_unique_ips_collection_started_seconds` | gauge | Когда начат сбор истории, Unix-время |

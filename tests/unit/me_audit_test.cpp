@@ -5807,3 +5807,53 @@ TEST_F(MeWriterChoice, SkipsBudgetPausedAlternatives) {
 }
 
 }  // namespace
+
+// ---------------------------------------------------------------------------
+// Unique-IP history: a new period starts with everyone who is online
+// ---------------------------------------------------------------------------
+
+// The one reactor that saw the change counts them, a few shards per tick: all
+// at once would stop its clients at the top of every hour.
+TEST(IpHistorySeed, NewHourCountsOnlineAddressesOverSeveralTicks) {
+    CapReactors test(2, 0);
+    test.stats.enable_ip_history();
+    ASSERT_EQ(test.stats.pool().apply(nlohmann::json::parse(
+                  R"({"profiles":{"main":{"users":["pool"],"hll_key":")" + std::string(64, 'a') +
+                  R"(","ad_tags":[{"ad_tag":")" + std::string(32, '1') + R"(","weight":1}]}}})")),
+              "");
+    constexpr std::uint32_t kOnline = 6000;  // every second in the pool, every third active
+    for (std::uint32_t i = 0; i < kOnline; ++i) {
+        mtdd::detail::IpKey ip{0x20, 0x01, 0x0d, 0xb8};
+        ip[6] = static_cast<std::uint8_t>(i >> 8);
+        ip[7] = static_cast<std::uint8_t>(i);
+        auto& shard = test.shared->ip_shard_for(ip);
+        const std::string user = i % 2 == 0 ? "pool" : "other";
+        shard.unique_ip_counts[ip] = 1;
+        shard.user_unique_ip_counts[{user, ip}] = 1;
+        if (i % 3 == 0) {
+            shard.active_ip_counts[ip] = 1;
+            shard.user_active_ip_counts[{user, ip}] = 1;
+        }
+    }
+    const auto history = [&] { return test.stats.snapshot().unique_ip_history; };
+    const auto next_hour = std::chrono::duration_cast<std::chrono::seconds>(
+                               std::chrono::system_clock::now().time_since_epoch())
+                               .count() + 3600;
+    const auto now = mtdd::Runtime::Impl::Clock::now();
+    test.at(0).refresh_ip_history(next_hour);
+    test.at(1).refresh_ip_history(next_hour);  // the change is already taken
+    test.at(1).housekeeping(now);
+    EXPECT_EQ(history().hour, 0U);
+
+    test.at(0).housekeeping(now);
+    EXPECT_GT(history().hour, 0U);
+    EXPECT_LT(history().hour, kOnline / 2);
+    for (int tick = 0; tick < 20; ++tick) test.at(0).housekeeping(now);
+    EXPECT_EQ(test.at(0).ip_seed_shard_, mtdd::detail::SharedState::kIpShards);
+    // The sketches are estimates with a standard error of 3.25%.
+    EXPECT_NEAR(static_cast<double>(history().hour), 6000.0, 1200.0);
+    EXPECT_NEAR(static_cast<double>(history().hour_active), 2000.0, 400.0);
+    const auto pool = test.stats.pool().view()["profiles"]["main"]["hll"];
+    EXPECT_NEAR(pool["hour"].get<double>(), 3000.0, 600.0);
+    EXPECT_NEAR(pool["hour_active"].get<double>(), 1000.0, 200.0);
+}

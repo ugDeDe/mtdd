@@ -152,51 +152,56 @@ void Runtime::Impl::decrement_client_unique_ip(Client& client) noexcept {
 }
 
 void Runtime::Impl::refresh_ip_history() {
-    const auto now = std::chrono::duration_cast<std::chrono::seconds>(
-                         std::chrono::system_clock::now().time_since_epoch())
-                         .count();
-    // The pool history (control::PoolProfile) has its own calendar state:
-    // seed it from the pool users' exact maps when it rotated.
-    if (stats_.pool().rotate(now)) seed_pool_history();
-    if (!stats_.rotate_ip_history(now)) return;
-    // A calendar period changed. Exactly one reactor observes rotate() == true
-    // and seeds every currently active exact IP once, so long-lived sessions are
-    // represented in the new period without N-fold duplicate observations.
-    // The active sketch is seeded only with IPs currently past the threshold.
-    std::vector<detail::IpKey> active;
-    std::vector<detail::IpKey> qualified;
-    for (auto& shard : shared_->ip_shards) {
-        const std::lock_guard lock{shard.mutex};
-        for (const auto& [key, count] : shard.unique_ip_counts) {
-            if (count != 0) active.push_back(key);
-        }
-        for (const auto& [key, count] : shard.active_ip_counts) {
-            if (count != 0) qualified.push_back(key);
-        }
-    }
-    for (const auto& key : active) stats_.observe_ip_history(key);
-    for (const auto& key : qualified) stats_.observe_ip_history_active(key);
+    refresh_ip_history(std::chrono::duration_cast<std::chrono::seconds>(
+                           std::chrono::system_clock::now().time_since_epoch())
+                           .count());
 }
 
-void Runtime::Impl::seed_pool_history() {
+void Runtime::Impl::refresh_ip_history(std::int64_t unix_seconds) {
+    // The pool history (control::PoolProfile) has its own calendar state.
+    const bool pool = stats_.pool().rotate(unix_seconds);
+    const bool global = stats_.rotate_ip_history(unix_seconds);
+    // A calendar period changed. Exactly one reactor observes rotate() == true
+    // and counts everyone online in the new period: a long-lived session
+    // belongs to it too.
+    if (pool || global) ip_seed_shard_ = 0;
+}
+
+// Each address costs a keyed hash. All of them at once would stop this
+// reactor's clients at the top of every hour: 18 ms for 47 000 addresses, 47 ms
+// on a CPU without SHA instructions. So a few shards per housekeeping tick; an
+// address counted twice changes nothing.
+void Runtime::Impl::seed_ip_history() {
     auto& pool = stats_.pool();
-    std::vector<std::pair<std::string, detail::IpKey>> seen;
-    std::vector<std::pair<std::string, detail::IpKey>> qualified;
-    try {
-        for (auto& shard : shared_->ip_shards) {
+    const bool pooled = pool.active();
+    std::vector<std::pair<detail::IpKey, bool>> ips;  // and whether it is active
+    std::vector<std::pair<detail::SharedState::UserIpKey, bool>> pool_ips;
+    for (std::size_t hashed = 0;
+         ip_seed_shard_ < shared_->ip_shards.size() && hashed < detail::kIpSeedBatch;
+         ++ip_seed_shard_) {
+        ips.clear();
+        pool_ips.clear();
+        const auto collect = [&](const auto& addresses, const auto& users, bool active) {
+            for (const auto& [ip, count] : addresses) {
+                if (count != 0) ips.emplace_back(ip, active);
+            }
+            if (!pooled) return;
+            for (const auto& [key, count] : users) {
+                if (count != 0 && pool.member(key.user)) pool_ips.emplace_back(key, active);
+            }
+        };
+        {
+            auto& shard = shared_->ip_shards[ip_seed_shard_];
             const std::lock_guard lock{shard.mutex};
-            for (const auto& [key, count] : shard.user_unique_ip_counts) {
-                if (count != 0 && pool.member(key.user)) seen.emplace_back(key.user, key.ip);
-            }
-            for (const auto& [key, count] : shard.user_active_ip_counts) {
-                if (count != 0 && pool.member(key.user)) qualified.emplace_back(key.user, key.ip);
-            }
+            collect(shard.unique_ip_counts, shard.user_unique_ip_counts, false);
+            collect(shard.active_ip_counts, shard.user_active_ip_counts, true);
         }
-    } catch (...) {
-        return;  // allocation failure: the new period starts unseeded
+        for (const auto& [ip, active] : ips) {
+            (void)(active ? stats_.observe_ip_history_active(ip) : stats_.observe_ip_history(ip));
+        }
+        for (const auto& [key, active] : pool_ips) pool.observe(key.user, key.ip, active);
+        hashed += ips.size() + pool_ips.size();
     }
-    for (const auto& [user, key] : seen) pool.observe(user, key, false);
-    for (const auto& [user, key] : qualified) pool.observe(user, key, true);
 }
 
 } // namespace mtdd

@@ -114,6 +114,9 @@ inline constexpr std::size_t kServerFlightJitter = 2;
 // served from the pool and an empty pool falls back to generating inline.
 inline constexpr std::size_t kX25519PoolSize = 32;
 inline constexpr std::size_t kX25519PoolRefill = 8;
+// Addresses hashed per housekeeping tick when a new hour, day or week starts
+// with everyone who is online (Runtime::Impl::seed_ip_history).
+inline constexpr std::size_t kIpSeedBatch = 2048;
 inline constexpr std::size_t kIdleRetainedBytes = 64U * 1024U;
 // A client's coalesced ME answers are handed to its queue once they reach this
 // size even before the ME read ends, bounding the per-read staging copy.
@@ -3218,7 +3221,8 @@ struct Runtime::Impl {
     }
     void qualify_client_unique_ip(Client& client);
     void refresh_ip_history();
-    void seed_pool_history();
+    void refresh_ip_history(std::int64_t unix_seconds);
+    void seed_ip_history();
     void defer_close(std::uint64_t token);
     void defer_close_conn(const detail::ConnId& id);
     bool fallback_enabled() const noexcept;
@@ -3451,6 +3455,9 @@ struct Runtime::Impl {
     // Pre-generated ServerHello X25519 public keys (kX25519PoolSize), topped
     // up by housekeeping; each is used for exactly one handshake.
     std::vector<std::array<std::uint8_t, 32>> x25519_pool_;
+    // Next of SharedState::ip_shards for seed_ip_history(); past the last one
+    // while there is nothing to do.
+    std::size_t ip_seed_shard_{detail::SharedState::kIpShards};
 
     io::UniqueFd epoll_;
     struct HybridReactor {

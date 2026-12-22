@@ -120,6 +120,11 @@ void Runtime::Impl::housekeeping(Time now) {
     } catch (...) {
     }
     refresh_ip_history();
+    try {
+        seed_ip_history();
+    } catch (...) {
+        // Allocation failure: the same shard again on the next tick.
+    }
     // ServerHello key shares are generated here, a few per tick, instead of
     // inside the handshake that needs one.
     try {
