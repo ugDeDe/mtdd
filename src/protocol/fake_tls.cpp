@@ -347,17 +347,16 @@ HelloStatus validate_client_hello(std::span<const std::uint8_t> record,
           std::array<std::uint8_t, 32>& canonical, std::array<std::uint8_t, 16>& secret,
           std::string_view server_name) {
         const auto keys = select_keys(server_name);
-        for (std::size_t index = 0; index < keys.size(); ++index) {
-          if (keys[index] == nullptr) continue;
-          canonical = keys[index]->mac(head, zeros, tail);
-          if (!hmac_prefix_matches(digest, canonical)) continue;
-          const auto key = keys[index]->key();
-          std::copy(key.begin(), key.end(), secret.begin());
-          matched = index;
-          return true;
+        const std::size_t index = crypto::find_hmac_key(
+            keys, head, zeros, tail, std::span<const std::uint8_t, 32>(digest).first<28>(), canonical);
+        if (index == keys.size()) {
+          crypto::secure_zero(canonical);
+          return false;
         }
-        crypto::secure_zero(canonical);
-        return false;
+        const auto key = keys[index]->key();
+        std::copy(key.begin(), key.end(), secret.begin());
+        matched = index;
+        return true;
       });
 }
 

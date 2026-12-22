@@ -14,6 +14,7 @@
 #include <memory>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -156,6 +157,28 @@ int main(int argc, char** argv) {
           });
         };
         report(mode == 0 ? "ctr" : mode == 1 ? "cbc_enc" : "cbc_dec", size, old_run, new_run);
+      }
+    }
+    // The secret behind a ClientHello, for a client whose address is new: "old"
+    // tries the keys one by one, "new" several at a time.
+    std::vector<crypto::HmacSha256Key> owned;
+    std::vector<const crypto::HmacSha256Key*> keys;
+    owned.reserve(100);
+    for (std::uint8_t i = 0; i < 100; ++i) {
+      keys.push_back(&owned.emplace_back(std::array<std::uint8_t, 16>{i, 1}));
+    }
+    for (const std::size_t users : {3u, 10u, 100u}) {
+      for (const std::size_t size : {517u, 1800u}) {
+        const auto search = [&](std::size_t lanes) {
+          return [&, lanes](auto n) {
+            return measure(size, n, [&](auto data) {
+              constexpr std::array<std::uint8_t, 28> nobody{};
+              std::array<std::uint8_t, 32> mac;
+              return crypto::find_hmac_key(std::span(keys).first(users), data, {}, {}, nobody, mac, lanes);
+            });
+          };
+        };
+        report(("hello_search_" + std::to_string(users)).c_str(), size, search(1), search(0));
       }
     }
     std::cout << "observable_checksum=" << sink << '\n';

@@ -385,6 +385,79 @@ __attribute__((target("sha,sse4.1,ssse3"))) void sha256_compress_shani(
   _mm_storeu_si128(reinterpret_cast<__m128i*>(&state[4]), state1);
 }
 
+// SHA-256 on V, which is one 32-bit word or a vector with one computation per
+// lane. Generic code: inlined into a function compiled for AVX2 it uses AVX2.
+typedef std::uint32_t U32x4 __attribute__((vector_size(16), may_alias));
+typedef std::uint32_t U32x8 __attribute__((vector_size(32), may_alias));
+
+// Words 0..15 are the message block; fills the rest and adds the constants.
+template <class V>
+[[gnu::always_inline]] inline void sha256_schedule(V* w) noexcept {
+  for (std::size_t t = 16; t < 64; ++t) {
+    const V early = w[t - 15];
+    const V late = w[t - 2];
+    w[t] = w[t - 16] + w[t - 7] +
+           (((early >> 7) | (early << 25)) ^ ((early >> 18) | (early << 14)) ^ (early >> 3)) +
+           (((late >> 17) | (late << 15)) ^ ((late >> 19) | (late << 13)) ^ (late >> 10));
+  }
+  for (std::size_t t = 0; t < 64; ++t) w[t] += kSha256K[t];
+}
+
+// The rounds of one block over `state`. Word t of the schedule is
+// schedule[t * stride]: a V, or one word that all lanes share.
+template <class V, class Word>
+[[gnu::always_inline]] inline void sha256_rounds(V* state, const Word* schedule,
+                                                 std::size_t stride) noexcept {
+  V a = state[0], b = state[1], c = state[2], d = state[3];
+  V e = state[4], f = state[5], g = state[6], h = state[7];
+  for (std::size_t t = 0; t < 64; ++t) {
+    const V first = h + schedule[t * stride] + (((f ^ g) & e) ^ g) +
+                    (((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7)));
+    const V second = (((a ^ b) & (b ^ c)) ^ b) +
+                     (((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10)));
+    h = g;
+    g = f;
+    f = e;
+    e = d + first;
+    d = c;
+    c = b;
+    b = a;
+    a = first + second;
+  }
+  state[0] += a;
+  state[1] += b;
+  state[2] += c;
+  state[3] += d;
+  state[4] += e;
+  state[5] += f;
+  state[6] += g;
+  state[7] += h;
+}
+
+inline std::uint32_t load_be32(const std::uint8_t* p) noexcept {
+  return (static_cast<std::uint32_t>(p[0]) << 24) | (static_cast<std::uint32_t>(p[1]) << 16) |
+         (static_cast<std::uint32_t>(p[2]) << 8) | static_cast<std::uint32_t>(p[3]);
+}
+
+inline void store_be32(std::uint8_t* p, std::uint32_t v) noexcept {
+  p[0] = static_cast<std::uint8_t>(v >> 24);
+  p[1] = static_cast<std::uint8_t>(v >> 16);
+  p[2] = static_cast<std::uint8_t>(v >> 8);
+  p[3] = static_cast<std::uint8_t>(v);
+}
+
+void sha256_compress(std::uint32_t* state, const std::uint8_t* block) noexcept {
+  if (cpu_has_shani()) {
+    sha256_compress_shani(state, block, 1);
+    return;
+  }
+  std::array<std::uint32_t, 64> w;
+  for (std::size_t t = 0; t < 16; ++t) w[t] = load_be32(block + 4 * t);
+  sha256_schedule(w.data());
+  sha256_rounds(state, w.data(), 1);
+  fast_zero(w.data(), sizeof(w));
+}
+
 struct Sha256ShaniState {
   std::array<std::uint32_t, 8> state;
   std::array<std::uint8_t, 64> buf;
@@ -575,22 +648,20 @@ std::array<std::uint8_t, 32> hmac_sha256(std::span<const std::uint8_t> key,
 HmacSha256Key::HmacSha256Key(std::span<const std::uint8_t, 16> key) : valid_(true) {
   std::copy(key.begin(), key.end(), key_.begin());
 #if MTDD_HAVE_SHANI
-  if (cpu_has_shani()) {
-    std::array<std::uint8_t, 64> ipad{};
-    std::array<std::uint8_t, 64> opad{};
-    ipad.fill(0x36);
-    opad.fill(0x5c);
-    for (std::size_t i = 0; i < key.size(); ++i) {
-      ipad[i] = static_cast<std::uint8_t>(ipad[i] ^ key[i]);
-      opad[i] = static_cast<std::uint8_t>(opad[i] ^ key[i]);
-    }
-    ipad_state_ = kSha256Init;
-    opad_state_ = kSha256Init;
-    sha256_compress_shani(ipad_state_.data(), ipad.data(), 1);
-    sha256_compress_shani(opad_state_.data(), opad.data(), 1);
-    secure_zero(ipad);
-    secure_zero(opad);
+  std::array<std::uint8_t, 64> ipad{};
+  std::array<std::uint8_t, 64> opad{};
+  ipad.fill(0x36);
+  opad.fill(0x5c);
+  for (std::size_t i = 0; i < key.size(); ++i) {
+    ipad[i] = static_cast<std::uint8_t>(ipad[i] ^ key[i]);
+    opad[i] = static_cast<std::uint8_t>(opad[i] ^ key[i]);
   }
+  ipad_state_ = kSha256Init;
+  opad_state_ = kSha256Init;
+  sha256_compress(ipad_state_.data(), ipad.data());
+  sha256_compress(opad_state_.data(), opad.data());
+  secure_zero(ipad);
+  secure_zero(opad);
 #endif
 }
 
@@ -670,6 +741,280 @@ std::array<std::uint8_t, 32> HmacSha256Key::mac(std::span<const std::uint8_t> a,
     fail("hmac");
   }
   return out;
+}
+
+#if MTDD_HAVE_SHANI
+// One message under many keys. Its schedule is the same for all of them, so it
+// is expanded once; the rounds and the short outer hash then take several keys
+// at a time.
+struct HmacSha256Lanes {
+  // 2,551 bytes: a ClientHello with post-quantum keys and ECH fits. A block
+  // takes 320 bytes of stack, so longer messages are hashed key by key.
+  static constexpr std::size_t kMaxBlocks = 40;
+  static constexpr std::size_t kMaxMessage = kMaxBlocks * 64 - 9;
+  static constexpr std::size_t kMaxLanes = 8;
+  using Keys = std::array<const HmacSha256Key*, kMaxLanes>;
+  using Macs = std::array<std::array<std::uint32_t, 8>, kMaxLanes>;
+
+  struct Engine {
+    std::size_t lanes;
+    void (*expand)(const std::uint8_t* message, std::size_t blocks, std::uint32_t* schedule);
+    void (*hash)(const std::uint32_t* schedule, std::size_t blocks, const Keys& keys, Macs& macs);
+  };
+
+  // --- Vectors without SHA instructions: a lane per key ---
+
+  template <class V>
+  [[gnu::always_inline]] static inline void expand(const std::uint8_t* message, std::size_t blocks,
+                                                   std::uint32_t* schedule) noexcept {
+    constexpr std::size_t kLanes = sizeof(V) / sizeof(std::uint32_t);
+    static_assert(kMaxBlocks % kLanes == 0);
+    for (std::size_t first = 0; first < blocks; first += kLanes) {  // here a lane is a block
+      std::uint32_t* const w = schedule + first * 64;
+      for (std::size_t lane = 0; lane < kLanes; ++lane) {
+        // Lanes past the end repeat the last block; nobody reads them.
+        const std::uint8_t* const block = message + std::min(first + lane, blocks - 1) * 64;
+        for (std::size_t t = 0; t < 16; ++t) w[t * kLanes + lane] = load_be32(block + 4 * t);
+      }
+      sha256_schedule(reinterpret_cast<V*>(w));
+    }
+  }
+
+  template <class V>
+  [[gnu::always_inline]] static inline void hash(const std::uint32_t* schedule, std::size_t blocks,
+                                                 const Keys& keys, Macs& macs) noexcept {
+    constexpr std::size_t kLanes = sizeof(V) / sizeof(std::uint32_t);
+    // sizeof, not alignof: that is 16 for both without -mavx.
+    alignas(sizeof(V)) std::array<std::uint32_t, 8 * kLanes> state;
+    alignas(sizeof(V)) std::array<std::uint32_t, 64 * kLanes> outer{};
+    for (std::size_t word = 0; word < 8; ++word) {
+      for (std::size_t lane = 0; lane < kLanes; ++lane) {
+        state[word * kLanes + lane] = keys[lane]->ipad_state_[word];
+      }
+    }
+    for (std::size_t block = 0; block < blocks; ++block) {
+      sha256_rounds(reinterpret_cast<V*>(state.data()),
+                    schedule + block / kLanes * kLanes * 64 + block % kLanes, kLanes);
+    }
+    // The inner hash and the padding of a 96-byte message.
+    std::copy(state.begin(), state.end(), outer.begin());
+    for (std::size_t lane = 0; lane < kLanes; ++lane) {
+      outer[8 * kLanes + lane] = 0x80000000U;
+      outer[15 * kLanes + lane] = 96 * 8;
+    }
+    sha256_schedule(reinterpret_cast<V*>(outer.data()));
+    for (std::size_t word = 0; word < 8; ++word) {
+      for (std::size_t lane = 0; lane < kLanes; ++lane) {
+        state[word * kLanes + lane] = keys[lane]->opad_state_[word];
+      }
+    }
+    sha256_rounds(reinterpret_cast<V*>(state.data()), reinterpret_cast<const V*>(outer.data()), 1);
+    for (std::size_t word = 0; word < 8; ++word) {
+      for (std::size_t lane = 0; lane < kLanes; ++lane) {
+        macs[lane][word] = state[word * kLanes + lane];
+      }
+    }
+    fast_zero(state.data(), sizeof(state));
+    fast_zero(outer.data(), sizeof(outer));
+  }
+
+  static void expand4(const std::uint8_t* message, std::size_t blocks,
+                      std::uint32_t* schedule) noexcept {
+    expand<U32x4>(message, blocks, schedule);
+  }
+  static void hash4(const std::uint32_t* schedule, std::size_t blocks, const Keys& keys,
+                    Macs& macs) noexcept {
+    hash<U32x4>(schedule, blocks, keys, macs);
+  }
+  __attribute__((target("avx2"))) static void expand8(const std::uint8_t* message,
+                                                      std::size_t blocks,
+                                                      std::uint32_t* schedule) noexcept {
+    expand<U32x8>(message, blocks, schedule);
+  }
+  __attribute__((target("avx2"))) static void hash8(const std::uint32_t* schedule,
+                                                    std::size_t blocks, const Keys& keys,
+                                                    Macs& macs) noexcept {
+    hash<U32x8>(schedule, blocks, keys, macs);
+  }
+
+  // --- SHA instructions: two keys side by side ---
+  // One such instruction takes four cycles, but the next may start after two:
+  // a single key leaves half of the unit idle.
+
+  __attribute__((target("sha,sse4.1,ssse3"))) static void expand_words(
+      __m128i w0, __m128i w1, __m128i w2, __m128i w3, __m128i* schedule) noexcept {
+    const auto* const constants = reinterpret_cast<const __m128i*>(kSha256K.data());
+    for (std::size_t i = 0; i < 16; ++i) {
+      _mm_store_si128(schedule + i, _mm_add_epi32(w0, _mm_load_si128(constants + i)));
+      const __m128i sum =
+          _mm_add_epi32(_mm_sha256msg1_epu32(w0, w1), _mm_alignr_epi8(w3, w2, 4));
+      w0 = w1;
+      w1 = w2;
+      w2 = w3;
+      w3 = _mm_sha256msg2_epu32(sum, w3);
+    }
+  }
+
+  __attribute__((target("sha,sse4.1,ssse3"))) static void expand_shani(
+      const std::uint8_t* message, std::size_t blocks, std::uint32_t* schedule) noexcept {
+    const __m128i swap = _mm_set_epi64x(0x0c0d0e0f08090a0bLL, 0x0405060700010203LL);
+    const auto* in = reinterpret_cast<const __m128i*>(message);
+    auto* out = reinterpret_cast<__m128i*>(schedule);
+    for (std::size_t block = 0; block < blocks; ++block, in += 4, out += 16) {
+      expand_words(_mm_shuffle_epi8(_mm_loadu_si128(in), swap),
+                   _mm_shuffle_epi8(_mm_loadu_si128(in + 1), swap),
+                   _mm_shuffle_epi8(_mm_loadu_si128(in + 2), swap),
+                   _mm_shuffle_epi8(_mm_loadu_si128(in + 3), swap), out);
+    }
+  }
+
+  // Blocks of two messages, each under its own state; the messages may be one.
+  __attribute__((target("sha,sse4.1,ssse3"))) static void rounds_shani(
+      const std::array<std::uint32_t, 8>& from1, const std::array<std::uint32_t, 8>& from2,
+      const __m128i* schedule1, const __m128i* schedule2, std::size_t blocks,
+      __m128i* digests) noexcept {
+    __m128i abef[2];
+    __m128i cdgh[2];
+    for (std::size_t key = 0; key < 2; ++key) {
+      const auto* const words = reinterpret_cast<const __m128i*>((key == 0 ? from1 : from2).data());
+      const __m128i cdab = _mm_shuffle_epi32(_mm_loadu_si128(words), 0xB1);
+      const __m128i efgh = _mm_shuffle_epi32(_mm_loadu_si128(words + 1), 0x1B);
+      abef[key] = _mm_alignr_epi8(cdab, efgh, 8);
+      cdgh[key] = _mm_blend_epi16(efgh, cdab, 0xF0);
+    }
+    for (std::size_t block = 0; block < blocks; ++block, schedule1 += 16, schedule2 += 16) {
+      __m128i abef1 = abef[0], cdgh1 = cdgh[0], abef2 = abef[1], cdgh2 = cdgh[1];
+      for (std::size_t i = 0; i < 16; ++i) {
+        const __m128i w1 = _mm_load_si128(schedule1 + i);
+        const __m128i w2 = _mm_load_si128(schedule2 + i);
+        cdgh1 = _mm_sha256rnds2_epu32(cdgh1, abef1, w1);
+        cdgh2 = _mm_sha256rnds2_epu32(cdgh2, abef2, w2);
+        abef1 = _mm_sha256rnds2_epu32(abef1, cdgh1, _mm_shuffle_epi32(w1, 0x0E));
+        abef2 = _mm_sha256rnds2_epu32(abef2, cdgh2, _mm_shuffle_epi32(w2, 0x0E));
+      }
+      abef[0] = _mm_add_epi32(abef[0], abef1);
+      cdgh[0] = _mm_add_epi32(cdgh[0], cdgh1);
+      abef[1] = _mm_add_epi32(abef[1], abef2);
+      cdgh[1] = _mm_add_epi32(cdgh[1], cdgh2);
+    }
+    for (std::size_t key = 0; key < 2; ++key) {
+      const __m128i feba = _mm_shuffle_epi32(abef[key], 0x1B);
+      const __m128i dchg = _mm_shuffle_epi32(cdgh[key], 0xB1);
+      digests[2 * key] = _mm_blend_epi16(feba, dchg, 0xF0);
+      digests[2 * key + 1] = _mm_alignr_epi8(dchg, feba, 8);
+    }
+  }
+
+  __attribute__((target("sha,sse4.1,ssse3"))) static void hash_shani(
+      const std::uint32_t* schedule, std::size_t blocks, const Keys& keys, Macs& macs) noexcept {
+    const auto* const shared = reinterpret_cast<const __m128i*>(schedule);
+    __m128i digests[4];
+    __m128i outer[32];
+    rounds_shani(keys[0]->ipad_state_, keys[1]->ipad_state_, shared, shared, blocks, digests);
+    // The inner hash and the padding of a 96-byte message.
+    const __m128i end = _mm_set_epi32(0, 0, 0, static_cast<int>(0x80000000U));
+    const __m128i bits = _mm_set_epi32(96 * 8, 0, 0, 0);
+    expand_words(digests[0], digests[1], end, bits, outer);
+    expand_words(digests[2], digests[3], end, bits, outer + 16);
+    rounds_shani(keys[0]->opad_state_, keys[1]->opad_state_, outer, outer + 16, 1, digests);
+    for (std::size_t key = 0; key < 2; ++key) {
+      auto* const words = reinterpret_cast<__m128i*>(macs[key].data());
+      _mm_storeu_si128(words, digests[2 * key]);
+      _mm_storeu_si128(words + 1, digests[2 * key + 1]);
+    }
+    fast_zero(digests, sizeof(digests));
+    fast_zero(outer, sizeof(outer));
+  }
+
+  static const Engine& engine(std::size_t lanes) noexcept {
+    static constexpr Engine two{2, expand_shani, hash_shani};
+    static constexpr Engine four{4, expand4, hash4};
+    static constexpr Engine eight{8, expand8, hash8};
+    static const bool avx2 = __builtin_cpu_supports("avx2") != 0;
+    if (cpu_has_shani() && lanes != 4 && lanes != 8) return two;
+    return avx2 && lanes != 4 ? eight : four;
+  }
+
+  // find_hmac_key() from keys[next] on.
+  static std::size_t find(const Engine& engine, std::span<const HmacSha256Key* const> keys,
+                          std::size_t next, std::span<const std::uint8_t> a,
+                          std::span<const std::uint8_t> b, std::span<const std::uint8_t> c,
+                          std::span<const std::uint8_t, 28> expected,
+                          std::array<std::uint8_t, 32>& mac) {
+    alignas(32) std::array<std::uint32_t, kMaxBlocks * 64> schedule;
+    const std::size_t size = a.size() + b.size() + c.size();
+    const std::size_t blocks = (size + 9 + 63) / 64;
+    {
+      std::array<std::uint8_t, kMaxBlocks * 64> message;
+      std::uint8_t* end = message.data();
+      for (const auto part : {a, b, c}) end = std::copy(part.begin(), part.end(), end);
+      *end++ = 0x80;
+      std::fill(end, message.data() + blocks * 64, std::uint8_t{0});
+      // The length counts the inner pad block in front of the message.
+      store_be32(message.data() + blocks * 64 - 4, static_cast<std::uint32_t>((64 + size) * 8));
+      engine.expand(message.data(), blocks, schedule.data());
+    }
+    std::array<std::uint32_t, 7> want;
+    for (std::size_t word = 0; word < want.size(); ++word) {
+      want[word] = load_be32(expected.data() + 4 * word);
+    }
+
+    Macs macs;
+    std::size_t found = keys.size();
+    while (found == keys.size()) {
+      Keys group;
+      std::array<std::size_t, kMaxLanes> index;
+      std::size_t used = 0;
+      for (; used < engine.lanes && next < keys.size(); ++next) {
+        if (keys[next] == nullptr) continue;
+        if (!keys[next]->valid_) fail("hmac key moved-from");
+        group[used] = keys[next];
+        index[used++] = next;
+      }
+      if (used == 0) break;
+      for (std::size_t lane = used; lane < engine.lanes; ++lane) group[lane] = group[0];
+      engine.hash(schedule.data(), blocks, group, macs);
+      for (std::size_t lane = 0; lane < used; ++lane) {
+        std::uint32_t difference = 0;
+        for (std::size_t word = 0; word < want.size(); ++word) {
+          difference |= macs[lane][word] ^ want[word];
+        }
+        if (difference != 0) continue;
+        found = index[lane];
+        for (std::size_t word = 0; word < 8; ++word) store_be32(&mac[4 * word], macs[lane][word]);
+        break;
+      }
+    }
+    fast_zero(macs.data(), sizeof(macs));
+    return found;
+  }
+};
+#endif
+
+std::size_t find_hmac_key(std::span<const HmacSha256Key* const> keys,
+                          std::span<const std::uint8_t> a, std::span<const std::uint8_t> b,
+                          std::span<const std::uint8_t> c,
+                          std::span<const std::uint8_t, 28> expected,
+                          std::array<std::uint8_t, 32>& mac, std::size_t lanes) {
+#if MTDD_HAVE_SHANI
+  // Two keys are as fast one by one.
+  const bool together = (lanes == 0 ? keys.size() > 2 : lanes != 1) &&
+                        a.size() + b.size() + c.size() <= HmacSha256Lanes::kMaxMessage;
+#else
+  (void)lanes;
+#endif
+  for (std::size_t next = 0; next < keys.size(); ++next) {
+    if (keys[next] == nullptr) continue;
+    mac = keys[next]->mac(a, b, c);
+    if (constant_time_equal(std::span<const std::uint8_t>(mac).first(28), expected)) return next;
+#if MTDD_HAVE_SHANI
+    if (together) {
+      return HmacSha256Lanes::find(HmacSha256Lanes::engine(lanes), keys, next + 1, a, b, c,
+                                   expected, mac);
+    }
+#endif
+  }
+  return keys.size();
 }
 
 namespace {

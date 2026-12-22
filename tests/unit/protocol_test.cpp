@@ -419,6 +419,82 @@ TEST(Crypto, PrekeyedHmacMatchesOneShotHmac) {
   EXPECT_EQ(moved.mac(Bytes{1, 2, 3}), crypto::hmac_sha256(key, Bytes{1, 2, 3}));
 }
 
+// find_hmac_key() hashes several keys at a time and has an implementation per
+// CPU feature. Each has to agree with plain HMAC for every place of the key and
+// for lengths around the block borders and its own limit (2,551 bytes).
+TEST(Crypto, FindHmacKeyAgreesWithPlainHmac) {
+  std::vector<A16> secrets(19);
+  std::vector<crypto::HmacSha256Key> keyed;
+  std::vector<const crypto::HmacSha256Key*> keys;
+  keyed.reserve(secrets.size());
+  for (std::size_t i = 0; i < secrets.size(); ++i) {
+    for (std::size_t j = 0; j < 16; ++j) secrets[i][j] = static_cast<std::uint8_t>(i * 31 + j * 7);
+    keys.push_back(&keyed.emplace_back(secrets[i]));
+  }
+  for (const std::size_t size : {0U, 1U, 11U, 54U, 55U, 56U, 63U, 64U, 65U, 119U, 120U, 517U, 1800U,
+                                 2550U, 2551U, 2552U, 4101U}) {
+    Bytes data(size);
+    for (std::size_t i = 0; i < size; ++i) data[i] = static_cast<std::uint8_t>(i * 13 + i / 256);
+    const std::span<const std::uint8_t> all(data);
+    const auto a = all.first(std::min<std::size_t>(11, size));
+    const auto b = all.subspan(a.size()).first(std::min<std::size_t>(32, size - a.size()));
+    const auto c = all.subspan(a.size() + b.size());
+    for (const std::size_t lanes : {0U, 1U, 2U, 4U, 8U}) {
+      SCOPED_TRACE(std::to_string(size) + " bytes, lanes " + std::to_string(lanes));
+      const auto find = [&](const std::array<std::uint8_t, 32>& mac, std::array<std::uint8_t, 32>& out) {
+        return crypto::find_hmac_key(keys, a, b, c, std::span(mac).first<28>(), out, lanes);
+      };
+      std::array<std::uint8_t, 32> out{};
+      for (std::size_t i = 0; i < secrets.size(); ++i) {
+        const auto mac = crypto::hmac_sha256(secrets[i], data);
+        ASSERT_EQ(find(mac, out), i);
+        ASSERT_EQ(out, mac);
+      }
+      // One wrong bit anywhere is a miss.
+      for (std::size_t byte = 0; byte < 28; ++byte) {
+        auto mac = crypto::hmac_sha256(secrets[byte % secrets.size()], data);
+        mac[byte] ^= 0x10;
+        ASSERT_EQ(find(mac, out), keys.size()) << "byte " << byte;
+      }
+    }
+  }
+}
+
+TEST(Crypto, FindHmacKeySkipsNullAndTakesTheFirstOfEqualKeys) {
+  const auto filled = [](std::uint8_t value) {
+    A16 secret;
+    secret.fill(value);
+    return secret;
+  };
+  const Bytes data(600, 0x33);
+  std::vector<crypto::HmacSha256Key> other;
+  for (std::uint8_t i = 1; i < 12; ++i) other.emplace_back(filled(i));
+  const crypto::HmacSha256Key good(filled(0x77));
+  const auto mac = crypto::hmac_sha256(filled(0x77), data);
+  std::array<std::uint8_t, 32> out{};
+  for (const std::size_t lanes : {0U, 1U, 2U, 4U, 8U}) {
+    SCOPED_TRACE(lanes);
+    const auto find = [&](const std::vector<const crypto::HmacSha256Key*>& keys) {
+      return crypto::find_hmac_key(keys, data, {}, {}, std::span(mac).first<28>(), out, lanes);
+    };
+    EXPECT_EQ(find({}), 0U);
+    EXPECT_EQ(find({nullptr, nullptr, nullptr}), 3U);
+    EXPECT_EQ(find({nullptr, &good, &good, nullptr}), 1U);
+    EXPECT_EQ(find({&other[0], nullptr, nullptr, nullptr}), 4U);
+    EXPECT_EQ(find({&other[0], nullptr, &other[1], nullptr, &other[2], &good, &good}), 5U);
+    std::vector<const crypto::HmacSha256Key*> many;
+    for (const auto& key : other) many.insert(many.end(), {nullptr, &key});
+    EXPECT_EQ(find(many), many.size());
+    many.insert(many.end(), {nullptr, &good, &other[0], &good});
+    EXPECT_EQ(find(many), many.size() - 3);
+    EXPECT_EQ(out, mac);
+
+    crypto::HmacSha256Key gone(filled(0x55));
+    const crypto::HmacSha256Key taken(std::move(gone));
+    EXPECT_THROW((void)find({&other[0], &other[1], &gone, &good}), std::runtime_error);
+  }
+}
+
 TEST(FakeTls, ClientHelloMultiKeyPicksFirstMatchingKey) {
   auto rec = from_hex(kClientHelloHex);
   A16 wrong{};

@@ -188,11 +188,23 @@ class HmacSha256Key {
   std::span<const std::uint8_t, 16> key() const noexcept { return key_; }
 
  private:
+  friend struct HmacSha256Lanes;
   std::array<std::uint32_t, 8> ipad_state_{};
   std::array<std::uint32_t, 8> opad_state_{};
   std::array<std::uint8_t, 16> key_{};
   bool valid_{false};
 };
+
+// Index of the first of `keys` (nullptr is skipped) whose HMAC-SHA256 over
+// a || b || c starts with `expected`, and that whole MAC in `mac`; keys.size()
+// if there is none. The likely key should come first: it is tried alone, the
+// others several at once in vector lanes. `lanes` is for tests: 1, 4 or 8 keys
+// at once, 0 for what suits this CPU.
+std::size_t find_hmac_key(std::span<const HmacSha256Key* const> keys,
+                          std::span<const std::uint8_t> a, std::span<const std::uint8_t> b,
+                          std::span<const std::uint8_t> c,
+                          std::span<const std::uint8_t, 28> expected,
+                          std::array<std::uint8_t, 32>& mac, std::size_t lanes = 0);
 
 // Castagnoli CRC-32C (reflected polynomial 0x82F63B78), as negotiated by the ME
 // RPC_HANDSHAKE flag USE_CRC32C. Uses SSE4.2 crc32 instructions when the CPU
