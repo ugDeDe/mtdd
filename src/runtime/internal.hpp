@@ -15,6 +15,7 @@
 #include "tls_front.hpp"
 #include "mtdd/runtime_support.hpp"
 
+#include <linux/filter.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -1756,6 +1757,8 @@ struct SharedState {
     // Test/operations telemetry: accepted clients and replay rejections per
     // reactor, used to prove that SO_REUSEPORT actually distributes work.
     std::array<std::atomic<std::uint64_t>, kMaxWorkers> accepted_per_worker{};
+    // Config::accept_steering is in effect (its program is on the listeners).
+    std::atomic<bool> accept_steered{false};
     std::array<std::atomic<std::uint64_t>, kMaxWorkers> replay_rejected_per_worker{};
 
     bool try_connection(std::uint64_t limit) noexcept {
@@ -1868,6 +1871,8 @@ struct Runtime::Impl {
     void run();
     void request_stop() noexcept;
     std::uint16_t port() const noexcept { return port_public_.load(std::memory_order_relaxed); }
+    // Classic BPF listener choice for the whole SO_REUSEPORT group. Returns errno.
+    int attach_accept_program(std::span<const sock_filter> program) const noexcept;
     std::size_t worker_index() const noexcept { return worker_index_; }
 
     // ------------------------------------------------------------------
@@ -2805,6 +2810,8 @@ struct Runtime::Impl {
     // At most once per kBudgetLogInterval: one stderr line naming the stalled
     // paths when this reactor's budget refused work since the previous line.
     void log_budget_pressure(Time now);
+    // Warns once when Config::accept_steering loads one reactor.
+    void check_accept_skew(Time now);
     void reaccount(Client& client);
     void reaccount(MeConn& me);
     void reaccount_shared();
@@ -3541,6 +3548,8 @@ struct Runtime::Impl {
     bool wait_slept_{true};
     std::uint64_t accept_full_round_{0};
     Time next_device_prune_{};
+    Time next_accept_skew_check_{};
+    std::vector<std::uint64_t> accepted_seen_;
     std::vector<detail::WatchNet> watch_;
     std::vector<detail::WatchNet> proxy_allow_;  // Config::proxy_protocol_allow
     // One check per active limited user. A recreated user can have the same
@@ -3855,12 +3864,14 @@ struct Runtime::RuntimeState {
 
 private:
     void run_impl();
+    void steer_accepts(const std::vector<int>& cpus);
 
 public:
     std::size_t workers{1};
     // Config::cpu_affinity: reactors pin themselves at run() (run_impl).
     bool cpu_affinity{false};
     std::vector<int> worker_cpus;
+    AcceptSteering accept_steering{AcceptSteering::hash};
     std::shared_ptr<detail::SharedState> shared;
     // Declared before `reactors` so it outlives them (they hold raw pointers).
     std::unique_ptr<detail::MaskingResolver> masking_dns;

@@ -773,7 +773,7 @@ Config Config::parse(const nlohmann::json& value, const std::filesystem::path& b
         "proxy_host", "proxy_port", "public_host", "public_port", "control_host", "control_port", "allow_remote_control",
         "me_stall_reserve", "me_media_spare", "me_output_progress",
         "api_token_env", "tls_domain", "ad_tag", "users_path", "revoked_secrets_retention_days", "me_config_path", "me_secret_path",
-        "workers", "reactor_backend", "worker_cpus", "me_wait_limit", "max_connections", "max_handshakes",
+        "workers", "reactor_backend", "worker_cpus", "accept_steering", "me_wait_limit", "max_connections", "max_handshakes",
         "max_frame_bytes", "connection_queue_bytes",
         "global_buffer_bytes", "handshake_timeout_seconds", "client_clock_skew_seconds", "idle_timeout_seconds", "shutdown_timeout_seconds",
         "server_hello_delay_min_ms", "server_hello_delay_max_ms", "server_hello_delay_auto",
@@ -952,6 +952,13 @@ Config Config::parse(const nlohmann::json& value, const std::filesystem::path& b
         config.worker_cpus = text(value, "worker_cpus", "");
     }
     (void)config.worker_cpu_ids();
+    const auto steering = text(value, "accept_steering", "hash");
+    if (steering == "hash") config.accept_steering = AcceptSteering::hash;
+    else if (steering == "cpu") config.accept_steering = AcceptSteering::cpu;
+    else if (steering == "numa") config.accept_steering = AcceptSteering::numa;
+    else throw std::invalid_argument("accept_steering must be \"hash\", \"cpu\" or \"numa\"");
+    if (config.accept_steering != AcceptSteering::hash && !config.cpu_affinity)
+        throw std::invalid_argument("accept_steering requires cpu_affinity=true");
     config.me_wait_limit = static_cast<std::uint32_t>(
         number(value, "me_wait_limit", config.me_wait_limit, 1, 1000000));
     config.me_stall_reserve = boolean(value, "me_stall_reserve", false);
@@ -1273,6 +1280,9 @@ nlohmann::json Config::public_view() const {
                                                                           : "auto"},
         {"cpu_affinity", cpu_affinity},
         {"worker_cpus", worker_cpus},
+        {"accept_steering", accept_steering == AcceptSteering::hash  ? "hash"
+                            : accept_steering == AcceptSteering::cpu ? "cpu"
+                                                                     : "numa"},
         {"me_wait_limit", me_wait_limit},
         {"me_stall_reserve", me_stall_reserve},
         {"me_media_spare", me_media_spare},

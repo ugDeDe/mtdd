@@ -1,4 +1,5 @@
 #include "internal.hpp"
+#include "accept_steering.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -11,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <exception>
 #include <iostream>
@@ -82,6 +84,30 @@ void Runtime::Impl::apply_shared_ad_tag() {
     }
 }
 
+void Runtime::Impl::check_accept_skew(Time now) {
+    if (worker_index_ != 0 || now < next_accept_skew_check_ ||
+        !shared_->accept_steered.load(std::memory_order_relaxed)) {
+        return;
+    }
+    const bool first = accepted_seen_.empty();
+    next_accept_skew_check_ = now + std::chrono::seconds(60);
+    accepted_seen_.resize(shared_->workers, 0);
+    std::vector<std::uint64_t> window(shared_->workers, 0);
+    for (std::size_t index = 0; index < window.size(); ++index) {
+        const auto total = shared_->accepted_per_worker[index].load(std::memory_order_relaxed);
+        window[index] = total - std::exchange(accepted_seen_[index], total);
+    }
+    if (first) return;
+    if (const auto busy = detail::overloaded_reactor(window)) {
+        next_accept_skew_check_ = Time::max();  // once per run
+        std::fprintf(stderr,
+                     "mtdd: accept_steering: reactor %zu took %llu connections in the last minute, most of "
+                     "all: packets arrive on too few CPUs. Spread the RX queues (RSS/RPS), or use "
+                     "\"numa\" or \"hash\"\n",
+                     *busy, static_cast<unsigned long long>(window[*busy]));
+    }
+}
+
 void Runtime::Impl::housekeeping(Time now) {
     // A reload must never become a reactor failure; on allocation failure the
     // generation is already consumed and the next reload retries.
@@ -129,6 +155,10 @@ void Runtime::Impl::housekeeping(Time now) {
             publish_devices(now);
         } catch (...) {
         }
+    }
+    try {
+        check_accept_skew(now);
+    } catch (...) {
     }
     if (!stopping_) {
         advance_warming(now);

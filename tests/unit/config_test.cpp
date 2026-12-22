@@ -318,6 +318,23 @@ TEST(Config, ReactorBackendRejectsUnknownNamesAndNonStrings) {
     }
 }
 
+TEST(Config, AcceptSteeringDefaultsToHashAndNeedsPinnedReactors) {
+    auto value = minimal_config();
+    EXPECT_EQ(mtdd::Config::parse(value, "/work").accept_steering, mtdd::AcceptSteering::hash);
+    for (const char* name : {"hash", "cpu", "numa"}) {
+        value["accept_steering"] = name;
+        EXPECT_EQ(mtdd::Config::parse(value, "/work").public_view().at("accept_steering"), name);
+    }
+    value["cpu_affinity"] = false;
+    EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+    value["accept_steering"] = "hash";
+    EXPECT_NO_THROW(mtdd::Config::parse(value, "/work"));
+    for (const nlohmann::json& bad : {nlohmann::json("CPU"), nlohmann::json(""), nlohmann::json(true)}) {
+        value["accept_steering"] = bad;
+        EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument) << bad;
+    }
+}
+
 TEST(Config, WorkerCountAutoByDefaultAndExplicitlyBounded) {
     EXPECT_EQ(mtdd::Config::parse(minimal_config(), "/work").workers, 0U);
     for (const auto workers : {1U, 2U, 4U}) {

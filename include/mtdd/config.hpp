@@ -204,6 +204,12 @@ inline constexpr std::uint64_t kMaxShapingBurstKib = 1024 * 1024;
 
 enum class ReactorBackend { epoll, io_uring, automatic };
 
+// Which reactor's listener takes a new connection. hash: the kernel's choice by
+// address and port. cpu: the reactor pinned nearest to the CPU that handled the
+// SYN (that CPU, its SMT sibling, its L3 cache, its NUMA node). numa: any
+// reactor of that CPU's NUMA node.
+enum class AcceptSteering { hash, cpu, numa };
+
 struct Config {
     std::string proxy_host{"127.0.0.1"};
     std::uint16_t proxy_port{14443};
@@ -310,6 +316,9 @@ struct Config {
     bool cpu_affinity{true};
     std::string worker_cpus;
     std::vector<int> worker_cpu_ids() const;
+    // Startup only, needs pinned reactors. Off by default: with packets arriving
+    // on few CPUs (one RX queue), "cpu" would load few reactors.
+    AcceptSteering accept_steering{AcceptSteering::hash};
     std::uint32_t me_wait_limit{128}; // per unready writer
     bool me_stall_reserve{false};
     bool me_media_spare{false};

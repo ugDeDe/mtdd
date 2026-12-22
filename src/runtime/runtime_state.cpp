@@ -1,4 +1,5 @@
 #include "internal.hpp"
+#include "accept_steering.hpp"
 #include "cpu_limits.hpp"
 
 #include <arpa/inet.h>
@@ -22,6 +23,10 @@
 #include <system_error>
 #include <string>
 #include <utility>
+
+#ifndef SO_ATTACH_REUSEPORT_CBPF
+#define SO_ATTACH_REUSEPORT_CBPF 51  // Linux 4.5+
+#endif
 
 namespace mtdd {
 
@@ -70,6 +75,38 @@ void pin_current_thread(int cpu, bool required) {
         throw std::runtime_error("cannot pin reactor to CPU " + std::to_string(cpu));
 }
 
+std::vector<int> read_cpu_list(const std::string& path) {
+    std::ifstream file(path);
+    std::string line;
+    std::getline(file, line);
+    return detail::parse_cpu_list(line);
+}
+
+// The program for Config::accept_steering, or none when it would change nothing.
+std::vector<sock_filter> steering_program(AcceptSteering mode, const std::vector<int>& reactor_cpus) {
+    const std::string root = "/sys/devices/system/";
+    std::vector<std::vector<int>> nodes;
+    for (const int node : read_cpu_list(root + "node/online")) {
+        nodes.push_back(read_cpu_list(root + "node/node" + std::to_string(node) + "/cpulist"));
+    }
+    std::vector<detail::CpuTargets> targets;
+    // Every online CPU: the NIC may interrupt CPUs outside this process's mask.
+    for (const int cpu : read_cpu_list(root + "cpu/online")) {
+        std::vector<std::vector<int>> levels;
+        if (mode == AcceptSteering::cpu) {
+            const std::string dir = root + "cpu/cpu" + std::to_string(cpu);
+            levels.push_back({cpu});
+            levels.push_back(read_cpu_list(dir + "/topology/thread_siblings_list"));
+            levels.push_back(read_cpu_list(dir + "/cache/index3/shared_cpu_list"));
+        }
+        for (const auto& node : nodes) {
+            if (std::find(node.begin(), node.end(), cpu) != node.end()) levels.push_back(node);
+        }
+        targets.push_back({cpu, detail::nearest_reactors(reactor_cpus, levels)});
+    }
+    return detail::accept_program(targets, reactor_cpus.size());
+}
+
 }  // namespace
 
 Runtime::RuntimeState::RuntimeState(const Config& config,
@@ -108,6 +145,7 @@ Runtime::RuntimeState::RuntimeState(const Config& config,
     workers = requested;
     cpu_affinity = config.cpu_affinity;
     worker_cpus = config.worker_cpu_ids();
+    accept_steering = config.accept_steering;
     if (!worker_cpus.empty()) {
         const auto allowed = allowed_cpus();
         for (const int cpu : worker_cpus) {
@@ -316,6 +354,35 @@ void Runtime::RuntimeState::run() {
     finish_run();
 }
 
+int Runtime::Impl::attach_accept_program(std::span<const sock_filter> program) const noexcept {
+    const sock_fprog filter{static_cast<unsigned short>(program.size()),
+                            const_cast<sock_filter*>(program.data())};
+    return ::setsockopt(listener_.get(), SOL_SOCKET, SO_ATTACH_REUSEPORT_CBPF, &filter,
+                        sizeof(filter)) == 0 ? 0 : errno;
+}
+
+// The listeners joined their SO_REUSEPORT group in reactor order, so a
+// program's result is a reactor index. Any failure leaves the kernel's hash.
+void Runtime::RuntimeState::steer_accepts(const std::vector<int>& cpus) {
+    const char* reason = nullptr;
+    if (cpus.size() < workers) {
+        reason = "reactors are not pinned (fewer CPUs than workers)";
+    } else {
+        const auto program =
+            steering_program(accept_steering, {cpus.begin(), cpus.begin() + static_cast<std::ptrdiff_t>(workers)});
+        if (program.empty()) {
+            reason = "it changes nothing on this CPU topology";
+        } else if (const int error = reactors.front()->attach_accept_program(program)) {
+            reason = std::strerror(error);
+        }
+    }
+    if (reason) {
+        std::cerr << "mtdd: accept_steering is off: " << reason << "\n";
+        return;
+    }
+    shared->accept_steered.store(true, std::memory_order_relaxed);
+}
+
 void Runtime::RuntimeState::run_impl() {
     std::mutex failure_mutex;
     std::exception_ptr failure;
@@ -342,6 +409,7 @@ void Runtime::RuntimeState::run_impl() {
             });
         }
     }
+    if (accept_steering != AcceptSteering::hash && workers > 1) steer_accepts(cpus);
     try {
         threads.reserve(workers > 0 ? workers - 1 : 0);
         for (std::size_t index = 1; index < workers; ++index) {

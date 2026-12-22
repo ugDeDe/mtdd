@@ -1,6 +1,8 @@
 #include "mtdd/runtime_support.hpp"
+#include "../../src/runtime/accept_steering.hpp"
 #include "../../src/runtime/cpu_limits.hpp"
 
+#include <array>
 #include <atomic>
 #include <cstdlib>
 #include <future>
@@ -51,6 +53,84 @@ TEST(RuntimeCpu, UsesDistinctCoresBeforeSiblingsWithinAllowedMask) {
     };
     EXPECT_EQ(mtdd::detail::core_first(allowed, siblings), (std::vector<int>{1, 2, 6, 3, 8}));
     EXPECT_EQ(mtdd::detail::core_first(allowed, [](int) { return ""; }), allowed);
+}
+
+// The subset of classic BPF that accept_program() emits.
+std::uint32_t run_program(const std::vector<sock_filter>& program, int cpu, std::uint32_t random) {
+    std::uint32_t a = 0;
+    for (std::size_t pc = 0; pc < program.size(); ++pc) {
+        const auto& op = program[pc];
+        switch (op.code) {
+            case BPF_LD | BPF_W | BPF_ABS:
+                a = op.k == static_cast<std::uint32_t>(SKF_AD_OFF + SKF_AD_CPU) ? static_cast<std::uint32_t>(cpu)
+                                                                               : random;
+                break;
+            case BPF_JMP | BPF_JEQ | BPF_K: pc += a == op.k ? op.jt : op.jf; break;
+            case BPF_JMP | BPF_JA: pc += op.k; break;
+            case BPF_ALU | BPF_MOD | BPF_K: a %= op.k; break;
+            case BPF_RET | BPF_K: return op.k;
+            default: ADD_FAILURE() << "unexpected opcode " << op.code; return 0;
+        }
+    }
+    ADD_FAILURE() << "the program has no end";
+    return 0;
+}
+
+TEST(AcceptSteering, ParsesSysfsCpuLists) {
+    using mtdd::detail::parse_cpu_list;
+    EXPECT_EQ(parse_cpu_list("0-2,8\n"), (std::vector<int>{0, 1, 2, 8}));
+    EXPECT_EQ(parse_cpu_list("5"), (std::vector<int>{5}));
+    for (const char* bad : {"", "\n", "a", "3-1", "1,", "1-", "-1", "1;2", "0-99999999"}) {
+        EXPECT_TRUE(parse_cpu_list(bad).empty()) << bad;
+    }
+}
+
+TEST(AcceptSteering, TakesTheNearestLevelThatHasReactors) {
+    const std::vector<int> reactors{0, 1, 8, 9};
+    using mtdd::detail::nearest_reactors;
+    using Indexes = std::vector<std::uint32_t>;
+    EXPECT_EQ(nearest_reactors(reactors, {{8}, {8, 9}}), (Indexes{2}));
+    EXPECT_EQ(nearest_reactors(reactors, {{10}, {10, 11}, {8, 9, 10, 11}}), (Indexes{2, 3}));
+    EXPECT_TRUE(nearest_reactors(reactors, {{20}, {}, {20, 21}}).empty());
+}
+
+TEST(AcceptSteering, ProgramPicksReactorsOfTheCpuAndLeavesOthersToTheKernel) {
+    const std::vector<mtdd::detail::CpuTargets> targets{
+        {0, {3}}, {1, {0, 2}}, {2, {}}, {5, {1, 3, 4}}, {6, {0, 2}}, {300, {4}}};
+    const auto program = mtdd::detail::accept_program(targets, 5);
+    ASSERT_FALSE(program.empty());
+    EXPECT_EQ(program.back().code, BPF_RET | BPF_K);  // the kernel's checker requires it
+    for (std::uint32_t random = 0; random < 7; ++random) {
+        EXPECT_EQ(run_program(program, 0, random), 3U);
+        EXPECT_EQ(run_program(program, 300, random), 4U);
+        for (const int cpu : {1, 6}) {
+            EXPECT_EQ(run_program(program, cpu, random), (std::array{0U, 2U}[random % 2]));
+        }
+        EXPECT_EQ(run_program(program, 5, random), (std::array{1U, 3U, 4U}[random % 3]));
+        for (const int cpu : {2, 3, 44}) EXPECT_GE(run_program(program, cpu, random), 5U);
+    }
+}
+
+TEST(AcceptSteering, NoProgramWhenItWouldEqualTheHashOrNotFit) {
+    using mtdd::detail::accept_program;
+    EXPECT_TRUE(accept_program({}, 4).empty());
+    EXPECT_TRUE(accept_program({{0, {0, 1}}, {1, {}}}, 2).empty());  // one NUMA node
+    std::vector<mtdd::detail::CpuTargets> many;
+    for (int cpu = 0; cpu < 2100; ++cpu) many.push_back({cpu, {static_cast<std::uint32_t>(cpu % 200)}});
+    EXPECT_TRUE(accept_program(many, 256).empty());
+    many.resize(1024);
+    EXPECT_FALSE(accept_program(many, 256).empty());
+}
+
+TEST(AcceptSteering, ReportsOneReactorTakingMostConnections) {
+    using mtdd::detail::overloaded_reactor;
+    using Counts = std::vector<std::uint64_t>;
+    EXPECT_EQ(overloaded_reactor(Counts{10, 990, 0, 0}), 1U);
+    EXPECT_EQ(overloaded_reactor(Counts{300, 300, 300, 300}), std::nullopt);
+    EXPECT_EQ(overloaded_reactor(Counts{0, 99, 0}), std::nullopt) << "too few to judge";
+    EXPECT_EQ(overloaded_reactor(Counts{400, 600}), std::nullopt);
+    EXPECT_EQ(overloaded_reactor(Counts{50, 950}), 1U);
+    EXPECT_EQ(overloaded_reactor(Counts{5000}), std::nullopt);
 }
 
 TEST(RuntimeCpu, AppliesTightestVisibleQuotaAndRoundsUp) {
