@@ -856,6 +856,8 @@ struct ControlServer::Impl {
             dc.proxy_ans_dropped_unknown_total},
            {"proxy_ans_dropped_other_total",
             dc.proxy_ans_dropped_other_total},
+           {"proxy_ans_dropped_unknown_bytes", dc.proxy_ans_dropped_unknown_bytes},
+           {"proxy_ans_dropped_other_bytes", dc.proxy_ans_dropped_other_bytes},
            {"output_events", me_counts(dc.output_events, kMeOutputLabels)},
            {"output_limit_reasons", me_counts(dc.output_limit_reasons, kMeOutputLimitLabels)},
            {"output_extension_events", me_counts(dc.output_extension_events, kMeOutputExtensionLabels)},

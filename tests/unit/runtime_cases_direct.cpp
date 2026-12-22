@@ -86,6 +86,10 @@ TEST(Runtime, DirectRelayIsVerbatimOrderedAndAccounted) {
     EXPECT_GE(handshakes->second, 1U);
     const std::string text = daemon.services.stats.prometheus_text();
     EXPECT_NE(text.find("mtdd_direct_accepted_total{dc=\"2\"}"), std::string::npos);
+    EXPECT_NE(text.find("\nmtdd_client_slot_extra_fds 1\n"), std::string::npos);
+    daemon.stop();
+    EXPECT_NE(daemon.services.stats.prometheus_text().find("\nmtdd_client_slot_extra_fds 0\n"),
+              std::string::npos);
 }
 
 TEST(Runtime, DirectBackendEofClosesAfterClientOutputDrains) {
@@ -154,6 +158,10 @@ TEST(Runtime, DirectConnectFailureClosesClientAndIsCounted) {
         return found != snapshot.me_dcs.end() &&
                found->second.direct_connect_fail_total >= 1;
     }, 5000ms);
+    EXPECT_TRUE(wait_for([&] {
+        return daemon.services.stats.prometheus_text().find("\nmtdd_client_slot_extra_fds 0\n") !=
+               std::string::npos;
+    }, 2s));
     const auto final_snapshot = daemon.services.stats.snapshot();
     EXPECT_TRUE(counted) << "active=" << final_snapshot.me_dcs.at("2").direct_active
                          << " accepted=" << final_snapshot.me_dcs.at("2").direct_accepted_total

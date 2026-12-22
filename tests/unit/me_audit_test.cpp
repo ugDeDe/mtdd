@@ -2418,7 +2418,8 @@ TEST(MeAudit, DirectSendQueuesOnlyUnwrittenBytesAndPreservesOrder) {
         reactor.add_target({mtdd::Runtime::Impl::Kind::direct_backend, nullptr, 1});
     int sockets[2];
     ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets), 0);
-    client.direct().fd.reset(sockets[0]);
+    client.direct().fd.adopt(mtdd::io::UniqueFd(sockets[0]),
+                             test.reactor->shared_->client_extra_fds[0]);
     mtdd::io::UniqueFd peer(sockets[1]);
     client.direct().out.emplace(128 * 1024);
     const int small = 4096;
@@ -2517,7 +2518,8 @@ TEST(MeAudit, DrainingAnIdleQueueMakesItEligibleForAnotherTrim) {
     mtdd::Runtime::Impl::Client client;
     int sockets[2];
     ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets), 0);
-    client.direct().fd.reset(sockets[0]);
+    client.direct().fd.adopt(mtdd::io::UniqueFd(sockets[0]),
+                             test.reactor->shared_->client_extra_fds[0]);
     mtdd::io::UniqueFd peer(sockets[1]);
     client.direct().out.emplace(4096);
     ASSERT_EQ(client.direct().out->append(Bytes(256, 1)), mtdd::io::AppendStatus::ok);
@@ -2564,7 +2566,8 @@ TEST(MeAudit, RouteSideStateIsCreatedOnlyOnFirstUse) {
 
     int sockets[2];
     ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets), 0);
-    client.direct().fd.reset(sockets[0]);
+    client.direct().fd.adopt(mtdd::io::UniqueFd(sockets[0]),
+                             test.reactor->shared_->client_extra_fds[0]);
     mtdd::io::UniqueFd peer(sockets[1]);
     reactor.clients_.emplace(client.token, std::move(owned));
     reactor.close_client(4242);

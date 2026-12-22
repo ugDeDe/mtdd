@@ -612,6 +612,9 @@ struct MeDcSnapshot {
   uint64_t proxy_ans_delivered_total{0};
   uint64_t proxy_ans_dropped_unknown_total{0};
   uint64_t proxy_ans_dropped_other_total{0};
+  // Payload received from Telegram that no client got, by the same reasons.
+  uint64_t proxy_ans_dropped_unknown_bytes{0};
+  uint64_t proxy_ans_dropped_other_bytes{0};
   std::array<uint64_t, kMeOutputEvents> output_events{};
   std::array<uint64_t, kMeOutputLimitReasons> output_limit_reasons{};
   std::array<uint64_t, kMeOutputExtensionEvents> output_extension_events{};
@@ -1157,6 +1160,9 @@ class Statistics {
   Ja4Table& ja4() noexcept;
   const Ja4Table& ja4() const noexcept;
 
+  // Reactor-owned descriptor count, read only by the Prometheus exporter.
+  void set_client_extra_fd_counter(std::function<uint64_t()> counter);
+
   // Global connection counters.
   void connection_accepted() noexcept;
   void connection_accepted(std::size_t worker) noexcept;
@@ -1283,6 +1289,8 @@ class Statistics {
   // RPC_PROXY_ANS, never per payload byte.
   void me_answer(int dc, MeAnswerResult result) noexcept;
   void me_answer(std::size_t worker, int dc, MeAnswerResult result) noexcept;
+  // A dropped answer of `bytes` payload: counts the answer and its bytes.
+  void me_answer_dropped(std::size_t worker, int dc, MeAnswerResult result, uint64_t bytes) noexcept;
   void me_output(std::size_t worker, int dc, MeOutputEvent event) noexcept;
   // Records one reason for a limit rejection. The legacy event uses unspecified.
   void me_output_limit_rejected(std::size_t worker, int dc, MeOutputLimitReason reason) noexcept;

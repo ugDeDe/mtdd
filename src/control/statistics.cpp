@@ -652,6 +652,8 @@ struct Statistics::Impl {
     std::atomic<uint64_t> ans_delivered{0};
     std::atomic<uint64_t> ans_dropped_unknown{0};
     std::atomic<uint64_t> ans_dropped_other{0};
+    std::atomic<uint64_t> ans_dropped_unknown_bytes{0};
+    std::atomic<uint64_t> ans_dropped_other_bytes{0};
     std::array<std::atomic<uint64_t>, kMeOutputEvents> output_events{};
     std::array<std::atomic<uint64_t>, kMeOutputExtensionEvents> output_extension_events{};
     std::array<std::atomic<uint64_t>, kMeFirstReplyEvents> first_reply_events{};
@@ -803,6 +805,8 @@ struct Statistics::Impl {
   Statistics::SuspectLister suspect_lister;
   Ja4Table ja4;
   Statistics::ServerTimingLister server_timing_lister;
+  mutable std::mutex client_extra_fd_mutex;
+  std::function<uint64_t()> client_extra_fd_counter;
   std::array<std::atomic<uint64_t>, kSuspectSignals> suspect_events{};
   std::atomic<uint64_t> suspect_shadow_bans{0};
   std::string build_version;
@@ -988,6 +992,11 @@ std::vector<Statistics::ServerTimingInfo> Statistics::server_timings() const {
   std::lock_guard<std::mutex> lock(impl_->device_mutex);
   if (!impl_->server_timing_lister) return {};
   return impl_->server_timing_lister();
+}
+
+void Statistics::set_client_extra_fd_counter(std::function<uint64_t()> counter) {
+  const std::lock_guard lock{impl_->client_extra_fd_mutex};
+  impl_->client_extra_fd_counter = std::move(counter);
 }
 
 void Statistics::suspect_event(SuspectSignal signal) noexcept {
@@ -1486,6 +1495,16 @@ void Statistics::me_answer(std::size_t worker, int dc,
   }
   impl_->publish_slot(shard);
 }
+void Statistics::me_answer_dropped(std::size_t worker, int dc, MeAnswerResult result,
+                                   uint64_t bytes) noexcept {
+  auto& slot = impl_->gauges[worker % Impl::kMaxWorkers].me[me_slot(dc)];
+  if (result == MeAnswerResult::dropped_unknown) {
+    slot.ans_dropped_unknown_bytes.fetch_add(bytes, std::memory_order_relaxed);
+  } else if (result == MeAnswerResult::dropped_other) {
+    slot.ans_dropped_other_bytes.fetch_add(bytes, std::memory_order_relaxed);
+  }
+  me_answer(worker, dc, result);
+}
 void Statistics::me_output(std::size_t worker, int dc, MeOutputEvent event) noexcept {
   const auto index = static_cast<std::size_t>(event);
   if (index >= kMeOutputEvents) return;
@@ -1870,6 +1889,10 @@ Statistics::MeSnapshot Statistics::me_snapshot() const {
           cumulative.ans_dropped_unknown.load(std::memory_order_relaxed);
       entry.proxy_ans_dropped_other_total +=
           cumulative.ans_dropped_other.load(std::memory_order_relaxed);
+      entry.proxy_ans_dropped_unknown_bytes +=
+          cumulative.ans_dropped_unknown_bytes.load(std::memory_order_relaxed);
+      entry.proxy_ans_dropped_other_bytes +=
+          cumulative.ans_dropped_other_bytes.load(std::memory_order_relaxed);
       for (std::size_t event = 0; event < kMeOutputEvents; ++event) {
         entry.output_events[event] +=
             cumulative.output_events[event].load(std::memory_order_relaxed);
@@ -2153,6 +2176,12 @@ std::string Statistics::prometheus_text() const {
       << escape_label(snapshot.build_version) << "\"} 1\n";
   append_metric(out, "mtdd_uptime_seconds", "", snapshot.uptime_seconds);
   append_metric(out, "mtdd_connections_active", "", snapshot.connections_active);
+  uint64_t client_extra_fds = 0;
+  {
+    const std::lock_guard lock{impl_->client_extra_fd_mutex};
+    if (impl_->client_extra_fd_counter) client_extra_fds = impl_->client_extra_fd_counter();
+  }
+  append_metric(out, "mtdd_client_slot_extra_fds", "", client_extra_fds);
   out << "# HELP mtdd_unique_ips_active Online unique client IPs (IPv6 as /64) "
          "whose connections moved at least mtdd_unique_ips_min_bytes of payload.\n";
   out << "# TYPE mtdd_unique_ips_active gauge\n";
@@ -2702,14 +2731,15 @@ std::string Statistics::prometheus_text() const {
                       me.first_reply_events[event]);
       }
     }
-    const std::pair<const char*, uint64_t> dropped[] = {
-        {"unknown_client", me.proxy_ans_dropped_unknown_total},
-        {"other", me.proxy_ans_dropped_other_total},
+    const std::tuple<const char*, uint64_t, uint64_t> dropped[] = {
+        {"unknown_client", me.proxy_ans_dropped_unknown_total, me.proxy_ans_dropped_unknown_bytes},
+        {"other", me.proxy_ans_dropped_other_total, me.proxy_ans_dropped_other_bytes},
     };
-    for (const auto& [reason, value] : dropped) {
-      if (!answer_baseline && value == 0) continue;
-      append_metric(out, "mtdd_me_proxy_ans_dropped_total",
-                    dc_label + ",reason=\"" + reason + "\"", value);
+    for (const auto& [reason, answers_dropped, bytes_dropped] : dropped) {
+      if (!answer_baseline && answers_dropped == 0) continue;
+      const auto label = dc_label + ",reason=\"" + reason + "\"";
+      append_metric(out, "mtdd_me_proxy_ans_dropped_total", label, answers_dropped);
+      append_metric(out, "mtdd_me_proxy_ans_dropped_bytes_total", label, bytes_dropped);
     }
     if (me.proxy_ans_seen) {
       append_metric(out, "mtdd_me_last_proxy_ans_age_seconds", dc_label,

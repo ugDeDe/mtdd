@@ -203,7 +203,7 @@ bool Runtime::Impl::start_direct(Client& client, std::int16_t dc, Time now) {
         close_client(client.token);
         return false;
     }
-    client.direct().fd = std::move(connected.fd);
+    client.direct().fd.adopt(std::move(connected.fd), shared_->client_extra_fds[worker_index_]);
     client.direct().socks = std::move(dialed.socks);
     // Small MTProto records: Nagle adds avoidable latency on the opt-in Direct
     // route too. Keepalive and TCP_USER_TIMEOUT match ME sockets so dead

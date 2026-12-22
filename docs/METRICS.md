@@ -63,10 +63,17 @@ scrape_configs:
 | `mtdd_build_info{version}` | gauge | Всегда `1`; версия сборки в метке |
 | `mtdd_uptime_seconds` | gauge | Время работы процесса |
 | `mtdd_connections_active` | gauge | Открытые клиентские подключения (включая логические WEB-потоки) |
+| `mtdd_client_slot_extra_fds` | gauge | Дополнительные FD, которыми сейчас владеют клиентские слоты всех реакторов |
 | `mtdd_connections_accepted_total` | counter | Принятые TCP-подключения |
 | `mtdd_connections_rejected_total{reason}` | counter | Отказы по причинам (см. ниже) |
 | `mtdd_handshakes_pending` | gauge | Подключения, занимающие слот рукопожатия (`max_handshakes`) |
 | `mtdd_backpressure_events_total{direction}` | counter | Остановки чтения из-за переполненной очереди или бюджета буферов (отказ `client_read` учитывается и здесь как `c2s`); если не 0 |
+
+В `mtdd_client_slot_extra_fds` входят сокеты backend fallback и Direct,
+в том числе во время установления соединения, пока слот владеет FD.
+Клиентская сторона, общие ME-сокеты, слушатели и служебные FD в gauge
+не входят. Реакторы читаются последовательно, при одновременных изменениях
+сумма относится к интервалу чтения.
 
 Значения `reason` у `mtdd_connections_rejected_total`: `overload`
 (`max_connections`), `rate_limited`, `auth_failed`, `handshake_timeout`,
@@ -298,6 +305,7 @@ IPv6 считаются по `/64`. «Видели» (`seen`) — адрес п�
 | `mtdd_me_out_queued_bytes` | gauge | Байты в исходящем буфере сокетов |
 | `mtdd_me_proxy_ans_total{result}` | counter | Ответы `RPC_PROXY_ANS`: `received` и принятые на отправку клиенту `delivered`. На активном DC публикуются и нули |
 | `mtdd_me_proxy_ans_dropped_total{reason}` | counter | Отброшенные ответы: `unknown_client`, `other`. На активном DC публикуются и нули |
+| `mtdd_me_proxy_ans_dropped_bytes_total{reason}` | counter | Байты отброшенных ответов по тем же причинам: трафик от Telegram, который не дошёл ни до кого. Доля потерь — отношение к `mtdd_me_rx_bytes_total` |
 | `mtdd_me_last_proxy_ans_age_seconds` | gauge | Сколько секунд назад пришёл последний ответ; после первого ответа |
 | `mtdd_me_control_frames{type}` | counter | Управляющие кадры от ME: `close_conn`, `close_ext`, `unknown`, `malformed`; если не 0 |
 | `mtdd_me_rx_bytes_total`, `mtdd_me_tx_bytes_total` | counter | Байты сокетов ME; если не 0 |

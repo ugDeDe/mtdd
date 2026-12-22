@@ -690,7 +690,7 @@ void Runtime::Impl::connect_masking_backend(Client& client, const std::string& h
         client.fb().target_address = std::move(address);
     }
     client.fb().backend_token = add_target(Target{Kind::fallback_backend, nullptr, client.token});
-    client.fb().backend = std::move(connected.fd);
+    client.fb().backend.adopt(std::move(connected.fd), shared_->client_extra_fds[worker_index_]);
     client.fb().backend_socks = std::move(dialed.socks);
     client.fb().backend_connecting = true;
     deadlines_.erase(client.token);

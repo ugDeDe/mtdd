@@ -588,13 +588,15 @@ void Runtime::Impl::deliver_payload(MeConn& me, const detail::ConnId& id,
     stats_.me_answer(worker_index_, me.dc, control::MeAnswerResult::received);
     if (!me.session || !me.session->ready()) {
         ++me.ans_dropped_other;
-        stats_.me_answer(worker_index_, me.dc, control::MeAnswerResult::dropped_other);
+        stats_.me_answer_dropped(worker_index_, me.dc, control::MeAnswerResult::dropped_other,
+                                 payload.size());
         return;
     }
     const auto found = clients_by_conn_.find(id);
     if (found == clients_by_conn_.end() || found->second == nullptr) {
         ++me.ans_dropped_unknown;
-        stats_.me_answer(worker_index_, me.dc, control::MeAnswerResult::dropped_unknown);
+        stats_.me_answer_dropped(worker_index_, me.dc, control::MeAnswerResult::dropped_unknown,
+                                 payload.size());
         // The conn id is unknown to this proxy, so the remote mapping is
         // orphaned: release it with a bounded RPC_CLOSE_CONN (queued, flushed
         // after the decoder callback returns).
@@ -607,7 +609,8 @@ void Runtime::Impl::deliver_payload(MeConn& me, const detail::ConnId& id,
         // A live id owned by another writer (or already closing locally) must
         // never be closed through this ME connection.
         ++me.ans_dropped_other;
-        stats_.me_answer(worker_index_, me.dc, control::MeAnswerResult::dropped_other);
+        stats_.me_answer_dropped(worker_index_, me.dc, control::MeAnswerResult::dropped_other,
+                                 payload.size());
         return;
     }
 
@@ -698,7 +701,8 @@ void Runtime::Impl::deliver_payload(MeConn& me, const detail::ConnId& id,
         // large) is a fault of this answer only: close that conn id and keep
         // the shared writer and every other client multiplexed on it.
         ++me.ans_dropped_other;
-        stats_.me_answer(worker_index_, me.dc, control::MeAnswerResult::dropped_other);
+        stats_.me_answer_dropped(worker_index_, me.dc, control::MeAnswerResult::dropped_other,
+                                 payload.size());
         defer_close(client.token);
         detail::trim_scratch(wire_buffer_);
         reaccount_shared();

@@ -66,6 +66,22 @@ TEST(MeCounterWorkersTest, OverloadsCoverEveryOutcomeAndBoundedSign) {
             std::string::npos);
 }
 
+TEST(MeCounterWorkersTest, DroppedAnswerBytesFollowTheirReasonAcrossWorkers) {
+  Statistics stats;
+  stats.configure_workers(2);
+  stats.me_answer_dropped(0, -2, MeAnswerResult::dropped_unknown, 1000);
+  stats.me_answer_dropped(1, -2, MeAnswerResult::dropped_unknown, 24);
+  stats.me_answer_dropped(1, -2, MeAnswerResult::dropped_other, 7);
+  const auto dc = stats.snapshot().me_dcs.at("-2");
+  EXPECT_EQ(dc.proxy_ans_dropped_unknown_total, 2u);
+  EXPECT_EQ(dc.proxy_ans_dropped_unknown_bytes, 1024u);
+  EXPECT_EQ(dc.proxy_ans_dropped_other_total, 1u);
+  EXPECT_EQ(dc.proxy_ans_dropped_other_bytes, 7u);
+  EXPECT_NE(stats.prometheus_text().find("mtdd_me_proxy_ans_dropped_bytes_total"
+                                         "{dc=\"-2\",reason=\"unknown_client\"} 1024\n"),
+            std::string::npos);
+}
+
 TEST(MeCounterWorkersTest, LegacyCallsKeepLandingInWorkerZero) {
   Statistics stats;
   stats.configure_workers(4);

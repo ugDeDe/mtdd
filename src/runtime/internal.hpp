@@ -14,6 +14,7 @@
 #include "mtdd/runtime.hpp"
 #include "tls_front.hpp"
 #include "mtdd/runtime_support.hpp"
+#include "client_extra_fd.hpp"
 
 #include <linux/filter.h>
 #include <algorithm>
@@ -1560,6 +1561,7 @@ struct SharedState {
     SharedState(std::size_t worker_count, std::size_t budget_per_worker)
         : workers(worker_count == 0 ? 1 : worker_count),
           worker_budget(budget_per_worker),
+          client_extra_fds(workers),
           replay(replay_capacity()) {}
 
     std::atomic<bool> stop{false};
@@ -1684,6 +1686,7 @@ struct SharedState {
     SuspectTable suspects;
     const std::size_t workers;
     const std::size_t worker_budget;
+    ClientExtraFdCounts client_extra_fds;
     ReplayCache replay;
     SkewSeenCache skew_seen;
 
@@ -2120,7 +2123,7 @@ struct Runtime::Impl {
         // never fall back, so it lives outside Client and fb() creates it on
         // first use; a recycled Client frees it.
         struct FallbackLink {
-            io::UniqueFd backend;
+            detail::ClientExtraFd backend;
             std::uint64_t backend_token{0};
             std::optional<io::ByteQueue> c2b;
             std::uint32_t backend_armed{0};
@@ -2148,7 +2151,7 @@ struct Runtime::Impl {
         // direct() creates it on first use, direct_view() reads it (defaults when
         // absent) and a recycled Client frees it.
         struct DirectLink {
-            io::UniqueFd fd;
+            detail::ClientExtraFd fd;
             std::uint64_t token{0};
             std::uint32_t armed{0};
             bool connecting{false};
