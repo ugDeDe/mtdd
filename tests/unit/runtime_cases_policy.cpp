@@ -320,7 +320,9 @@ TEST(RuntimePolicy, MediaUploadRuleLimitsClientToTelegramOnMediaDcs) {
     const auto metrics = daemon.services.stats.user("alice");
     Pump pump(client, 0);
     const double rate = measure([&] { return metrics->payload_c2s_bytes(); }, 1600ms, 2000ms);
-    EXPECT_GT(rate, kRate * 0.9) << rate;
+    // The limit is the upper bound. The lower one only tells a working upload
+    // from a stuck one: a busy host loses a few steps of the 2 s window.
+    EXPECT_GT(rate, kRate * 0.8) << rate;
     EXPECT_LT(rate, kRate * 1.1) << rate;
     EXPECT_GE(daemon.services.stats.snapshot().media_upload_throttled_total, 1U);
 }

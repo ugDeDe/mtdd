@@ -317,9 +317,12 @@ TEST(Runtime, DirectShutdownDrainsPendingUpload) {
     ASSERT_TRUE(client.start_obfuscation(2));
     std::vector<Bytes> upload(512, Bytes(16 * 1024, 0x51));
     ASSERT_TRUE(client.send_bulk_messages(upload));
-    // The fake DC is paused: its frames() counter cannot advance yet. Give the
-    // reactor time to move client bytes into direct_out/socket buffers.
-    std::this_thread::sleep_for(300ms);
+    // The DC is paused, so everything the proxy has read is pending in it. Only
+    // that much is promised across a shutdown: wait until it has read it all.
+    const auto metrics = daemon.services.stats.user("alice");
+    ASSERT_TRUE(wait_for([&] {
+        return metrics->payload_c2s_bytes() >= upload.size() * upload.front().size();
+    }, 20s)) << metrics->payload_c2s_bytes();
 
     std::thread resume([&] {
         std::this_thread::sleep_for(150ms);
