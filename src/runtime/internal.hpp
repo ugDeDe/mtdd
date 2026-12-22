@@ -720,6 +720,9 @@ inline constexpr std::size_t kEncodedCloseFrameBytes = 32;
 // 32 encoded bytes. The same pre-encode capacity admission applies: a ping must
 // never advance write_seq/CBC if its frame cannot be staged.
 inline constexpr std::size_t kEncodedPingFrameBytes = 32;
+// ME connections whose requests are encrypted together. More than the CPU runs
+// side by side, so that a short stream makes room for the next one.
+inline constexpr std::size_t kMeSealBatch = 32;
 // When the writer is full, do not busy-poll the ping deadline; retry shortly.
 // A PONG clears unanswered_pings but only the ids up to its own, so a peer that
 // answers one ping of several would grow the pending deque for the lifetime of
@@ -2460,9 +2463,25 @@ struct Runtime::Impl {
         // through me_encode_buffer_ -> ByteQueue chunks.
         protocol::Bytes fast_out;
         std::size_t fast_offset{0};
+        // The last bytes of fast_out that are encoded but not encrypted yet.
+        // They are never sent: seal_me_out() encrypts them first, normally in
+        // the flush of the same reactor iteration and together with those of
+        // the other ME connections.
+        std::size_t fast_plain{0};
+
+        protocol::MiddleEndSession::Unsealed unsealed() noexcept {
+            return {session.get(), std::span<std::uint8_t>(fast_out).last(fast_plain)};
+        }
+        // After MiddleEndSession::seal(); false: the session cannot continue.
+        bool note_sealed() noexcept {
+            if (!session->ready() || session->unsealed_bytes() != 0) return false;
+            fast_plain = 0;
+            return true;
+        }
 
         void clear_fast_out() noexcept {
             fast_offset = 0;
+            fast_plain = 0;
             protocol::Bytes().swap(fast_out);
         }
 
@@ -2748,6 +2767,7 @@ struct Runtime::Impl {
                           std::array<std::uint8_t, 4> confirm) override;
         void on_remote_close(const detail::ConnId& id) override;
         void on_pong(std::int64_t ping_id) override;
+        void on_seal_needed() override;
 
         Impl* impl;
         MeConn* me;
@@ -3333,6 +3353,19 @@ struct Runtime::Impl {
     void note_me_first_writes(MeConn& me) noexcept;
     void finish_me_first_reply(MeConn& me, Client& client, Time reply_at) noexcept;
     void clear_me_first_replies(MeConn& me) noexcept;
+    // Encodes one client request and queues it for the flush at the end of
+    // this reactor iteration. `full`: nothing was done, the connection takes
+    // the request after that flush, which resumes ready_clients; `refused`:
+    // the request is not acceptable, close the client; `failed`: the shared
+    // session is lost, fail the ME connection.
+    enum class MeRequestStage : std::uint8_t { staged, full, refused, failed };
+    MeRequestStage stage_me_request(MeConn& me, Client& client,
+                                    std::span<const std::uint8_t> payload, bool quick_ack,
+                                    Time now);
+    // Encrypts MeConn::fast_plain of the given connections, side by side where
+    // there are several. It stays non-zero where a session cannot continue.
+    bool seal_me_out(MeConn& me) noexcept;
+    void seal_me_out(std::span<const std::uint64_t> tokens) noexcept;
     // Encoded client request bytes into `out` (overflow into `frames`)
     // without a socket write; false on an allocation failure.
     bool stage_me_bytes(MeConn& me, std::span<const std::uint8_t> bytes);

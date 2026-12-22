@@ -2027,9 +2027,9 @@ void Runtime::Impl::feed_client_tls(Client& client, std::span<const std::uint8_t
         return;
     }
     if (!plain_buffer_.empty() && client.phase == Client::Phase::relay) {
-        // Zero-copy C2S fast path: decode frames in place via feed_each() and
-        // encode straight into me_encode_buffer_ -> me.out when the ME writer
-        // is ready and client.c2s is empty. Allocates a queued Message only on
+        // C2S fast path: decode frames in place via feed_each() and encode
+        // them straight into the output queue of the ME connection when it is
+        // ready and client.c2s is empty. Allocates a queued Message only on
         // backpressure/rate-pause/not-ready. Closures are deferred until after
         // feed_each() returns so client.decoder always outlives the call.
         const std::size_t cap_limit =
@@ -2101,46 +2101,23 @@ void Runtime::Impl::feed_client_tls(Client& client, std::span<const std::uint8_t
                     can_direct = false;
                 }
                 if (can_direct) {
-                    const bool use_fast_out = me->prepare_fast_out(estimate);
-                    auto& output = use_fast_out ? me->fast_out : me_encode_buffer_;
-                    if (!use_fast_out) output.clear();
-                    try {
-                        const auto st = me->session->encode_client_message(
-                            client.conn_id, payload, client.peer_wire,
-                            client.tls->proto_tag(), quick_ack, output,
-                            client.active_ad_tag());
-                        if (st != protocol::Status::Ok) {
-                            if (use_fast_out) reaccount(*me);
-                            if (me->session->state() == protocol::MiddleEndSession::State::Failed) {
-                                fail_me_now = true;
-                                forwarded_me = me;
-                            } else {
-                                close_now = true;
-                            }
-                            aborted = true;
-                            return;
-                        }
-                    } catch (const std::exception&) {
-                        if (use_fast_out) reaccount(*me);
-                        fail_me_now = true;
+                    const auto staged = stage_me_request(*me, client, payload, quick_ack, now);
+                    if (staged == MeRequestStage::staged) {
+                        direct_forwarded = true;
                         forwarded_me = me;
+                        (void)precharge_media_request(client, now);
+                        return;
+                    }
+                    if (staged != MeRequestStage::full) {
+                        fail_me_now = staged == MeRequestStage::failed;
+                        close_now = !fail_me_now;
+                        if (fail_me_now) forwarded_me = me;
                         aborted = true;
                         return;
                     }
-                    if (!use_fast_out && !stage_me_bytes(*me, me_encode_buffer_)) {
-                        defer_me_failure(*me);
-                        aborted = true;
-                        return;
-                    }
-                    note_staged_me_request(*me, client, now);
-                    direct_forwarded = true;
-                    forwarded_me = me;
-                    schedule_me_flush(*me);
-                    (void)precharge_media_request(client, now);
-                    return;
                 }
 
-                // Fallback: queue into client.c2s (ME not ready / backpressured / rate-paused).
+                // Fallback: queue into client.c2s (ME not ready / full / rate-paused).
                 protocol::TransportDecoder::Message msg;
                 msg.data.assign(payload.begin(), payload.end());
                 msg.quick_ack = quick_ack;

@@ -112,6 +112,10 @@ bool Runtime::Impl::push_me_frame(MeConn& me, std::vector<std::uint8_t>&& frame)
 void Runtime::Impl::pump_me_out(MeConn& me) {
     if (!me.out) return;
     if (me.ring_send_pending) return;
+    if (!seal_me_out(me)) {
+        defer_me_failure(me);
+        return;
+    }
     if (ring_ && ring_->direct_relay && me.fd.valid() && me.state == MeConn::State::ready) {
         if (!me.fast_out.empty() || !me.out->empty()) {
             if (start_ring_me_send(me)) {
@@ -263,6 +267,66 @@ void Runtime::Impl::clear_me_first_replies(MeConn& me) noexcept {
                           static_cast<std::uint64_t>(count));
 }
 
+Runtime::Impl::MeRequestStage Runtime::Impl::stage_me_request(
+    MeConn& me, Client& client, std::span<const std::uint8_t> payload, bool quick_ack, Time now) {
+    using Session = protocol::MiddleEndSession;
+    // fast_out takes the request in the clear, flush_pending_me() encrypts it.
+    // The other queues hold encrypted bytes only, all of them behind fast_out:
+    // filling them now would encrypt this connection on its own.
+    const bool fast = me.prepare_fast_out(payload.size() + detail::kMeEncodeOverhead);
+    if (!fast && me.fast_plain != 0) return MeRequestStage::full;
+    auto& output = fast ? me.fast_out : me_encode_buffer_;
+    if (!fast) output.clear();
+    const std::size_t before = output.size();
+    try {
+        const auto status = me.session->encode_client_message(
+            client.conn_id, payload, client.peer_wire, client.tls->proto_tag(), quick_ack, output,
+            client.active_ad_tag(), fast ? Session::Sealing::later : Session::Sealing::now);
+        if (status != protocol::Status::Ok) {
+            if (fast) reaccount(me);
+            return me.session->state() == Session::State::Failed ? MeRequestStage::failed
+                                                                 : MeRequestStage::refused;
+        }
+    } catch (const std::exception&) {
+        if (fast) reaccount(me);
+        return MeRequestStage::failed;
+    }
+    if (fast) {
+        me.fast_plain += output.size() - before;
+    } else if (!stage_me_bytes(me, output)) {
+        return MeRequestStage::failed;
+    }
+    note_staged_me_request(me, client, now);
+    schedule_me_flush(me);
+    return MeRequestStage::staged;
+}
+
+bool Runtime::Impl::seal_me_out(MeConn& me) noexcept {
+    if (me.fast_plain == 0) return true;
+    const protocol::MiddleEndSession::Unsealed one = me.unsealed();
+    protocol::MiddleEndSession::seal({&one, 1});
+    return me.note_sealed();
+}
+
+void Runtime::Impl::seal_me_out(std::span<const std::uint64_t> tokens) noexcept {
+    std::array<protocol::MiddleEndSession::Unsealed, detail::kMeSealBatch> batch;
+    std::array<MeConn*, detail::kMeSealBatch> owners;
+    std::size_t count = 0;
+    const auto seal = [&] {
+        protocol::MiddleEndSession::seal(std::span(batch).first(count));
+        for (std::size_t i = 0; i < count; ++i) (void)owners[i]->note_sealed();
+        count = 0;
+    };
+    for (const std::uint64_t token : tokens) {
+        MeConn* me = find_me(token);
+        if (me == nullptr || me->fast_plain == 0 || me->failure_deferred) continue;
+        owners[count] = me;
+        batch[count] = me->unsealed();
+        if (++count == batch.size()) seal();
+    }
+    seal();
+}
+
 bool Runtime::Impl::stage_me_bytes(MeConn& me, std::span<const std::uint8_t> bytes) {
     if (bytes.empty()) return true;
     if (!me.out) return false;
@@ -299,17 +363,24 @@ Runtime::Impl::MeCloseStage Runtime::Impl::stage_me_close(MeConn& me,
     if (me.frame_bytes + detail::kEncodedCloseFrameBytes > me_frame_capacity()) {
         return MeCloseStage::skipped;
     }
-    me_close_buffer_.clear();
+    // Same FIFO as the requests: the frame goes behind everything encoded
+    // before it, so the ME sees the stream in encode order.
+    using Sealing = protocol::MiddleEndSession::Sealing;
+    const bool fast = me.prepare_fast_out(detail::kEncodedCloseFrameBytes);
+    if (!fast && !seal_me_out(me)) return MeCloseStage::failed;
+    auto& output = fast ? me.fast_out : me_close_buffer_;
+    if (!fast) output.clear();
+    const std::size_t before = output.size();
     try {
-        if (me.session->encode_close(conn_id, me_close_buffer_) != protocol::Status::Ok) {
+        if (me.session->encode_close(conn_id, output, fast ? Sealing::later : Sealing::now) !=
+            protocol::Status::Ok) {
             return MeCloseStage::skipped;
         }
     } catch (const std::exception&) {
         return MeCloseStage::failed;  // seq/CBC may already have advanced
     }
-    // Same FIFO as the requests: bytes join `out` behind everything encoded
-    // before them, so the ME sees the stream in encode order.
-    if (fail_after_encode_for_test || !stage_me_bytes(me, me_close_buffer_)) {
+    if (fast) me.fast_plain += output.size() - before;
+    if (fail_after_encode_for_test || (!fast && !stage_me_bytes(me, output))) {
         return MeCloseStage::failed;
     }
     reaccount(me);
@@ -329,13 +400,16 @@ void Runtime::Impl::schedule_me_flush(MeConn& me) {
 }
 
 void Runtime::Impl::flush_pending_me(Time now) {
-    // A flush can resume clients waiting in ready_clients (their requests were
-    // held while `out` was full), which stages more; a few rounds settle it,
-    // and anything left is written without resuming (EPOLLOUT/ready wake).
+    // A flush resumes clients waiting in ready_clients (their requests were
+    // held while the connection was full), which stages more. Each round
+    // encrypts what all connections staged before it, then writes. A few rounds
+    // settle it; what is left goes on after the next events, or on EPOLLOUT or
+    // the ready wake where the socket is blocked.
     constexpr int kRounds = 4;
     for (int round = 0; round <= kRounds && !me_flush_tokens_.empty(); ++round) {
         me_flush_batch_.clear();
         me_flush_batch_.swap(me_flush_tokens_);
+        seal_me_out(me_flush_batch_);
         for (const std::uint64_t token : me_flush_batch_) {
             MeConn* me_ptr = find_me(token);
             if (me_ptr == nullptr) continue;
@@ -345,9 +419,12 @@ void Runtime::Impl::flush_pending_me(Time now) {
             if (me.failure_deferred) continue;
             try {
                 pump_me_out(me);
-                if (round < kRounds && me.state == MeConn::State::ready && !me.failure_deferred &&
-                    !me.ready_clients.empty()) {
+                const bool resume = me.state == MeConn::State::ready && !me.failure_deferred &&
+                                    !me.ready_clients.empty();
+                if (resume && round < kRounds) {
                     pump_me_ready_queue(me, now);
+                } else if (resume && !me.has_pending_out()) {
+                    schedule_me_flush(me);  // keeps the reactor from sleeping
                 } else {
                     arm_me_ready_wake(me, now);
                 }
@@ -415,6 +492,7 @@ void Runtime::Impl::pump_me_ready_queue(MeConn& me, Time now) {
             client.in_me_queue = false;
             if (me.queued_clients > 0) --me.queued_clients;
         }
+        const std::size_t staged_before = me.fast_plain;
         pump_c2s(client, now);
         if (find_client(token) == nullptr) continue;
         // Exactly one re-enqueue, through the single owner. No second push.
@@ -422,6 +500,16 @@ void Runtime::Impl::pump_me_ready_queue(MeConn& me, Time now) {
         ++processed;
         if (me.failure_deferred) break;
         if (!me.frames.empty()) break;
+        if (client.in_me_queue) {
+            // The connection is full until its flush. A client that got nothing
+            // staged keeps its turn: a large request must not wait forever
+            // behind small ones that still fit.
+            if (me.fast_plain == staged_before) {
+                me.ready_clients.pop_back();
+                me.ready_clients.push_front(token);
+            }
+            break;
+        }
         if (me.out && me.pending_out_bytes() >= me.out->max_bytes()) break;
     }
     publish_me_queue(me);
@@ -514,7 +602,8 @@ void Runtime::Impl::send_me_ping(MeConn& me, Time now) {
     }
     std::vector<std::uint8_t> frame;
     try {
-        if (me.session->encode_ping(me.next_ping_id, frame) != protocol::Status::Ok) {
+        if (!seal_me_out(me) ||
+            me.session->encode_ping(me.next_ping_id, frame) != protocol::Status::Ok) {
             if (me.session->state() == protocol::MiddleEndSession::State::Failed) {
                 defer_me_failure(me);
             }
@@ -809,5 +898,7 @@ void Runtime::Impl::MeSink::on_pong(std::int64_t ping_id) {
     const Time now = impl->me_read_now_ != Time{} ? impl->me_read_now_ : Clock::now();
     impl->handle_me_pong(*me, ping_id, now);
 }
+
+void Runtime::Impl::MeSink::on_seal_needed() { (void)impl->seal_me_out(*me); }
 
 } // namespace mtdd

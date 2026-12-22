@@ -851,35 +851,19 @@ void Runtime::Impl::pump_c2s(Client& client, Time now) {
             close_client(token, control::RelayCloseReason::backpressure);
             return;
         }
-        const bool use_fast_out = me.prepare_fast_out(estimate);
-        auto& output = use_fast_out ? me.fast_out : me_encode_buffer_;
-        if (!use_fast_out) output.clear();
-        try {
-            const auto status = me.session->encode_client_message(
-                client.conn_id, message.data, client.peer_wire, client.tls->proto_tag(),
-                message.quick_ack, output, client.active_ad_tag());
-            if (status != protocol::Status::Ok) {
-                if (use_fast_out) reaccount(me);
-                if (me.session->state() == protocol::MiddleEndSession::State::Failed) {
-                    fail_me(me, now);
-                } else {
-                    close_client(token);
-                }
-                return;
-            }
-        } catch (const std::exception&) {
+        const auto staged = stage_me_request(me, client, message.data, message.quick_ack, now);
+        if (staged == MeRequestStage::full) break;
+        if (staged == MeRequestStage::failed) {
             fail_me(me, now);
             return;
         }
-        if (!use_fast_out && !stage_me_bytes(me, me_encode_buffer_)) {
-            defer_me_failure(me);
+        if (staged == MeRequestStage::refused) {
+            close_client(token);
             return;
         }
-        note_staged_me_request(me, client, now);
         client.c2s_capacity -= message.data.capacity();
         client.c2s.pop_front();
         forwarded = true;
-        schedule_me_flush(me);
         // A media request pre-pays its answer; once that overdraws a shared
         // budget, the rest waits (pause_rate set rate_pause_s2c).
         if (precharge_media_request(client, now)) break;

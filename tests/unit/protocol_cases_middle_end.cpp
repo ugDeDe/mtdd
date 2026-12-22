@@ -983,6 +983,157 @@ TEST(MiddleEnd, ClosePingAndPongFrames) {
   EXPECT_TRUE(sink->closes.empty());
 }
 
+// Encrypts what the session left in the clear, at the end of `wire`.
+struct SealingSink : TestSink {
+  void on_seal_needed() override {
+    ++calls;
+    const MiddleEndSession::Unsealed part{
+        session, std::span<std::uint8_t>(*wire).last(session->unsealed_bytes())};
+    if (enabled) MiddleEndSession::seal({&part, 1});
+  }
+  MiddleEndSession* session{nullptr};
+  Bytes* wire{nullptr};
+  int calls{0};
+  bool enabled{true};
+};
+
+TEST(MiddleEnd, FramesSealedLaterEqualThoseSealedAtOnce) {
+  using Sealing = MiddleEndSession::Sealing;
+  std::mt19937 rng(11);
+  // More sessions than AesCbc runs side by side and than seal() takes at once.
+  constexpr std::size_t kSessions = 40;
+  std::vector<ReadyMe> now, later;
+  for (std::size_t i = 0; i < kSessions; ++i) {
+    auto config = me_config();
+    if (i % 2 == 0) config.ad_tag.bytes = {};
+    config.local.port = static_cast<std::uint16_t>(20000 + i);  // part of the key derivation
+    now.push_back(make_ready_config(config, true));
+    later.push_back(make_ready_config(config, true));
+  }
+  std::vector<Bytes> expected(kSessions), actual(kSessions);
+  const auto peer = kPeer.wire20();
+  for (int round = 0; round < 4; ++round) {
+    std::vector<MiddleEndSession::Unsealed> batch;
+    for (std::size_t i = 0; i < kSessions; ++i) {
+      const auto frames = rng() % 4;  // sometimes none
+      for (std::size_t n = 0; n < frames; ++n) {
+        Bytes payload(4 * (1 + rng() % 300));
+        for (auto& byte : payload) byte = static_cast<std::uint8_t>(rng());
+        const bool ack = rng() % 2 == 0;
+        ASSERT_EQ(now[i].session->encode_client_message(kConnId, payload, peer, ProtoTag::Secure,
+                                                        ack, expected[i]),
+                  Status::Ok);
+        ASSERT_EQ(later[i].session->encode_client_message(kConnId, payload, peer, ProtoTag::Secure,
+                                                          ack, actual[i], nullptr, Sealing::later),
+                  Status::Ok);
+        if (rng() % 3 == 0) {
+          ASSERT_EQ(now[i].session->encode_close(kConnId, expected[i]), Status::Ok);
+          ASSERT_EQ(later[i].session->encode_close(kConnId, actual[i], Sealing::later), Status::Ok);
+        }
+      }
+      const auto unsealed = later[i].session->unsealed_bytes();
+      EXPECT_EQ(unsealed != 0, frames != 0);
+      batch.push_back({later[i].session.get(), std::span(actual[i]).last(unsealed)});
+    }
+    MiddleEndSession::seal(batch);
+    for (std::size_t i = 0; i < kSessions; ++i) {
+      ASSERT_EQ(actual[i], expected[i]) << "session " << i << " round " << round;
+      EXPECT_EQ(later[i].session->unsealed_bytes(), 0u);
+      EXPECT_EQ(later[i].session->write_seq(), now[i].session->write_seq());
+      EXPECT_TRUE(later[i].session->ready());
+    }
+  }
+}
+
+TEST(MiddleEnd, UnsealedFramesBlockEncryptedOnesUntilSealed) {
+  auto r = make_ready();
+  Bytes wire;
+  ASSERT_EQ(r.session->encode_close(kConnId, wire, MiddleEndSession::Sealing::later), Status::Ok);
+  EXPECT_EQ(rd32(wire, 8), 0x1fcf425du) << "left in the clear";
+  // An encrypted frame would take the place of the unsealed one in the CBC stream.
+  Bytes out;
+  EXPECT_THROW((void)r.session->encode_ping(1, out), std::logic_error);
+  EXPECT_THROW((void)r.session->encode_close(kConnId, out), std::logic_error);
+  EXPECT_THROW((void)r.session->encode_client_message(Bytes(8, 1), kPeer, ProtoTag::Secure, false, out),
+               std::logic_error);
+  EXPECT_TRUE(out.empty());
+  EXPECT_EQ(r.session->write_seq(), 1);
+  const MiddleEndSession::Unsealed part{r.session.get(), wire};
+  MiddleEndSession::seal({&part, 1});
+  ASSERT_EQ(r.session->encode_ping(1, wire), Status::Ok);
+  r.write_dec->decrypt(wire);
+  ASSERT_EQ(wire.size(), 64u);
+  EXPECT_EQ(rd32(wire, 4), 0u);
+  EXPECT_EQ(rd32(wire, 8), 0x1fcf425du);
+  EXPECT_EQ(rd32(wire, 36), 1u);
+  EXPECT_EQ(rd32(wire, 40), 0x5730a2dfu);
+}
+
+TEST(MiddleEnd, SealFailsOnlyTheSessionWhoseFramesDoNotAddUp) {
+  constexpr auto kLater = MiddleEndSession::Sealing::later;
+  auto short_one = make_ready();
+  auto good = make_ready();
+  auto idle = make_ready();
+  Bytes a, b;
+  ASSERT_EQ(short_one.session->encode_close(kConnId, a, kLater), Status::Ok);
+  ASSERT_EQ(good.session->encode_close(kConnId, b, kLater), Status::Ok);
+  const Bytes clear = a;
+  const std::array<MiddleEndSession::Unsealed, 3> batch{
+      {{short_one.session.get(), std::span(a).first(16)}, {idle.session.get(), {}}, {good.session.get(), b}}};
+  MiddleEndSession::seal(batch);
+  EXPECT_EQ(short_one.session->state(), MiddleEndSession::State::Failed);
+  EXPECT_FALSE(short_one.session->error().empty());
+  EXPECT_EQ(a, clear);
+  EXPECT_TRUE(idle.session->ready());
+  EXPECT_TRUE(good.session->ready());
+  good.write_dec->decrypt(b);
+  EXPECT_EQ(rd32(b, 8), 0x1fcf425du);
+}
+
+TEST(MiddleEnd, PongGoesOutBehindUnsealedFrames) {
+  for (const bool seals : {true, false}) {
+    auto owned = std::make_unique<SealingSink>();
+    auto& sink = *owned;
+    auto k = keys_for(me_config());
+    MiddleEndSession session(me_config(), std::move(owned));
+    Bytes to_me;
+    (void)session.start();
+    ASSERT_EQ(session.feed(nonce_answer(), to_me), Status::Ok);
+    crypto::AesCbc dec(k.write_key, last_block(to_me));
+    const auto answer = from_hex(kHandshakeAnswerEnc);
+    ASSERT_EQ(session.feed(answer, to_me), Status::Ok);
+    ASSERT_TRUE(session.ready());
+    crypto::AesCbc enc(k.read_key, last_block(answer));
+
+    Bytes wire;
+    sink.session = &session;
+    sink.wire = &wire;
+    sink.enabled = seals;
+    ASSERT_EQ(session.encode_close(kConnId, wire, MiddleEndSession::Sealing::later), Status::Ok);
+    ASSERT_EQ(session.encode_close(kConnId, wire, MiddleEndSession::Sealing::later), Status::Ok);
+    to_me.clear();
+    const Bytes ping = cat({le32(0x5730a2df), from_hex("8877665544332211")});
+    const Bytes pings = cat({me_encrypted_frame(enc, 0, ping), me_encrypted_frame(enc, 1, ping)});
+    const auto status = session.feed(pings, to_me);
+    EXPECT_EQ(sink.calls, 1);
+    if (!seals) {
+      EXPECT_EQ(status, Status::ProtocolError);
+      EXPECT_EQ(session.state(), MiddleEndSession::State::Failed);
+      EXPECT_TRUE(to_me.empty());
+      continue;
+    }
+    ASSERT_EQ(status, Status::Ok);
+    EXPECT_EQ(session.unsealed_bytes(), 0u);
+    wire.insert(wire.end(), to_me.begin(), to_me.end());
+    ASSERT_EQ(wire.size(), 4u * 32u);
+    dec.decrypt(wire);
+    for (std::uint32_t i = 0; i < 4; ++i) {
+      EXPECT_EQ(rd32(wire, i * 32 + 4), i);
+      EXPECT_EQ(rd32(wire, i * 32 + 8), i < 2 ? 0x1fcf425du : 0x8430eaa7u);
+    }
+  }
+}
+
 // Intersection of the CRC32C negotiation (proto) and the active keepalive
 // (melife): once the peer echoed USE_CRC32C, both the outbound RPC_PING and the
 // inbound RPC_PONG must use Castagnoli, the ping frame must stay 32 wire bytes

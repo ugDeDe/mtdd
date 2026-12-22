@@ -1004,6 +1004,9 @@ class MiddleEndSession {
     virtual void on_remote_close(const ConnId&) {}
     // RPC_PONG keepalive answer carrying the 8-byte id we sent in RPC_PING.
     virtual void on_pong(std::int64_t) {}
+    // feed() has to encrypt an answer while frames of Sealing::later are still
+    // in the clear: pass them to seal() now. The only call allowed from here.
+    virtual void on_seal_needed() {}
   };
 
   // Bounded, monotonic counters for inbound RPC control constructors. They make
@@ -1029,6 +1032,12 @@ class MiddleEndSession {
     std::span<const std::uint8_t> payload;  // non-empty, 4-byte aligned
     bool quick_ack{false};
   };
+
+  // When a frame is encrypted. A frame encoded with `later` is appended in the
+  // clear and has to go through seal() before it is sent: the CBC stream of
+  // one ME connection cannot be split, but seal() runs several of them side by
+  // side. Until then no frame can be encoded with `now` (std::logic_error).
+  enum class Sealing : std::uint8_t { now, later };
 
   MiddleEndSession(MiddleEndConfig config, std::unique_ptr<Sink> sink);
   ~MiddleEndSession();
@@ -1067,18 +1076,33 @@ class MiddleEndSession {
   Status encode_client_message(const ConnId& conn_id, std::span<const std::uint8_t> payload,
                                std::span<const std::uint8_t, 20> peer_wire, ProtoTag proto_tag,
                                bool quick_ack, std::vector<std::uint8_t>& to_me,
-                               const AdTag* ad_tag = nullptr);
+                               const AdTag* ad_tag = nullptr, Sealing sealing = Sealing::now);
   // RPC_CLOSE_CONN (0x1fcf425d) for one logical connection; transport stays up.
   // This is the outgoing notification. Inbound RPC_CLOSE_CONN and RPC_CLOSE_EXT
   // are both delivered via Sink::on_remote_close and also do not close the
   // multiplexed transport.
-  Status encode_close(const ConnId& conn_id, std::vector<std::uint8_t>& to_me);
+  Status encode_close(const ConnId& conn_id, std::vector<std::uint8_t>& to_me,
+                      Sealing sealing = Sealing::now);
   // RPC_PING (0x5730a2df) + ping_id for connection keepalive; transport stays up.
   Status encode_ping(std::int64_t ping_id, std::vector<std::uint8_t>& to_me);
   // Replaces the ad tag carried by every later RPC_PROXY_REQ (live ad-tag
   // override). An all-zero tag switches the session to no-tag (later
   // RPC_PROXY_REQ frames omit the TL_PROXY_TAG block).
   void set_ad_tag(const AdTag& tag);
+
+  // One session's part of a seal() call.
+  struct Unsealed {
+    MiddleEndSession* session{nullptr};
+    // Everything the session encoded with Sealing::later since its last seal(),
+    // in that order and without gaps.
+    std::span<std::uint8_t> frames;
+  };
+  // Encrypts those frames in place. A session whose frames do not add up to
+  // unsealed_bytes(), or whose cipher fails, becomes Failed. The frames of a
+  // session that is not ready() afterwards must not be sent; the other sessions
+  // are not affected.
+  static void seal(std::span<const Unsealed> batch) noexcept;
+  std::size_t unsealed_bytes() const;
 
   State state() const;
   bool ready() const { return state() == State::Ready; }

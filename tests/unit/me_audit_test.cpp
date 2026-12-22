@@ -26,6 +26,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <memory>
 #include <span>
@@ -360,6 +361,344 @@ TEST(MeAudit, LogicalClosesAreBatchedIntoOneWriteInEncodeOrder) {
     EXPECT_TRUE(test.reactor->me_flush_tokens_.empty());
     test.reactor->me_by_token_.erase(me.token);
     test.reactor->remove_target(me.token);
+}
+
+// Requests of one reactor iteration wait in the clear at the end of fast_out;
+// the flush encrypts those of all ME connections together. Each ME has to get
+// one continuous stream in encode order, whatever is sent in between.
+class MeSealAudit : public ::testing::Test {
+protected:
+    using Impl = mtdd::Runtime::Impl;
+    static constexpr std::uint32_t kRequest = 0x36cef1ee;
+    static constexpr std::uint32_t kClose = 0x1fcf425d;
+    static constexpr std::uint32_t kPing = 0x5730a2df;
+    static constexpr std::uint32_t kPong = 0x8430eaa7;
+
+    struct Line {
+        Impl::MeConn* me{nullptr};
+        ReadyMe peer;
+        mtdd::io::UniqueFd socket;
+        std::int32_t seq{0};       // of the next frame the peer expects
+        std::int32_t ping_seq{0};  // of the next frame the peer sends
+        Bytes cipher;              // received, less than one block
+        Bytes plain;               // decrypted, less than one frame
+    };
+
+    Line& add_line() {
+        auto& line = *lines_.emplace_back(std::make_unique<Line>());
+        line.me = reactor_.me_pool_[2].conns.emplace_back(std::make_unique<Impl::MeConn>()).get();
+        auto& me = *line.me;
+        me.dc = 2;
+        me.state = Impl::MeConn::State::ready;
+        line.peer = make_ready_config(me_config(), std::make_unique<Impl::MeSink>(&reactor_, &me));
+        me.session = std::move(line.peer.session);
+        me.out.emplace(test_.config.connection_queue_bytes);
+        me.token = reactor_.add_target({Impl::Kind::me, &me});
+        reactor_.me_by_token_[me.token] = &me;
+        int sockets[2];
+        if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets) != 0) {
+            throw std::runtime_error("socketpair");
+        }
+        me.fd.reset(sockets[0]);
+        line.socket.reset(sockets[1]);
+        return line;
+    }
+
+    std::uint64_t add_client(Line& line) {
+        const std::uint64_t token = next_token_++;
+        auto client = std::make_unique<Impl::Client>();
+        client->token = token;
+        client->phase = Impl::Client::Phase::relay;
+        client->tls.emplace(mtdd::test::ready_fake_tls());
+        client->out.emplace(test_.config.connection_queue_bytes);
+        reactor_.attach_to_me(*client, *line.me);
+        reactor_.clients_.emplace(token, std::move(client));
+        return token;
+    }
+
+    void request(std::uint64_t token, std::size_t size, std::uint8_t value) {
+        auto& client = *reactor_.find_client(token);
+        Bytes data(size, value);
+        client.c2s_capacity += data.capacity();
+        client.c2s.push_back({std::move(data), false});
+        reactor_.pump_c2s(client, Impl::Clock::now());
+        reactor_.enqueue_ready(client);  // as after a client read
+    }
+
+    void ping_from_peer(Line& line) {
+        const Bytes frame = me_encrypted_frame(*line.peer.read_enc, line.ping_seq++,
+                                               cat({le32(kPing), Bytes(8, 0x71)}));
+        ASSERT_EQ(::send(line.socket.get(), frame.data(), frame.size(), MSG_NOSIGNAL),
+                  static_cast<ssize_t>(frame.size()));
+        reactor_.handle_me(*line.me, EPOLLIN, Impl::Clock::now());
+    }
+
+    // What the peer decodes: "type:size:first payload byte" of every frame, the
+    // size being the payload of a request and zero for the control frames.
+    std::vector<std::string> received(Line& line) {
+        std::array<std::uint8_t, 65536> chunk;
+        while (true) {
+            const auto got = ::recv(line.socket.get(), chunk.data(), chunk.size(), MSG_DONTWAIT);
+            if (got <= 0) break;
+            line.cipher.insert(line.cipher.end(), chunk.begin(), chunk.begin() + got);
+        }
+        const auto whole = static_cast<std::ptrdiff_t>(line.cipher.size() / 16 * 16);
+        Bytes blocks(line.cipher.begin(), line.cipher.begin() + whole);
+        line.cipher.erase(line.cipher.begin(), line.cipher.begin() + whole);
+        line.peer.write_dec->decrypt(blocks);
+        Bytes& wire = line.plain;
+        wire.insert(wire.end(), blocks.begin(), blocks.end());
+        const auto rd32 = [&](std::size_t at) {
+            std::uint32_t value = 0;
+            std::memcpy(&value, wire.data() + at, 4);
+            return value;
+        };
+        std::vector<std::string> frames;
+        std::size_t at = 0;
+        while (at + 4 <= wire.size()) {
+            const std::size_t length = rd32(at);
+            if (length == 4) {
+                at += 4;
+                continue;
+            }
+            if (length < 16 || length > (1U << 20)) {
+                frames.push_back("garbage");
+                at = wire.size();
+                break;
+            }
+            if (length > wire.size() - at) break;
+            EXPECT_EQ(static_cast<std::int32_t>(rd32(at + 4)), line.seq++);
+            EXPECT_EQ(rd32(at + length - 4),
+                      crypto::crc32(std::span<const std::uint8_t>(wire).subspan(at, length - 4)));
+            const auto type = rd32(at + 8);
+            if (type == kRequest) {
+                frames.push_back("request:" + std::to_string(length - 96) + ":" +
+                                 std::to_string(wire[at + 92]));
+            } else {
+                frames.push_back(type == kClose ? "close" : type == kPing ? "ping"
+                                 : type == kPong ? "pong" : "unknown");
+            }
+            at += length;
+        }
+        wire.erase(wire.begin(), wire.begin() + static_cast<std::ptrdiff_t>(at));
+        return frames;
+    }
+
+    // Reads until everything the client asked for has arrived.
+    std::vector<std::string> drain(Line& line, std::uint64_t token) {
+        std::vector<std::string> frames;
+        auto& client = *reactor_.find_client(token);
+        for (int i = 0; i < 1000; ++i) {
+            for (auto& frame : received(line)) frames.push_back(std::move(frame));
+            if (!line.me->has_pending_out() && client.c2s.empty()) break;
+            reactor_.handle_me(*line.me, EPOLLOUT, Impl::Clock::now());
+            reactor_.flush_pending_me(Impl::Clock::now());
+        }
+        return frames;
+    }
+
+    // Flushes for as long as the reactor would go on without waiting.
+    std::vector<std::string> flush_all(Line& line) {
+        std::vector<std::string> frames;
+        for (int i = 0; i < 20 && !reactor_.me_flush_tokens_.empty(); ++i) {
+            reactor_.flush_pending_me(Impl::Clock::now());
+            for (auto& frame : received(line)) frames.push_back(std::move(frame));
+        }
+        return frames;
+    }
+
+    void TearDown() override {
+        for (auto& line : lines_) {
+            reactor_.me_by_token_.erase(line->me->token);
+            reactor_.remove_target(line->me->token);
+        }
+        reactor_.clients_by_conn_.clear();
+        reactor_.clients_.clear();
+        reactor_.me_pool_.clear();
+    }
+
+    AuditReactor test_{"me-seal", 1U << 20, 16384, 64U << 20};
+    Impl& reactor_{*test_.reactor};
+    std::vector<std::unique_ptr<Line>> lines_;
+    std::uint64_t next_token_{7000};
+};
+
+TEST_F(MeSealAudit, OneFlushEncryptsTheRequestsOfAllConnections) {
+    // More connections than one sealing batch.
+    constexpr std::size_t kLines = mtdd::detail::kMeSealBatch + 5;
+    std::vector<std::uint64_t> clients;
+    for (std::size_t i = 0; i < kLines; ++i) clients.push_back(add_client(add_line()));
+    for (int round = 0; round < 3; ++round) {
+        std::vector<std::vector<std::string>> expected(kLines);
+        for (std::size_t i = 0; i < kLines; ++i) {
+            for (std::size_t n = 0; n < (i + static_cast<std::size_t>(round)) % 4; ++n) {
+                const std::size_t size = 4 * (1 + (i * 131 + n * 577) % 700);
+                const auto value = static_cast<std::uint8_t>(1 + i + n);
+                request(clients[i], size, value);
+                expected[i].push_back("request:" + std::to_string(size) + ":" + std::to_string(value));
+            }
+            auto& me = *lines_[i]->me;
+            EXPECT_EQ(me.fast_plain, me.fast_out.size());
+            EXPECT_EQ(me.fast_plain != 0, !expected[i].empty());
+            EXPECT_TRUE(received(*lines_[i]).empty()) << "sent ahead of the flush";
+        }
+        reactor_.flush_pending_me(Impl::Clock::now());
+        for (std::size_t i = 0; i < kLines; ++i) {
+            EXPECT_EQ(received(*lines_[i]), expected[i]) << "connection " << i << " round " << round;
+            EXPECT_EQ(lines_[i]->me->fast_plain, 0U);
+            EXPECT_FALSE(lines_[i]->me->failure_deferred);
+        }
+    }
+}
+
+TEST_F(MeSealAudit, ControlFramesKeepTheirPlaceBehindUnsealedRequests) {
+    auto& line = add_line();
+    auto& me = *line.me;
+    const auto a = add_client(line);
+    const auto b = add_client(line);
+    std::vector<std::string> expected;
+
+    request(a, 400, 1);
+    ASSERT_NE(me.fast_plain, 0U);
+    ping_from_peer(line);  // answered at once, together with the request before it
+    expected = {"request:400:1", "pong"};
+    EXPECT_EQ(received(line), expected);
+    EXPECT_EQ(me.fast_plain, 0U);
+
+    request(a, 80, 2);
+    reactor_.send_me_ping(me, Impl::Clock::now());
+    expected = {"request:80:2", "ping"};
+    EXPECT_EQ(received(line), expected);
+
+    request(a, 200, 7);
+    reactor_.handle_me(me, EPOLLOUT, Impl::Clock::now());  // written ahead of the flush
+    expected = {"request:200:7"};
+    EXPECT_EQ(received(line), expected);
+
+    request(a, 12, 3);
+    request(b, 160, 4);
+    reactor_.close_client(b);
+    request(a, 4, 5);
+    EXPECT_EQ(me.fast_plain, me.fast_out.size()) << "a close does not force encryption";
+    EXPECT_TRUE(received(line).empty());
+    reactor_.flush_pending_me(Impl::Clock::now());
+    expected = {"request:12:3", "request:160:4", "close", "request:4:5"};
+    EXPECT_EQ(received(line), expected);
+    EXPECT_FALSE(me.failure_deferred);
+}
+
+TEST_F(MeSealAudit, RequestsThatDoNotFitWaitForTheFlushAndKeepTheirOrder) {
+    auto& line = add_line();
+    auto& me = *line.me;
+    const auto client = add_client(line);
+    std::vector<std::string> expected;
+    for (std::uint8_t i = 1; i <= 8; ++i) {
+        request(client, 3000, i);
+        expected.push_back("request:3000:" + std::to_string(i));
+    }
+    // fast_out holds 16 KiB. The rest is not encrypted on its own.
+    EXPECT_EQ(me.fast_plain, me.fast_out.size());
+    EXPECT_GT(me.fast_plain, 4U * 3000U);
+    EXPECT_LE(me.fast_plain, me.out->max_bytes());
+    EXPECT_TRUE(me.frames.empty());
+    EXPECT_FALSE(reactor_.find_client(client)->c2s.empty());
+    ping_from_peer(line);  // its answer takes the place behind the first five
+    expected.insert(expected.begin() + 5, "pong");
+    EXPECT_EQ(drain(line, client), expected);
+    EXPECT_FALSE(me.failure_deferred);
+}
+
+TEST_F(MeSealAudit, ALargeRequestKeepsItsTurnWhenTheConnectionIsFull) {
+    auto& line = add_line();
+    std::vector<std::uint64_t> clients;
+    for (int i = 0; i < 6; ++i) clients.push_back(add_client(line));
+    request(clients[0], 12000, 1);  // fills fast_out: everything below waits
+    request(clients[1], 8000, 2);
+    request(clients[2], 12000, 3);
+    request(clients[3], 5000, 4);
+    request(clients[4], 12000, 5);
+    request(clients[5], 5000, 6);
+    ASSERT_EQ(line.me->ready_clients.size(), 5U);
+    const std::vector<std::string> expected{"request:12000:1", "request:8000:2", "request:12000:3",
+                                            "request:5000:4",  "request:12000:5", "request:5000:6"};
+    EXPECT_EQ(flush_all(line), expected);
+}
+
+TEST_F(MeSealAudit, ClientsOfAFullConnectionTakeTurns) {
+    auto& line = add_line();
+    const auto a = add_client(line);
+    const auto b = add_client(line);
+    for (std::uint8_t i = 1; i <= 6; ++i) request(a, 6000, i);  // fast_out holds two
+    for (std::uint8_t i = 11; i <= 16; ++i) request(b, 6000, i);
+    std::vector<std::string> expected;
+    for (const int i : {1, 2, 3, 4, 11, 12, 5, 6, 13, 14, 15, 16}) {
+        expected.push_back("request:6000:" + std::to_string(i));
+    }
+    EXPECT_EQ(flush_all(line), expected);
+}
+
+TEST_F(MeSealAudit, FlushGoesOnWithoutSleepingWhileTheSocketTakesMore) {
+    auto& line = add_line();
+    const auto client = add_client(line);
+    std::vector<std::string> expected;
+    for (std::uint8_t i = 1; i <= 20; ++i) {
+        request(client, 12000, i);  // one per round
+        expected.push_back("request:12000:" + std::to_string(i));
+    }
+    std::vector<std::string> got;
+    int flushes = 0;
+    for (; flushes < 20 && !reactor_.me_flush_tokens_.empty(); ++flushes) {
+        EXPECT_EQ(reactor_.wait_timeout_ms(Impl::Clock::now()), 0);
+        reactor_.flush_pending_me(Impl::Clock::now());
+        for (auto& frame : received(line)) got.push_back(std::move(frame));
+    }
+    EXPECT_EQ(got, expected);
+    // The first flush writes five requests, every later one four.
+    EXPECT_EQ(flushes, 5) << "a flush must not hold the reactor until a client is drained";
+    EXPECT_TRUE(line.me->ready_clients.empty());
+}
+
+TEST_F(MeSealAudit, BlockedSocketTakesNewRequestsBehindTheUnsentTail) {
+    auto& line = add_line();
+    const int small = 4096;
+    ASSERT_EQ(::setsockopt(line.me->fd.get(), SOL_SOCKET, SO_SNDBUF, &small, sizeof(small)), 0);
+    const auto client = add_client(line);
+    std::vector<std::string> expected, got;
+    for (std::uint8_t i = 1; i <= 60; ++i) {
+        const std::size_t size = 4U * (100U + 37U * i);
+        request(client, size, i);
+        expected.push_back("request:" + std::to_string(size) + ":" + std::to_string(i));
+        if (i % 2 == 0) reactor_.flush_pending_me(Impl::Clock::now());
+        // The peer reads less often than the proxy writes.
+        if (i % 7 != 0) continue;
+        EXPECT_TRUE(line.me->has_pending_out());
+        for (auto& frame : drain(line, client)) got.push_back(std::move(frame));
+    }
+    for (auto& frame : drain(line, client)) got.push_back(std::move(frame));
+    EXPECT_EQ(got, expected);
+    EXPECT_FALSE(line.me->failure_deferred);
+}
+
+TEST_F(MeSealAudit, RequestsThatCannotBeSealedAreNeverSent) {
+    auto& good = add_line();
+    auto& bad = add_line();
+    const auto a = add_client(good);
+    const auto b = add_client(bad);
+    request(a, 64, 1);
+    request(b, 64, 2);
+    bad.me->fast_plain -= 16;
+    reactor_.flush_pending_me(Impl::Clock::now());
+    EXPECT_EQ(received(good), std::vector<std::string>{"request:64:1"});
+    EXPECT_FALSE(good.me->failure_deferred);
+    EXPECT_TRUE(bad.me->failure_deferred);
+    EXPECT_TRUE(received(bad).empty());
+    reactor_.process_deferred();
+    EXPECT_NE(bad.me->state, Impl::MeConn::State::ready);
+    EXPECT_EQ(bad.me->fast_plain, 0U);
+    EXPECT_TRUE(bad.me->fast_out.empty());
+    EXPECT_TRUE(received(bad).empty());
+    EXPECT_EQ(reactor_.find_client(b), nullptr);
+    EXPECT_NE(reactor_.find_client(a), nullptr);
 }
 
 TEST(MeAudit, MeFinMustReadPendingPayloadBeforeFailure) {
