@@ -48,19 +48,23 @@ clients to acknowledge.
 
 ### Loopback A/B (Linux 7.2.9, Ryzen 7 6800H, one reactor)
 
-CPU per unit of work against `epoll`, medians of four paired rounds. Single runs
-differ by up to 20%, so treat a few percent as equal.
+CPU per unit of work against `epoll`, medians of paired runs: 4 pairs per load
+before, 6 to 15 now. Single pairs differ by up to 20%, and by more at 10,000
+messages/s, where the core is mostly idle. Treat a few percent as equal.
 
 | Load | Direct before | Direct now |
 |---|---:|---:|
-| Download, 100 clients, 64 KiB answers | +6.5% | +0.7% |
-| Upload, 100 clients, 64 KiB messages | +17.3% | −0.1% |
-| Handshakes | +5.0% | −1.5% |
-| 1 KiB messages, 40,000/s | +4.5% | −3.8% |
-| 1 KiB messages, 10,000/s | −10.2% | −8.2% |
+| Download, 100 clients, 64 KiB answers | +6.5% | +2% |
+| Upload, 100 clients, 64 KiB messages | +17.3% | −1% |
+| Handshakes | +5.0% | +0.5% |
+| 1 KiB messages, 40,000/s | +4.5% | +2% |
+| 1 KiB messages, 10,000/s | not clear | +9% |
 
-"Before" queued bulk data in the ring too. `SEND_ZC` was not repeated: loopback
-copies zero-copy sends, so only a real NIC can show its effect.
+"Before" queued bulk data in the ring too. Sparse messages stay more expensive:
+the ring makes about a third of the system calls, but every message still pays for
+its own ring requests, and few of them share a call. Not waking up for finished
+sends did not change that. `SEND_ZC` was not repeated: loopback copies zero-copy
+sends, so only a real NIC can show its effect.
 
 System calls are about 1% of the CPU time for media and 3–4% for small messages;
 encryption, copying and the TCP stack take the rest. Removing them cannot give
