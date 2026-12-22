@@ -240,6 +240,7 @@ Runtime::Impl::MeConn* Runtime::Impl::pick_me(std::int16_t dc, bool new_client) 
     };
 
     MeConn* best = nullptr;
+    MeConn* rejecting = nullptr;
     MeConn* responsive = nullptr;
     MeConn* relaying = nullptr;
     MeConn* fast_first_reply = nullptr;
@@ -247,7 +248,15 @@ Runtime::Impl::MeConn* Runtime::Impl::pick_me(std::int16_t dc, bool new_client) 
     auto best_quality = Quality::responsive;
     const auto queue_pressure = config_.connection_queue_bytes * 3 / 4;
     for (const auto& connection : found->second.conns) {
+        // A deferred failure has no usable future for a new client.
+        // Leave maintenance calls and all existing bindings untouched.
         if (!connection || connection->draining) continue;
+        if (new_client && connection->failure_deferred) {
+            // If all writers have failed, preserve the caller's existing
+            // me_unavailable rejection rather than reporting a missing route.
+            if (!rejecting) rejecting = connection.get();
+            continue;
+        }
         const int member_rank = rank(*connection);
         const auto member_quality = member_rank == 0 ? quality(*connection) : Quality::responsive;
         if (best == nullptr || member_rank < best_rank ||
@@ -274,6 +283,7 @@ Runtime::Impl::MeConn* Runtime::Impl::pick_me(std::int16_t dc, bool new_client) 
             }
         }
     }
+    if (!best) return rejecting;
     // Two late ping observations permit up to twice the load on a responsive
     // sibling. A single observation or a sibling with recent payload evidence
     // gets the smaller margin. Compare the excess to avoid overflow.
@@ -283,12 +293,17 @@ Runtime::Impl::MeConn* Runtime::Impl::pick_me(std::int16_t dc, bool new_client) 
             sibling->clients - selected.clients - 1 <= margin);
     };
     MeConn* selected = best;
-    if (best_quality != Quality::responsive) {
+    // A low RTT alone cannot make space in a full local send queue.
+    // Use the ordinary small diversion margin and preserve the fallback.
+    const bool media_pressure = new_client && dc < 0 && best_rank == 0 &&
+        best->frame_bytes + best->pending_out_bytes() >= queue_pressure;
+    if (best_quality != Quality::responsive || media_pressure) {
         const auto small_margin = best->clients / 4;
         if (within_margin(responsive, *best,
                           best_quality == Quality::stalled ? best->clients : small_margin)) {
             selected = responsive;
-        } else if (best_quality != Quality::relaying && within_margin(relaying, *best, small_margin)) {
+        } else if (best_quality != Quality::relaying && best_quality != Quality::responsive &&
+                   within_margin(relaying, *best, small_margin)) {
             selected = relaying;
         }
     }

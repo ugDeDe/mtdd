@@ -28,7 +28,7 @@ void Runtime::Impl::connect_me(MeConn& me, Time now) {
     // A keepalive schedule belongs to one TCP connection. Clear it before a new
     // attempt so a stale ping deadline can never fire against a fresh socket.
     if (me.ping_token != 0) deadlines_.erase(me.ping_token);
-    me.pending_pings.clear();
+    me.reset_ping_history();
     me.unanswered_pings = 0;
     me.rtt_valid = false;
     me.rtt_ema_us = 0;
@@ -246,7 +246,7 @@ void Runtime::Impl::fail_me(MeConn& me, Time now, control::MeEvent reason) {
     end_me_budget_pause(me, now, false);
     me.flush_pending = false;  // staged requests die with the session
     if (me.ping_token != 0) deadlines_.erase(me.ping_token);
-    me.pending_pings.clear();
+    me.reset_ping_history();
     me.unanswered_pings = 0;
     // Control mirrors fold on every failure (a retried connection must not
     // republish them). Socket bytes stay on the object: it keeps its pool slot
@@ -303,7 +303,7 @@ void Runtime::Impl::shutdown_me(MeConn& me) {
         remove_target(me.ping_token);
         me.ping_token = 0;
     }
-    me.pending_pings.clear();
+    me.reset_ping_history();
     me.unanswered_pings = 0;
     if (me.fd.valid()) {
         if (me.armed != 0) set_interest(me.token, me.fd.get(), me.armed, 0);

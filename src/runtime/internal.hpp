@@ -716,10 +716,10 @@ inline constexpr std::size_t kEncodedCloseFrameBytes = 32;
 // never advance write_seq/CBC if its frame cannot be staged.
 inline constexpr std::size_t kEncodedPingFrameBytes = 32;
 // When the writer is full, do not busy-poll the ping deadline; retry shortly.
-// The pending-PONG deque needs no separate capacity constant: a send is only
-// admitted while unanswered_pings < max_unanswered, and only an exact PONG
-// match (which clears the whole prefix) or a liveness rescue grows it back to
-// zero, so at most max_unanswered ids can ever be pending.
+// A PONG clears unanswered_pings but only the ids up to its own, so a peer that
+// answers one ping of several would grow the pending deque for the lifetime of
+// the connection. Keep the last samples (about 400 s at the default cadence).
+inline constexpr std::size_t kMePingHistory = 16;
 inline constexpr std::chrono::milliseconds kPingBusyRetry{200};
 inline constexpr std::size_t kDecoderHeadroom = 128;
 inline constexpr std::uint8_t kMeFirstReplySlots = 8;
@@ -2566,6 +2566,14 @@ struct Runtime::Impl {
         std::uint64_t ping_token{0};
         std::int64_t next_ping_id{1};
         std::deque<std::pair<std::int64_t, Time>> pending_pings;
+        // Ids from here up to the oldest pending one were sent on this socket
+        // but dropped from the history. Their PONG still proves liveness; it
+        // has no RTT. Zero: none.
+        std::int64_t untimed_ping_floor{0};
+        void reset_ping_history() noexcept {
+            pending_pings.clear();
+            untimed_ping_floor = 0;
+        }
         std::size_t unanswered_pings{0};
         // rx_bytes snapshot taken when the current unanswered-ping window
         // started. Any growth proves the peer is alive even when it ignores or

@@ -72,7 +72,7 @@ void Runtime::Impl::on_me_ready(MeConn& me, Time now) {
     pump_me_ready_queue(me, now);
     update_me_interest(me);
     // Start a fresh keepalive window for this TCP connection.
-    me.pending_pings.clear();
+    me.reset_ping_history();
     me.unanswered_pings = 0;
     if (me.stall_probe_until == Time{}) {
         schedule_me_ping(me, now);
@@ -474,7 +474,7 @@ void Runtime::Impl::on_me_ping_deadline(MeConn& me, Time now) {
             // local resource shortage. Restart the window; it is judged again
             // once reads resume.
             me.unanswered_pings = 0;
-            me.pending_pings.clear();
+            me.reset_ping_history();
             me.ping_window_rx = me.rx_bytes;
             schedule_me_ping(me, now);
             return;
@@ -485,7 +485,7 @@ void Runtime::Impl::on_me_ping_deadline(MeConn& me, Time now) {
             // PONG alone is a metric, never a reason to close live clients.
             stats_.me_ping_stall(me.dc);
             me.unanswered_pings = 0;
-            me.pending_pings.clear();
+            me.reset_ping_history();
             me.ping_window_rx = me.rx_bytes;
             schedule_me_ping(me, now);
             return;
@@ -535,6 +535,10 @@ void Runtime::Impl::send_me_ping(MeConn& me, Time now) {
         // this connection had seen so far.
         me.ping_window_rx = me.rx_bytes;
     }
+    if (me.pending_pings.size() >= std::max(detail::kMePingHistory, ping_tuning_.max_unanswered)) {
+        if (me.untimed_ping_floor == 0) me.untimed_ping_floor = me.pending_pings.front().first;
+        me.pending_pings.pop_front();
+    }
     me.pending_pings.emplace_back(me.next_ping_id, now);
     ++me.next_ping_id;
     ++me.unanswered_pings;
@@ -544,6 +548,14 @@ void Runtime::Impl::send_me_ping(MeConn& me, Time now) {
 
 void Runtime::Impl::handle_me_pong(MeConn& me, std::int64_t ping_id, Time now) {
     if (me.pending_pings.empty()) return;
+    if (me.untimed_ping_floor != 0 && ping_id >= me.untimed_ping_floor &&
+        ping_id < me.pending_pings.front().first) {
+        const auto next = ping_id + 1;
+        me.untimed_ping_floor = next == me.pending_pings.front().first ? 0 : next;
+        me.unanswered_pings = 0;
+        stats_.me_ping_pong(me.dc, static_cast<std::uint64_t>(std::max(me.rtt_ema_us, 0.0)));
+        return;
+    }
     const auto found = std::find_if(me.pending_pings.begin(), me.pending_pings.end(),
                                     [ping_id](const auto& item) { return item.first == ping_id; });
     if (found == me.pending_pings.end()) return;
@@ -552,6 +564,7 @@ void Runtime::Impl::handle_me_pong(MeConn& me, std::int64_t ping_id, Time now) {
     // Ping ids are monotonically increasing. A PONG for id N also proves that
     // the peer processed every earlier ping, so drop the whole prefix.
     me.pending_pings.erase(me.pending_pings.begin(), std::next(found));
+    me.untimed_ping_floor = 0;
     me.unanswered_pings = 0;
     me.rtt_last_us = static_cast<std::uint64_t>(sample_us < 0.0 ? 0.0 : sample_us);
     if (!me.rtt_valid) {

@@ -5501,6 +5501,109 @@ protected:
     const Impl::Time now = Impl::Clock::now();
 };
 
+TEST_F(MeWriterChoice, DoNotBindNewClientToDoomedWriter) {
+    auto& doomed = writer(10, -2);
+    doomed.failure_deferred = true;
+    EXPECT_EQ(reactor.pick_me(-2), &doomed) << "caller preserves me_unavailable";
+    auto& healthy = writer(40, -2);
+    EXPECT_EQ(reactor.pick_me(-2), &healthy);
+    EXPECT_EQ(reactor.pick_me(-2, false), &doomed);
+    doomed.failure_deferred = false;
+    EXPECT_EQ(reactor.pick_me(-2), &doomed);
+}
+
+TEST_F(MeWriterChoice, DeferPressuredMediaBaselineOnlyWithComparableHealthyPeer) {
+    auto& busy = writer(100, -2);
+    const auto high = reactor.config_.connection_queue_bytes * 3 / 4;
+    busy.stage_frame(Bytes(high));
+    EXPECT_EQ(reactor.pick_me(-2), &busy);
+    auto& peer = writer(110, -2);
+    EXPECT_EQ(reactor.pick_me(-2), &peer);
+    EXPECT_EQ(reactor.pick_me(-2, false), &busy);
+    peer.clients = 127;
+    EXPECT_EQ(reactor.pick_me(-2), &busy);
+    peer.clients = 110;
+    peer.budget_paused = true;
+    EXPECT_EQ(reactor.pick_me(-2), &busy);
+    peer.budget_paused = false;
+    peer.failure_deferred = true;
+    EXPECT_EQ(reactor.pick_me(-2), &busy);
+    peer.failure_deferred = false;
+    busy.clear_frames();
+    busy.stage_frame(Bytes(high - 1));
+    EXPECT_EQ(reactor.pick_me(-2), &busy);
+    EXPECT_EQ(busy.clients, 100u);
+    EXPECT_EQ(peer.clients, 110u);
+}
+
+TEST_F(MeWriterChoice, TimelyPongsCannotMaskDelayedMediaWithBusyFastCandidate) {
+    using namespace std::chrono_literals;
+    auto& slow = writer(100, -2);
+    slow.first_replies[0] = {23, 0, now - 4s};
+    slow.first_replies[1] = {24, 0, now - 4s};
+    auto& fast = writer(110, -2);
+    fast.last_fast_first_reply = now;
+    fast.failure_deferred = true;
+    EXPECT_EQ(reactor.pick_me(-2), &slow);
+    fast.failure_deferred = false;
+    EXPECT_EQ(reactor.pick_me(-2), &fast);
+}
+
+TEST_F(MeWriterChoice, PreserveSlowSignalsAcrossPartialPongsWithBoundedBookkeeping) {
+    using namespace std::chrono_literals;
+    auto& me = writer(10, -2);
+    me.session = std::move(make_ready().session);
+    me.out.emplace(test.config.connection_queue_bytes);
+    me.token = reactor.add_target({Impl::Kind::me, &me});
+    me.ping_token = reactor.add_target({Impl::Kind::me_ping, &me});
+    const auto k = reactor.ping_tuning_.max_unanswered;
+    ASSERT_EQ(k, 3U);
+    for (int i = 0; i < 10; ++i) {
+        const auto start = now + i * 75s;
+        for (int j = 0; j < 3; ++j) {
+            reactor.on_me_ping_deadline(me, start + j * 25s);
+            ASSERT_EQ(me.state, State::ready);
+        }
+        const auto first = me.pending_pings.front().first;
+        reactor.handle_me_pong(me, first, start + 74s);
+        EXPECT_GE(me.rtt_last_us, 74000000U);
+        EXPECT_EQ(me.unanswered_pings, 0U);
+        EXPECT_LE(me.pending_pings.size(), 16U);
+        if (i == 3) { EXPECT_EQ(me.rtt_last_us, 224000000U); }
+        EXPECT_EQ(me.clients, 10U);
+    }
+    EXPECT_EQ(me.untimed_ping_floor, 0);
+    for (int j = 0; j < 3; ++j) reactor.send_me_ping(me, now + 750s + j * 25s);
+    const auto expired = me.untimed_ping_floor;
+    ASSERT_GT(expired, 0);
+    const auto pongs = [&] { return test.stats.me_snapshot().me_dcs.at("-2").pongs_received_total; };
+    const auto seen = pongs();
+    const auto saved_rtt = me.rtt_last_us;
+    ASSERT_EQ(me.unanswered_pings, 3U);
+    reactor.handle_me_pong(me, expired - 1, now + 801s);
+    EXPECT_EQ(me.unanswered_pings, 3U);
+    reactor.handle_me_pong(me, expired, now + 802s);
+    EXPECT_EQ(pongs(), seen + 1);
+    EXPECT_EQ(me.unanswered_pings, 0U);
+    EXPECT_EQ(me.rtt_last_us, saved_rtt);
+    reactor.send_me_ping(me, now + 803s);
+    reactor.handle_me_pong(me, expired, now + 804s);
+    EXPECT_EQ(pongs(), seen + 1);
+    EXPECT_EQ(me.unanswered_pings, 1U);
+    const auto latest = me.pending_pings.back().first;
+    reactor.handle_me_pong(me, latest, now + 805s);
+    EXPECT_EQ(me.untimed_ping_floor, 0);
+    EXPECT_EQ(me.rtt_last_us, 2000000U);
+    me.untimed_ping_floor = 1;
+    me.reset_ping_history();
+    EXPECT_EQ(me.untimed_ping_floor, 0);
+    EXPECT_TRUE(me.pending_pings.empty());
+    reactor.remove_target(me.ping_token);
+    reactor.remove_target(me.token);
+    me.ping_token = 0;
+    me.token = 0;
+}
+
 TEST_F(MeWriterChoice, PrefersResponsiveWriterAtComparableLoad) {
     auto& stalled = writer(200);
     make_stalled(stalled);
