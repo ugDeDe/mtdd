@@ -2848,6 +2848,9 @@ struct Runtime::Impl {
     bool start_ring_send(Client& client, Time now);
     bool start_ring_me_send(MeConn& me);
     void finish_ring_send(std::uint64_t tag, const io::ReactorRing::Completion& completion, Time now);
+    bool requeue_client_send(Client& client, std::span<const std::uint8_t> tail);
+    void settle_client_send(std::uint64_t token, std::uint64_t tag, int result, bool zero_copy,
+                            std::span<const std::uint8_t> data, Time now);
     void retire_client_ring_ops(Client& client);
     bool arm_ring_me_recv(MeConn& me);
     void finish_ring_me_recv(std::uint64_t tag, const io::ReactorRing::Completion& completion, Time now);
@@ -3423,8 +3426,7 @@ struct Runtime::Impl {
             std::uint64_t tag{0};
             std::uint64_t client_token{0};
             std::uint32_t gen{1};
-            int result{0};
-            bool has_result{false};
+            // SEND_ZC only: the client moved on, the buffer waits for CQE_F_NOTIF.
             bool client_released{false};
             bool is_me{false};
             bool zc{false};

@@ -1,6 +1,7 @@
 #include "../support/runtime_fixture.hpp"
 #include "mtdd/reactor_ring.hpp"
 
+#include <cstdlib>
 #include <system_error>
 
 namespace {
@@ -132,4 +133,60 @@ TEST(ReactorHybrid, PartialClientHelloWithRingReadForwardsBytesToSite) {
     ASSERT_TRUE(recv_exact(fd, tail.data(), tail.size(), 3000));
     EXPECT_EQ(tail, rest);
     ::close(fd);
+}
+
+namespace {
+
+// A reader with a small window, so most sends are short, while answers keep
+// coming. Returns how many arrive intact and in order.
+int read_slowly(bool zero_copy) {
+    struct Env {
+        explicit Env(bool zc) {
+            ::setenv("MTDD_IO_URING_DIRECT_RELAY", "1", 1);
+            ::setenv("MTDD_IO_URING_SEND_ZC", zc ? "1" : "0", 1);
+        }
+        ~Env() {
+            ::unsetenv("MTDD_IO_URING_DIRECT_RELAY");
+            ::unsetenv("MTDD_IO_URING_SEND_ZC");
+        }
+    } env{zero_copy};
+    constexpr std::size_t kAnswer = 48U * 1024U;
+    constexpr int kCount = 16;
+    FakeMe me{me_secret(), 100000, 0ms, 1, 0ms, 0ms, true, kAnswer, 30000};
+    Daemon daemon(me.port(), true, [&](mtdd::Config& config) {
+        require_ring(config);
+        std::ofstream file{config.me_config_path, std::ios::binary};
+        file << "proxy_for -2 127.0.0.1:" << me.port() << ";\n";
+        config.idle_timeout = 60s;
+        config.connection_queue_bytes = 256U << 10;
+    });
+    if (!daemon.services.add_user("alice", std::string(kSecretHex))) return -1;
+    if (!wait_for([&] { return daemon.services.stats.ready(); }, 4s)) return -1;
+    TestClient client(TestClient::Adopt{}, connect_loopback_with_rcvbuf(daemon.port(), 16384),
+                      secret_bytes());
+    if (!client.valid() || !client.send_hello() || !client.start_obfuscation(-2)) return -1;
+    int good = 0;
+    // Eight answers outstanding: more than the socket takes, so later ones wait
+    // in the output queue and its overflow behind an unfinished send.
+    for (int sent = 0; good < kCount; ++good) {
+        while (sent < kCount && sent < good + 8) {
+            if (!client.send_message(burst_payload(static_cast<std::size_t>(sent++)))) return good;
+            std::this_thread::sleep_for(10ms);
+        }
+        Bytes response;
+        if (!client.read_message(response, 5000) || response.size() != kAnswer) break;
+    }
+    return good;
+}
+
+}  // namespace
+
+TEST(ReactorDirect, ShortSendsKeepStreamOrderForSlowReader) {
+    if (!ring_available()) GTEST_SKIP() << "io_uring unavailable";
+    EXPECT_EQ(read_slowly(false), 16);
+}
+
+TEST(ReactorDirect, ShortZeroCopySendsKeepStreamOrderForSlowReader) {
+    if (!ring_available()) GTEST_SKIP() << "io_uring unavailable";
+    EXPECT_EQ(read_slowly(true), 16);
 }

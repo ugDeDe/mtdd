@@ -196,8 +196,6 @@ bool Runtime::Impl::start_ring_send(Client& client, Time now) {
     if ((entry.gen & 0xc0000000U) != 0) entry.gen = 1;
     entry.tag = make_ring_tag(HybridReactor::kSendTagBase, entry.gen, slot);
     entry.client_token = client.token;
-    entry.result = 0;
-    entry.has_result = false;
     entry.client_released = false;
     entry.is_me = false;
     entry.zc = ring.send_zc && client.burst->s2c_batch.size() >= (16U << 10);
@@ -274,8 +272,6 @@ bool Runtime::Impl::start_ring_me_send(MeConn& me) {
     if ((entry.gen & 0xc0000000U) != 0) entry.gen = 1;
     entry.tag = make_ring_tag(HybridReactor::kSendTagBase, entry.gen, slot);
     entry.client_token = me.token;
-    entry.result = 0;
-    entry.has_result = false;
     entry.client_released = false;
     entry.is_me = true;
     entry.zc = false;
@@ -303,6 +299,80 @@ bool Runtime::Impl::start_ring_me_send(MeConn& me) {
     return true;
 }
 
+// Puts the unsent bytes of a ring send back ahead of everything queued while
+// it was in flight: those answers were encoded later in the same TLS stream.
+// Every byte was already admitted, so the queue limits do not apply again.
+bool Runtime::Impl::requeue_client_send(Client& client, std::span<const std::uint8_t> tail) {
+    if (!client_wants_write(client)) return queue_me_tail(client, tail);
+    if (!client.out) return false;
+    std::vector<std::uint8_t> ahead;
+    ahead.reserve(tail.size() + client.out->bytes());
+    ahead.insert(ahead.end(), tail.begin(), tail.end());
+    client.out->drain_to(
+        [&ahead](std::span<const std::uint8_t> chunk) {
+            ahead.insert(ahead.end(), chunk.begin(), chunk.end());
+            return chunk.size();
+        },
+        client.out->bytes());
+    const std::size_t fits = std::min(ahead.size(), client.out->max_bytes());
+    if (client.out->append(std::span<const std::uint8_t>(ahead).first(fits)) != io::AppendStatus::ok) {
+        return false;
+    }
+    auto& burst = acquire_burst(client);
+    burst.me_output_shaping_revision = 0;
+    if (fits != ahead.size()) {
+        auto& staged = burst.s2c_wire;
+        staged.erase(staged.begin(), staged.begin() + static_cast<std::ptrdiff_t>(burst.s2c_offset));
+        burst.s2c_offset = 0;
+        staged.insert(staged.begin(), ahead.begin() + static_cast<std::ptrdiff_t>(fits), ahead.end());
+    }
+    reaccount(client);
+    return true;
+}
+
+// The kernel's answer to a client send: `data` is the whole buffer it was given.
+void Runtime::Impl::settle_client_send(std::uint64_t token, std::uint64_t tag, int result,
+                                       bool zero_copy, std::span<const std::uint8_t> data, Time now) {
+    auto& ring = *ring_;
+    Client* client = find_client(token);
+    if (!client) return;
+    if (const auto found = ring.client_send_tag.find(token);
+        found != ring.client_send_tag.end() && found->second == tag) {
+        ring.client_send_tag.erase(found);
+    }
+    client->ring_send_pending = false;
+    try {
+        if (result == static_cast<int>(data.size())) {
+            touch(*client, now);
+            if (client_wants_write(*client)) {
+                pump_client_out(*client, now);
+            } else {
+                update_client_interest(*client);
+            }
+            return;
+        }
+        const bool unsupported = result == -EOPNOTSUPP && zero_copy;
+        if (unsupported) ring.send_zc = false;
+        if (result >= 0 || result == -EAGAIN || result == -EWOULDBLOCK || result == -EINTR ||
+            unsupported) {
+            if (result > 0) touch(*client, now);
+            const auto sent = static_cast<std::size_t>(std::max(result, 0));
+            if (!requeue_client_send(*client, data.subspan(std::min(sent, data.size())))) {
+                stats_.add_backpressure(control::Direction::server_to_client);
+                note_close(*client, control::RelayCloseReason::backpressure);
+                defer_close(token);
+            } else {
+                update_client_interest(*client);
+            }
+            return;
+        }
+        close_client(token, result == -ETIMEDOUT ? control::RelayCloseReason::client_timeout
+                                                 : control::RelayCloseReason::client_error);
+    } catch (const std::exception&) {
+        close_client(token);
+    }
+}
+
 void Runtime::Impl::finish_ring_send(std::uint64_t tag,
                                      const io::ReactorRing::Completion& completion, Time now) {
     auto& ring = *ring_;
@@ -326,35 +396,20 @@ void Runtime::Impl::finish_ring_send(std::uint64_t tag,
         }
     };
 
-    if (entry.zc && !completion.notif) {
-        entry.result = completion.result;
-        entry.has_result = true;
-        // Pipeline SEND_ZC: the moment the kernel accepts the full send,
-        // release the client so its next response can be sent immediately,
-        // while keeping entry.buf pinned in this slot until CQE_F_NOTIF.
-        if (completion.more) {
-            if (completion.result == static_cast<int>(entry.buf.size())) {
-                const std::uint64_t client_token = entry.client_token;
-                entry.client_released = true;
-                if (Client* client = find_client(client_token)) {
-                    if (const auto tag_it = ring.client_send_tag.find(client_token);
-                        tag_it != ring.client_send_tag.end() && tag_it->second == tag) {
-                        ring.client_send_tag.erase(tag_it);
-                    }
-                    client->ring_send_pending = false;
-                    touch(*client, now);
-                    if (client_wants_write(*client)) {
-                        pump_client_out(*client, now);
-                    } else {
-                        update_client_interest(*client);
-                    }
-                }
-            }
-            return;
-        }
+    if (entry.zc && !completion.notif && completion.more) {
+        // SEND_ZC answers twice: the result now, CQE_F_NOTIF once the kernel
+        // drops the pages, which for a slow peer can be many RTTs later. Settle
+        // the client on the result, so its next answer (or the unsent tail of
+        // this one) does not wait, and keep entry.buf pinned in this slot until
+        // the notification. The span stays valid if `sends` grows meanwhile.
+        const std::uint64_t owner = entry.client_token;
+        const std::span<const std::uint8_t> data(entry.buf.data(), entry.buf.size());
+        entry.client_released = true;
+        settle_client_send(owner, tag, completion.result, true, data, now);
+        return;
     }
 
-    const int result = entry.has_result ? entry.result : completion.result;
+    const int result = completion.result;
     const std::uint64_t owner_token = entry.client_token;
     const bool was_zc = entry.zc;
     const bool is_me = entry.is_me;
@@ -364,7 +419,6 @@ void Runtime::Impl::finish_ring_send(std::uint64_t tag,
     entry.in_use = false;
     entry.tag = 0;
     entry.client_token = 0;
-    entry.has_result = false;
     entry.client_released = false;
     entry.is_me = false;
     entry.zc = false;
@@ -402,51 +456,7 @@ void Runtime::Impl::finish_ring_send(std::uint64_t tag,
             }
         }
     } else if (!already_released) {
-        if (Client* client = find_client(owner_token)) {
-            if (const auto tag_it = ring.client_send_tag.find(owner_token);
-                tag_it != ring.client_send_tag.end() && tag_it->second == tag) {
-                ring.client_send_tag.erase(tag_it);
-            }
-            client->ring_send_pending = false;
-            const std::size_t expected = done.size();
-            try {
-                if (result == static_cast<int>(expected)) {
-                    touch(*client, now);
-                    if (client_wants_write(*client)) {
-                        pump_client_out(*client, now);
-                    } else {
-                        update_client_interest(*client);
-                    }
-                } else if (result > 0 && static_cast<std::size_t>(result) < expected) {
-                    touch(*client, now);
-                    const auto tail =
-                        std::span<const std::uint8_t>(done).subspan(static_cast<std::size_t>(result));
-                    if (!queue_me_tail(*client, tail)) {
-                        stats_.add_backpressure(control::Direction::server_to_client);
-                        note_close(*client, control::RelayCloseReason::backpressure);
-                        defer_close(owner_token);
-                    } else {
-                        update_client_interest(*client);
-                    }
-                } else if (result == 0 || result == -EAGAIN || result == -EWOULDBLOCK ||
-                           result == -EINTR || (result == -EOPNOTSUPP && was_zc)) {
-                    if (result == -EOPNOTSUPP && was_zc) ring.send_zc = false;
-                    if (!queue_me_tail(*client, done)) {
-                        stats_.add_backpressure(control::Direction::server_to_client);
-                        note_close(*client, control::RelayCloseReason::backpressure);
-                        defer_close(owner_token);
-                    } else {
-                        update_client_interest(*client);
-                    }
-                } else {
-                    close_client(owner_token, result == -ETIMEDOUT
-                                                  ? control::RelayCloseReason::client_timeout
-                                                  : control::RelayCloseReason::client_error);
-                }
-            } catch (const std::exception&) {
-                close_client(owner_token);
-            }
-        }
+        settle_client_send(owner_token, tag, result, was_zc, done, now);
     }
 
     // Return buffer to the worker's s2c batch pool without freeing.
