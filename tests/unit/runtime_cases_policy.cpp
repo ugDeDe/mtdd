@@ -187,7 +187,10 @@ TEST(RuntimePolicy, UniqueIpLimitAllowsSameIpRejectsNewIpAndFreesSlotOnClose) {
     EXPECT_FALSE(other.send_hello(0, 2));
     EXPECT_TRUE(wait_for([&] { return rejected(daemon, "user_ip_limit") >= 1U; }, 2s));
     EXPECT_EQ(rejected(daemon, "overload"), 0U);
-    EXPECT_EQ(daemon.services.stats.snapshot().users.at("alice").active_connections, 2U);
+    // The refused connection is counted until its worker has closed it.
+    EXPECT_TRUE(wait_for([&] {
+        return daemon.services.stats.snapshot().users.at("alice").active_connections == 2U;
+    }, 2s));
 
     // The slot is freed once every connection of the first address is gone.
     first.close();

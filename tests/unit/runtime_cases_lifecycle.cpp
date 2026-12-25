@@ -103,7 +103,8 @@ TEST(Runtime, MePingUsesNegotiatedCrc32cAndPongUpdatesRtt) {
     EXPECT_GT(dc.ping_rtt_us, 0U) << "a CRC32C PONG did not produce an RTT sample";
     EXPECT_EQ(dc.ping_timeouts_total, 0U);
     EXPECT_EQ(dc.ready_connections, 1U);
-    EXPECT_GE(me.pings(0), 2U);
+    // Counted as sent before the peer has read it.
+    EXPECT_TRUE(wait_for([&] { return me.pings(0) >= 2U; }, 2s));
     // 12-byte payload + 12-byte header/CRC = 24, padded to the CBC block size.
     EXPECT_EQ(mtdd::detail::kEncodedPingFrameBytes, 32U);
     EXPECT_EQ(me.ping_frame_bytes(0), mtdd::detail::kEncodedPingFrameBytes)

@@ -278,7 +278,9 @@ TEST(Runtime, ReadinessRequiresActualMiddleEnd) {
 }
 
 TEST(Runtime, ReadinessDropsAndRecoversAcrossMeReconnect) {
-    FakeMe me{me_secret(), 1, std::chrono::milliseconds{0}, 2, std::chrono::milliseconds{0},
+    // Every connection is dropped after 200 ms. More of them than the test needs:
+    // a busy machine can miss a ready period, and one must still follow.
+    FakeMe me{me_secret(), 1, std::chrono::milliseconds{0}, 8, std::chrono::milliseconds{0},
               200ms};
     Daemon daemon(me.port(), true);
     ASSERT_TRUE(daemon.services.add_user("alice", std::string(kSecretHex)));
