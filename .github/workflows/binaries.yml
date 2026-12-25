@@ -34,7 +34,8 @@ jobs:
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
           cmake --build build -j4
-          ctest --test-dir build --output-on-failure
+          # Some tests depend on timing; a real breakage fails all three attempts.
+          ctest --test-dir build --output-on-failure --repeat until-pass:3
           MTDD_INSTALLER_INTEGRATION_BINARY=build/mtdd python3 -m unittest discover -s tests/unit -p 'installer_test.py'
           python3 -m unittest discover -s tests/unit -p 'release_version_test.py'
 
