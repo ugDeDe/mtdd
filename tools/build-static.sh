@@ -167,7 +167,9 @@ MIRROR_URL=${MTDD_STATIC_MIRROR:-}
 fetch "$TOOLCHAIN_TARBALL" "$TOOLCHAIN_SHA256" \
     "${MIRROR_URL:+$MIRROR_URL/$TOOLCHAIN_TARBALL}" "$TOOLCHAIN_URL"
 fetch "$OPENSSL_TARBALL" "$OPENSSL_SHA256" "$OPENSSL_URL"
-fetch "$ZLIB_TARBALL" "$ZLIB_SHA256" "https://zlib.net/fossils/$ZLIB_TARBALL"
+fetch "$ZLIB_TARBALL" "$ZLIB_SHA256" \
+    "https://github.com/madler/zlib/releases/download/v$ZLIB_VERSION/$ZLIB_TARBALL" \
+    "https://zlib.net/fossils/$ZLIB_TARBALL"
 fetch "$BROTLI_TARBALL" "$BROTLI_SHA256" "https://codeload.github.com/google/brotli/tar.gz/refs/tags/v$BROTLI_VERSION"
 fetch "$LIBEVENT_TARBALL" "$LIBEVENT_SHA256" "$LIBEVENT_URL"
 fetch "$NGHTTP2_TARBALL" "$NGHTTP2_SHA256" "$NGHTTP2_URL"
