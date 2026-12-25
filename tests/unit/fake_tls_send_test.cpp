@@ -1,10 +1,12 @@
 #include <gtest/gtest.h>
+#include <sys/mman.h>
 
 #include "../support/fake_tls_fixture.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
+#include <memory>
 #include <new>
 
 namespace {
@@ -14,6 +16,8 @@ std::atomic<std::size_t> allocations{0};
 
 // Test-executable-only interposition: measure C++ payload allocations, not the
 // OpenSSL allocator. Never linked into mtdd or the other test executables.
+// GCC sees malloc/free behind the replaced operators and flags the pairing.
+#pragma GCC diagnostic ignored "-Wmismatched-new-delete"
 void* operator new(std::size_t size) {
     if (void* value = std::malloc(size == 0 ? 1 : size)) {
         if (track_allocations.load(std::memory_order_relaxed)) {
@@ -42,11 +46,39 @@ namespace {
 
 using Bytes = std::vector<std::uint8_t>;
 
+TEST(FakeTlsSend, RuntimeBufferMatchesSeparateFramingAcrossRecordBoundaries) {
+    auto reference = ready_fake_tls();
+    auto runtime = ready_fake_tls();
+    const protocol::RandomFn random = [](std::span<std::uint8_t> bytes) {
+        std::fill(bytes.begin(), bytes.end(), 3);
+    };
+    Bytes expected;
+    protocol::UninitBytes actual;
+    auto ref_record = protocol::FakeTlsConnection::kNoOpenRecord;
+    auto record = ref_record;
+    for (const auto size : {16376u, 64u, 4u, 256u, 260u, 65536u}) {
+        const Bytes payload(size, 0x5a);
+        Bytes frame;
+        protocol::encode_transport_message(protocol::ProtoTag::Secure, payload, frame, &random);
+        ASSERT_EQ(reference.send(frame, expected, &ref_record), protocol::Status::Ok);
+        ASSERT_EQ(runtime.send_transport_message(protocol::ProtoTag::Secure, payload, actual,
+                                                 random, &record), protocol::Status::Ok);
+        ASSERT_EQ(record, ref_record);
+        ASSERT_TRUE(std::equal(expected.begin(), expected.end(), actual.begin(), actual.end()));
+    }
+}
+
 TEST(FakeTlsSend, PreallocatedOutputNeedsNoPerRecordCppAllocation) {
     auto connection = ready_fake_tls();
-    const Bytes plaintext(65537, 0x5a);
+    // AesCtr expands and caches round keys lazily on the first call > 256 B;
+    // warm it up once so this measures steady-state per-record allocations.
+    const Bytes warmup(512, 0x33);
     Bytes output;
-    output.reserve(plaintext.size() + 5 * 5);
+    output.reserve(65537 + 5 * 5);
+    ASSERT_EQ(connection.send(warmup, output), protocol::Status::Ok);
+    output.clear();
+
+    const Bytes plaintext(65537, 0x5a);
     allocations.store(0);
     track_allocations.store(true);
     protocol::Status result{};
@@ -348,6 +380,29 @@ TEST(FakeTlsSend, AliasedInputSurvivesOutputReallocation) {
         offset += 5 + length;
     }
     EXPECT_EQ(decoded, expected);
+}
+
+TEST(FakeTlsSend, SendTransportMessageRejectsOver31BitLength) {
+    auto connection = ready_fake_tls();
+    const std::size_t oversize = 0x80000000u;
+    void* mapping = mmap(nullptr, oversize, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    ASSERT_NE(mapping, MAP_FAILED);
+    const auto unmap = [oversize](std::uint8_t* ptr) { (void)munmap(ptr, oversize); };
+    const std::unique_ptr<std::uint8_t, decltype(unmap)> memory(
+        static_cast<std::uint8_t*>(mapping), unmap);
+    Bytes output{0xaa};
+    std::size_t open = protocol::FakeTlsConnection::kNoOpenRecord;
+    const protocol::RandomFn zero_rng([](std::span<std::uint8_t> out) {
+        std::fill(out.begin(), out.end(), 0);
+    });
+    EXPECT_THROW(
+        (void)connection.send_transport_message(
+            protocol::ProtoTag::Intermediate,
+            std::span<const std::uint8_t>(memory.get(), oversize), output, zero_rng, &open),
+        std::length_error);
+    EXPECT_EQ(output, Bytes{0xaa});
+    EXPECT_EQ(open, protocol::FakeTlsConnection::kNoOpenRecord);
 }
 
 } // namespace

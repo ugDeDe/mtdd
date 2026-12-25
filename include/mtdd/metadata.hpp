@@ -44,12 +44,14 @@ public:
     MetadataProvider& operator=(const MetadataProvider&) = delete;
     std::shared_ptr<const MeMetadata> snapshot() const noexcept;
     std::uint64_t failures() const noexcept;
+    std::uint64_t ipv6_failures() const noexcept { return ipv6_failures_.load(std::memory_order_relaxed); }
 
 private:
     void run(std::stop_token stop);
     Config config_;
     std::atomic<std::shared_ptr<const MeMetadata>> current_;
     std::atomic<std::uint64_t> failures_{};
+    std::atomic<std::uint64_t> ipv6_failures_{};
     std::jthread thread_;
 };
 } // namespace mtdd

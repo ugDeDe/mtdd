@@ -100,6 +100,10 @@ void ConnectionGate::admit(bufferevent* bev) {
       raw->install = nullptr;
     }
   }
+  if (raw->install == nullptr) {
+    raw->over_cap = true;
+    shutdown(raw);
+  }
   maybe_pause_listener();
 }
 
@@ -120,6 +124,15 @@ void ConnectionGate::maybe_resume_listener() {
   }
 }
 
+bool ConnectionGate::is_admitted(evhttp_request* request) const noexcept {
+  evhttp_connection* connection = evhttp_request_get_connection(request);
+  if (connection == nullptr) return false;
+  bufferevent* bev = evhttp_connection_get_bufferevent(connection);
+  const auto found = admissions_.find(bev);
+  if (found == admissions_.end() || found->second->released) return false;
+  return !found->second->over_cap && !found->second->deadline_missing;
+}
+
 bool ConnectionGate::note_request(evhttp_request* request) {
   evhttp_connection* connection = evhttp_request_get_connection(request);
   if (connection == nullptr) return false;
@@ -127,9 +140,21 @@ bool ConnectionGate::note_request(evhttp_request* request) {
   const auto found = admissions_.find(bev);
   if (found == admissions_.end() || found->second->released) return false;
   Admission* admission = found->second.get();
-  if (admission->over_cap) return false;
+  if (admission->over_cap || admission->deadline_missing) return false;
   admission->first_request = true;
-  if (admission->deadline != nullptr) evtimer_del(admission->deadline);
+  // Re-arm a bounded per-request deadline so a keep-alive connection cannot
+  // dribble bytes across a second request to hold a slot indefinitely.
+  if (admission->deadline == nullptr) {
+    admission->over_cap = true;
+    shutdown(admission);
+    return false;
+  }
+  const timeval timer = to_timeval(request_deadline_);
+  if (evtimer_add(admission->deadline, &timer) != 0) {
+    admission->over_cap = true;
+    shutdown(admission);
+    return false;
+  }
   evhttp_connection_set_closecb(connection, &ConnectionGate::on_closed,
                                 admission);
   return true;
@@ -181,9 +206,8 @@ void ConnectionGate::on_closed(evhttp_connection*, void* arg) {
 void ConnectionGate::on_deadline(evutil_socket_t, short, void* arg) {
   auto* admission = static_cast<Admission*>(arg);
   if (admission->released) return;
-  // Absolute pre-request deadline: dribbling cannot extend it. Over-cap
-  // admissions are terminated even if a request raced in.
-  if (admission->first_request && !admission->over_cap) return;
+  // Absolute per-request deadline: dribbling cannot extend it, on either the
+  // initial request or subsequent keep-alive requests.
   admission->owner->shutdown(admission);
 }
 

@@ -20,8 +20,8 @@
 // freezes every open socket mid-session: the next message must come back
 // over new sockets.
 // `https-after-ws` loses the WebSocket after the first echo on a path that
-// takes no new one: after its tries the bridge must go on over HTTPS in the
-// same session, and the next message must come back that way.
+// takes no new one: after its tries (8 s of them) the bridge must go on over
+// HTTPS in the same session, and the next message must come back that way.
 // `https-after-ws-noclose` does the same with a WebSocket that reports a
 // connection that never opened by an error alone, without a close event, as
 // some implementations do.
@@ -78,7 +78,15 @@ globalThis.WebSocket = class extends RealWebSocket {
     this.handler = null;
     this.carried = 0;  // message bytes both ways
     this.received = 0;  // from the server
-    this.addEventListener('open', () => { carrier = 'websocket'; });
+    this.addEventListener('open', (event) => {
+      carrier = 'websocket';
+      if (scenario === 'lost-first-upgrade') {
+        // The gateway committed the upgrade, but the WebView never saw 101.
+        event.stopImmediatePropagation();
+        this.frozen = true;
+        this.onerror();
+      }
+    });
     this.addEventListener('message', (event) => {
       if (this.frozen || !this.handler) return;
       this.carried += event.data.byteLength;
@@ -194,6 +202,9 @@ const echo = async (expected) => {
   plain = plain.subarray(4 + length);
 };
 await echo(payload);
+if (scenario === 'lost-first-upgrade' && (!v2Requests || sockets.length !== 1)) {
+  fail('expected the first echo on HTTPS v2 after a lost upgrade');
+}
 if (scenario === 'shape') {
   // A short message, then time for the bridge's ACK timer.
   const tiny = crypto.randomBytes(40);
@@ -230,7 +241,8 @@ if (scenario.startsWith('https-after-ws')) {
   send(buffer(frame(0x02, 1, c2s.update(next))));
   await echo(again);
   if (!v2Requests) fail('the echo came back without HTTPS v2 requests');
-  if (sockets.length !== 4) fail(sockets.length + ' sockets: three tries are expected');
+  // HTTPS once new sockets kept failing for 8 s (and at least three tries).
+  if (sockets.length < 4 || sockets.length > 12) fail(sockets.length + ' sockets: a handful of tries is expected');
 }
 if (scenario === 'freeze') {
   if (carrier !== 'websocket' || sockets.length !== 1) fail('no WebSocket to freeze');

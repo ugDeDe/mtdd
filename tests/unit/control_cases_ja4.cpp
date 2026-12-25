@@ -91,6 +91,27 @@ TEST(Ja4Table, FailedSamplingBudgetPerSecond) {
   EXPECT_TRUE(table.sample_failed(1001));  // next second: budget renewed
 }
 
+TEST(Ja4Table, ConcurrentFailedSamplingEnforcesExactPerSecondBudget) {
+  Ja4Table table;
+  constexpr int kThreads = 8;
+  constexpr uint32_t kPerThread = 200;
+  std::atomic<uint32_t> allowed{0};
+  std::vector<std::thread> threads;
+  for (int t = 0; t < kThreads; ++t) {
+    threads.emplace_back([&] {
+      for (uint32_t i = 0; i < kPerThread; ++i) {
+        if (table.sample_failed(5000)) {
+          allowed.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+    });
+  }
+  for (auto& thread : threads) thread.join();
+  EXPECT_EQ(allowed.load(), Ja4Table::kFailedPerSecond);
+  EXPECT_EQ(table.unsampled(), kThreads * kPerThread - Ja4Table::kFailedPerSecond);
+  EXPECT_TRUE(table.sample_failed(5001));
+}
+
 TEST(Ja4Table, ConcurrentRecordingStaysBoundedAndConsistent) {
   Ja4Table table(32);
   constexpr int kThreads = 8;

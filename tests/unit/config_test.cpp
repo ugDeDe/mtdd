@@ -131,11 +131,52 @@ TEST(Config, SuspectsAndFingerprintAreOffByDefault) {
     EXPECT_TRUE(enabled.fingerprint);
 }
 
+TEST(Config, Ja4IsOffByDefaultAndExposedInPublicView) {
+    const auto defaults = mtdd::Config::parse(minimal_config(), "/work");
+    EXPECT_FALSE(defaults.ja4);
+    EXPECT_FALSE(defaults.public_view().at("ja4").get<bool>());
+
+    auto value = minimal_config();
+    value["ja4"] = true;
+    const auto enabled = mtdd::Config::parse(value, "/work");
+    EXPECT_TRUE(enabled.ja4);
+    EXPECT_TRUE(enabled.public_view().at("ja4").get<bool>());
+
+    value["ja4"] = false;
+    const auto disabled = mtdd::Config::parse(value, "/work");
+    EXPECT_FALSE(disabled.ja4);
+    EXPECT_FALSE(disabled.public_view().at("ja4").get<bool>());
+
+    value["ja4"] = "yes";
+    EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+}
+
 TEST(Config, CpuAffinityIsOnByDefaultAndCanBeDisabled) {
     EXPECT_TRUE(mtdd::Config::parse(minimal_config(), "/work").cpu_affinity);
     auto off = minimal_config();
     off["cpu_affinity"] = false;
     EXPECT_FALSE(mtdd::Config::parse(off, "/work").cpu_affinity);
+}
+
+TEST(Config, WorkerCpusPreservesOrderAndRejectsAmbiguousPlacement) {
+    auto value = minimal_config();
+    value["worker_cpus"] = "";
+    EXPECT_TRUE(mtdd::Config::parse(value, "/work").worker_cpu_ids().empty());
+    value["worker_cpus"] = "0";
+    EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+    value["workers"] = 3;
+    value["worker_cpus"] = "16,4-5";
+    const auto config = mtdd::Config::parse(value, "/work");
+    EXPECT_EQ(config.worker_cpu_ids(), (std::vector<int>{16, 4, 5}));
+    EXPECT_EQ(config.public_view().at("worker_cpus"), "16,4-5");
+    for (const auto* bad : {"1-2", "1-4", "1-2,2", "-1,0,1", "3-1", "1,2,3,", "1,,2,3",
+                            "1-3x", "0,1,99999999999999"}) {
+        value["worker_cpus"] = bad;
+        EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument) << bad;
+    }
+    value["worker_cpus"] = "1-3";
+    value["cpu_affinity"] = false;
+    EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
 }
 
 TEST(Config, MetricsListenerDefaultsToLoopbackWithoutToken) {
@@ -247,6 +288,51 @@ TEST(Config, RejectsUnboundedAndMistypedLimits) {
     auto value = minimal_config();
     value["workers"] = 257;
     EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+}
+
+TEST(Config, ReactorBackendDefaultsToEpollAndReportsConfiguredMode) {
+    EXPECT_EQ(mtdd::Config{}.reactor_backend, mtdd::ReactorBackend::epoll);
+    auto value = minimal_config();
+    const auto defaults = mtdd::Config::parse(value, "/work");
+    EXPECT_EQ(defaults.reactor_backend, mtdd::ReactorBackend::epoll);
+    EXPECT_EQ(defaults.public_view().at("reactor_backend"), "epoll");
+
+    const auto check = [&](const char* name, mtdd::ReactorBackend expected) {
+        value["reactor_backend"] = name;
+        const auto config = mtdd::Config::parse(value, "/work");
+        EXPECT_EQ(config.reactor_backend, expected);
+        EXPECT_EQ(config.public_view().at("reactor_backend"), name);
+    };
+    check("epoll", mtdd::ReactorBackend::epoll);
+    check("io_uring", mtdd::ReactorBackend::io_uring);
+    check("auto", mtdd::ReactorBackend::automatic);
+}
+
+TEST(Config, ReactorBackendRejectsUnknownNamesAndNonStrings) {
+    auto value = minimal_config();
+    const auto invalid = nlohmann::json::array({"", "EPOLL", "automatic", "io-uring", "auto ",
+                                               nullptr, false, 1, nlohmann::json::array(), nlohmann::json::object()});
+    for (const auto& backend : invalid) {
+        value["reactor_backend"] = backend;
+        EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument) << backend;
+    }
+}
+
+TEST(Config, AcceptSteeringDefaultsToHashAndNeedsPinnedReactors) {
+    auto value = minimal_config();
+    EXPECT_EQ(mtdd::Config::parse(value, "/work").accept_steering, mtdd::AcceptSteering::hash);
+    for (const char* name : {"hash", "cpu", "numa"}) {
+        value["accept_steering"] = name;
+        EXPECT_EQ(mtdd::Config::parse(value, "/work").public_view().at("accept_steering"), name);
+    }
+    value["cpu_affinity"] = false;
+    EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+    value["accept_steering"] = "hash";
+    EXPECT_NO_THROW(mtdd::Config::parse(value, "/work"));
+    for (const nlohmann::json& bad : {nlohmann::json("CPU"), nlohmann::json(""), nlohmann::json(true)}) {
+        value["accept_steering"] = bad;
+        EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument) << bad;
+    }
 }
 
 TEST(Config, WorkerCountAutoByDefaultAndExplicitlyBounded) {
@@ -444,6 +530,25 @@ TEST(Config, HelloMaskingTimeoutDefaultsToFiveSecondsAndIsBounded) {
     EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
 }
 
+TEST(Config, HelloThrottleScanIntervalAndRevokedRetentionAreBounded) {
+    const auto defaults = mtdd::Config::parse(minimal_config(), "/work");
+    EXPECT_EQ(defaults.hello_throttle_scan_interval, std::chrono::milliseconds(1000));
+    EXPECT_EQ(defaults.public_view()["hello_throttle_scan_interval_ms"].get<std::int64_t>(), 1000);
+    EXPECT_EQ(defaults.revoked_secrets_retention_days, 30U);
+    EXPECT_EQ(defaults.public_view()["revoked_secrets_retention_days"].get<std::int64_t>(), 30);
+    auto value = minimal_config();
+    value["hello_throttle_scan_interval_ms"] = 0;
+    value["revoked_secrets_retention_days"] = 0;
+    const auto off = mtdd::Config::parse(value, "/work");
+    EXPECT_EQ(off.hello_throttle_scan_interval.count(), 0);
+    EXPECT_EQ(off.revoked_secrets_retention_days, 0U);
+    value["hello_throttle_scan_interval_ms"] = 3600001;
+    EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+    value["hello_throttle_scan_interval_ms"] = 3600000;
+    value["revoked_secrets_retention_days"] = 3651;
+    EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+}
+
 TEST(Config, RelayMaxAgeIsOffByDefaultAndValidated) {
     const auto defaults = mtdd::Config::parse(minimal_config(), "/work");
     EXPECT_EQ(defaults.relay_max_age_max.count(), 0);
@@ -525,6 +630,11 @@ TEST(Config, WebIsOffByDefaultAndValidatedWhenEnabled) {
     EXPECT_EQ(parsed.web.decoy_port, 18081);
     EXPECT_EQ(parsed.web.carrier, "websocket");
     EXPECT_EQ(parsed.web.max_sessions, 0U) << "no global session limit by default";
+    EXPECT_EQ(parsed.web.queue_high_water_bytes, 0U);
+    value["web"]["queue_high_water_bytes"] = 1048576;
+    EXPECT_EQ(mtdd::Config::parse(value, "/work").public_view()["web"]["queue_high_water_bytes"], 1048576);
+    value["web"]["queue_high_water_bytes"] = -1;
+    EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
     EXPECT_EQ(parsed.web.max_sessions_per_user, 0U) << "one shared secret may serve thousands";
     EXPECT_EQ(parsed.public_view().at("web").at("decoy"), "127.0.0.1:18081");
 
@@ -690,6 +800,26 @@ TEST(Config, WebStallDetectionIsOnByDefaultAndValidates) {
                        {"stall_rotate_seconds_min", 60},
                        {"stall_rotate_seconds_max", 30}};
     EXPECT_THROW(mtdd::Config::parse(reversed, "/work"), std::invalid_argument);
+}
+
+TEST(Config, WebIdleGraceIsOffByDefaultAndOutlastsTheReconnectGrace) {
+    auto value = minimal_config();
+    value["web"] = {{"enabled", true}, {"decoy", "127.0.0.1:18081"}};
+    const auto off = mtdd::Config::parse(value, "/work");
+    EXPECT_EQ(off.web.idle_grace.count(), 0);
+    EXPECT_EQ(off.public_view().at("web").at("idle_grace_seconds"), 0);
+    value["web"]["idle_grace_seconds"] = 600;
+    const auto on = mtdd::Config::parse(value, "/work");
+    EXPECT_EQ(on.web.idle_grace.count(), 600);
+    EXPECT_EQ(on.public_view().at("web").at("idle_grace_seconds"), 600);
+    for (const auto& [grace, idle] : std::vector<std::pair<int, int>>{{120, 120}, {120, 60}, {300, 200}, {120, 86401}}) {
+        auto broken = minimal_config();
+        broken["web"] = {{"enabled", true},
+                         {"decoy", "127.0.0.1:18081"},
+                         {"reconnect_grace_seconds", grace},
+                         {"idle_grace_seconds", idle}};
+        EXPECT_THROW(mtdd::Config::parse(broken, "/work"), std::invalid_argument) << grace << " " << idle;
+    }
 }
 
 TEST(Config, WebStripingIsOffByDefaultAndValidates) {
@@ -1117,6 +1247,21 @@ TEST_F(ConfigFiles, CancelledMetadataLoadDoesNotStartIO) {
     EXPECT_THROW(mtdd::load_me_metadata(metadata_config(), stop.get_token()), std::runtime_error);
 }
 
+TEST_F(ConfigFiles, MissingOptionalIpv6ListCountsOnlyPartialFailure) {
+    auto config = metadata_config();
+    config.me_ipv6 = mtdd::Config::MeIpv6::on;
+    config.me_config_v6_path = directory / "missing-v6.conf";
+    write("me.conf", "default 2; proxy_for 2 127.0.0.1:8888;");
+    write("me.secret", std::string(128, '\x42'));
+    mtdd::MetadataProvider provider(config);
+    for (int i = 0; i < 200 && !provider.snapshot(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ASSERT_TRUE(provider.snapshot());
+    EXPECT_EQ(provider.failures(), 0U);
+    EXPECT_EQ(provider.ipv6_failures(), 1U);
+}
+
 TEST_F(ConfigFiles, Ipv6MetadataIsOptionalAndNeverCostsIpv4Routes) {
     auto config = metadata_config();
     write("me.conf", "default 2; proxy_for 2 127.0.0.1:8888;");
@@ -1158,6 +1303,33 @@ TEST_F(ConfigFiles, Ipv6MetadataIsOptionalAndNeverCostsIpv4Routes) {
     EXPECT_THROW(mtdd::load_me_metadata(config), std::invalid_argument);
 }
 } // namespace
+
+TEST(Config, MeWaitLimitIsPositiveAndBounded) {
+    auto value = minimal_config();
+    EXPECT_EQ(mtdd::Config::parse(value, "/work").me_wait_limit, 128U);
+    for (const int limit : {1, 1000000}) {
+        value["me_wait_limit"] = limit;
+        EXPECT_EQ(mtdd::Config::parse(value, "/work").public_view().at("me_wait_limit"), limit);
+    }
+    for (const int limit : {0, 1000001}) {
+        value["me_wait_limit"] = limit;
+        EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+    }
+}
+
+TEST(Config, MeHighLoadOptionsAreIndependentAndOptIn) {
+    for (const char* key : {"me_stall_reserve", "me_media_spare", "me_output_progress"}) {
+        auto value = minimal_config();
+        EXPECT_EQ(mtdd::Config::parse(value, "/work").public_view().at(key), false);
+        value[key] = true;
+        const auto config = mtdd::Config::parse(value, "/work");
+        EXPECT_EQ(config.me_stall_reserve, std::string_view(key) == "me_stall_reserve");
+        EXPECT_EQ(config.me_media_spare, std::string_view(key) == "me_media_spare");
+        EXPECT_EQ(config.me_output_progress, std::string_view(key) == "me_output_progress");
+        value[key] = 1;
+        EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+    }
+}
 
 TEST(Config, MeWriterCapDefaultsOffAndIsBounded) {
     auto value = minimal_config();
@@ -1533,4 +1705,119 @@ TEST(ShapingOverride, ReloadWhileOverriddenKeepsTheOverride) {
     // Dropping the override lands on the newest configured rules.
     EXPECT_TRUE(state.reset());
     EXPECT_EQ(applied.back(), newer);
+}
+
+TEST(Config, WebListenRejectsPortOverlapWithProxyControlAndMetrics) {
+    // Same host/port as control
+    {
+        auto value = minimal_config();
+        value["control_host"] = "127.0.0.1";
+        value["control_port"] = 8443;
+        value["web"] = {{"enabled", true}, {"listen_host", "127.0.0.1"}, {"listen_port", 8443},
+                        {"hosts", {"example.com"}}};
+        EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+    }
+    // Wildcard proxy overlaps specific web.listen_host on same port
+    {
+        auto value = minimal_config();
+        value["proxy_host"] = "::0";
+        value["proxy_port"] = 8443;
+        value["web"] = {{"enabled", true}, {"listen_host", "127.0.0.1"}, {"listen_port", 8443},
+                        {"hosts", {"example.com"}}};
+        EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+    }
+    // Same host/port as metrics
+    {
+        auto value = minimal_config();
+        value["metrics_host"] = "0:0:0:0:0:0:0:1";
+        value["metrics_port"] = 9090;
+        value["web"] = {{"enabled", true}, {"listen_host", "::1"}, {"listen_port", 9090},
+                        {"hosts", {"example.com"}}};
+        EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+    }
+}
+
+TEST(Config, CanonicalIpDetectionHandlesAlternateIpv6Spellings) {
+    // Alternate wildcard / loopback spellings are detected via inet_pton.
+    for (const char* wildcard_host : {"::0", "0:0:0:0:0:0:0:0", "::ffff:0.0.0.0"}) {
+        auto value = minimal_config();
+        value["proxy_host"] = wildcard_host;
+        value["proxy_port"] = 9443;
+        value["control_host"] = "127.0.0.1";
+        value["control_port"] = 9443;
+        EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument) << wildcard_host;
+    }
+    for (const char* loopback_host : {"0:0:0:0:0:0:0:1", "::ffff:127.0.0.1"}) {
+        auto value = minimal_config();
+        value["control_host"] = loopback_host;
+        const auto cfg = mtdd::Config::parse(value, "/work");
+        EXPECT_EQ(cfg.security_posture()["api"]["loopback_only"], true) << loopback_host;
+    }
+}
+
+TEST(Config, WebRangeRejectsZeroFloorBypassAndPreservesDefaultMin) {
+    // Setting rotate_kib_max without rotate_kib_min must not bypass the 64 KiB floor.
+    {
+        auto value = minimal_config();
+        value["web"] = {{"enabled", true}, {"hosts", {"example.com"}},
+                        {"decoy", "127.0.0.1:8080"}, {"rotate_kib_max", 512}};
+        EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+    }
+    // Setting only stall_rotate_seconds_max preserves the default min = 30.
+    {
+        auto value = minimal_config();
+        value["web"] = {{"enabled", true}, {"hosts", {"example.com"}},
+                        {"decoy", "127.0.0.1:8080"}, {"stall_rotate_seconds_max", 120}};
+        const auto cfg = mtdd::Config::parse(value, "/work");
+        EXPECT_EQ(cfg.web.stall_rotate_seconds_min, std::chrono::seconds{30});
+        EXPECT_EQ(cfg.web.stall_rotate_seconds_max, std::chrono::seconds{120});
+    }
+}
+
+TEST(Config, RejectsEmbeddedNulBytesInStringListsNetworksAndSocksCredentials) {
+    {
+        auto value = minimal_config();
+        value["control_allow_networks"] = {std::string("127.0.0.1\0/32", 13)};
+        EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+    }
+    {
+        auto value = minimal_config();
+        value["web"] = {{"enabled", true},
+                        {"hosts", {std::string("example.com\0evil", 16)}}};
+        EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+    }
+    {
+        auto value = minimal_config();
+        value["upstream"] = {{"type", "socks5"},
+                             {"host", "127.0.0.1"},
+                             {"port", 1080},
+                             {"username", std::string("user\0x", 6)},
+                             {"password", "pass"}};
+        EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
+    }
+}
+
+TEST_F(ConfigFiles, LoadRejectsSymlinksAndFifos) {
+    write("real.json", minimal_config().dump());
+    std::filesystem::create_symlink(directory / "real.json", directory / "link.json");
+    EXPECT_THROW(mtdd::Config::load(directory / "link.json"), std::runtime_error);
+
+    const auto fifo = directory / "config.fifo";
+    ASSERT_EQ(::mkfifo(fifo.c_str(), 0600), 0);
+    EXPECT_THROW(mtdd::Config::load(fifo), std::runtime_error);
+}
+
+TEST(Config, WebTlsSessionTicketsAreOnByDefaultAndCanBeTurnedOff) {
+    auto value = minimal_config();
+    value["web"] = {{"enabled", true}, {"decoy", "127.0.0.1:18081"}, {"tls_cert_path", "web.crt"},
+                    {"tls_key_path", "web.key"}};
+    const auto defaults = mtdd::Config::parse(value, "/work");
+    EXPECT_TRUE(defaults.web.tls_session_tickets);
+    EXPECT_EQ(defaults.public_view()["web"]["tls_session_tickets"], true);
+    value["web"]["tls_session_tickets"] = false;
+    const auto off = mtdd::Config::parse(value, "/work");
+    EXPECT_FALSE(off.web.tls_session_tickets);
+    EXPECT_EQ(off.public_view()["web"]["tls_session_tickets"], false);
+    value["web"]["tls_session_tickets"] = "yes";
+    EXPECT_THROW(mtdd::Config::parse(value, "/work"), std::invalid_argument);
 }

@@ -119,4 +119,31 @@ TEST(Socks5, InvalidCredentialsAreRejectedAtConstruction) {
   EXPECT_THROW(Socks5Client(Endpoint::v4({1, 2, 3, 4}, 0)), std::invalid_argument);
 }
 
+TEST(Socks5, RejectsBadAuthVersionNonZeroRsvAndDuplicateStart) {
+  // RFC 1929 auth reply version must be 0x01.
+  {
+    Socks5Client client(kTarget, "user", "pass");
+    (void)client.start();
+    Bytes sent;
+    ASSERT_EQ(client.feed(Bytes{5, 2}, sent), SocksStatus::NeedMore);
+    EXPECT_EQ(client.feed(Bytes{5, 0}, sent), SocksStatus::Failed);
+    EXPECT_NE(client.error().find("version"), std::string_view::npos);
+  }
+  // RFC 1928 reply RSV byte must be 0x00.
+  {
+    Socks5Client client(kTarget);
+    (void)client.start();
+    Bytes sent;
+    ASSERT_EQ(client.feed(Bytes{5, 0}, sent), SocksStatus::NeedMore);
+    EXPECT_EQ(client.feed(Bytes{5, 0, 1, 1}, sent), SocksStatus::Failed);
+    EXPECT_NE(client.error().find("reserved"), std::string_view::npos);
+  }
+  // Duplicate start() throws std::logic_error.
+  {
+    Socks5Client client(kTarget);
+    (void)client.start();
+    EXPECT_THROW((void)client.start(), std::logic_error);
+  }
+}
+
 }  // namespace mtdd::protocol

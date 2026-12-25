@@ -7,6 +7,7 @@
 #include <signal.h>
 #include <sys/eventfd.h>
 #include <sys/signalfd.h>
+#include <sys/timerfd.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -117,7 +118,9 @@ std::uint64_t replay_seed() noexcept {
 
 ReplayCache::ReplayCache(std::size_t capacity)
     : buckets_(std::max<std::size_t>(1, (capacity + kReplayBucketSlots - 1) / kReplayBucketSlots)),
-      shard_count_(std::min(buckets_, kReplayShards)), seed_(replay_seed()),
+      buckets_per_shard_(std::max<std::size_t>(1, (buckets_ + kReplayShards - 1) / kReplayShards)),
+      shard_count_((buckets_ + buckets_per_shard_ - 1) / buckets_per_shard_),
+      seed_(replay_seed()),
       base_(std::chrono::steady_clock::now()), shards_(std::make_unique<Shard[]>(shard_count_)) {
     // Bucket is an implicit-lifetime aggregate of integers: zeroed memory is a
     // table of empty slots, and untouched pages are never committed.
@@ -154,6 +157,10 @@ ReplayCache::Outcome ReplayCache::insert(const std::array<std::uint8_t, 32>& key
     const std::uint32_t now_tick = tick(now);
     // +1: a slot never expires before its full retention has passed.
     const std::uint32_t expiry = now_tick + retention_.load(std::memory_order_relaxed) + 1U;
+    std::uint64_t k0 = 0;
+    std::uint64_t k1 = 0;
+    std::memcpy(&k0, key.data(), sizeof(k0));
+    std::memcpy(&k1, key.data() + sizeof(k0), sizeof(k1));
     const std::size_t index = bucket_of(key);
     Shard& shard = shard_of(index);
     Bucket& bucket = table_[index];
@@ -163,7 +170,11 @@ ReplayCache::Outcome ReplayCache::insert(const std::array<std::uint8_t, 32>& key
     for (std::size_t slot = 0; slot < kReplayBucketSlots; ++slot) {
         const std::uint32_t slot_expiry = bucket.expiry[slot];
         if (slot_expiry > now_tick) {
-            if (std::memcmp(bucket.keys[slot].data(), key.data(), 16) == 0) {
+            std::uint64_t s0 = 0;
+            std::uint64_t s1 = 0;
+            std::memcpy(&s0, bucket.keys[slot].data(), sizeof(s0));
+            std::memcpy(&s1, bucket.keys[slot].data() + sizeof(s0), sizeof(s1));
+            if (s0 == k0 && s1 == k1) {
                 return Outcome::duplicate;
             }
             if (slot_expiry < bucket.expiry[soonest] || bucket.expiry[soonest] <= now_tick) {
@@ -182,7 +193,8 @@ ReplayCache::Outcome ReplayCache::insert(const std::array<std::uint8_t, 32>& key
         outcome = Outcome::evicted;
         evicted_.fetch_add(1, std::memory_order_relaxed);
     } else if (bucket.expiry[free_slot] == 0) {
-        shard.used.fetch_add(1, std::memory_order_relaxed);
+        shard.used.store(shard.used.load(std::memory_order_relaxed) + 1U,
+                         std::memory_order_relaxed);
     }
     std::memcpy(bucket.keys[free_slot].data(), key.data(), 16);
     bucket.expiry[free_slot] = expiry;
@@ -190,21 +202,30 @@ ReplayCache::Outcome ReplayCache::insert(const std::array<std::uint8_t, 32>& key
 }
 
 void ReplayCache::evict(std::chrono::steady_clock::time_point now) {
+    const std::size_t shard_idx =
+        sweep_cursor_.fetch_add(1, std::memory_order_relaxed) % shard_count_;
+    Shard& shard = shards_[shard_idx];
+    if (shard.used.load(std::memory_order_relaxed) == 0) return;
+    const std::size_t begin = shard_idx * buckets_per_shard_;
+    if (begin >= buckets_) return;
+    const std::size_t end = std::min(buckets_, begin + buckets_per_shard_);
     const std::uint32_t now_tick = tick(now);
-    const std::size_t step = std::max<std::size_t>(1, (buckets_ + kReplayShards - 1) / kReplayShards);
-    const std::size_t first = sweep_cursor_.fetch_add(step, std::memory_order_relaxed);
-    for (std::size_t i = 0; i < std::min(step, buckets_); ++i) {
-        const std::size_t index = (first + i) % buckets_;
-        Shard& shard = shard_of(index);
+    const std::lock_guard lock{shard.mutex};
+    if (shard.used.load(std::memory_order_relaxed) == 0) return;
+    std::uint32_t freed = 0;
+    for (std::size_t index = begin; index < end; ++index) {
         Bucket& bucket = table_[index];
-        const std::lock_guard lock{shard.mutex};
         for (std::size_t slot = 0; slot < kReplayBucketSlots; ++slot) {
             if (bucket.expiry[slot] != 0 && bucket.expiry[slot] <= now_tick) {
                 bucket.expiry[slot] = 0;
                 bucket.keys[slot] = {};
-                shard.used.fetch_sub(1, std::memory_order_relaxed);
+                ++freed;
             }
         }
+    }
+    if (freed != 0) {
+        shard.used.store(shard.used.load(std::memory_order_relaxed) - freed,
+                         std::memory_order_relaxed);
     }
 }
 
@@ -329,7 +350,7 @@ Runtime::Impl::Impl(const Config& config, control::UserStore& users,
     shared_->replay.set_retention(
         detail::replay_retention_for_skew(config_.client_clock_skew_seconds));
     {
-        std::array<std::uint8_t, 24> seeds{};
+        std::array<std::uint8_t, 56> seeds{};
         random_(seeds);
         const auto seed_at = [&](std::size_t offset) {
             std::uint64_t value = 0;
@@ -339,6 +360,13 @@ Runtime::Impl::Impl(const Config& config, control::UserStore& users,
         hello_ip_hints_.set_seed(seed_at(0));
         hello_prefix_hints_.set_seed(seed_at(8));
         hello_failures_.set_seed(seed_at(16));
+        // CSPRNG-seeded xoshiro256++ for non-secret S2C transport padding,
+        // stored inline (single-pointer capture fits std::function SBO).
+        pad_prng_.s = {seed_at(24), seed_at(32), seed_at(40), seed_at(48)};
+        if ((pad_prng_.s[0] | pad_prng_.s[1] | pad_prng_.s[2] | pad_prng_.s[3]) == 0) {
+            pad_prng_.s[0] = 1;
+        }
+        s2c_pad_random_ = [this](std::span<std::uint8_t> out) { pad_prng_.fill(out); };
     }
     for (const auto& entry : config_.watch_ips) {
         auto net = detail::parse_watch_net(entry);
@@ -382,6 +410,11 @@ Runtime::Impl::Impl(const Config& config, control::UserStore& users,
                              : std::min<std::size_t>(config_.max_connections,
                                                      pool_budget);
     stats_.set_unique_ip_min_bytes(config_.unique_ip_min_bytes);
+    tls_domain_lower_ = config_.tls_domain;
+    for (auto& c : tls_domain_lower_) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    if (!tls_domain_lower_.empty() && tls_domain_lower_.back() == '.') tls_domain_lower_.pop_back();
     setup();
 }
 
@@ -430,6 +463,9 @@ void Runtime::Impl::setup() {
     // per-connection setsockopt. Small FakeTLS records: no Nagle. Keepalive and
     // TCP_USER_TIMEOUT find vanished peers instead of idle_timeout.
     (void)io::set_tcp_nodelay(listener_.get());
+    // Inherited by every accepted socket on Linux: bounds unsent kernel TCP
+    // buffer per client without issuing a setsockopt() on every accept4().
+    (void)io::set_tcp_notsent_lowat(listener_.get(), 32768U);
     // hello_hold: the smallest receive buffer (the kernel rounds it up to its
     // minimum) makes the SYN-ACK offer a ~1.1 KB window, inherited by every
     // accepted socket; release_hello_hold() enlarges it per connection.
@@ -473,6 +509,10 @@ void Runtime::Impl::setup() {
     add_fixed(Kind::listener, listener_.get(), EPOLLIN, listener_events_, listener_token_);
     add_fixed(Kind::wake, wake_.get(), EPOLLIN, wake_events_, wake_token_);
     add_fixed(Kind::inbox, inbox_fd_.get(), EPOLLIN, inbox_events_, inbox_token_);
+    if (const int tfd = ::timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC); tfd >= 0) {
+        timer_fd_.reset(tfd);
+        add_fixed(Kind::timer, timer_fd_.get(), EPOLLIN, timer_events_, timer_token_);
+    }
 
     // signalfd only works for signals that are actually blocked by the process.
     // The leader blocks SIGINT/SIGTERM before creating threads. When a test or a
@@ -514,6 +554,7 @@ void Runtime::Impl::run() {
     if (started_.exchange(true, std::memory_order_relaxed)) return;
     std::exception_ptr fatal;
     try {
+        start_ring();
         Time now = Clock::now();
         poll_users(now);
         poll_metadata(now);
@@ -531,8 +572,13 @@ void Runtime::Impl::run() {
 
         std::array<epoll_event, detail::kEpollBatch> events{};
         register_web_loop();
+        now = Clock::now();
         while (true) {
-            now = Clock::now();
+            bool ran_periodic = false;
+            if (accept_fd_paused_until_ != Time{} && now >= accept_fd_paused_until_) {
+                accept_fd_paused_until_ = Time{};
+                update_listener_interest();
+            }
             if (web_loop_token_ == 0) register_web_loop();
             if (exit_requested() && !stopping_) begin_shutdown(now);
             if (stopping_) {
@@ -541,6 +587,7 @@ void Runtime::Impl::run() {
                 if (now >= shutdown_deadline_) break;
             }
             if (now >= next_poll_) {
+                ran_periodic = true;
                 // Record how late the fixed 150 ms housekeeping tick actually
                 // ran. A late tick with a fresh heartbeat separates event-loop
                 // blocking from budget gating; a stale heartbeat separates a
@@ -559,7 +606,10 @@ void Runtime::Impl::run() {
                 poll_users(now);
                 poll_metadata(now);
                 housekeeping(now);
-                if (web_loop_token_ != 0) shared_->web_driver.tick(worker_index_);
+                if (web_loop_token_ != 0) {
+                    shared_->web_driver.tick(worker_index_);
+                    account_web_queues();
+                }
                 // Test seam: a synthetic fatal error leaves the loop like any
                 // other exception, so finalize() runs and run() rethrows.
                 if (detail::consume_reactor_fatal_for_test(worker_index_)) {
@@ -568,67 +618,126 @@ void Runtime::Impl::run() {
                 next_poll_ = now + detail::kPollInterval;
             }
             if (now >= next_gauge_) {
+                ran_periodic = true;
                 reaccount_shared();
                 unpause_clients_if_possible(now);
                 if (worker_index_ == 0) publish_shaping_state();
-                // Buffer/replay gauges are refreshed at 1 Hz, not per packet.
-                stats_.set_replay_cache_entries(worker_index_, shared_->replay.size());
-                std::uint64_t queued = 0;
-                std::uint64_t pending_write = 0;
-                std::uint64_t relay = 0;
-                std::uint64_t me_pending = 0;
-                std::map<std::int16_t, std::uint64_t> direct_active;
-                // Fair-share rate limits: a limited connection silent for a
-                // second stops counting as active; every limited connection
-                // re-reads its share of the user's (and media) limits.
-                for (auto& [token, client] : clients_) {
-                    (void)token;
-                    // Batched per-user payload (detail::PayloadBatch): totals
-                    // lag by at most this pass; sweep_user_policy() below
-                    // reads this reactor's quota usage after the flush.
-                    flush_payload(*client);
-                    // A connection held by its own rate pause still wants to
-                    // move data: it stays counted (and heavy).
-                    if (client->counted_active && client->window_bytes == 0 &&
-                        !client->rate_pause_c2s && !client->rate_pause_s2c) {
-                        set_counted_active(*client, false);
-                    }
-                    client->window_bytes = 0;
-                    update_rate_demand(*client);
-                    if (client->counted_active || client->rate_up != 0 ||
-                        client->rate_down != 0 || rate_limited(*client)) {
-                        recompute_rate_share(*client);
-                    }
-                    if (now - client->last_activity >= detail::kIdleTrimAfter) {
-                        trim_idle_client(*client);
-                    }
-                    queued += client->s2c_wire.size() + client->c2s_capacity;
-                    if (client->c2b) queued += client->c2b->bytes();
-                    if (client->out) pending_write += client->out->bytes();
-                    if (client->tls) relay += client->tls->retained_bytes();
-                    if (client->decoder) relay += client->decoder->retained_bytes();
-                    if (client->direct_out) {
-                        // Direct keeps its client->DC backlog here; include it in
-                        // the diagnostic gauges or an exhausted budget looks idle.
-                        queued += client->direct_out->bytes();
-                        pending_write += client->direct_out->bytes();
-                    }
-                    if (client->route == Client::Route::direct) {
-                        ++direct_active[client->route_dc];
+                // The cache is shared. insert() checks expiry immediately;
+                // sweeping only reclaims stale entries for the size gauge.
+                if (worker_index_ == 0) {
+                    shared_->replay.evict(now);
+                    stats_.set_replay_cache_entries(0, shared_->replay.size());
+                }
+
+                // 1. Flush per-user batched payload only for clients that moved
+                //    bytes since the last tick (never touches idle clients).
+                const auto revision = shared_->media_shaping_revision.load(std::memory_order_acquire);
+                const bool scan_shaping = revision != shaping_revision_;
+                dirty_batch_.clear();
+                dirty_batch_.swap(dirty_clients_);
+                for (const std::uint64_t token : dirty_batch_) {
+                    const auto found = clients_.find(token);
+                    if (found == clients_.end()) continue;
+                    Client& client = *found->second;
+                    client.in_dirty_list = false;
+                    flush_payload(client);
+                    // Preserve window_bytes for step 2 on rate-tracked/shaping
+                    // clients so active ones are not immediately decayed.
+                    if (!scan_shaping && !client.in_rate_tracked && !client.counted_active &&
+                        client.rate) {
+                        client.rate->window_bytes = 0;
                     }
                 }
+
+                // A live rule change can affect previously unlimited clients.
+                // Otherwise note_activity() enrolls media clients on demand.
+                if (scan_shaping) {
+                    shaping_revision_ = revision;
+                    for (auto& [token, client] : clients_) {
+                        (void)token;
+                        if (client->counted_active &&
+                            (!client->rate || client->rate->window_bytes == 0) &&
+                            !client->rate_pause_c2s && !client->rate_pause_s2c) {
+                            set_counted_active(*client, false);
+                        }
+                        if (client->rate) client->rate->window_bytes = 0;
+                        update_rate_demand(*client);
+                        if (client->counted_active || client->rate_up() != 0 ||
+                            client->rate_down() != 0 || rate_limited(*client)) {
+                            recompute_rate_share(*client);
+                        }
+                    }
+                } else if (!rate_tracked_clients_.empty()) {
+                    rate_tracked_remaining_.clear();
+                    for (const std::uint64_t token : rate_tracked_clients_) {
+                        const auto found = clients_.find(token);
+                        if (found == clients_.end()) continue;
+                        Client& client = *found->second;
+                        if (client.counted_active &&
+                            (!client.rate || client.rate->window_bytes == 0) &&
+                            !client.rate_pause_c2s && !client.rate_pause_s2c) {
+                            set_counted_active(client, false);
+                        }
+                        if (client.rate) client.rate->window_bytes = 0;
+                        update_rate_demand(client);
+                        if (client.counted_active || client.rate_pause_c2s || client.rate_pause_s2c ||
+                            client.has_precharge() || client.has_user_rate_limit) {
+                            recompute_rate_share(client);
+                            rate_tracked_remaining_.push_back(token);
+                        } else {
+                            client.in_rate_tracked = false;
+                        }
+                    }
+                    rate_tracked_clients_.swap(rate_tracked_remaining_);
+                }
+
+                // 3. Idle-buffer trim: visit only clients not yet idle-trimmed.
+                if (!untrimmed_clients_.empty()) {
+                    untrimmed_remaining_.clear();
+                    for (const std::uint64_t token : untrimmed_clients_) {
+                        const auto found = clients_.find(token);
+                        if (found == clients_.end()) continue;
+                        Client& client = *found->second;
+                        if (client.idle_trimmed) {
+                            client.in_untrimmed_list = false;
+                            continue;
+                        }
+                        if (now - client.last_activity >= detail::kIdleTrimAfter) {
+                            trim_idle_client(client);
+                            client.in_untrimmed_list = false;
+                        } else {
+                            untrimmed_remaining_.push_back(token);
+                        }
+                    }
+                    untrimmed_clients_.swap(untrimmed_remaining_);
+                }
+
+                // 4. Incremental client buffer totals + ME pool totals.
+                std::uint64_t queued = clients_queued_bytes_;
+                std::uint64_t pending_write = clients_pending_write_bytes_;
+                std::uint64_t relay = clients_relay_bytes_;
+                std::uint64_t me_pending = 0;
                 for (const auto& [dc, pool] : me_pool_) {
+                    std::uint64_t dc_depth = 0;
+                    std::uint64_t dc_clients = 0;
+                    std::uint64_t dc_frames = 0;
+                    std::uint64_t dc_out_bytes = 0;
                     for (const auto& me : pool.conns) {
                         if (!me) continue;
                         queued += me->frame_bytes;
-                        if (me->out) {
-                            pending_write += me->out->bytes();
-                            me_pending += me->out->bytes();
+                        dc_depth += static_cast<std::uint64_t>(me->ready_clients.size());
+                        dc_clients += static_cast<std::uint64_t>(me->queued_clients);
+                        dc_frames += static_cast<std::uint64_t>(me->frame_bytes);
+                        const auto ob = me->pending_out_bytes();
+                        if (ob != 0) {
+                            pending_write += ob;
+                            me_pending += ob;
+                            dc_out_bytes += static_cast<std::uint64_t>(ob);
                         }
                         if (me->session) relay += me->session->retained_bytes();
                         me_pending += me->frame_bytes;
-                        publish_me_queue(*me);
                     }
+                    stats_.me_queue(worker_index_, dc, dc_depth, dc_clients, dc_frames, dc_out_bytes);
                     // Per-DC socket bytes are base + live members; snapshot()
                     // adds the reactors together.
                     publish_me_io(dc);
@@ -653,13 +762,13 @@ void Runtime::Impl::run() {
                     }
                 }
                 for (const std::int16_t dc : direct_dcs) {
-                    const auto active = direct_active.find(dc);
+                    const auto active = direct_active_counts_.find(dc);
                     const auto accepted = direct_accepted_.find(dc);
                     const auto failed = direct_connect_fail_.find(dc);
                     const auto rx = direct_rx_bytes_.find(dc);
                     const auto tx = direct_tx_bytes_.find(dc);
                     stats_.me_direct(worker_index_, dc,
-                                     active == direct_active.end() ? 0 : active->second,
+                                     active == direct_active_counts_.end() ? 0 : active->second,
                                      accepted == direct_accepted_.end() ? 0 : accepted->second,
                                      failed == direct_connect_fail_.end() ? 0 : failed->second,
                                      rx == direct_rx_bytes_.end() ? 0 : rx->second,
@@ -679,6 +788,8 @@ void Runtime::Impl::run() {
                     worker_index_, budget_used_, config_.global_buffer_bytes,
                     clients_.size(), handshake_count_);
                 stats_.set_worker_heartbeat(worker_index_);
+                loop_stats_.rate_paused_clients = rate_clients_.size();
+                stats_.set_reactor_counters(worker_index_, loop_stats_);
                 stats_.set_worker_housekeeping_lateness(
                     worker_index_, housekeeping_lateness_ms_,
                     housekeeping_lateness_max_ms_);
@@ -695,58 +806,69 @@ void Runtime::Impl::run() {
 
             // Requests staged for ME sockets during the previous batch, deferred
             // closes, deadlines and housekeeping: one write per ME socket.
+            process_deferred();
             flush_pending_me(now);
+            process_deferred();
             const int timeout = wait_timeout_ms(now);
-            const int count = ::epoll_wait(epoll_.get(), events.data(),
-                                           static_cast<int>(events.size()), timeout);
+            const Time wait_from = ran_periodic ? Clock::now() : now;
+            ++loop_stats_.epoll_wait;
+            if (timeout == 0) ++loop_stats_.epoll_zero_timeout;
+            const int epoll_timeout = ring_ ? timeout : arm_wait_timer(now, timeout);
+            const int count = ring_ ? wait_ring(events, timeout)
+                                    : ::epoll_wait(epoll_.get(), events.data(),
+                                                   static_cast<int>(events.size()), epoll_timeout);
             if (count < 0) {
                 const int error = errno;
-                if (error == EINTR) continue;
+                if (error == EINTR) {
+                    now = Clock::now();
+                    continue;
+                }
                 throw std::system_error(error, std::generic_category(), "epoll_wait");
             }
             now = Clock::now();
+            ++wait_round_;
+            wait_slept_ = now - wait_from >= detail::kWaitSleptAfter;
+            // Paused connections whose time has come go before this wake's
+            // events: a new connection's first request must not take a freed
+            // shared budget from the connections already waiting for it.
+            if (const auto next = rate_clients_.next(); next && *next <= now) {
+                process_rate_resumes(now);
+            }
             for (int i = 0; i < count; ++i) {
                 const std::uint64_t token = events[static_cast<std::size_t>(i)].data.u64;
-                const auto found = targets_.find(token);
-                if (found == targets_.end()) continue;
-                const Target target = found->second;
+                const Target* found = find_target(token);
+                if (found == nullptr) continue;
+                const Target target = *found;
                 try {
                     handle_event(target, events[static_cast<std::size_t>(i)].events, now);
-                } catch (const std::exception&) {
+                } catch (...) {
                     // close_client()/fail_me() allocate (ME close frame). A
                     // throw here must not escape and turn one bad event into a
                     // fatal process shutdown.
                     try {
                         if (target.kind == Kind::client) {
                             close_client(token);
-                        } else if (target.kind == Kind::direct_backend) {
-                            // The Direct target token is not the client token.
+                        } else if (target.kind == Kind::direct_backend ||
+                                   target.kind == Kind::fallback_backend) {
+                            // Backend target tokens are not the client token.
                             const auto owner_client = clients_.find(target.owner);
                             if (owner_client != clients_.end()) close_client(owner_client->first);
-                        } else if (target.kind == Kind::me && target.object != nullptr) {
+                        } else if ((target.kind == Kind::me || target.kind == Kind::me_ping) &&
+                                   target.object != nullptr) {
                             fail_me(*static_cast<MeConn*>(target.object), now);
-                        }
-                    } catch (...) {
-                    }
-                } catch (...) {
-                    try {
-                        if (target.kind == Kind::client) close_client(token);
-                        if (target.kind == Kind::direct_backend) {
-                            const auto owner_client = clients_.find(target.owner);
-                            if (owner_client != clients_.end()) close_client(owner_client->first);
                         }
                     } catch (...) {
                     }
                 }
             }
             process_deferred();
-            process_deadlines(Clock::now());
-            if (!rate_clients_.empty()) process_rate_resumes(Clock::now());
+            now = Clock::now();
+            process_deadlines(now);
+            if (!rate_clients_.empty()) process_rate_resumes(now);
             // O(eof/fin clients) work after the batch, not a full client scan.
             // This makes a drained EOF close prompt instead of waiting for the
             // 150 ms housekeeping tick.
-            const Time finished = Clock::now();
-            finish_eof_clients(finished);
+            finish_eof_clients(now);
             // The WEB gateway's deferred work and the socketless streams'
             // notifications, once per iteration.
             deliver_web_events();
@@ -759,6 +881,7 @@ void Runtime::Impl::run() {
     }
     // Finalization must run on every path, including fatal errors, so that
     // clients/counters/barrier reach a consistent terminal state.
+    stop_ring();
     try {
         finalize();
     } catch (...) {
@@ -775,21 +898,48 @@ void Runtime::Impl::request_stop() noexcept {
 }
 
 std::uint64_t Runtime::Impl::add_target(const Target& target) {
-    const std::uint64_t token = next_token_++;
-    targets_.emplace(token, target);
-    return token;
+    std::uint32_t idx = 0;
+    if (!target_free_.empty()) {
+        idx = target_free_.back();
+        target_free_.pop_back();
+    } else {
+        idx = static_cast<std::uint32_t>(target_slots_.size());
+        target_slots_.push_back(TargetSlot{});
+    }
+    TargetSlot& slot = target_slots_[idx];
+    slot.target = target;
+    slot.occupied = true;
+    return (static_cast<std::uint64_t>(slot.generation) << 32) | static_cast<std::uint64_t>(idx);
 }
 
 Runtime::Impl::Target* Runtime::Impl::find_target(std::uint64_t token) {
-    const auto found = targets_.find(token);
-    return found == targets_.end() ? nullptr : &found->second;
+    const std::uint32_t idx = static_cast<std::uint32_t>(token & 0xffffffffULL);
+    const std::uint32_t gen = static_cast<std::uint32_t>(token >> 32);
+    if (idx >= target_slots_.size()) return nullptr;
+    TargetSlot& slot = target_slots_[idx];
+    if (!slot.occupied || slot.generation != gen) return nullptr;
+    return &slot.target;
 }
 
-void Runtime::Impl::remove_target(std::uint64_t token) { targets_.erase(token); }
+void Runtime::Impl::remove_target(std::uint64_t token) {
+    const std::uint32_t idx = static_cast<std::uint32_t>(token & 0xffffffffULL);
+    const std::uint32_t gen = static_cast<std::uint32_t>(token >> 32);
+    if (idx >= target_slots_.size()) return;
+    TargetSlot& slot = target_slots_[idx];
+    if (!slot.occupied || slot.generation != gen) return;
+    slot.occupied = false;
+    slot.target = Target{};
+    ++slot.generation;
+    if (slot.generation == 0 || (slot.generation & 0xc0000000U) != 0) slot.generation = 1;
+    try {
+        target_free_.push_back(idx);
+    } catch (...) {
+    }
+}
 
-void Runtime::Impl::set_interest(std::uint64_t token, int fd, std::uint32_t& armed,
+bool Runtime::Impl::set_interest(std::uint64_t token, int fd, std::uint32_t& armed,
                                  std::uint32_t desired) {
-    if (desired == armed) return;
+    if (desired == armed) return true;
     epoll_event event{};
     event.events = desired;
     event.data.u64 = token;
@@ -799,13 +949,28 @@ void Runtime::Impl::set_interest(std::uint64_t token, int fd, std::uint32_t& arm
     } else if (armed == 0) {
         operation = EPOLL_CTL_ADD;
     }
-    if (::epoll_ctl(epoll_.get(), operation, fd, &event) == 0 || desired == 0) {
-        armed = desired;
+    const auto apply = [&](int op) {
+        detail::reactor_syscall_telemetry().epoll_ctl.add(worker_index_, 1);
+        if (::epoll_ctl(epoll_.get(), op, fd, &event) == 0) return 0;
+        ++loop_stats_.epoll_ctl_errors;
+        return errno;
+    };
+    int error = apply(operation);
+    if (error == ENOENT && operation == EPOLL_CTL_MOD) {
+        error = apply(EPOLL_CTL_ADD);
+    } else if (error == EEXIST && operation == EPOLL_CTL_ADD) {
+        error = apply(EPOLL_CTL_MOD);
+    } else if (error == ENOENT && operation == EPOLL_CTL_DEL) {
+        error = 0;
     }
+    if (error != 0) return false;
+    armed = desired;
+    return true;
 }
 
 void Runtime::Impl::update_client_interest(Client& client) {
     if (client.token == 0) return;
+    if (client.ring_read && client.phase != Client::Phase::relay) return;  // the first recv owns the socket until its CQE
     if (client.phase == Client::Phase::fallback) {
         update_fallback_client_interest(client);
         return;
@@ -825,13 +990,30 @@ void Runtime::Impl::update_client_interest(Client& client) {
         client.rate_pause_c2s ||
         (client.rate_pause_s2c && client.route != Client::Route::direct);
     // A held ServerHello stops reading too: nothing the client sends may be
-    // processed (or answered) before the hello is out.
-    if (!client.read_eof && !client.draining && !client.budget_paused &&
+    // processed (or answered) before the hello is out. That EPOLLIN is
+    // dropped lazily: the client waits for the hello and normally sends
+    // nothing meanwhile, so an armed bit stays in place (saving an epoll_ctl
+    // pair per held hello). A client that does send reaches
+    // client_may_read(), which marks it and drops the bit then.
+    const bool want_read = !client.read_eof && !client.draining && !client.budget_paused &&
         !client.close_requested && !rate_paused && !client.c2s_backpressured &&
-        client.held_server_hello.empty() && !client.hello_hold) {
-        desired |= EPOLLIN;
+        !client.hello_hold && !client.tls_front_done &&
+        (client.held_server_hello_empty() ||
+         (!client.held_input_seen && (client.armed & EPOLLIN) != 0));
+    if (want_read) {
+        if (ring_ && ring_->direct_relay && client.phase == Client::Phase::relay &&
+            !client.ring_read && !client.ring_bulk && ring_->reading < 2048U && !client.pipe &&
+            !client.web_stream && client.fd.valid() &&
+            budget_allows(detail::kClientReadReservation)) {
+            ring_->io.receive_multishot(client.fd.get(), client.token);
+            ++ring_->reading;
+            client.ring_read = true;
+        }
+        if (!client.ring_read) desired |= EPOLLIN;
     }
-    if (client_wants_write(client)) desired |= EPOLLOUT;
+    // A read in the ring reports the end of the stream itself.
+    if (client.ring_read) desired &= ~static_cast<std::uint32_t>(EPOLLRDHUP);
+    if (client_wants_write(client) && !client.ring_send_pending) desired |= EPOLLOUT;
     if (client.pipe) {
         // A socketless WEB stream: no epoll. The gateway pushes input; once
         // the stream takes input again after refusing some, its port hears
@@ -854,7 +1036,7 @@ void Runtime::Impl::update_client_interest(Client& client) {
         client.armed = desired;
         return;
     }
-    set_interest(client.token, client.fd.get(), client.armed, desired);
+    if (!set_interest(client.token, client.fd.get(), client.armed, desired)) defer_close(client.token);
 }
 
 void Runtime::Impl::update_me_interest(MeConn& me) {
@@ -878,10 +1060,14 @@ void Runtime::Impl::update_me_interest(MeConn& me) {
         // While the relay budget refused a read, neither unread data nor a
         // level-triggered FIN bit may keep the reactor spinning. The 150 ms
         // housekeeping tick retries the unpause and re-arms the mask.
-        if (!me.budget_paused) desired |= EPOLLIN | EPOLLRDHUP;
-        if ((me.out && !me.out->empty()) || !me.frames.empty()) desired |= EPOLLOUT;
+        const bool ring_owns_read =
+            ring_ && ring_->direct_relay && me.state == MeConn::State::ready &&
+            !me.budget_paused && !me.failure_deferred &&
+            (me.ring_recv_pending || arm_ring_me_recv(me));
+        if (!me.budget_paused && !ring_owns_read) desired |= EPOLLIN | EPOLLRDHUP;
+        if (me.has_pending_out() && !me.ring_send_pending) desired |= EPOLLOUT;
     }
-    set_interest(me.token, me.fd.get(), me.armed, desired);
+    if (!set_interest(me.token, me.fd.get(), me.armed, desired)) defer_me_failure(me);
 }
 
 void Runtime::Impl::update_listener_interest() {
@@ -894,22 +1080,38 @@ void Runtime::Impl::update_listener_interest() {
         note_budget_refusal(control::BudgetRefusal::accept);
     }
     accept_budget_paused_ = !budget_ok;
-    const bool accept = !stopping_ && listener_.valid() && budget_ok &&
+    const bool fd_paused =
+        accept_fd_paused_until_ != Time{} && Clock::now() < accept_fd_paused_until_;
+    if (!fd_paused) accept_fd_paused_until_ = Time{};
+    const bool accept = !stopping_ && listener_.valid() && budget_ok && !fd_paused &&
         (config_.max_connections == 0 ||
          (clients_.size() < static_cast<std::size_t>(config_.max_connections) &&
           shared_->connections.load(std::memory_order_relaxed) <
               config_.max_connections));
     const std::uint32_t desired = accept ? EPOLLIN : std::uint32_t{0};
+    if (ring_) {
+        ring_->want_accept = accept;
+        return;
+    }
     if (listener_.valid()) {
-        set_interest(listener_token_, listener_.get(), listener_events_, desired);
+        if (!set_interest(listener_token_, listener_.get(), listener_events_, desired)) {
+            throw syscall_error("epoll_ctl listener");
+        }
     }
 }
 
 int Runtime::Impl::wait_timeout_ms(Time now) const {
-    // Frames staged after flush_pending_me()'s last round (a close inside it)
-    // have no EPOLLOUT armed: poll so the next iteration writes them.
-    if (!me_flush_tokens_.empty()) return 0;
+    // Pending staged ME frames, deferred teardown or socketless WEB pipe work:
+    // poll immediately so the next iteration drains them without sleeping.
+    if (!me_flush_tokens_.empty() || !deferred_closes_.empty() ||
+        !deferred_me_failures_.empty() || !pipe_outputs_.empty() ||
+        !pipe_wakeups_.empty() || !dead_pipes_.empty()) {
+        return 0;
+    }
     Time limit = now + std::chrono::milliseconds(250);
+    if (accept_fd_paused_until_ != Time{} && accept_fd_paused_until_ < limit) {
+        limit = accept_fd_paused_until_;
+    }
     if (next_poll_ < limit) limit = next_poll_;
     if (next_gauge_ < limit) limit = next_gauge_;
     if (const auto deadline = deadlines_.next(); deadline && *deadline < limit) limit = *deadline;
@@ -919,7 +1121,10 @@ int Runtime::Impl::wait_timeout_ms(Time now) const {
         const Time eof_wake = std::max(next_eof_deadline_, next_eof_sweep_);
         if (eof_wake < limit) limit = eof_wake;
     }
-    if (next_rate_resume_ < limit) limit = next_rate_resume_;
+    if (const auto next = rate_clients_.next()) {
+        if (rate_refund_pending_) return 0;
+        limit = std::min(limit, *next);
+    }
     if (stopping_ && shutdown_deadline_ < limit) limit = shutdown_deadline_;
     if (limit <= now) return 0;
     // Round a positive sub-millisecond delay up: truncating it to 0 would turn
@@ -927,6 +1132,25 @@ int Runtime::Impl::wait_timeout_ms(Time now) const {
     const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(limit - now);
     const auto count = std::max<std::int64_t>(remaining.count(), 1);
     return static_cast<int>(std::min<std::int64_t>(count, 250));
+}
+
+int Runtime::Impl::arm_wait_timer(Time now, int timeout_ms) {
+    if (timeout_ms <= 0 || !timer_fd_.valid()) return timeout_ms;
+    const Time desired = now + std::chrono::milliseconds(timeout_ms);
+    if (timer_armed_deadline_ != Time::max() && timer_armed_deadline_ > now &&
+        desired >= timer_armed_deadline_) {
+        // Keep the already-armed kernel hrtimer so epoll_wait(timeout=-1)
+        // skips schedule_hrtimeout_range / rb_erase / WRMSR on busy loops.
+        return -1;
+    }
+    itimerspec spec{};
+    spec.it_value.tv_sec = timeout_ms / 1000;
+    spec.it_value.tv_nsec = static_cast<long>(timeout_ms % 1000) * 1'000'000L;
+    if (::timerfd_settime(timer_fd_.get(), 0, &spec, nullptr) == 0) {
+        timer_armed_deadline_ = desired;
+        return -1;
+    }
+    return timeout_ms;
 }
 
 void Runtime::Impl::handle_event(const Target& target, std::uint32_t events, Time now) {
@@ -945,6 +1169,16 @@ void Runtime::Impl::handle_event(const Target& target, std::uint32_t events, Tim
         // peers, not only itself.
         request_stop();
         begin_shutdown(now);
+        break;
+    }
+    case Kind::timer: {
+        std::uint64_t expirations = 0;
+        ssize_t read = 0;
+        do {
+            read = ::read(timer_fd_.get(), &expirations, sizeof(expirations));
+        } while (read < 0 && errno == EINTR);
+        (void)read;
+        timer_armed_deadline_ = Time::max();
         break;
     }
     case Kind::web_loop:
@@ -966,7 +1200,8 @@ void Runtime::Impl::handle_event(const Target& target, std::uint32_t events, Tim
         do {
             read = ::read(signal_.get(), &info, sizeof(info));
         } while (read < 0 && errno == EINTR);
-        if (read == static_cast<ssize_t>(sizeof(info)) && info.ssi_signo == SIGHUP) {
+        if (read != static_cast<ssize_t>(sizeof(info))) break;
+        if (info.ssi_signo == SIGHUP) {
             // Reload: apply live tunables, keep every connection.
             if (shared_->reload_hook) {
                 try {
@@ -976,63 +1211,75 @@ void Runtime::Impl::handle_event(const Target& target, std::uint32_t events, Tim
             }
             break;
         }
-        // A process signal is global: the signal-owning reactor must stop all
-        // peers, not only itself.
-        request_stop();
-        begin_shutdown(now);
+        if (info.ssi_signo == SIGINT || info.ssi_signo == SIGTERM) {
+            // A process signal is global: the signal-owning reactor must stop all
+            // peers, not only itself.
+            request_stop();
+            begin_shutdown(now);
+        }
         break;
     }
     case Kind::client: {
         auto* client = static_cast<Client*>(target.object);
         if (client == nullptr) break;
-        auto found = clients_.find(client->token);
-        if (found == clients_.end() || found->second.get() != client) break;
+        // Only count pure writable wakes that leave the same queue blocked.
+        // A handler may close and recycle the client, so revalidate its token.
+        const bool check = events == EPOLLOUT && client->out.has_value();
+        const auto token = client->token;
+        const auto pending = check ? client->out->bytes() + client->s2c_staged_bytes() : 0;
         handle_client(*client, events, now);
+        if (check && find_target(token) && (client->armed & EPOLLOUT) != 0 && client->out &&
+            client->out->bytes() + client->s2c_staged_bytes() == pending) {
+            ++loop_stats_.epoll_no_progress;
+        }
         break;
     }
     case Kind::me: {
         auto* me = static_cast<MeConn*>(target.object);
         if (me == nullptr) break;
+        const auto sent = me->tx_bytes;
+        const auto token = me->token;
+        const bool check = events == EPOLLOUT && me->state == MeConn::State::ready;
         handle_me(*me, events, now);
+        if (check && find_target(token) && (me->armed & EPOLLOUT) != 0 && sent == me->tx_bytes) {
+            ++loop_stats_.epoll_no_progress;
+        }
         break;
     }
     case Kind::me_ping:
         // Deadline-only token: it is never registered with epoll.
         break;
     case Kind::direct_backend: {
-        const auto found = clients_.find(target.owner);
-        if (found == clients_.end()) break;
-        Client& client = *found->second;
-        if (client.route != Client::Route::direct) break;
-        handle_direct_backend(client, events, now);
+        Client* client = find_client(target.owner);
+        if (client == nullptr) break;
+        if (client->route != Client::Route::direct) break;
+        handle_direct_backend(*client, events, now);
         break;
     }
     case Kind::fallback_backend: {
-        const auto found = clients_.find(target.owner);
-        if (found == clients_.end()) break;
-        Client& client = *found->second;
+        Client* client = find_client(target.owner);
+        if (client == nullptr) break;
         // The target table is authoritative for this backend registration; it
         // is removed on close, so no stale pointer/token can reach this branch.
-        if (!client.backend.valid()) break;
-        handle_fallback_backend(client, events, now);
+        if (!client->fallback_link || !client->fallback_link->backend.valid()) break;
+        handle_fallback_backend(*client, events, now);
         break;
     }
     }
 }
 
 void Runtime::Impl::process_deadlines(Time now) {
-    auto due = deadlines_.due(now, 256);
-    for (const std::uint64_t token : due) {
-        const auto target = targets_.find(token);
-        if (target == targets_.end()) continue;
-        // Copy before dispatch: the handler may erase targets_[token].
-        const Kind kind = target->second.kind;
-        void* const object = target->second.object;
-        const std::uint64_t owner = target->second.owner;
+    deadlines_.due(now, due_tokens_, 256);
+    for (const std::uint64_t token : due_tokens_) {
+        const Target* target = find_target(token);
+        if (target == nullptr) continue;
+        // Copy before dispatch: the handler may remove_target(token).
+        const Kind kind = target->kind;
+        void* const object = target->object;
+        const std::uint64_t owner = target->owner;
         try {
-            if (kind == Kind::client) {
-                auto found = clients_.find(token);
-                if (found != clients_.end()) on_client_deadline(*found->second, now);
+            if (kind == Kind::client && object != nullptr) {
+                on_client_deadline(*static_cast<Client*>(object), now);
             } else if (kind == Kind::me && object != nullptr) {
                 auto& me = *static_cast<MeConn*>(object);
                 if (me.state == MeConn::State::backoff) {
@@ -1040,7 +1287,9 @@ void Runtime::Impl::process_deadlines(Time now) {
                 } else if (me.state == MeConn::State::connecting ||
                            me.state == MeConn::State::handshaking) {
                     stats_.me_request(worker_index_, me.dc, control::MeResult::timeout);
-                    fail_me(me, now);
+                    fail_me(me, now, me.state == MeConn::State::connecting
+                                         ? control::MeEvent::connect_timeout
+                                         : control::MeEvent::handshake_timeout);
                 } else if (me.state == MeConn::State::ready) {
                     // Bounded self-wake for a ready queue that still has work
                     // but no readiness event left to fire.
@@ -1049,27 +1298,36 @@ void Runtime::Impl::process_deadlines(Time now) {
             } else if (kind == Kind::me_ping && object != nullptr) {
                 on_me_ping_deadline(*static_cast<MeConn*>(object), now);
             } else if (kind == Kind::direct_backend) {
-                const auto found = clients_.find(owner);
-                if (found == clients_.end()) continue;
-                Client& client = *found->second;
-                if (client.route != Client::Route::direct) continue;
-                if (client.direct_connecting) {
-                    ++direct_connect_fail_[client.route_dc];
-                    close_client(client.token);
-                } else if ((client.direct_eof &&
-                            now >= client.direct_eof_at + config_.shutdown_timeout) ||
-                           (client.direct_fin_pending && !client.direct_eof &&
-                            now >= client.direct_fin_at + config_.shutdown_timeout)) {
-                    close_client(client.token);
+                Client* client = find_client(owner);
+                if (client == nullptr) continue;
+                if (client->route != Client::Route::direct) continue;
+                if (client->direct_view().connecting) {
+                    ++direct_connect_fail_[client->route_dc];
+                    close_client(client->token);
+                } else if ((client->direct_view().eof &&
+                            now >= client->direct_view().eof_at + config_.shutdown_timeout) ||
+                           (client->direct_view().fin_pending && !client->direct_view().eof &&
+                            now >= client->direct_view().fin_at + config_.shutdown_timeout)) {
+                    close_client(client->token);
                 }
             } else if (kind == Kind::fallback_backend) {
-                const auto found = clients_.find(owner);
-                if (found == clients_.end()) continue;
-                Client& client = *found->second;
-                if (client.backend_token == token) on_fallback_deadline(client, now);
+                Client* client = find_client(owner);
+                if (client == nullptr) continue;
+                if (client->backend_token() == token) on_fallback_deadline(*client, now);
             }
         } catch (...) {
-            if (kind == Kind::client) close_client(token);
+            try {
+                if (kind == Kind::client) {
+                    close_client(token);
+                } else if (kind == Kind::direct_backend || kind == Kind::fallback_backend) {
+                    if (Client* owner_client = find_client(owner); owner_client != nullptr) {
+                        close_client(owner_client->token);
+                    }
+                } else if ((kind == Kind::me || kind == Kind::me_ping) && object != nullptr) {
+                    fail_me(*static_cast<MeConn*>(object), now);
+                }
+            } catch (...) {
+            }
         }
     }
 }

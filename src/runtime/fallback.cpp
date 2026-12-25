@@ -14,6 +14,7 @@
 // reactor reads its cache and never calls getaddrinfo.
 #include "internal.hpp"
 
+#include <openssl/ssl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -28,6 +29,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -41,16 +43,11 @@ std::string to_lower(std::string_view text) {
     return out;
 }
 
-bool sni_domain_matches(std::string_view sni, std::string_view domain) {
-    auto name = to_lower(sni);
-    auto covered = to_lower(domain);
-    if (!name.empty() && name.back() == '.') name.pop_back();
-    if (!covered.empty() && covered.back() == '.') covered.pop_back();
-    if (covered.empty()) return false;
-    return name == covered ||
-           (name.size() > covered.size() &&
-            name.compare(name.size() - covered.size() - 1, covered.size() + 1,
-                         "." + covered) == 0);
+bool domain_matches_lower(std::string_view name_lower, std::string_view covered_lower) noexcept {
+    if (covered_lower.empty() || name_lower.size() < covered_lower.size()) return false;
+    if (name_lower.size() == covered_lower.size()) return name_lower == covered_lower;
+    const std::size_t dot = name_lower.size() - covered_lower.size() - 1;
+    return name_lower[dot] == '.' && name_lower.substr(dot + 1) == covered_lower;
 }
 
 }  // namespace
@@ -110,14 +107,34 @@ MaskingResolver::MaskingResolver(const Config& config, control::UserStore& users
       fallback_host_(config.fallback_host),
       fallback_port_(config.fallback_port),
       masking_(config.masking) {
+    for (const auto& upstream : config.upstreams) {
+        if (upstream.type != UpstreamConfig::Type::direct) continue;
+        const bool match =
+            config.masking_scope.empty()
+                ? upstream.scopes.empty()
+                : std::find(upstream.scopes.begin(), upstream.scopes.end(), config.masking_scope) !=
+                      upstream.scopes.end();
+        if (match) {
+            probe_connect_options_.device = upstream.interface;
+            probe_connect_options_.bind_address = upstream.bind_address;
+            break;
+        }
+    }
     const auto hooks = masking_hooks();
     if (hooks && hooks->port != 0) probe_port_ = hooks->port;
     if (hooks) probe_delay_ = hooks->probe_delay;
     if (hooks && hooks->resolve) {
-        resolve_ = hooks->resolve;
+        auto single = hooks->resolve;
+        resolve_ = [single = std::move(single)](const std::string& name) {
+            std::vector<std::string> out;
+            if (auto resolved = single(name); resolved && !resolved->empty()) {
+                out.push_back(std::move(*resolved));
+            }
+            return out;
+        };
         refresh_ = hooks->refresh;
     } else {
-        resolve_ = [](const std::string& name) { return io::resolve_numeric_host(name); };
+        resolve_ = [](const std::string& name) { return io::resolve_numeric_hosts(name); };
     }
     retry_min_ = std::min<std::chrono::milliseconds>(kMaskingResolveRetryMin, refresh_);
 }
@@ -163,8 +180,9 @@ std::string MaskingResolver::address(std::string_view host) {
     {
         const std::lock_guard lock{mutex_};
         const auto found = entries_.find(key);
-        if (found != entries_.end() && !found->second.address.empty()) {
-            return found->second.address;
+        if (found != entries_.end() && !found->second.addresses.empty()) {
+            const auto& addrs = found->second.addresses;
+            return addrs[found->second.next_index % addrs.size()];
         }
         kicked_ = true;
     }
@@ -173,6 +191,19 @@ std::string MaskingResolver::address(std::string_view host) {
     // so a probe flood cannot become a DNS flood.
     wake_.notify_one();
     return {};
+}
+
+void MaskingResolver::note_connect_failure(std::string_view host, std::string_view failed_address) {
+    if (host.empty() || failed_address.empty()) return;
+    const auto key = dns_key(host);
+    const std::lock_guard lock{mutex_};
+    const auto found = entries_.find(key);
+    if (found == entries_.end() || found->second.addresses.size() <= 1) return;
+    auto& entry = found->second;
+    const std::size_t current = entry.next_index % entry.addresses.size();
+    if (entry.addresses[current] == failed_address) {
+        entry.next_index = (current + 1) % entry.addresses.size();
+    }
 }
 
 std::optional<MaskingResolver::ServerProfile> MaskingResolver::server_profile(
@@ -198,21 +229,41 @@ MaskingResolver::server_profiles() {
 
 std::optional<MaskingResolver::ServerProfile> MaskingResolver::probe_profile(
     const std::string& address, std::uint16_t port, const std::string& name,
-    std::vector<std::chrono::microseconds>& processing) {
-    ServerProfile profile{protocol::kServerFlightMax, 0, 0, false, false, 0, std::nullopt};
+    std::vector<std::chrono::microseconds>& processing,
+    const io::ConnectOptions& connect_options) {
+    using protocol::CertCompression;
+    ServerProfile profile;
+    // Share the existing five connections between profiles. Finish with a
+    // baseline sample, and never mix compressed and plain lengths.
+    std::array<CertCompression, kServerFlightSamples> offers{};
+#if defined(SSL_OP_NO_RX_CERTIFICATE_COMPRESSION) && !defined(OPENSSL_NO_COMP)
+#ifndef OPENSSL_NO_BROTLI
+    offers[0] = offers[2] = CertCompression::brotli;
+#endif
+#ifndef OPENSSL_NO_ZLIB
+    offers[1] = offers[3] = CertCompression::zlib;
+#endif
+#endif
     for (std::size_t i = 0; i < kServerFlightSamples; ++i) {
         const auto sample = probe_server(address, port, name, kServerFlightProbeTimeout,
-                                         [this] { return cancel_.load(); });
-        if (!sample) return std::nullopt;
-        if (sample->processing) processing.push_back(*sample->processing);
-        profile.min = std::min(profile.min, sample->flight);
-        profile.max = std::max(profile.max, sample->flight);
-        profile.flight_records = std::max(profile.flight_records, sample->records);
-        if (i == 0) {
-            profile.cipher = sample->cipher;
-            profile.key_share_first = sample->key_share_first;
-            profile.decline_pq = sample->pq == PqAnswer::classical;
+                                         [this] { return cancel_.load(); }, true, connect_options,
+                                         offers[i]);
+        if (!sample) {
+            if (offers[i] == CertCompression::none || cancel_.load()) return std::nullopt;
+            continue;
         }
+        if (sample->processing) processing.push_back(*sample->processing);
+        ServerShape& shape = offers[i] == CertCompression::brotli ? profile.chrome :
+                             offers[i] == CertCompression::zlib ? profile.safari : profile;
+        profile.flight_records = std::max(profile.flight_records, sample->records);
+        if (shape.min == 0) {
+            shape.min = sample->flight;
+            shape.cipher = sample->cipher;
+            shape.key_share_first = sample->key_share_first;
+            shape.decline_pq = sample->pq == PqAnswer::classical;
+        }
+        shape.min = std::min(shape.min, sample->flight);
+        shape.max = std::max(shape.max, sample->flight);
     }
     return profile;
 }
@@ -222,27 +273,31 @@ void MaskingResolver::run_probe(std::unique_lock<std::mutex>& lock, const std::s
     // else the cached DNS answer. Never resolved here.
     std::string address;
     std::uint16_t port = probe_port_;
-    if (std::find(self_hosts_.begin(), self_hosts_.end(), name) != self_hosts_.end()) {
+    const bool self = std::find(self_hosts_.begin(), self_hosts_.end(), name) != self_hosts_.end();
+    if (self) {
         // Measured on this process's own TLS front.
         address = "127.0.0.1";
         port = self_port_;
     } else if (const auto override_target = masking_override()) {
         address = override_target->host;
         port = override_target->port;
-    } else if (const auto entry = entries_.find(name); entry != entries_.end()) {
-        address = entry->second.address;
+    } else if (const auto entry = entries_.find(name);
+               entry != entries_.end() && !entry->second.addresses.empty()) {
+        const auto& addrs = entry->second.addresses;
+        address = addrs[entry->second.next_index % addrs.size()];
     }
     if (address.empty()) {
         // Unresolved yet: the DNS entry goes first; look again shortly.
         probes_.at(name).next_attempt = Clock::now() + kMaskingResolvePoll;
         return;
     }
+    const io::ConnectOptions options = self ? io::ConnectOptions{} : probe_connect_options_;
     lock.unlock();
     std::optional<ServerProfile> profile;
     std::vector<std::chrono::microseconds> processing;
     try {
         processing.reserve(kServerFlightSamples);
-        profile = probe_profile(address, port, name, processing);
+        profile = probe_profile(address, port, name, processing, options);
     } catch (...) {
         profile.reset();
     }
@@ -257,7 +312,7 @@ void MaskingResolver::run_probe(std::unique_lock<std::mutex>& lock, const std::s
         for (const auto sample : processing) probe.timing.add(sample);
         profile->timing = probe.timing.summary();
         probe.profile = profile;
-        const bool self = std::find(self_hosts_.begin(), self_hosts_.end(), name) != self_hosts_.end();
+        profiles_version_.fetch_add(1, std::memory_order_release);
         // This process's own TLS front packs its flight into one record; a
         // larger count there (a chain past 16 KiB) is not a choice of domain.
         if (!self && profile->flight_records > 1 && profile->flight_records != probe.warned_records) {
@@ -275,6 +330,15 @@ void MaskingResolver::run_probe(std::unique_lock<std::mutex>& lock, const std::s
         probe.backoff = {};
         probe.next_attempt = now + kServerFlightRefresh + random_below(kServerFlightProbeJitter);
     } else {
+        if (!self) {
+            if (const auto entry = entries_.find(name);
+                entry != entries_.end() && entry->second.addresses.size() > 1) {
+                const std::size_t current = entry->second.next_index % entry->second.addresses.size();
+                if (entry->second.addresses[current] == address) {
+                    entry->second.next_index = (current + 1) % entry->second.addresses.size();
+                }
+            }
+        }
         // The last good measurement (if any) stays in use meanwhile.
         probe.backoff = probe.backoff.count() == 0
                             ? std::chrono::milliseconds(kServerFlightRetryMin)
@@ -292,22 +356,28 @@ std::optional<MaskingResolver::Names> MaskingResolver::configured_names() {
         return std::nullopt;
     }
     Names names;
-    const auto add = [](std::vector<std::string>& list, std::string_view name) {
+    std::unordered_set<std::string> seen_resolve;
+    std::unordered_set<std::string> seen_probe;
+    const auto add = [](std::vector<std::string>& list, std::unordered_set<std::string>& seen,
+                        std::string_view name) {
         if (name.empty() || io::is_numeric_address(name)) return;
         auto key = dns_key(name);
-        if (std::find(list.begin(), list.end(), key) == list.end()) {
+        if (seen.insert(key).second) {
             list.push_back(std::move(key));
         }
     };
+    std::unordered_set<std::string> self_set(self_hosts_.begin(), self_hosts_.end());
     // The native TLS front's hosts: probed on loopback, nothing to resolve.
-    for (const auto& host : self_hosts_) add(names.probe, host);
+    for (const auto& host : self_hosts_) add(names.probe, seen_probe, host);
     if (fallback_port_ != 0) {
-        add(names.resolve, fallback_host_);
+        add(names.resolve, seen_resolve, fallback_host_);
     } else if (masking_ && !tls_domain_.empty()) {
         // Every automatically masked domain is also probed for its flight.
-        add(names.probe, tls_domain_);
+        add(names.probe, seen_probe, tls_domain_);
         if (snapshot) {
-            for (const auto& user : snapshot->users) add(names.probe, user.policy.tls_domain);
+            for (const auto& user : snapshot->users) {
+                add(names.probe, seen_probe, user.policy.tls_domain);
+            }
         }
         // The test endpoint override replaces every automatic target, so
         // nothing needs resolving while it is installed.
@@ -315,7 +385,7 @@ std::optional<MaskingResolver::Names> MaskingResolver::configured_names() {
             // This process's own TLS hosts are probed on loopback and never
             // dialled by masking: nothing to resolve.
             for (const auto& name : names.probe) {
-                if (std::find(self_hosts_.begin(), self_hosts_.end(), name) == self_hosts_.end()) {
+                if (!self_set.contains(name)) {
                     names.resolve.push_back(name);
                 }
             }
@@ -344,15 +414,18 @@ void MaskingResolver::run() {
         if (names) {
             // Evict names no longer configured; new names are due at once.
             const auto& resolve = names->resolve;
-            std::erase_if(entries_, [&resolve](const auto& item) {
-                return std::find(resolve.begin(), resolve.end(), item.first) == resolve.end();
+            std::unordered_set<std::string> resolve_set(resolve.begin(), resolve.end());
+            std::erase_if(entries_, [&resolve_set](const auto& item) {
+                return !resolve_set.contains(item.first);
             });
-            for (const auto& name : resolve) entries_.try_emplace(name, Entry{{}, now, {}});
+            for (const auto& name : resolve) entries_.try_emplace(name, Entry{{}, 0, now, {}});
             // New domains are probed after the startup delay, not at once.
             const auto& probe = names->probe;
-            std::erase_if(probes_, [&probe](const auto& item) {
-                return std::find(probe.begin(), probe.end(), item.first) == probe.end();
+            std::unordered_set<std::string> probe_set(probe.begin(), probe.end());
+            const auto erased = std::erase_if(probes_, [&probe_set](const auto& item) {
+                return !probe_set.contains(item.first);
             });
+            if (erased != 0) profiles_version_.fetch_add(1, std::memory_order_release);
             for (const auto& name : probe) {
                 if (probes_.contains(name)) continue;
                 const auto delay = probe_delay_ ? *probe_delay_
@@ -390,7 +463,7 @@ void MaskingResolver::run() {
         // Never hold the lock across the lookup: reactors keep reading the
         // cache (and its stale addresses) meanwhile.
         lock.unlock();
-        std::optional<std::string> resolved;
+        std::vector<std::string> resolved;
         try {
             resolved = resolve_(due);
         } catch (...) {
@@ -400,8 +473,9 @@ void MaskingResolver::run() {
         const auto found = entries_.find(due);
         if (found == entries_.end()) continue;  // evicted meanwhile
         auto& entry = found->second;
-        if (resolved && !resolved->empty()) {
-            entry.address = std::move(*resolved);
+        if (!resolved.empty()) {
+            entry.addresses = std::move(resolved);
+            entry.next_index %= entry.addresses.size();
             entry.backoff = {};
             entry.next_attempt = now + refresh_;
         } else {
@@ -429,7 +503,7 @@ bool Runtime::Impl::append_fallback_bytes(Client& client, io::ByteQueue& queue,
     if (bytes.size() > queue.max_bytes() - queue.bytes()) return false;
     const auto status = queue.append(bytes);
     if (status != io::AppendStatus::ok) {
-        const bool c2b = client.c2b && &queue == &*client.c2b;
+        const bool c2b = client.c2b() == &queue;
         stats_.add_backpressure(c2b ? control::Direction::client_to_server
                                     : control::Direction::server_to_client);
         reaccount(client);
@@ -447,21 +521,30 @@ void Runtime::Impl::refresh_personal_domains() {
     for (const auto& user : snapshot->users) {
         const auto& domain = user.policy.tls_domain;
         if (domain.empty()) continue;
-        if (std::find(personal_domains_.begin(), personal_domains_.end(), domain) ==
-            personal_domains_.end()) {
-            personal_domains_.push_back(domain);
-        }
+        std::string key = to_lower(domain);
+        if (!key.empty() && key.back() == '.') key.pop_back();
+        if (!key.empty()) personal_domains_.try_emplace(std::move(key), domain);
     }
     domains_snapshot_ = snapshot;
 }
 
 std::string Runtime::Impl::domain_for_sni(std::string_view sni) {
-    if (!config_.tls_domain.empty() && sni_domain_matches(sni, config_.tls_domain)) {
+    std::string name = to_lower(sni);
+    if (!name.empty() && name.back() == '.') name.pop_back();
+    if (name.empty()) return {};
+    if (!tls_domain_lower_.empty() && domain_matches_lower(name, tls_domain_lower_)) {
         return config_.tls_domain;
     }
     refresh_personal_domains();
-    for (const auto& domain : personal_domains_) {
-        if (sni_domain_matches(sni, domain)) return domain;
+    if (personal_domains_.empty()) return {};
+    std::string_view suffix = name;
+    while (!suffix.empty()) {
+        if (const auto found = personal_domains_.find(suffix); found != personal_domains_.end()) {
+            return found->second;
+        }
+        const std::size_t dot = suffix.find('.');
+        if (dot == std::string_view::npos) break;
+        suffix.remove_prefix(dot + 1);
     }
     return {};
 }
@@ -475,7 +558,8 @@ std::string Runtime::Impl::fallback_address(std::string_view host) {
 }
 
 bool Runtime::Impl::start_fallback(Client& client, std::span<const std::uint8_t> prefetched,
-                                   Time now, std::span<const std::uint8_t> client_hello) {
+                                   Time now, std::span<const std::uint8_t> client_hello,
+                                   std::optional<std::string> matched_domain) {
     if (!masking_enabled()) return false;
     if (client.phase == Client::Phase::fallback) return true;
     // A WEB host's real TLS client: mtdd itself is the site (stage 4).
@@ -494,8 +578,8 @@ bool Runtime::Impl::start_fallback(Client& client, std::span<const std::uint8_t>
     const std::size_t c2b_capacity =
         std::max(config_.connection_queue_bytes,
                  protocol::kFakeTlsMaxClientHello + 5U * protocol::kFakeTlsMaxHelloRecords + 64U);
-    if (!client.c2b) {
-        client.c2b.emplace(c2b_capacity);
+    if (!client.fb().c2b) {
+        client.fb().c2b.emplace(c2b_capacity);
     }
     if (config_.fallback_proxy_protocol && fallback_enabled()) {
         // The fixed local target learns the client address: PROXY v2 before
@@ -504,7 +588,7 @@ bool Runtime::Impl::start_fallback(Client& client, std::span<const std::uint8_t>
         const auto destination = local ? to_protocol_endpoint(*local) : std::nullopt;
         const auto header =
             protocol::encode_proxy_v2(client.peer, destination ? *destination : client.peer);
-        if (client.c2b->append(header) != io::AppendStatus::ok) {
+        if (client.fb().c2b->append(header) != io::AppendStatus::ok) {
             reaccount(client);
             close_client(client.token);
             return true;
@@ -512,11 +596,11 @@ bool Runtime::Impl::start_fallback(Client& client, std::span<const std::uint8_t>
     }
     if (!prefetched.empty()) {
         if (!budget_allows(prefetched.size() + 1024U) ||
-            prefetched.size() > client.c2b->max_bytes()) {
+            prefetched.size() > client.fb().c2b->max_bytes()) {
             close_client(client.token);
             return true;
         }
-        const auto status = client.c2b->append(prefetched);
+        const auto status = client.fb().c2b->append(prefetched);
         if (status != io::AppendStatus::ok) {
             reaccount(client);
             close_client(client.token);
@@ -529,89 +613,94 @@ bool Runtime::Impl::start_fallback(Client& client, std::span<const std::uint8_t>
     // Fallback is not a FakeTLS success and never creates a user session. It
     // does release the bounded handshake slot exactly once.
     record_handshake(client, control::HandshakeResult::failure);
-    client.hello.clear();
-    client.hello.shrink_to_fit();
+    if (client.hs) {
+        client.hs->hello.clear();
+        client.hs->hello.shrink_to_fit();
+    }
     reaccount(client);
 
-    std::vector<std::pair<std::string, std::uint16_t>> targets;
     if (fallback_enabled()) {
-        targets.emplace_back(config_.fallback_host, config_.fallback_port);
-    } else if (config_.masking && !config_.tls_domain.empty()) {
-        const auto sni =
-            protocol::client_hello_sni(client_hello.empty() ? prefetched : client_hello);
-        const std::string ours = sni ? domain_for_sni(*sni) : std::string{};
+        connect_masking_backend(client, config_.fallback_host, config_.fallback_port, now, false);
+        return true;
+    }
+    if (config_.masking && !config_.tls_domain.empty()) {
+        // An engaged empty value is a known miss, not a request to parse again.
+        if (!matched_domain) {
+            const auto sni =
+                protocol::client_hello_sni(client_hello.empty() ? prefetched : client_hello);
+            matched_domain = sni ? domain_for_sni(*sni) : std::string{};
+        }
+        const auto& ours = *matched_domain;
         if (!ours.empty() && (!shared_->own_tls || ours != config_.tls_domain)) {
             // The configured name, also for a subdomain SNI: a name chosen by
             // the client is never resolved, so a probe cannot make the proxy
             // look up arbitrary names.
-            targets.emplace_back(ours, 443U);
+            connect_masking_backend(client, ours, 443, now, true);
+            return true;
         } else if (!shared_->own_tls) {
             // A foreign or missing SNI, or bytes that are not TLS at all: the
             // real site of tls_domain answers, as it would if the probe had
             // reached it directly. Closing instead (an RST for the unread
             // bytes) would single this server out. The target is fixed, so
             // this never relays to an address chosen by the client.
-            targets.emplace_back(config_.tls_domain, 443U);
+            connect_masking_backend(client, config_.tls_domain, 443, now, true);
+            return true;
         }
         // With own_tls this server is the site of tls_domain: what reaches
         // here (not TLS, the ACME challenge, a cut ClientHello) has no other
         // site to go to. Dialling tls_domain:443 would reach this listener
         // again, so it is closed (fallback_port can take it instead).
     }
-    if (targets.empty()) {
-        if (client.watched) watch_log(client, "masking", "target=none");
-        close_client(client.token);
-        return true;
-    }
-    connect_masking_backend(client, targets, now, !fallback_enabled());
+    if (client.watched) watch_log(client, "masking", "target=none");
+    close_client(client.token);
     return true;
 }
 
-void Runtime::Impl::connect_masking_backend(
-    Client& client, const std::vector<std::pair<std::string, std::uint16_t>>& targets, Time now,
-    bool automatic) {
-    client.backend_token = add_target(Target{Kind::fallback_backend, nullptr, client.token});
-    auto connected = io::FdResult{};
-    std::unique_ptr<protocol::Socks5Client> socks;
-    bool dialled = false;
+void Runtime::Impl::connect_masking_backend(Client& client, const std::string& host,
+                                             std::uint16_t port, Time now, bool automatic) {
     const auto override_target = automatic ? masking_override() : std::nullopt;
-    for (const auto& [host, target_port] : targets) {
-        const std::string address =
-            override_target ? override_target->host : fallback_address(host);
-        std::uint16_t port = override_target ? override_target->port : target_port;
-        if (automatic && !override_target) {
-            if (const auto hooks = masking_hooks(); hooks && hooks->port != 0) port = hooks->port;
-        }
-        if (address.empty()) continue;
-        auto dialed = dial(config_.masking_scope, address, port);
-        auto attempt = std::move(dialed.connected);
-        if (client.watched) {
-            std::string via;
-            if (dialed.upstream != nullptr && !dialed.upstream->name.empty()) {
-                via = " via=" + dialed.upstream->name;
-            }
-            watch_log(client, "masking", "target=" + host + ":" + std::to_string(port) + via +
-                                             (attempt.ok() ? "" : " connect_failed"));
-        }
-        if (attempt.ok()) {
-            connected = std::move(attempt);
-            socks = std::move(dialed.socks);
-            dialled = true;
-            break;
-        }
-    }
-    if (!dialled) {
+    auto address = override_target ? override_target->host : fallback_address(host);
+    if (address.empty()) {
         close_client(client.token);
         return;
     }
-    client.backend = std::move(connected.fd);
-    client.backend_socks = std::move(socks);
-    client.backend_connecting = true;
+    if (override_target) port = override_target->port;
+    else if (automatic) {
+        if (const auto hooks = masking_hooks(); hooks && hooks->port != 0) port = hooks->port;
+    }
+    auto dialed = dial(config_.masking_scope, address, port);
+    auto& connected = dialed.connected;
+    if (client.watched) {
+        std::string via;
+        if (dialed.upstream != nullptr && !dialed.upstream->name.empty()) {
+            via = " via=" + dialed.upstream->name;
+        }
+        watch_log(client, "masking", "target=" + host + ":" + std::to_string(port) + via +
+                                         (connected.ok() ? "" : " connect_failed"));
+    }
+    if (!connected.ok()) {
+        if (masking_dns_ && !override_target && !io::is_numeric_address(host)) {
+            masking_dns_->note_connect_failure(host, address);
+        }
+        close_client(client.token);
+        return;
+    }
+    if (!override_target && !io::is_numeric_address(host)) {
+        client.fb().target_host = host;
+        client.fb().target_address = std::move(address);
+    }
+    client.fb().backend_token = add_target(Target{Kind::fallback_backend, nullptr, client.token});
+    client.fb().backend.adopt(std::move(connected.fd), shared_->client_extra_fds[worker_index_]);
+    client.fb().backend_socks = std::move(dialed.socks);
+    client.fb().backend_connecting = true;
+    deadlines_.erase(client.token);
     client.deadline_kind = Client::DeadlineKind::fallback_connect;
-    deadlines_.set(client.backend_token, now + config_.handshake_timeout);
-    client.fallback_tracked = true;
-    fallback_clients_.push_back(client.token);
+    deadlines_.set(client.fb().backend_token, now + config_.handshake_timeout);
     reaccount(client);
+    if (!connected.in_progress && !client.fb().backend_socks) {
+        on_fallback_connected(client, now);
+        return;
+    }
     update_fallback_client_interest(client);
     update_fallback_backend_interest(client);
     if (!connected.in_progress) on_fallback_connected(client, now);
@@ -620,72 +709,102 @@ void Runtime::Impl::connect_masking_backend(
 void Runtime::Impl::update_fallback_client_interest(Client& client) {
     if (client.token == 0 || !client.fd.valid()) return;
     std::uint32_t desired = 0;
-    const bool source_room = client.c2b && client.c2b->bytes() < client.c2b->max_bytes();
+    const io::ByteQueue* c2b = client.c2b();
+    const bool source_room = c2b && c2b->bytes() < c2b->max_bytes();
     if (!client.read_eof && !client.draining && !client.budget_paused &&
         !client.close_requested && source_room) {
         desired |= EPOLLIN;
     }
     if (!client.fin_pending && !client.read_eof) desired |= EPOLLRDHUP;
     if (client.out && !client.out->empty()) desired |= EPOLLOUT;
-    set_interest(client.token, client.fd.get(), client.armed, desired);
+    if (!set_interest(client.token, client.fd.get(), client.armed, desired)) defer_close(client.token);
 }
 
 void Runtime::Impl::update_fallback_backend_interest(Client& client) {
-    if (client.backend_token == 0 || !client.backend.valid()) return;
+    if (client.fb().backend_token == 0 || !client.fb().backend.valid()) return;
     std::uint32_t desired = 0;
-    if (client.backend_connecting) {
+    if (client.fb().backend_connecting) {
         // Through SOCKS5 the proxy's handshake reply is read after the connect;
         // nothing of c2b is written before the handshake is done.
-        desired |= client.backend_socks && client.backend_socks->started() ? EPOLLIN : EPOLLOUT;
+        desired |= client.fb().backend_socks && client.fb().backend_socks->started() ? EPOLLIN
+                                                                                     : EPOLLOUT;
     } else {
         const bool room = client.out && client.out->bytes() < client.out->max_bytes();
-        if (!client.backend_eof && !client.backend_budget_paused && room) desired |= EPOLLIN;
-        if (!client.backend_fin_pending && !client.backend_eof) desired |= EPOLLRDHUP;
-        if (client.c2b && !client.c2b->empty()) desired |= EPOLLOUT;
+        if (!client.fb().backend_eof && !client.fb().backend_budget_paused && room) {
+            desired |= EPOLLIN;
+        }
+        if (!client.fb().backend_fin_pending && !client.fb().backend_eof) desired |= EPOLLRDHUP;
+        if (client.fb().c2b && !client.fb().c2b->empty()) desired |= EPOLLOUT;
     }
-    set_interest(client.backend_token, client.backend.get(), client.backend_armed, desired);
+    if (!set_interest(client.fb().backend_token, client.fb().backend.get(), client.fb().backend_armed,
+                      desired)) {
+        defer_close(client.token);
+    }
 }
 
 void Runtime::Impl::on_fallback_connected(Client& client, Time now) {
-    if (!client.backend.valid()) {
+    if (!client.fb().backend.valid()) {
         close_client(client.token);
         return;
     }
     int error = 0;
     socklen_t length = sizeof(error);
-    if (::getsockopt(client.backend.get(), SOL_SOCKET, SO_ERROR, &error, &length) != 0 ||
+    if (::getsockopt(client.fb().backend.get(), SOL_SOCKET, SO_ERROR, &error, &length) != 0 ||
         error != 0) {
+        if (masking_dns_ && !client.fb().target_host.empty()) {
+            masking_dns_->note_connect_failure(client.fb().target_host, client.fb().target_address);
+        }
         close_client(client.token);
         return;
     }
-    if (client.backend_socks &&
-        client.backend_socks->status() != protocol::Socks5Client::Status::Done) {
+    if (client.fb().backend_socks &&
+        client.fb().backend_socks->status() != protocol::Socks5Client::Status::Done) {
         // Connected to the SOCKS5 proxy; entered again once its handshake is Done.
-        if (client.backend_socks->started()) return;
-        if (socks_start(client.backend.get(), *client.backend_socks) == SocksProgress::failed) {
+        if (client.fb().backend_socks->started()) return;
+        if (socks_start(client.fb().backend.get(), *client.fb().backend_socks) ==
+            SocksProgress::failed) {
             close_client(client.token);
             return;
         }
         update_fallback_backend_interest(client);
         return;
     }
-    client.backend_connecting = false;
+    client.fb().backend_connecting = false;
     client.last_activity = now;
     // The fallback backend carries the same small MTProto records as the ME
     // route; Nagle would add the same avoidable latency here.
-    (void)io::set_tcp_nodelay(client.backend.get());
-    (void)io::set_tcp_keepalive(client.backend.get());
+    (void)io::set_tcp_nodelay(client.fb().backend.get());
+    (void)io::set_tcp_keepalive(client.fb().backend.get());
     client.deadline_kind = Client::DeadlineKind::fallback_idle;
-    deadlines_.set(client.backend_token, now + config_.idle_timeout);
-    update_fallback_client_interest(client);
-    update_fallback_backend_interest(client);
-    pump_fallback_c2b(client);
-    if (clients_.find(client.token) != clients_.end()) pump_fallback_b2c(client);
+    deadlines_.set(client.fb().backend_token, now + config_.idle_timeout);
+    // pump_fallback_c2b() writes what the client sent so far and only then
+    // sets both interest masks: arming EPOLLOUT for bytes written at once
+    // would cost an epoll_ctl pair per masked connection.
+    // The first flush may close and recycle the client. A fresh backend
+    // has no reply to flush until its first readable event.
+    const bool pending_reply = client.out && !client.out->empty();
+    const auto token = client.token;
+    pump_fallback_c2b(client, now);
+    if (pending_reply) {
+        const auto found = clients_.find(token);
+        if (found != clients_.end()) pump_fallback_b2c(*found->second, now);
+    }
+}
+
+std::size_t Runtime::Impl::fallback_read_batch() const {
+    // Both directions forward bytes verbatim. Match one write batch when
+    // possible, retaining the normal client reservation on tight workers.
+    constexpr auto extra = detail::kWriteBatch - detail::kReadBatch;
+    if (read_buffer_.size() >= detail::kWriteBatch &&
+        budget_allows(detail::kClientReadReservation + extra)) {
+        return detail::kWriteBatch;
+    }
+    return std::min(read_buffer_.size(), detail::kReadBatch);
 }
 
 void Runtime::Impl::read_fallback_client(Client& client, Time now) {
     if (client.draining || client.budget_paused || client.read_eof || client.close_requested) return;
-    if (!client.c2b) return;
+    if (!client.fb().c2b) return;
     if (!budget_allows(detail::kClientReadReservation)) {
         client.budget_paused = true;
         paused_clients_.push_back(client.token);
@@ -695,49 +814,84 @@ void Runtime::Impl::read_fallback_client(Client& client, Time now) {
     }
     const std::uint64_t token = client.token;
     std::size_t total = 0;
-    while (total < detail::kReadBatch) {
-        const std::size_t room = client.c2b->max_bytes() - client.c2b->bytes();
+    bool fast_blocked = false;
+    const auto batch = fallback_read_batch();
+    while (total < batch) {
+        const std::size_t room = client.fb().c2b->max_bytes() - client.fb().c2b->bytes();
         if (room == 0) {
             stats_.add_backpressure(control::Direction::client_to_server);
             break;
         }
-        const std::size_t limit = std::min(detail::kReadBatch - total, room);
+        const std::size_t limit = std::min(batch - total, room);
         const ssize_t received = ::recv(client.fd.get(), read_buffer_.data(), limit, MSG_DONTWAIT);
         if (received > 0) {
             const auto bytes = static_cast<std::size_t>(received);
             total += bytes;
             touch(client, now);
-            if (!append_fallback_bytes(
-                    client, *client.c2b,
-                    std::span<const std::uint8_t>(read_buffer_).first(bytes))) {
+            std::span<const std::uint8_t> pending(read_buffer_.data(), bytes);
+            if (!client.fb().backend_connecting && client.fb().backend.valid() &&
+                client.fb().c2b->empty()) {
+                const ssize_t sent = ::send(client.fb().backend.get(), pending.data(),
+                                            pending.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
+                if (sent > 0) {
+                    pending = pending.subspan(static_cast<std::size_t>(sent));
+                    if (!pending.empty()) fast_blocked = true;
+                } else if (sent == 0 || errno == EAGAIN || errno == EWOULDBLOCK) {
+                    fast_blocked = true;
+                } else if (errno != EINTR) {
+                    close_client(token);
+                    return;
+                }
+            }
+            if (!pending.empty() && !append_fallback_bytes(client, *client.fb().c2b, pending)) {
                 return;
             }
+            // Short read: the socket is drained. EPOLLIN is level-triggered,
+            // so later bytes or a FIN raise it again; probing on would only
+            // return EAGAIN.
+            if (bytes < limit) break;
         } else if (received == 0) {
             client.read_eof = true;
             client.read_eof_at = now;
+            // Both streams drained: close drops the last epoll watch for free.
+            if (client.fb().backend_eof && client.fb().c2b->empty() &&
+                client.out && client.out->empty()) {
+                close_client(token);
+                return;
+            }
             client.fin_pending = true;
+            track_fallback_drain(client);
             update_fallback_client_interest(client);
             break;
         } else if (errno == EINTR) {
             continue;
         } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            detail::reactor_syscall_telemetry().recv_eagain.add(worker_index_, 1);
             break;
         } else {
             close_client(token);
             return;
         }
     }
-    reaccount(client);
-    update_fallback_client_interest(client);
-    pump_fallback_c2b(client);
+    const bool needs_pump =
+        (!fast_blocked && !client.fb().backend_connecting &&
+         (client.fb().backend_armed & EPOLLOUT) == 0 && !client.fb().c2b->empty()) ||
+        (client.fb().c2b->empty() && client.read_eof && !client.fb().backend_write_shutdown);
+    if (needs_pump) {
+        pump_fallback_c2b(client, now);
+    } else {
+        reaccount(client);
+        update_fallback_client_interest(client);
+        update_fallback_backend_interest(client);
+    }
 }
 
 void Runtime::Impl::read_fallback_backend(Client& client, Time now) {
-    if (client.backend_connecting || client.backend_eof) return;
+    if (client.fb().backend_connecting || client.fb().backend_eof) return;
     if (!client.out) return;
     if (!budget_allows(detail::kClientReadReservation)) {
-        if (!client.backend_budget_paused) {
-            client.backend_budget_paused = true;
+        if (!client.fb().backend_budget_paused) {
+            client.fb().backend_budget_paused = true;
             paused_clients_.push_back(client.token);
         }
         stats_.add_backpressure(control::Direction::server_to_client);
@@ -746,58 +900,88 @@ void Runtime::Impl::read_fallback_backend(Client& client, Time now) {
     }
     const std::uint64_t token = client.token;
     std::size_t total = 0;
-    while (total < detail::kReadBatch) {
+    bool fast_blocked = false;
+    const auto batch = fallback_read_batch();
+    while (total < batch) {
         const std::size_t room = client.out->max_bytes() - client.out->bytes();
         if (room == 0) {
             stats_.add_backpressure(control::Direction::server_to_client);
             break;
         }
-        const std::size_t limit = std::min(detail::kReadBatch - total, room);
-        const ssize_t received = ::recv(client.backend.get(), read_buffer_.data(), limit,
+        const std::size_t limit = std::min(batch - total, room);
+        const ssize_t received = ::recv(client.fb().backend.get(), read_buffer_.data(), limit,
                                         MSG_DONTWAIT);
         if (received > 0) {
             const auto bytes = static_cast<std::size_t>(received);
             total += bytes;
             touch(client, now);
-            if (!append_fallback_bytes(
-                    client, *client.out,
-                    std::span<const std::uint8_t>(read_buffer_).first(bytes))) {
+            std::span<const std::uint8_t> pending(read_buffer_.data(), bytes);
+            if (client.fd.valid() && client.out->empty() && client.chop_left == 0) {
+                const ssize_t sent = ::send(client.fd.get(), pending.data(), pending.size(),
+                                            MSG_NOSIGNAL | MSG_DONTWAIT);
+                if (sent > 0) {
+                    pending = pending.subspan(static_cast<std::size_t>(sent));
+                    if (!pending.empty()) fast_blocked = true;
+                } else if (sent == 0 || errno == EAGAIN || errno == EWOULDBLOCK) {
+                    fast_blocked = true;
+                } else if (errno != EINTR) {
+                    close_client(token);
+                    return;
+                }
+            }
+            if (!pending.empty() && !append_fallback_bytes(client, *client.out, pending)) {
                 return;
             }
+            if (bytes < limit) break;  // drained (see read_fallback_client)
         } else if (received == 0) {
-            client.backend_eof = true;
-            client.backend_fin_pending = true;
+            client.fb().backend_eof = true;
+            if (client.read_eof && client.out->empty() &&
+                client.fb().c2b && client.fb().c2b->empty()) {
+                close_client(token);
+                return;
+            }
+            client.fb().backend_fin_pending = true;
+            track_fallback_drain(client);
             update_fallback_backend_interest(client);
             break;
         } else if (errno == EINTR) {
             continue;
         } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            detail::reactor_syscall_telemetry().recv_eagain.add(worker_index_, 1);
             break;
         } else {
             close_client(token);
             return;
         }
     }
-    reaccount(client);
-    update_fallback_backend_interest(client);
-    pump_fallback_b2c(client);
+    const bool needs_pump =
+        (!fast_blocked && (client.armed & EPOLLOUT) == 0 && !client.out->empty()) ||
+        (client.out->empty() && client.fb().backend_eof && !client.fb().client_write_shutdown);
+    if (needs_pump) {
+        pump_fallback_b2c(client, now);
+    } else {
+        reaccount(client);
+        update_fallback_client_interest(client);
+        update_fallback_backend_interest(client);
+    }
 }
 
-void Runtime::Impl::pump_fallback_c2b(Client& client) {
+void Runtime::Impl::pump_fallback_c2b(Client& client, Time now) {
     const std::uint64_t token = client.token;
-    if (client.backend.valid() && !client.backend_connecting && client.c2b) {
-        while (!client.c2b->empty()) {
-            const auto result = client.c2b->flush_to(client.backend.get(), detail::kWriteBatch);
+    if (client.fb().backend.valid() && !client.fb().backend_connecting && client.fb().c2b) {
+        while (!client.fb().c2b->empty()) {
+            const auto result =
+                client.fb().c2b->flush_to(client.fb().backend.get(), detail::kWriteBatch);
             if (result.status == io::FlushStatus::error) {
                 close_client(token);
                 return;
             }
-            if (result.bytes_written > 0) touch(client, Clock::now());
+            if (result.bytes_written > 0) touch(client, now != Time{} ? now : Clock::now());
             if (result.status != io::FlushStatus::drained) break;
         }
-        if (client.c2b->empty() && client.read_eof && !client.backend_write_shutdown) {
-            ::shutdown(client.backend.get(), SHUT_WR);
-            client.backend_write_shutdown = true;
+        if (client.fb().c2b->empty() && client.read_eof && !client.fb().backend_write_shutdown) {
+            ::shutdown(client.fb().backend.get(), SHUT_WR);
+            client.fb().backend_write_shutdown = true;
         }
     }
     reaccount(client);
@@ -805,7 +989,7 @@ void Runtime::Impl::pump_fallback_c2b(Client& client) {
     update_fallback_backend_interest(client);
 }
 
-void Runtime::Impl::pump_fallback_b2c(Client& client) {
+void Runtime::Impl::pump_fallback_b2c(Client& client, Time now) {
     const std::uint64_t token = client.token;
     if (client.out && client.fd.valid()) {
         while (!client.out->empty()) {
@@ -814,12 +998,12 @@ void Runtime::Impl::pump_fallback_b2c(Client& client) {
                 close_client(token);
                 return;
             }
-            if (result.bytes_written > 0) touch(client, Clock::now());
+            if (result.bytes_written > 0) touch(client, now != Time{} ? now : Clock::now());
             if (result.status != io::FlushStatus::drained) break;
         }
-        if (client.out->empty() && client.backend_eof && !client.client_write_shutdown) {
+        if (client.out->empty() && client.fb().backend_eof && !client.fb().client_write_shutdown) {
             ::shutdown(client.fd.get(), SHUT_WR);
-            client.client_write_shutdown = true;
+            client.fb().client_write_shutdown = true;
         }
     }
     reaccount(client);
@@ -847,12 +1031,13 @@ void Runtime::Impl::handle_fallback_client(Client& client, std::uint32_t events,
     if ((events & EPOLLRDHUP) != 0) {
         client.fin_pending = true;
         client.fin_at = now;
+        track_fallback_drain(client);
         update_fallback_client_interest(client);
     }
     if ((events & EPOLLOUT) != 0) {
-        pump_fallback_b2c(client);
+        pump_fallback_b2c(client, now);
         if (clients_.find(token) == clients_.end()) return;
-        pump_fallback_c2b(client);
+        pump_fallback_c2b(client, now);
     }
 }
 
@@ -862,14 +1047,14 @@ void Runtime::Impl::handle_fallback_backend(Client& client, std::uint32_t events
         close_client(token);
         return;
     }
-    if (client.backend_connecting) {
+    if (client.fb().backend_connecting) {
         if ((events & EPOLLHUP) != 0) {
             close_client(token);
             return;
         }
-        if (client.backend_socks && client.backend_socks->started()) {
+        if (client.fb().backend_socks && client.fb().backend_socks->started()) {
             if ((events & (EPOLLIN | EPOLLRDHUP)) == 0) return;
-            const auto progress = socks_read(client.backend.get(), *client.backend_socks);
+            const auto progress = socks_read(client.fb().backend.get(), *client.fb().backend_socks);
             if (progress == SocksProgress::failed) {
                 close_client(token);
             } else if (progress == SocksProgress::done) {
@@ -889,33 +1074,34 @@ void Runtime::Impl::handle_fallback_backend(Client& client, std::uint32_t events
         // Backend fully closed: keep the client pair only long enough to flush
         // the already-read B2C bytes, then close. This avoids a level-triggered
         // HUP spin and an unbounded retained pair.
-        client.backend_eof = true;
+        client.fb().backend_eof = true;
         close_fallback_backend(client);
+        track_fallback_drain(client);
         client.deadline_kind = Client::DeadlineKind::fallback_idle;
         deadlines_.set(client.token, now + config_.idle_timeout);
-        pump_fallback_b2c(client);
+        pump_fallback_b2c(client, now);
         return;
     }
     if ((events & EPOLLRDHUP) != 0) {
-        client.backend_fin_pending = true;
-        client.backend_fin_at = now;
+        client.fb().backend_fin_pending = true;
+        client.fb().backend_fin_at = now;
+        track_fallback_drain(client);
         update_fallback_backend_interest(client);
     }
-    if ((events & EPOLLOUT) != 0) pump_fallback_c2b(client);
+    if ((events & EPOLLOUT) != 0) pump_fallback_c2b(client, now);
 }
 
 void Runtime::Impl::close_fallback_backend(Client& client) {
-    if (client.backend_token == 0 && !client.backend.valid()) return;
-    deadlines_.erase(client.backend_token);
-    if (client.backend.valid()) {
-        set_interest(client.backend_token, client.backend.get(), client.backend_armed, 0);
-    }
-    remove_target(client.backend_token);
-    client.backend.close();
-    client.backend_token = 0;
-    client.backend_armed = 0;
-    client.backend_connecting = false;
-    client.backend_eof = true;
+    if (client.fb().backend_token == 0 && !client.fb().backend.valid()) return;
+    deadlines_.erase(client.fb().backend_token);
+    // The backend fd is never duplicated. close removes its epoll watch;
+    // remove_target invalidates any event already in the current batch.
+    remove_target(client.fb().backend_token);
+    client.fb().backend.close();
+    client.fb().backend_token = 0;
+    client.fb().backend_armed = 0;
+    client.fb().backend_connecting = false;
+    client.fb().backend_eof = true;
 }
 
 void Runtime::Impl::on_fallback_deadline(Client& client, Time now) {
@@ -929,9 +1115,15 @@ void Runtime::Impl::on_fallback_deadline(Client& client, Time now) {
         close_client(client.token);
     } else {
         const std::uint64_t token =
-            client.backend_token != 0 ? client.backend_token : client.token;
+            client.fb().backend_token != 0 ? client.fb().backend_token : client.token;
         deadlines_.set(token, client.last_activity + idle);
     }
+}
+
+void Runtime::Impl::track_fallback_drain(Client& client) {
+    if (!client.fallback_link || client.fallback_link->fallback_tracked) return;
+    fallback_clients_.push_back(client.token);
+    client.fallback_link->fallback_tracked = true;
 }
 
 void Runtime::Impl::finish_fallback_pairs(Time now) {
@@ -939,34 +1131,49 @@ void Runtime::Impl::finish_fallback_pairs(Time now) {
     std::vector<std::uint64_t>& remaining = fallback_remaining_;
     remaining.clear();
     for (const std::uint64_t token : fallback_clients_) {
-        const auto found = clients_.find(token);
+        auto found = clients_.find(token);
         if (found == clients_.end()) continue;
-        Client& client = *found->second;
-        if (client.phase != Client::Phase::fallback) continue;
-        if (client.fin_pending && !client.read_eof &&
-            now >= client.fin_at + config_.shutdown_timeout) {
+        Client* client = found->second.get();
+        if (client->phase != Client::Phase::fallback) continue;
+        if (client->fin_pending && !client->read_eof &&
+            now >= client->fin_at + config_.shutdown_timeout) {
             stats_.add_backpressure(control::Direction::client_to_server);
             stats_.connection_rejected(control::RejectReason::other);
             close_client(token);
             continue;
         }
-        if (client.backend_fin_pending && !client.backend_eof &&
-            now >= client.backend_fin_at + config_.shutdown_timeout) {
+        if (client->fb().backend_fin_pending && !client->fb().backend_eof &&
+            now >= client->fb().backend_fin_at + config_.shutdown_timeout) {
             stats_.add_backpressure(control::Direction::server_to_client);
             stats_.connection_rejected(control::RejectReason::other);
             close_client(token);
             continue;
         }
-        pump_fallback_c2b(client);
-        if (clients_.find(token) == clients_.end()) continue;
-        pump_fallback_b2c(*clients_.find(token)->second);
-        if (clients_.find(token) == clients_.end()) continue;
-        const bool c2b_empty = !client.c2b || client.c2b->empty();
-        const bool b2c_empty = !client.out || client.out->empty();
-        const bool backend_gone = !client.backend.valid();
+        const bool need_c2b =
+            (client->fb().c2b && !client->fb().c2b->empty()) ||
+            (client->read_eof && !client->fb().backend_write_shutdown);
+        if (need_c2b) {
+            pump_fallback_c2b(*client, now);
+            found = clients_.find(token);
+            if (found == clients_.end()) continue;
+            client = found->second.get();
+        }
+        const bool need_b2c =
+            (client->out && !client->out->empty()) ||
+            (client->fb().backend_eof && !client->fb().client_write_shutdown);
+        if (need_b2c) {
+            pump_fallback_b2c(*client, now);
+            found = clients_.find(token);
+            if (found == clients_.end()) continue;
+            client = found->second.get();
+        }
+        const bool c2b_empty = !client->fb().c2b || client->fb().c2b->empty();
+        const bool b2c_empty = !client->out || client->out->empty();
+        const bool backend_gone = !client->fb().backend.valid();
         const bool done =
-            b2c_empty && ((client.read_eof && client.backend_eof && c2b_empty) || backend_gone);
-        if (done || client.close_requested || (stopping_ && now >= shutdown_deadline_)) {
+            b2c_empty &&
+            ((client->read_eof && client->fb().backend_eof && c2b_empty) || backend_gone);
+        if (done || client->close_requested || (stopping_ && now >= shutdown_deadline_)) {
             close_client(token);
         } else {
             remaining.push_back(token);

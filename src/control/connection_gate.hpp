@@ -34,7 +34,11 @@ class ConnectionGate {
   // Called from evhttp's bufferevent callback after accept().
   bufferevent* create();
 
+  // Read-only admission check: does not disarm or re-arm the deadline.
+  bool is_admitted(evhttp_request* request) const noexcept;
+
   // Returns false when the connection is untracked or over the cap.
+  // Re-arms the per-request deadline for subsequent keep-alive requests.
   bool note_request(evhttp_request* request);
 
   void set_listener(evconnlistener* listener, bool enabled);

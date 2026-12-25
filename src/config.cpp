@@ -1,8 +1,15 @@
 #include "mtdd/config.hpp"
 
 #include <arpa/inet.h>
+#include <fcntl.h>
+#include <sched.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
+#include <charconv>
+#include <cstring>
 #include <fstream>
 #include <nlohmann/json.hpp>
 #include <optional>
@@ -109,16 +116,48 @@ bool valid_domain(const std::string& domain) {
     return false;
 }
 
-bool numeric_ip(const std::string& host) {
-    std::array<unsigned char, 16> address{};
-    return inet_pton(AF_INET, host.c_str(), address.data()) == 1 ||
-           inet_pton(AF_INET6, host.c_str(), address.data()) == 1;
+struct ParsedIp {
+    bool valid{false};
+    std::array<std::uint8_t, 16> bytes{};
+};
+
+bool is_v4_mapped(const std::array<std::uint8_t, 16>& bytes) noexcept {
+    for (std::size_t i = 0; i < 10; ++i) {
+        if (bytes[i] != 0) return false;
+    }
+    return bytes[10] == 0xff && bytes[11] == 0xff;
 }
 
-bool loopback(const std::string& host) {
+ParsedIp parse_ip(const std::string& host) {
+    ParsedIp out;
+    if (host.empty() || host.find('\0') != std::string::npos) return out;
     in_addr v4{};
-    if (inet_pton(AF_INET, host.c_str(), &v4) == 1) return (ntohl(v4.s_addr) >> 24) == 127;
-    return host == "::1";
+    if (inet_pton(AF_INET, host.c_str(), &v4) == 1) {
+        out.valid = true;
+        out.bytes[10] = 0xff;
+        out.bytes[11] = 0xff;
+        std::memcpy(out.bytes.data() + 12, &v4, 4);
+        return out;
+    }
+    in6_addr v6{};
+    if (inet_pton(AF_INET6, host.c_str(), &v6) == 1) {
+        out.valid = true;
+        std::memcpy(out.bytes.data(), v6.s6_addr, 16);
+        return out;
+    }
+    return out;
+}
+
+bool numeric_ip(const std::string& host) { return parse_ip(host).valid; }
+
+bool loopback(const std::string& host) {
+    const auto parsed = parse_ip(host);
+    if (!parsed.valid) return false;
+    if (is_v4_mapped(parsed.bytes)) return parsed.bytes[12] == 127;
+    for (std::size_t i = 0; i < 15; ++i) {
+        if (parsed.bytes[i] != 0) return false;
+    }
+    return parsed.bytes[15] == 1;
 }
 
 bool env_name(const std::string& name) {
@@ -129,6 +168,7 @@ bool env_name(const std::string& name) {
 
 // Same grammar as the control server's allowlist parser: address[/prefix].
 bool network(const std::string& entry) {
+    if (entry.find('\0') != std::string::npos) return false;
     const auto slash = entry.find('/');
     const auto address = entry.substr(0, slash);
     std::array<unsigned char, 16> bytes{};
@@ -237,6 +277,8 @@ std::vector<UpstreamConfig> parse_upstreams(const nlohmann::json& value) {
                 if (!entry.at(key).is_string())
                     throw std::invalid_argument(std::string("socks5 ") + key + " must be a string");
                 *target = entry.at(key).get<std::string>();
+                if (target->find('\0') != std::string::npos)
+                    throw std::invalid_argument(std::string("socks5 ") + key + " must not contain NUL bytes");
             }
             if (upstream.username.size() > 255 || upstream.password.size() > 255 ||
                 upstream.username.empty() != upstream.password.empty())
@@ -280,10 +322,22 @@ std::vector<UpstreamConfig> parse_upstreams(const nlohmann::json& value) {
     return result;
 }
 
-bool wildcard(const std::string& host) { return host == "0.0.0.0" || host == "::"; }
+bool wildcard(const std::string& host) {
+    const auto parsed = parse_ip(host);
+    if (!parsed.valid) return false;
+    if (is_v4_mapped(parsed.bytes)) {
+        return parsed.bytes[12] == 0 && parsed.bytes[13] == 0 && parsed.bytes[14] == 0 && parsed.bytes[15] == 0;
+    }
+    return std::all_of(parsed.bytes.begin(), parsed.bytes.end(), [](std::uint8_t b) { return b == 0; });
+}
 
 bool overlaps(const std::string& a_host, std::uint16_t a_port, const std::string& b_host, std::uint16_t b_port) {
-    return a_port == b_port && (a_host == b_host || wildcard(a_host) || wildcard(b_host));
+    if (a_port != b_port) return false;
+    if (wildcard(a_host) || wildcard(b_host)) return true;
+    const auto a = parse_ip(a_host);
+    const auto b = parse_ip(b_host);
+    if (a.valid && b.valid) return a.bytes == b.bytes;
+    return a_host == b_host;
 }
 
 unsigned hex_digit(char c) {
@@ -384,6 +438,37 @@ std::uint64_t default_global_buffer_bytes(std::uint64_t memory_bytes) {
     return std::clamp<std::uint64_t>(memory_bytes / 4, 64ULL << 20, kMaxGlobalBufferBytes);
 }
 
+std::uint16_t web_node_id_from(std::string_view identity) {
+    // FNV-1a under a label: an application-specific value, never the machine
+    // id itself (which systemd asks to keep private).
+    std::uint32_t hash = 2166136261U;
+    const auto mix = [&hash](std::string_view text) {
+        for (const char c : text) {
+            hash ^= static_cast<unsigned char>(c);
+            hash *= 16777619U;
+        }
+    };
+    mix("mtdd-web-node-id\n");
+    mix(identity);
+    return static_cast<std::uint16_t>(1U + hash % 65535U);
+}
+
+std::uint16_t default_web_node_id(const std::filesystem::path& root) {
+    for (const char* name : {"etc/machine-id", "var/lib/dbus/machine-id"}) {
+        std::ifstream file(root / name);
+        std::string line;
+        if (!file || !std::getline(file, line)) continue;
+        const auto first = line.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos) continue;
+        line = line.substr(first, line.find_last_not_of(" \t\r\n") - first + 1);
+        // systemd's placeholder before the first boot completes.
+        if (line != "uninitialized") return web_node_id_from(line);
+    }
+    std::array<char, 256> host{};
+    if (::gethostname(host.data(), host.size() - 1) == 0 && host[0] != '\0') return web_node_id_from(host.data());
+    return web_node_id_from({});
+}
+
 namespace {
 
 bool web_base_path(const std::string& path) {
@@ -426,10 +511,14 @@ std::vector<std::string> string_list(const nlohmann::json& value, const char* ke
                                     std::to_string(limit) + " strings");
     }
     for (const auto& entry : field) {
-        if (!entry.is_string() || entry.get<std::string>().empty() || entry.get<std::string>().size() > 253) {
+        if (!entry.is_string()) {
             throw std::invalid_argument(std::string("web.") + key + " entries must be non-empty strings");
         }
-        out.push_back(entry.get<std::string>());
+        auto item = entry.get<std::string>();
+        if (item.empty() || item.size() > 253 || item.find('\0') != std::string::npos) {
+            throw std::invalid_argument(std::string("web.") + key + " entries must be non-empty strings");
+        }
+        out.push_back(std::move(item));
     }
     return out;
 }
@@ -441,10 +530,12 @@ void parse_web(const nlohmann::json& value, Config& config, const std::filesyste
     if (!value.is_object()) throw std::invalid_argument("web must be an object");
     const std::set<std::string> allowed{
         "enabled", "listen", "trusted_proxies", "hosts", "base_path", "carrier", "carriers", "http2", "users", "decoy",
-        "token_key_path", "tls_cert_path", "tls_key_path", "long_poll_seconds", "reconnect_grace_seconds", "batch_bytes",
-        "max_sessions", "max_sessions_per_user", "max_streams_per_session", "rotate_kib_min", "rotate_kib_max",
+        "token_key_path", "tls_cert_path", "tls_key_path", "long_poll_seconds", "reconnect_grace_seconds", "idle_grace_seconds",
+        "batch_bytes",
+        "tls_session_tickets",
+        "max_sessions", "queue_high_water_bytes", "max_sessions_per_user", "max_streams_per_session", "rotate_kib_min", "rotate_kib_max",
         "rotate_seconds_min", "rotate_seconds_max", "pad_bucket_max_bytes", "coalesce_ms", "stall_seconds",
-        "stall_rotate_seconds_min", "stall_rotate_seconds_max", "stripes", "stripe_kib_min", "stripe_kib_max",
+        "stall_rotate_seconds_min", "stall_rotate_seconds_max", "stripes", "stripe_kib_min", "stripe_kib_max", "node_id",
         "stripe_resend_ms", "rtc_listen", "rtc_public_ip", "rtc_delay_seconds", "rtc_probe_ms",
         "rtc_standby_seconds", "rtc_retry_seconds", "rtc_return_seconds", "rtc_attempts", "rtc_buffer_kib", "max_rtc_associations",
         "max_rtc_associations_per_user"};
@@ -520,33 +611,53 @@ void parse_web(const nlohmann::json& value, Config& config, const std::filesyste
     if (value.contains("tls_key_path")) web.tls_key_path = resolve(base, text(value, "tls_key_path", ""));
     if (web.tls_cert_path.empty() != web.tls_key_path.empty())
         throw std::invalid_argument("web.tls_cert_path and web.tls_key_path go together");
+    // Only the native TLS front issues tickets; elsewhere the key is inert.
+    web.tls_session_tickets = boolean(value, "tls_session_tickets", true);
     web.long_poll = std::chrono::seconds(number(value, "long_poll_seconds", 25, 5, 60));
     web.reconnect_grace = std::chrono::seconds(number(value, "reconnect_grace_seconds", 120, 10, 3600));
+    web.idle_grace = std::chrono::seconds(number(value, "idle_grace_seconds", 0, 0, 86400));
+    if (web.idle_grace.count() != 0 && web.idle_grace <= web.reconnect_grace)
+        throw std::invalid_argument("web.idle_grace_seconds must be 0 or more than web.reconnect_grace_seconds");
     web.batch_bytes = number(value, "batch_bytes", 2U << 20, 64U * 1024U, 2U << 20);
     web.max_sessions = number(value, "max_sessions", 0, 0, 1000000);
+    web.queue_high_water_bytes = number(value, "queue_high_water_bytes", 0, 0, kMaxGlobalBufferBytes);
     web.max_sessions_per_user = number(value, "max_sessions_per_user", 0, 0, 1000000);
     web.max_streams_per_session = number(value, "max_streams_per_session", 64, 1, 1024);
+    web.node_id = value.contains("node_id") ? static_cast<std::uint16_t>(number(value, "node_id", 1, 1, 65535))
+                                            : default_web_node_id();
     // A range whose max defaults to its min; 0 is off, otherwise at least `floor`.
     const auto range = [&](const char* min_key, const char* max_key, std::uint64_t floor, std::uint64_t ceiling,
+                           std::uint64_t default_min, std::uint64_t default_max,
                            std::uint64_t& min, std::uint64_t& max) {
-        min = number(value, min_key, 0, 0, ceiling);
-        max = number(value, max_key, min, 0, ceiling);
-        if ((min != 0 && min < floor) || (max != 0 && max < floor))
+        const bool has_min = value.contains(min_key);
+        const bool has_max = value.contains(max_key);
+        if (!has_min && !has_max) {
+            min = default_min;
+            max = default_max;
+            return;
+        }
+        if (has_min) {
+            min = number(value, min_key, 0, 0, ceiling);
+            max = has_max ? number(value, max_key, 0, 0, ceiling) : min;
+        } else {
+            max = number(value, max_key, 0, 0, ceiling);
+            min = max == 0 ? 0 : default_min;
+        }
+        if ((min != 0 && min < floor) || (max != 0 && max < floor) || (max != 0 && min < floor))
             throw std::invalid_argument(std::string("web.") + min_key + " and " + max_key + " must be 0 or at least " +
                                         std::to_string(floor));
         if (min > max) throw std::invalid_argument(std::string("web.") + min_key + " must not exceed " + max_key);
     };
-    range("rotate_kib_min", "rotate_kib_max", 64, 16ULL << 20, web.rotate_kib_min, web.rotate_kib_max);
+    range("rotate_kib_min", "rotate_kib_max", 64, 16ULL << 20, 0, 0, web.rotate_kib_min, web.rotate_kib_max);
     std::uint64_t seconds_min = 0, seconds_max = 0;
-    range("rotate_seconds_min", "rotate_seconds_max", 1, 86400, seconds_min, seconds_max);
+    range("rotate_seconds_min", "rotate_seconds_max", 1, 86400, 0, 0, seconds_min, seconds_max);
     web.rotate_seconds_min = std::chrono::seconds(seconds_min);
     web.rotate_seconds_max = std::chrono::seconds(seconds_max);
     web.stall = std::chrono::seconds(number(value, "stall_seconds", 10, 0, 120));
     if (web.stall.count() != 0 && web.stall.count() < 3)
         throw std::invalid_argument("web.stall_seconds must be 0 or 3..120");
     std::uint64_t stall_min = 30, stall_max = 90;
-    if (value.contains("stall_rotate_seconds_min") || value.contains("stall_rotate_seconds_max"))
-        range("stall_rotate_seconds_min", "stall_rotate_seconds_max", 1, 86400, stall_min, stall_max);
+    range("stall_rotate_seconds_min", "stall_rotate_seconds_max", 1, 86400, 30, 90, stall_min, stall_max);
     web.stall_rotate_seconds_min = std::chrono::seconds(stall_min);
     web.stall_rotate_seconds_max = std::chrono::seconds(stall_max);
     web.pad_bucket_max = number(value, "pad_bucket_max_bytes", 0, 0, 16384);
@@ -617,11 +728,13 @@ void parse_web(const nlohmann::json& value, Config& config, const std::filesyste
     if (!web.enabled) return;
     if (web.hosts.empty()) throw std::invalid_argument("web.hosts is required when tls_domain is not set");
     if (web.decoy_port == 0) throw std::invalid_argument("web.decoy is required: the site the WEB hosts serve");
-    for (const std::uint16_t taken : {config.proxy_port, config.control_port, config.metrics_port}) {
-        if (taken != 0 && taken == web.listen_port && loopback(config.proxy_host))
+    for (const auto& [host, port] : {std::pair{&config.proxy_host, config.proxy_port},
+                                     std::pair{&config.control_host, config.control_port},
+                                     std::pair{&config.metrics_host, config.metrics_port}}) {
+        if (port != 0 && overlaps(web.listen_host, web.listen_port, *host, port))
             throw std::invalid_argument("web.listen must not reuse another listener's port");
     }
-    if (web.decoy_port == web.listen_port && web.decoy_host == web.listen_host)
+    if (overlaps(web.decoy_host, web.decoy_port, web.listen_host, web.listen_port))
         throw std::invalid_argument("web.decoy must not point at web.listen");
 }
 
@@ -646,10 +759,9 @@ void parse_own_tls(const nlohmann::json& value, Config& config, const std::files
     if (!value.contains("site") || !split_address(text(value, "site", ""), own.site_host, own.site_port) ||
         own.site_port == 0)
         throw std::invalid_argument("own_tls.site must be IPv4:port or [IPv6]:port of the HTTP site");
-    if (own.site_host == "0.0.0.0" || own.site_host == "::")
+    if (wildcard(own.site_host))
         throw std::invalid_argument("own_tls.site must not be a wildcard address");
-    if (own.site_port == config.proxy_port &&
-        (own.site_host == config.proxy_host || wildcard(config.proxy_host)))
+    if (overlaps(own.site_host, own.site_port, config.proxy_host, config.proxy_port))
         throw std::invalid_argument("own_tls.site must not point at the proxy listener");
 }
 
@@ -659,16 +771,18 @@ Config Config::parse(const nlohmann::json& value, const std::filesystem::path& b
     if (!value.is_object()) throw std::invalid_argument("configuration must be a JSON object");
     const std::set<std::string> allowed{
         "proxy_host", "proxy_port", "public_host", "public_port", "control_host", "control_port", "allow_remote_control",
-        "api_token_env", "tls_domain", "ad_tag", "users_path", "me_config_path", "me_secret_path",
-        "workers", "max_connections", "max_handshakes", "max_frame_bytes", "connection_queue_bytes",
+        "me_stall_reserve", "me_media_spare", "me_output_progress",
+        "api_token_env", "tls_domain", "ad_tag", "users_path", "revoked_secrets_retention_days", "me_config_path", "me_secret_path",
+        "workers", "reactor_backend", "worker_cpus", "accept_steering", "me_wait_limit", "max_connections", "max_handshakes",
+        "max_frame_bytes", "connection_queue_bytes",
         "global_buffer_bytes", "handshake_timeout_seconds", "client_clock_skew_seconds", "idle_timeout_seconds", "shutdown_timeout_seconds",
         "server_hello_delay_min_ms", "server_hello_delay_max_ms", "server_hello_delay_auto",
-        "s2c_padding_max_bytes", "server_hello_chop_bytes", "server_hello_chop_limit_bytes", "server_hello_split", "hello_masking_timeout_ms", "hello_hold_min_ms", "hello_hold_max_ms", "hello_pace_burst", "hello_pace_refill_ms", "hello_pace_wait_max_ms", "relay_max_age_min_seconds",
+        "s2c_padding_max_bytes", "server_hello_chop_bytes", "server_hello_chop_limit_bytes", "server_hello_split", "hello_masking_timeout_ms", "hello_throttle_scan_interval_ms", "hello_hold_min_ms", "hello_hold_max_ms", "hello_pace_burst", "hello_pace_refill_ms", "hello_pace_wait_max_ms", "relay_max_age_min_seconds",
         "relay_max_age_max_seconds", "relay_max_age_idle_seconds", "metadata_refresh_seconds", "fallback_host", "fallback_port", "fallback_proxy_protocol", "masking", "unique_ip_stats_path", "usage_state_path",
         "direct_fallback_enabled", "direct_fallback_dcs", "me_connections_per_dc",
         "me_clients_per_writer", "client_keepalive_seconds", "client_ack_timeout_seconds",
         "media_user_rate_kbps", "media_total_rate_kbps", "device_window_seconds", "watch_ips",
-        "suspects", "fingerprint", "cpu_affinity", "suspect_watch_score", "suspect_ban_score", "suspect_ttl_hours",
+        "suspects", "fingerprint", "ja4", "cpu_affinity", "suspect_watch_score", "suspect_ban_score", "suspect_ttl_hours",
         "api_read_token_env", "control_allow",
         "metrics_host", "metrics_port", "metrics_token_env", "metrics_allow", "unique_ip_min_bytes",
         "proxy_protocol", "proxy_protocol_allow", "upstreams", "masking_scope", "me_nat_ip",
@@ -689,17 +803,15 @@ Config Config::parse(const nlohmann::json& value, const std::filesystem::path& b
     config.public_host = text(value, "public_host", "");
     if (!config.public_host.empty() && (!numeric_ip(config.public_host) && !valid_domain(config.public_host)))
         throw std::invalid_argument("public_host must be an IP address or DNS hostname");
-    if (config.public_host == "0.0.0.0" || config.public_host == "::")
+    if (wildcard(config.public_host))
         throw std::invalid_argument("public_host must not be an unspecified address");
     config.public_port = static_cast<std::uint16_t>(number(value, "public_port", config.proxy_port, 1, 65535));
     config.control_port = static_cast<std::uint16_t>(number(value, "control_port", config.control_port, 1, 65535));
-    if (config.proxy_port == config.control_port &&
-        (config.proxy_host == config.control_host || config.proxy_host == "0.0.0.0" ||
-         config.control_host == "0.0.0.0" || config.proxy_host == "::" || config.control_host == "::"))
+    if (overlaps(config.proxy_host, config.proxy_port, config.control_host, config.control_port))
         throw std::invalid_argument("proxy and control listener endpoints overlap");
     config.fallback_host = text(value, "fallback_host", config.fallback_host);
     if (numeric_ip(config.fallback_host)) {
-        if (config.fallback_host == "0.0.0.0" || config.fallback_host == "::")
+        if (wildcard(config.fallback_host))
             throw std::invalid_argument("fallback_host must not be a wildcard address");
     } else if (!valid_domain(config.fallback_host)) {
         throw std::invalid_argument("fallback_host must be an IP address or a DNS hostname");
@@ -733,6 +845,7 @@ Config Config::parse(const nlohmann::json& value, const std::filesystem::path& b
         throw std::invalid_argument("proxy_protocol requires a non-empty proxy_protocol_allow");
     config.suspects = boolean(value, "suspects", false);
     config.fingerprint = boolean(value, "fingerprint", false);
+    config.ja4 = boolean(value, "ja4", false);
     config.cpu_affinity = boolean(value, "cpu_affinity", true);
     config.suspect_watch_score = static_cast<std::uint32_t>(number(value, "suspect_watch_score", 60, 0, 100));
     config.suspect_ban_score = static_cast<std::uint32_t>(number(value, "suspect_ban_score", 0, 0, 100));
@@ -791,6 +904,8 @@ Config Config::parse(const nlohmann::json& value, const std::filesystem::path& b
             throw std::invalid_argument("ad_tag must not be all zero when set");
     }
     config.users_path = resolve(base, text(value, "users_path", "users.json"));
+    config.revoked_secrets_retention_days = static_cast<std::uint32_t>(
+        number(value, "revoked_secrets_retention_days", 30, 0, 3650));
     if (value.contains("me_config_path")) config.me_config_path = resolve(base, text(value, "me_config_path", ""));
     if (value.contains("me_secret_path")) config.me_secret_path = resolve(base, text(value, "me_secret_path", ""));
     if (config.me_config_path.empty() != config.me_secret_path.empty())
@@ -827,6 +942,28 @@ Config Config::parse(const nlohmann::json& value, const std::filesystem::path& b
             throw std::invalid_argument("usage state must use a separate file");
     }
     config.workers = static_cast<std::uint32_t>(number(value, "workers", 0, 0, 256));
+    const auto backend = text(value, "reactor_backend", "epoll");
+    if (backend == "epoll") config.reactor_backend = ReactorBackend::epoll;
+    else if (backend == "io_uring") config.reactor_backend = ReactorBackend::io_uring;
+    else if (backend == "auto") config.reactor_backend = ReactorBackend::automatic;
+    else throw std::invalid_argument("reactor_backend must be \"epoll\", \"io_uring\" or \"auto\"");
+    // An explicit empty list selects the same automatic placement as omission.
+    if (value.contains("worker_cpus") && value.at("worker_cpus") != "") {
+        config.worker_cpus = text(value, "worker_cpus", "");
+    }
+    (void)config.worker_cpu_ids();
+    const auto steering = text(value, "accept_steering", "hash");
+    if (steering == "hash") config.accept_steering = AcceptSteering::hash;
+    else if (steering == "cpu") config.accept_steering = AcceptSteering::cpu;
+    else if (steering == "numa") config.accept_steering = AcceptSteering::numa;
+    else throw std::invalid_argument("accept_steering must be \"hash\", \"cpu\" or \"numa\"");
+    if (config.accept_steering != AcceptSteering::hash && !config.cpu_affinity)
+        throw std::invalid_argument("accept_steering requires cpu_affinity=true");
+    config.me_wait_limit = static_cast<std::uint32_t>(
+        number(value, "me_wait_limit", config.me_wait_limit, 1, 1000000));
+    config.me_stall_reserve = boolean(value, "me_stall_reserve", false);
+    config.me_media_spare = boolean(value, "me_media_spare", false);
+    config.me_output_progress = boolean(value, "me_output_progress", false);
     config.me_connections_per_dc = static_cast<std::uint32_t>(
         number(value, "me_connections_per_dc", config.me_connections_per_dc, 1, 24));
     // 0 (the default) keeps the per-reactor limit as the only bound.
@@ -898,6 +1035,9 @@ Config Config::parse(const nlohmann::json& value, const std::filesystem::path& b
     }
     config.hello_masking_timeout = std::chrono::milliseconds(
         number(value, "hello_masking_timeout_ms", config.hello_masking_timeout.count(), 0, 60000));
+    config.hello_throttle_scan_interval = std::chrono::milliseconds(
+        number(value, "hello_throttle_scan_interval_ms",
+               config.hello_throttle_scan_interval.count(), 0, 3600000));
     const auto max_hold = static_cast<std::uint64_t>(Config::kMaxHelloHold.count());
     const auto hold_min = number(value, "hello_hold_min_ms", 0, 0, max_hold);
     config.hello_hold_min = std::chrono::milliseconds(hold_min);
@@ -996,15 +1136,29 @@ Config Config::parse(const nlohmann::json& value, const std::filesystem::path& b
 }
 
 Config Config::load(const std::filesystem::path& path) {
-    std::ifstream file(path, std::ios::binary);
-    if (!file) throw std::runtime_error("cannot open configuration file");
+    struct Fd {
+        int value;
+        ~Fd() { if (value >= 0) ::close(value); }
+    } file{::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)};
+    if (file.value < 0) throw std::runtime_error("cannot open configuration file");
+    struct stat info{};
+    if (::fstat(file.value, &info) != 0 || !S_ISREG(info.st_mode))
+        throw std::runtime_error("configuration must be a regular, non-symlink file");
+    if (info.st_size < 0 || static_cast<std::uint64_t>(info.st_size) > max_config_bytes)
+        throw std::invalid_argument("configuration file is too large");
     std::string bytes;
+    bytes.reserve(static_cast<std::size_t>(info.st_size));
     std::array<char, 4096> chunk{};
-    while (file.read(chunk.data(), static_cast<std::streamsize>(chunk.size())) || file.gcount() != 0) {
-        bytes.append(chunk.data(), static_cast<std::size_t>(file.gcount()));
+    while (true) {
+        const ssize_t got = ::read(file.value, chunk.data(), chunk.size());
+        if (got == 0) break;
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            throw std::runtime_error("cannot read configuration file");
+        }
+        bytes.append(chunk.data(), static_cast<std::size_t>(got));
         if (bytes.size() > max_config_bytes) throw std::invalid_argument("configuration file is too large");
     }
-    if (file.bad()) throw std::runtime_error("cannot read configuration file");
     try {
         return parse(nlohmann::json::parse(bytes), std::filesystem::absolute(path).parent_path());
     } catch (const nlohmann::json::exception&) {
@@ -1029,6 +1183,43 @@ ShapingConfig parse_shaping(const nlohmann::json& value, const ShapingConfig& ba
 nlohmann::json shaping_view(const ShapingConfig& shaping) {
     return {{"media_download", shaping_rule_view(shaping.media_download)},
             {"media_upload", shaping_rule_view(shaping.media_upload)}};
+}
+
+std::vector<int> Config::worker_cpu_ids() const {
+    if (worker_cpus.empty()) return {};
+    if (!cpu_affinity || workers == 0)
+        throw std::invalid_argument("worker_cpus requires cpu_affinity=true and explicit workers");
+    const char* cursor = worker_cpus.data();
+    const char* end = cursor + worker_cpus.size();
+    auto read_id = [&]() {
+        int id = 0;
+        const auto result = std::from_chars(cursor, end, id);
+        if (result.ec != std::errc{} || *cursor == '-' || id >= CPU_SETSIZE)
+            throw std::invalid_argument("invalid CPU in worker_cpus");
+        cursor = result.ptr;
+        return id;
+    };
+    std::vector<int> ids;
+    std::array<bool, CPU_SETSIZE> seen{};
+    for (;;) {
+        const int first = read_id();
+        int last = first;
+        if (cursor != end && *cursor == '-') {
+            ++cursor;
+            last = read_id();
+        }
+        if (last < first) throw std::invalid_argument("descending worker_cpus range");
+        for (int id = first; id <= last; ++id) {
+            if (seen[id]) throw std::invalid_argument("duplicate CPU in worker_cpus");
+            seen[id] = true;
+            ids.push_back(id);
+        }
+        if (cursor == end) break;
+        if (*cursor++ != ',') throw std::invalid_argument("invalid worker_cpus separator");
+    }
+    if (ids.size() != workers)
+        throw std::invalid_argument("worker_cpus must contain one CPU per worker");
+    return ids;
 }
 
 nlohmann::json Config::public_view() const {
@@ -1075,6 +1266,7 @@ nlohmann::json Config::public_view() const {
         {"tls_domain", tls_domain},
         {"ad_tag_set", std::any_of(ad_tag.begin(), ad_tag.end(), [](auto b) { return b != 0; })},
         {"users_path", users_path.string()},
+        {"revoked_secrets_retention_days", revoked_secrets_retention_days},
         {"unique_ip_stats_path", unique_ip_stats_path.string()},
         {"usage_state_path", usage_state_path.string()},
         {"unique_ip_min_bytes", unique_ip_min_bytes},
@@ -1083,6 +1275,18 @@ nlohmann::json Config::public_view() const {
         {"me_ipv6", me_ipv6 == MeIpv6::off ? "off" : me_ipv6 == MeIpv6::on ? "on" : "auto"},
         {"me_config_v6_path", me_config_v6_path.string()},
         {"workers", workers},
+        {"reactor_backend", reactor_backend == ReactorBackend::epoll      ? "epoll"
+                            : reactor_backend == ReactorBackend::io_uring ? "io_uring"
+                                                                          : "auto"},
+        {"cpu_affinity", cpu_affinity},
+        {"worker_cpus", worker_cpus},
+        {"accept_steering", accept_steering == AcceptSteering::hash  ? "hash"
+                            : accept_steering == AcceptSteering::cpu ? "cpu"
+                                                                     : "numa"},
+        {"me_wait_limit", me_wait_limit},
+        {"me_stall_reserve", me_stall_reserve},
+        {"me_media_spare", me_media_spare},
+        {"me_output_progress", me_output_progress},
         {"max_connections", max_connections},
         {"me_connections_per_dc", me_connections_per_dc},
         {"me_connections_per_dc_total", me_connections_per_dc_total},
@@ -1103,6 +1307,7 @@ nlohmann::json Config::public_view() const {
                                : server_hello_split == ServerHelloSplit::after_record ? "after_record"
                                                                                       : "off"},
         {"hello_masking_timeout_ms", hello_masking_timeout.count()},
+        {"hello_throttle_scan_interval_ms", hello_throttle_scan_interval.count()},
         {"hello_hold_min_ms", hello_hold_min.count()},
         {"hello_hold_max_ms", hello_hold_max.count()},
         {"hello_pace_burst", hello_pace_burst},
@@ -1147,12 +1352,16 @@ nlohmann::json Config::public_view() const {
           {"token_key_path", web.token_key_path.string()},
           {"tls_cert_path", web.tls_cert_path.string()},
           {"tls_key_path", web.tls_key_path.string()},
+          {"tls_session_tickets", web.tls_session_tickets},
           {"long_poll_seconds", web.long_poll.count()},
           {"reconnect_grace_seconds", web.reconnect_grace.count()},
+          {"idle_grace_seconds", web.idle_grace.count()},
           {"batch_bytes", web.batch_bytes},
           {"max_sessions", web.max_sessions},
+          {"queue_high_water_bytes", web.queue_high_water_bytes},
           {"max_sessions_per_user", web.max_sessions_per_user},
           {"max_streams_per_session", web.max_streams_per_session},
+          {"node_id", web.node_id},
           {"rotate_kib_min", web.rotate_kib_min},
           {"rotate_kib_max", web.rotate_kib_max},
           {"rotate_seconds_min", web.rotate_seconds_min.count()},
@@ -1177,6 +1386,7 @@ nlohmann::json Config::public_view() const {
            {"rtc_buffer_kib", web.rtc_buffer_kib},
            {"max_rtc_associations", web.max_rtc_associations},
            {"max_rtc_associations_per_user", web.max_rtc_associations_per_user}}},
+        {"ja4", ja4},
         {"device_window_seconds", device_window.count()}};
 }
 

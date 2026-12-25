@@ -113,6 +113,10 @@ struct WebLoopDriver {
     std::function<void(std::size_t)> tick;    // every reactor housekeeping tick
     std::function<void(std::size_t)> flush;   // end of every reactor iteration
     std::function<void(std::size_t)> stop;    // the reactor ends: close everything
+    // Bytes loop i holds for its sessions (relay frames for clients, client
+    // data not yet taken), as of its last tick; counted in the reactor's
+    // share of global_buffer_bytes.
+    std::function<std::uint64_t(std::size_t)> queued;
 };
 
 namespace control {
@@ -217,6 +221,10 @@ public:
     /// port.closed() or WebStream::close().
     WebStream* open_web_stream(std::size_t reactor, WebStreamPort& port, io::Endpoint peer,
                                std::string user, WebSecretMode mode);
+    /// On reactor `reactor`'s thread (from its gateway loop): true when its
+    /// share of global_buffer_bytes, WEB queues included, has no room for a
+    /// new WEB session.
+    bool web_budget_full(std::size_t reactor);
     std::vector<std::uint64_t> replay_rejections_per_worker() const;
 
 private:

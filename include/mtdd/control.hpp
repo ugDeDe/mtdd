@@ -220,9 +220,43 @@ struct UserRecord {
   UserPolicy policy;
 };
 
+// Why a secret stopped authenticating. A device that keeps using it is told
+// apart from a guess: its hellos are masked like any failed one, but they do
+// not count toward the failed-probe throttle of its address, and the operator
+// can see who still knocks (/v1/stats/revoked).
+enum class RevokedReason : uint8_t { deleted, rotated, disabled };
+inline constexpr size_t kRevokedReasons = 3;
+const char* to_string(RevokedReason reason) noexcept;
+
+// The secret of a deleted user, or a user's secret before a rotation. Kept in
+// "<users file>.revoked" (see StoreOptions::revoked_retention). A disabled
+// user keeps its record in the users file and needs no entry here.
+struct RevokedSecret {
+  std::string name;
+  std::string secret_hex;  // sensitive, like UserRecord::secret_hex
+  std::string tls_domain;  // the user's own SNI then ("" = the global one)
+  uint8_t modes{0};        // the user's modes then (0 = every server mode)
+  RevokedReason reason{RevokedReason::deleted};
+  uint64_t revision{0};    // store revision of the deletion or rotation
+  int64_t revoked_at{0};   // unix seconds
+
+  bool operator==(const RevokedSecret&) const = default;
+};
+
+// Hellos signed with one revoked secret (Statistics::revoked_attempts).
+struct RevokedAttempts {
+  std::string name;
+  RevokedReason reason{RevokedReason::deleted};
+  uint64_t revision{0};  // RevokedSecret::revision; a disabled user's generation
+  uint64_t attempts{0};
+  int64_t last_at{0};    // unix seconds of the latest one
+};
+
 struct UserSnapshot {
   uint64_t revision{0};
   std::vector<UserRecord> users;  // sorted by name
+  // Deleted users' and rotated secrets, newest revision first.
+  std::vector<RevokedSecret> revoked;
 
   const UserRecord* find(std::string_view name) const noexcept {
     const auto found = std::lower_bound(
@@ -248,6 +282,13 @@ struct StoreOptions {
   // runtime typically waits on a condition variable for its worker loop.
   AckHook ack_hook;
   std::chrono::milliseconds ack_timeout{1000};
+  // Deleted and rotated secrets stay known for this long, newest first and
+  // at most max_revoked of them, in "<users file>.revoked" (owner-only, like
+  // the users file; a missing or unreadable one starts empty). 0 keeps none.
+  std::chrono::seconds revoked_retention{std::chrono::hours(24 * 30)};
+  size_t max_revoked{1024};
+  // Unix seconds for revoked_at and the retention; tests inject a clock.
+  std::function<int64_t()> clock;
 };
 
 struct CreateUserRequest {
@@ -304,6 +345,8 @@ class UserStore {
   UserStore& operator=(const UserStore&) = delete;
 
   std::shared_ptr<const UserSnapshot> snapshot() const noexcept;
+  // Background maintenance only: may write the sidecar, never changes user revision.
+  void expire_revoked();
   const std::string& path() const noexcept;
 
   Result<MutationOutcome> create_user(const CreateUserRequest& request);
@@ -355,8 +398,9 @@ enum class BudgetRefusal : uint8_t {
   client_read,  // a client read was paused (also counted as c2s backpressure)
   accept,       // the listener stopped accepting new connections
   me_dial,      // a new ME connection to Telegram was not opened
+  web_session,  // a new WEB proxy session (or WebRTC channel) was refused
 };
-inline constexpr std::size_t kBudgetRefusalKinds = 3;
+inline constexpr std::size_t kBudgetRefusalKinds = 4;
 
 enum class HandshakeResult { success, failure, timeout, replay };
 
@@ -393,12 +437,48 @@ enum class RelayCloseReason : uint8_t {
   max_age,         // relay_max_age_*: an idle session past its drawn lifetime
 };
 inline constexpr std::size_t kRelayCloseReasons = 12;
+enum class MeLostCause : uint8_t {
+  endpoint_idle,
+  endpoint_deadline,
+  connection_failure,
+  other_retirement,
+  count,
+};
+inline constexpr std::size_t kMeLostCauses = static_cast<std::size_t>(MeLostCause::count);
 enum class Direction { client_to_server, server_to_client };
 enum class BufferState { queued, pending_write, relay };
 enum class MeResult { success, failure, timeout };
+enum class MeEvent : std::size_t {
+  connect_error, connect_timeout, handshake_error, handshake_timeout,
+  peer_eof, socket_error, protocol_error, ping_timeout, deferred_failure,
+  internal_error, wait_full, wait_timeout, clients_lost, count
+};
+inline constexpr std::size_t kMeEventCount = static_cast<std::size_t>(MeEvent::count);
 // Outcome of one RPC_PROXY_ANS received from the signed-DC peer. "received" is
 // counted at the callback, so it stays distinct from delivery to a client.
 enum class MeAnswerResult { received, delivered, dropped_unknown, dropped_other };
+// Only ME answers. A drained relay queue means the socket accepted the bytes.
+enum class MeOutputEvent : uint8_t {
+  burst_entered, burst_drained, budget_rejected, limit_rejected, allocation_rejected, count
+};
+inline constexpr std::size_t kMeOutputEvents = static_cast<std::size_t>(MeOutputEvent::count);
+enum class MeOutputLimitReason : uint8_t {
+  admission_ineligible, rate_paused, answer_too_large, no_progress, staging_headroom,
+  staging_limit, shaping_busy, progress_ineligible, progress_expired, shaping_revision,
+  users_revision, compaction, unspecified, count
+};
+inline constexpr std::size_t kMeOutputLimitReasons =
+    static_cast<std::size_t>(MeOutputLimitReason::count);
+enum class MeOutputExtensionEvent : uint8_t { entered, drained, count };
+inline constexpr std::size_t kMeOutputExtensionEvents =
+    static_cast<std::size_t>(MeOutputExtensionEvent::count);
+enum class UserMeOutputEvent : uint8_t { limit_rejected, rate_paused_rejected, large_write, count };
+inline constexpr std::size_t kUserMeOutputEvents = static_cast<std::size_t>(UserMeOutputEvent::count);
+enum class MeFirstReplyEvent : uint8_t {
+  sampled, skipped, sent, reply_lt_1s, reply_1_to_3s, reply_3_to_7s, reply_ge_7s,
+  censored, preferred_sibling, count
+};
+inline constexpr std::size_t kMeFirstReplyEvents = static_cast<std::size_t>(MeFirstReplyEvent::count);
 // Suspicious-behaviour signals (runtime suspect table, GET /v1/suspects).
 // Order is the wire/metric order; names are stable API strings.
 // Real iOS clients open a burst of connections, send req_pq on each, get
@@ -434,6 +514,7 @@ unsigned suspect_signal_weight(SuspectSignal signal) noexcept;
 enum class ApiRoute {
   health,
   ready,
+  dns_ready,
   status,
   users,
   user,
@@ -458,6 +539,7 @@ enum class ApiRoute {
   pool,
   pool_hll,
   web,
+  stats_revoked,
 };
 enum class ApiMethod { get, post, patch, delete_, other };
 
@@ -492,6 +574,7 @@ struct UserMetricsSnapshot {
   int64_t rate_active_connections{0};
   std::array<int64_t, 2> rate_heavy_connections{};
   std::array<uint64_t, 2> rate_share_bytes_per_sec{};
+  std::array<uint64_t, kUserMeOutputEvents> me_output_events{};
 };
 
 // One media shaping class as published by the runtime (index 0 =
@@ -506,6 +589,7 @@ struct ShapingClassSnapshot {
 };
 
 struct MeDcSnapshot {
+  std::array<uint64_t, kMeLostCauses> relay_closes_by_cause{};  // me_lost only
   bool connected{false};
   // How many reactors currently hold a ready ME connection for this DC. With
   // `workers` > 1 each reactor opens its own pooled ME connection, so this is
@@ -513,6 +597,8 @@ struct MeDcSnapshot {
   // boolean convenience and `connections` is the socket count.
   uint64_t reactors_connected{0};
   uint64_t reconnects_total{0};
+  uint64_t waiting_clients{0};
+  std::array<uint64_t, kMeEventCount> events{};
   uint64_t requests_success{0};
   uint64_t requests_failure{0};
   uint64_t requests_timeout{0};
@@ -526,6 +612,13 @@ struct MeDcSnapshot {
   uint64_t proxy_ans_delivered_total{0};
   uint64_t proxy_ans_dropped_unknown_total{0};
   uint64_t proxy_ans_dropped_other_total{0};
+  // Payload received from Telegram that no client got, by the same reasons.
+  uint64_t proxy_ans_dropped_unknown_bytes{0};
+  uint64_t proxy_ans_dropped_other_bytes{0};
+  std::array<uint64_t, kMeOutputEvents> output_events{};
+  std::array<uint64_t, kMeOutputLimitReasons> output_limit_reasons{};
+  std::array<uint64_t, kMeOutputExtensionEvents> output_extension_events{};
+  std::array<uint64_t, kMeFirstReplyEvents> first_reply_events{};
   bool proxy_ans_seen{false};
   uint64_t last_proxy_ans_age_seconds{0};
   // Inbound RPC control constructors observed per DC. Cumulative gauges: a
@@ -556,6 +649,7 @@ struct MeDcSnapshot {
   uint64_t family_fallbacks_total{0};
   // Keepalive: mean EMA RTT of the ready pool members and lifetime counters.
   uint64_t ping_rtt_us{0};
+  bool ping_rtt_valid{false};
   uint64_t pings_sent_total{0};
   uint64_t pongs_received_total{0};
   uint64_t ping_timeouts_total{0};
@@ -601,10 +695,28 @@ struct MeWorkerSnapshot {
   uint64_t slow_evictions_total{0};
 };
 
+struct DnsReadiness {
+  static constexpr uint64_t max_heartbeat_age_ms = 5000;
+  bool runtime_ready{false};
+  std::size_t workers{0};
+  std::size_t stale_workers{0};
+  std::size_t workers_without_dc{0};
+};
+
+struct ReactorCounters {
+  uint64_t epoll_wait{0};
+  uint64_t epoll_zero_timeout{0};
+  uint64_t epoll_no_progress{0};
+  uint64_t epoll_ctl_errors{0};
+  uint64_t rate_resume_scanned{0};
+  uint64_t rate_paused_clients{0};
+};
+
 // Fixed per-worker diagnostics. `heartbeat_age_ms` is computed by snapshot()
 // from a monotonic timestamp the reactor publishes, so a stalled worker cannot
 // appear current just because the control thread read an old value.
 struct WorkerSnapshot {
+  ReactorCounters loop;
   uint64_t budget_used_bytes{0};
   uint64_t budget_limit_bytes{0};
   uint64_t active_clients{0};
@@ -662,6 +774,10 @@ struct StatisticsSnapshot {
   // ClientHellos from a throttled address (many failed authentications)
   // that were tried against hinted keys only.
   uint64_t hello_throttled_total{0};
+  // ... and those that got every key tried (hello_throttle_scan_interval).
+  uint64_t hello_throttled_scans_total{0};
+  // ClientHellos and dd headers signed with a revoked secret, by reason.
+  std::array<uint64_t, kRevokedReasons> hello_revoked_total{};
   // ClientHello HMAC computations (one per candidate key tried).
   uint64_t hello_hmac_attempts_total{0};
   uint64_t api_requests_total{0};
@@ -672,6 +788,9 @@ struct StatisticsSnapshot {
   std::vector<WorkerSnapshot> workers;
   IpHistorySnapshot unique_ip_history;
   uint64_t ip_history_observation_failures{0};
+  uint64_t quota_checkpoint_failures{0};
+  uint64_t metadata_refresh_failures{0};
+  uint64_t metadata_ipv6_failures{0};
 };
 
 // Connection-lifetime handle. All operations are lock-free atomics; workers may
@@ -694,9 +813,11 @@ class SharedRateBucket {
   int64_t resume_at(uint64_t rate, uint64_t tolerance_bytes, int64_t now_ns) const noexcept;
   // Gives back `bytes` charged earlier (an unused advance charge).
   void refund(uint64_t bytes, uint64_t rate) noexcept;
+  void refund(uint64_t bytes, uint64_t rate, int64_t now_ns) noexcept;
 
  private:
   std::atomic<int64_t> tat_{0};
+  std::atomic<int64_t> last_now_ns_{0};
 };
 
 class UserMetrics {
@@ -710,6 +831,10 @@ class UserMetrics {
   // Also adds `bytes` to the quota counter, so every payload call site is
   // quota-accounted without a second call.
   void add_payload(Direction direction, uint64_t bytes) noexcept;
+  // Record each queue rejection once, choosing the paused outcome when
+  // applicable. Snapshots include paused rejections in the limit total.
+  void add_me_output(UserMeOutputEvent event) noexcept;
+  std::array<uint64_t, kUserMeOutputEvents> me_output_events() const noexcept;
 
   // Quota counter (c2s + s2c payload). Not reset by connection churn.
   uint64_t quota_used_bytes() const noexcept;
@@ -719,6 +844,8 @@ class UserMetrics {
   // Zeroes the counter and records the wall-clock reset time (unix seconds).
   void reset_quota() noexcept;
   int64_t quota_reset_at() const noexcept;
+  // Atomic (quota_used_bytes, quota_reset_at) pair without torn reads across reset_quota().
+  std::pair<uint64_t, int64_t> quota_state() const noexcept;
 
   // Connections of this user that moved payload in the last second, summed
   // over reactors: all of them (for the user's own rate limits) and those in
@@ -757,8 +884,11 @@ class UserMetrics {
 
   uint64_t active_connections() const noexcept;
   void set_active_unique_ips(uint64_t value) noexcept;
+  void add_active_unique_ips(int64_t delta) noexcept;
+  bool try_reserve_unique_ip(uint32_t limit) noexcept;
   uint64_t active_unique_ips() const noexcept;
   void set_qualified_unique_ips(uint64_t value) noexcept;
+  void add_qualified_unique_ips(int64_t delta) noexcept;
   uint64_t qualified_unique_ips() const noexcept;
   void set_devices(uint64_t recent, uint64_t connected) noexcept;
   uint64_t devices() const noexcept;
@@ -772,14 +902,18 @@ class UserMetrics {
   std::atomic<uint64_t> qualified_ips_{0};
   std::atomic<uint64_t> devices_{0};
   std::atomic<uint64_t> devices_connected_{0};
+  std::array<std::atomic<uint64_t>, kUserMeOutputEvents> me_output_events_{};
   // Own cache line: payload flushes from every reactor serving the user write
   // here, and must not invalidate the connection/IP gauges above (nor the
   // rate buckets below).
   alignas(64) std::atomic<uint64_t> payload_c2s_{0};
   std::atomic<uint64_t> payload_s2c_{0};
-  // Quota usage is (c2s + s2c) - quota_base_: the hot path pays only the
-  // existing per-direction counter, and reset/restore just move the base.
-  std::atomic<int64_t> quota_base_{0};
+  // Quota usage is (c2s + s2c) - quota_sub_ + quota_add_ (unsigned, saturating).
+  // The hot path only increments payload_c2s_/payload_s2c_; reset/restore move
+  // the base under quota_seq_ (seqlock) so (used, reset_at) never tear.
+  std::atomic<uint64_t> quota_seq_{0};
+  std::atomic<uint64_t> quota_sub_{0};
+  std::atomic<uint64_t> quota_add_{0};
   std::atomic<int64_t> quota_reset_at_{0};
   // Own cache line: active counts are written by every reactor serving the
   // user whenever a limited connection becomes active or idle.
@@ -878,6 +1012,9 @@ class Statistics {
   void set_ready(bool ready) noexcept;
   void set_ready(std::size_t worker, bool ready) noexcept;
   bool ready() const noexcept;
+  std::optional<DnsReadiness> dns_readiness(std::optional<std::string_view> dc) const noexcept;
+  void quota_checkpoint_failed() noexcept;
+  void set_metadata_failures(uint64_t refresh, uint64_t ipv6) noexcept;
   void set_build_info(std::string version);
 
   // Per-user device list (max_devices accounting), provided by the runtime.
@@ -900,6 +1037,7 @@ class Statistics {
     uint64_t bridge_pages{0};       // bridge pages served (authentic capability)
     uint64_t sessions_created{0};
     uint64_t sessions_live{0};
+    uint64_t queue_bytes{0};
     uint64_t sessions_websocket{0}; // live sessions carried by a WebSocket
     uint64_t streams_live{0};
     uint64_t stream_refused{0};     // OPENs the core or a limit refused
@@ -937,15 +1075,39 @@ class Statistics {
         std::vector<uint64_t> bounds;
         std::vector<uint64_t> counts;  // bounds.size() + 1, not cumulative
         uint64_t sum{0};
+        std::string label{"reason"};  // the label's name; `reason` holds its value
     };
     std::vector<Histogram> rtc_histograms;
     uint64_t stalled{0};            // carrier sockets dropped as frozen
     uint64_t stripe_sockets{0};     // WebSockets that joined a striped session
     uint64_t stripe_retired{0};     // striped sockets closed at their volume limit
     uint64_t stripe_frozen{0};      // striped sockets left with an unacked batch
+    // Idle phase (web.idle_grace_seconds): shells held now, sessions that
+    // became one, returns by carrier and shell ends by reason.
+    uint64_t shells_live{0};
+    uint64_t shells_entered{0};
+    std::vector<std::pair<std::string, uint64_t>> shell_returns, shell_ends;
     // (reason, count): why sessions ended and why a 404 was local.
     std::vector<std::pair<std::string, uint64_t>> session_ends;
+    std::vector<std::pair<std::string, uint64_t>> ws_errors;
+    std::vector<std::pair<std::string, uint64_t>> session_gone;
     std::vector<std::pair<std::string, uint64_t>> local_404_reasons;
+    // The same gone requests by origin ("local"/"foreign") and tombstone
+    // ("found"/"unknown"); resumes by carrier and the bridge's reason.
+    struct GoneCount {
+        std::string request, origin, tombstone;
+        uint64_t count{0};
+    };
+    std::vector<GoneCount> session_gone_origin;
+    struct ResumeCount {
+        std::string carrier, why;
+        uint64_t count{0};
+    };
+    std::vector<ResumeCount> resumes;
+    // Session, WebSocket and resume histograms (mtdd_web_session_seconds,
+    // ..._ws_carrier_seconds, ..._resume_gap_seconds, ..._resume_silence_seconds,
+    // ..._session_gone_age_seconds), shaped as rtc_histograms.
+    std::vector<Histogram> histograms;
   };
   using WebLister = std::function<WebStats()>;
   void set_web_lister(WebLister lister);
@@ -998,11 +1160,17 @@ class Statistics {
   Ja4Table& ja4() noexcept;
   const Ja4Table& ja4() const noexcept;
 
+  // Reactor-owned descriptor count, read only by the Prometheus exporter.
+  void set_client_extra_fd_counter(std::function<uint64_t()> counter);
+
   // Global connection counters.
   void connection_accepted() noexcept;
+  void connection_accepted(std::size_t worker) noexcept;
   void connection_closed() noexcept;
+  void connection_closed(std::size_t worker) noexcept;
   void connection_rejected(RejectReason reason) noexcept;
   void handshake(HandshakeResult result) noexcept;
+  void handshake(std::size_t worker, HandshakeResult result) noexcept;
   void web_tls(WebTlsResult result) noexcept;
   void own_tls(WebTlsResult result) noexcept;
   // A valid-secret ClientHello outside the timestamp window. `skew_seconds` is
@@ -1014,8 +1182,18 @@ class Statistics {
   void hello_paced(bool dropped) noexcept;
   // A ClientHello from a throttled address (see hello_throttled_total).
   void hello_throttled() noexcept;
+  // A throttled address got every key tried once more.
+  void hello_throttled_scan() noexcept;
+  // A ClientHello or dd header signed with a revoked secret of `name`.
+  void hello_revoked(RevokedReason reason, std::string_view name, uint64_t revision,
+                     int64_t now_unix) noexcept;
+  // Per revoked secret that was used, the latest attempt first. At most
+  // kMaxRevokedAttempts secrets are tracked; the least recent goes first.
+  static constexpr size_t kMaxRevokedAttempts = 4096;
+  std::vector<RevokedAttempts> revoked_attempts() const;
   // `count` HMACs were computed to authenticate one ClientHello.
   void hello_hmac_attempts(uint64_t count) noexcept;
+  void hello_hmac_attempts(std::size_t worker, uint64_t count) noexcept;
   // A live replay-cache entry was evicted to admit a new handshake.
   void replay_cache_evicted() noexcept;
 
@@ -1023,11 +1201,15 @@ class Statistics {
   // contract or once max_tracked_users is reached. Callers keep the shared
   // handle for the connection lifetime.
   std::shared_ptr<UserMetrics> user(std::string_view name);
+  // Read-only lookup: never creates an entry in the tracked-users map.
+  std::shared_ptr<UserMetrics> find_user(std::string_view name) const noexcept;
   void forget_user(std::string_view name) noexcept;
 
   void set_active_unique_ips(uint64_t value) noexcept;
+  void add_active_unique_ips(int64_t delta) noexcept;
   // Online IPs past the byte threshold; see Config::unique_ip_min_bytes.
   void set_qualified_unique_ips(uint64_t value) noexcept;
+  void add_qualified_unique_ips(int64_t delta) noexcept;
   void set_unique_ip_min_bytes(uint64_t value) noexcept;
 
   // Startup-only, once, before the reactor/control threads run. An empty path
@@ -1056,6 +1238,8 @@ class Statistics {
   void add_backpressure(Direction direction) noexcept;
   void budget_refusal(BudgetRefusal kind) noexcept;
   void relay_closed(RelayCloseReason reason) noexcept;
+  void relay_closed(std::size_t worker, RelayCloseReason reason) noexcept;
+  void relay_closed_me_lost(int dc, MeLostCause cause) noexcept;
   // Media shaping held a client (one count per throttle episode).
   // A media connection paused by its rate share: download (s2c) or upload.
   void media_throttled() noexcept;
@@ -1077,6 +1261,7 @@ class Statistics {
   // Stamps the reactor's liveness with the current monotonic clock. snapshot()
   // derives the age, so the value cannot go stale simply by being re-read.
   void set_worker_heartbeat(std::size_t worker) noexcept;
+  void set_reactor_counters(std::size_t worker, const ReactorCounters& loop) noexcept;
   // Test seam / explicit timestamp form of the same monotonic nanosecond value.
   void set_worker_heartbeat_at(std::size_t worker, uint64_t monotonic_ns) noexcept;
   // Housekeeping lateness vs. the scheduled 150 ms deadline (milliseconds).
@@ -1090,6 +1275,7 @@ class Statistics {
   void me_connected(int dc, bool connected) noexcept;
   void me_connected(std::size_t worker, int dc, bool connected) noexcept;
   void me_reconnect(int dc) noexcept;
+  void me_event(int dc, MeEvent event, uint64_t amount = 1) noexcept;
   void me_request(int dc, MeResult result) noexcept;
   // Per-reactor variants: the cumulative request counter is accumulated in the
   // reactor's fixed statistics slot (worker % 256) so independent reactors do
@@ -1103,6 +1289,14 @@ class Statistics {
   // RPC_PROXY_ANS, never per payload byte.
   void me_answer(int dc, MeAnswerResult result) noexcept;
   void me_answer(std::size_t worker, int dc, MeAnswerResult result) noexcept;
+  // A dropped answer of `bytes` payload: counts the answer and its bytes.
+  void me_answer_dropped(std::size_t worker, int dc, MeAnswerResult result, uint64_t bytes) noexcept;
+  void me_output(std::size_t worker, int dc, MeOutputEvent event) noexcept;
+  // Records one reason for a limit rejection. The legacy event uses unspecified.
+  void me_output_limit_rejected(std::size_t worker, int dc, MeOutputLimitReason reason) noexcept;
+  void me_output_extension(std::size_t worker, int dc, MeOutputExtensionEvent event) noexcept;
+  void me_first_reply(std::size_t worker, int dc, MeFirstReplyEvent event,
+                      uint64_t count = 1) noexcept;
   // Inbound control-constructor counts for one signed DC. Absolute values
   // (gauges) accumulated by the reactor across replacements: a replaced
   // connection folds its counters into the DC base, so the series never moves
@@ -1142,7 +1336,7 @@ class Statistics {
   // so `connections` is the process-wide ME socket count for the DC.
   void me_pool(int dc, uint64_t connections, uint64_t ready) noexcept;
   void me_pool(std::size_t worker, int dc, uint64_t connections,
-               uint64_t ready) noexcept;
+               uint64_t ready, uint64_t waiting = 0) noexcept;
   // One reactor's ME budget/read diagnostics for one signed DC. Same fixed
   // label set and `values` shape as MeWorkerSnapshot; never summed with peers.
   void me_worker(std::size_t worker, int dc,
@@ -1166,6 +1360,7 @@ class Statistics {
   void me_ping_pong(int dc, uint64_t rtt_us) noexcept;
   void me_ping_rtt(int dc, uint64_t rtt_us) noexcept;
   void me_ping_rtt(std::size_t worker, int dc, uint64_t rtt_us) noexcept;
+  void clear_me_ping_rtt(std::size_t worker, int dc) noexcept;
   // Liveness windows that expired without PONG but were rescued by inbound
   // traffic, i.e. the peer is alive but ignores/delays RPC_PING.
   void me_ping_stall(int dc) noexcept;
@@ -1174,6 +1369,23 @@ class Statistics {
   void me_ping_timeout(int dc) noexcept;
   void me_pending_buffer_bytes(uint64_t bytes) noexcept;
   void me_pending_buffer_bytes(std::size_t worker, uint64_t bytes) noexcept;
+
+  struct BasicSnapshot {
+    std::string build_version;
+    uint64_t uptime_seconds{0};
+    bool ready{false};
+  };
+  struct MeSnapshot {
+    uint64_t me_pending_buffer_bytes{0};
+    std::map<std::string, MeDcSnapshot> me_dcs;
+  };
+
+  BasicSnapshot basic_snapshot() const;
+  MeSnapshot me_snapshot() const;
+  UserMetricsSnapshot user_snapshot(std::string_view name) const noexcept;
+  std::map<std::string, std::pair<uint64_t, int64_t>> quota_snapshot() const;
+  // Same as snapshot() without copying per-user entries (for /v1/status).
+  StatisticsSnapshot status_snapshot() const;
 
   StatisticsSnapshot snapshot() const;
   std::string prometheus_text() const;
@@ -1258,6 +1470,9 @@ struct HttpOptions {
   // persisted. Without both hooks the route answers 404.
   std::function<std::string()> shaping_view_hook;
   std::function<std::string(const std::optional<std::string>&)> shaping_update_hook;
+  // api role, optional: dynamic config JSON provider for GET /v1/config (e.g.
+  // updated after SIGHUP reload). When unset, static config_json is served.
+  std::function<std::string()> config_view_hook;
 };
 
 class ControlServer {

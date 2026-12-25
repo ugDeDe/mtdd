@@ -14,6 +14,7 @@
 #include <memory>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -156,6 +157,51 @@ int main(int argc, char** argv) {
           });
         };
         report(mode == 0 ? "ctr" : mode == 1 ? "cbc_enc" : "cbc_dec", size, old_run, new_run);
+      }
+    }
+    // Requests waiting for several ME connections: "old" encrypts one stream
+    // after the other, "new" side by side. Times are for all streams together.
+    for (const std::size_t streams : {2u, 4u, 8u, 16u}) {
+      for (const std::size_t size : {256u, 4096u, 65536u}) {
+        std::vector<crypto::AesCbc> ciphers;
+        for (std::size_t i = 0; i < streams; ++i) ciphers.emplace_back(key, iv);
+        std::vector<Bytes> data(streams, Bytes(size, 0x5a));
+        const auto encrypt = [&](bool together) {
+          return [&, together](auto n) {
+            return measure(size, n, [&](auto) {
+              std::array<crypto::AesCbc::Job, 16> jobs;
+              for (std::size_t i = 0; i < streams; ++i) {
+                if (together) jobs[i] = {&ciphers[i], data[i]};
+                else ciphers[i].encrypt(data[i]);
+              }
+              if (together) crypto::AesCbc::encrypt_many(std::span(jobs).first(streams));
+              return data[0].back();
+            });
+          };
+        };
+        report(("cbc_enc_streams_" + std::to_string(streams)).c_str(), size, encrypt(false), encrypt(true));
+      }
+    }
+    // The secret behind a ClientHello, for a client whose address is new: "old"
+    // tries the keys one by one, "new" several at a time.
+    std::vector<crypto::HmacSha256Key> owned;
+    std::vector<const crypto::HmacSha256Key*> keys;
+    owned.reserve(100);
+    for (std::uint8_t i = 0; i < 100; ++i) {
+      keys.push_back(&owned.emplace_back(std::array<std::uint8_t, 16>{i, 1}));
+    }
+    for (const std::size_t users : {3u, 10u, 100u}) {
+      for (const std::size_t size : {517u, 1800u}) {
+        const auto search = [&](std::size_t lanes) {
+          return [&, lanes](auto n) {
+            return measure(size, n, [&](auto data) {
+              constexpr std::array<std::uint8_t, 28> nobody{};
+              std::array<std::uint8_t, 32> mac;
+              return crypto::find_hmac_key(std::span(keys).first(users), data, {}, {}, nobody, mac, lanes);
+            });
+          };
+        };
+        report(("hello_search_" + std::to_string(users)).c_str(), size, search(1), search(0));
       }
     }
     std::cout << "observable_checksum=" << sink << '\n';

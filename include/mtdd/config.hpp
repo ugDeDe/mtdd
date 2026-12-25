@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <nlohmann/json_fwd.hpp>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace mtdd {
@@ -106,6 +107,12 @@ struct WebConfig {
     std::string decoy_host{"127.0.0.1"};
     std::uint16_t decoy_port{0};
     std::filesystem::path token_key_path;
+    // This node in a cluster behind one balancer, 1..65535: every token
+    // carries it, so with one token key on all nodes a node tells a token
+    // of another node (a client the balancer moved) from one of its own.
+    // Default: derived from the machine id (default_web_node_id()); 0 only
+    // in a configuration that was not loaded (tokens then carry none).
+    std::uint16_t node_id{0};
     // Native TLS front (stage 4): mtdd ends TLS for the WEB hosts itself with
     // this certificate (PEM chain, key) and moves the session into kernel
     // TLS. Empty = the TLS front (Caddy) behind masking does it. Reloaded when
@@ -113,12 +120,20 @@ struct WebConfig {
     // that and keeps masking.
     std::filesystem::path tls_cert_path;
     std::filesystem::path tls_key_path;
+    // TLS 1.3 session tickets at the native TLS front: a reconnecting client
+    // resumes without the certificate chain. Keys live in memory only.
+    bool tls_session_tickets{true};
     std::chrono::seconds long_poll{25};
     std::chrono::seconds reconnect_grace{120};
+    // A resumable (v2, single carrier) session still without a carrier after
+    // reconnect_grace lets its streams and buffers go and waits as a small
+    // shell until this long after the loss; 0 = off (the session ends).
+    std::chrono::seconds idle_grace{0};
     std::size_t batch_bytes{2U << 20};
     // 0 = no limit (the default: one shared secret may serve tens of
     // thousands of people; memory and max_connections bound the rest).
     std::size_t max_sessions{0};
+    std::uint64_t queue_high_water_bytes{0};  // soft admission threshold across all WEB loops
     std::size_t max_sessions_per_user{0};
     std::size_t max_streams_per_session{64};
     // WebSocket rotation (carrier v2): the bridge replaces its WebSocket with
@@ -186,6 +201,14 @@ nlohmann::json shaping_view(const ShapingConfig& shaping);
 inline constexpr std::uint64_t kMaxShapingRateKbps = 100'000'000;
 inline constexpr std::uint64_t kMinShapingBurstKib = 16;
 inline constexpr std::uint64_t kMaxShapingBurstKib = 1024 * 1024;
+
+enum class ReactorBackend { epoll, io_uring, automatic };
+
+// Which reactor's listener takes a new connection. hash: the kernel's choice by
+// address and port. cpu: the reactor pinned nearest to the CPU that handled the
+// SYN (that CPU, its SMT sibling, its L3 cache, its NUMA node). numa: any
+// reactor of that CPU's NUMA node.
+enum class AcceptSteering { hash, cpu, numa };
 
 struct Config {
     std::string proxy_host{"127.0.0.1"};
@@ -258,6 +281,10 @@ struct Config {
     // (or, through SOCKS5, the address the proxy reports).
     std::string me_nat_ip;
     std::filesystem::path users_path;
+    // Deleted users' secrets and secrets replaced by a rotation are kept this
+    // long ("<users_path>.revoked"): a device still using one is a former
+    // user, not a guess, and does not throttle its address. 0 = keep none.
+    std::uint32_t revoked_secrets_retention_days{30};
     std::filesystem::path unique_ip_stats_path; // optional private HLL checkpoints
     std::filesystem::path usage_state_path;     // optional private per-user quota counters
     // Payload bytes (c2s + s2c) one connection must transfer before its IP
@@ -278,14 +305,25 @@ struct Config {
     // me_config_path set and this empty, no IPv6 list is used.
     std::filesystem::path me_config_v6_path;
     std::uint32_t workers{0};
+    // Startup only. "auto" tries io_uring and falls back to epoll on setup failure.
+    ReactorBackend reactor_backend{ReactorBackend::epoll};
     // Zero means unlimited; set a positive value to enforce a global cap.
     std::uint32_t max_connections{0};
-    // Maximum active ME connections per signed DC and reactor, range 1..24.
-    // Pin reactor i to the i-th CPU of the process affinity mask when there
-    // are no more reactors than CPUs. With RFS the kernel then processes each
+    // Pin reactors within the process affinity mask, preferring separate
+    // cores before SMT siblings. With RFS the kernel then processes each
     // connection's packets on the CPU of the reactor that owns it, and
     // reactors keep their caches instead of migrating.
     bool cpu_affinity{true};
+    std::string worker_cpus;
+    std::vector<int> worker_cpu_ids() const;
+    // Startup only, needs pinned reactors. Off by default: with packets arriving
+    // on few CPUs (one RX queue), "cpu" would load few reactors.
+    AcceptSteering accept_steering{AcceptSteering::hash};
+    std::uint32_t me_wait_limit{128}; // per unready writer
+    bool me_stall_reserve{false};
+    bool me_media_spare{false};
+    bool me_output_progress{false};
+    // Maximum active ME connections per signed DC and reactor, range 1..24.
     std::uint32_t me_connections_per_dc{16};
     // Process-wide ME writers per signed DC across all reactors, 1..1024;
     // 0 = no process-wide cap. Each reactor's first writer of a DC (and of a
@@ -355,6 +393,12 @@ struct Config {
     // Telegram sends its ClientHello right after connect. 0 = off (wait
     // handshake_timeout, then close); at or above handshake_timeout = off.
     std::chrono::milliseconds hello_masking_timeout{5000};
+    // An address with many failed ClientHellos is throttled: its hellos are
+    // tried against the keys of the users last seen from it and its prefix
+    // only. Once per this interval such an address still gets every key
+    // tried, so a user new to a shared (CGNAT) address is let in on a retry
+    // instead of locked out. 0 = never.
+    std::chrono::milliseconds hello_throttle_scan_interval{1000};
     // Pause in the middle of the ClientHello (TCP flow control). The listener
     // gets the smallest receive buffer the kernel allows, so the SYN-ACK
     // offers a ~1.1 KB window and the first ClientHello bytes fill it: the
@@ -419,6 +463,10 @@ struct Config {
     // a getsockopt and a parse per connection; without it platforms are
     // "Undefined".
     bool fingerprint{false};
+    // Process-wide JA4 ClientHello fingerprint table (GET /v1/ja4, mtdd_ja4_*).
+    // Off by default: avoids computing and tracking JA4 fingerprints on every
+    // handshake when not needed.
+    bool ja4{false};
     // Suspicious-behaviour detection (GET /v1/suspects, mtdd-ctl suspects).
     // Off by default. Addresses at or above suspect_watch_score get the
     // watch_ips log automatically (0 = never). At or above suspect_ban_score
@@ -457,4 +505,12 @@ std::uint64_t detect_memory_limit_bytes(const std::filesystem::path& root = "/")
 // `memory_bytes`, clamped to 64 MiB..kMaxGlobalBufferBytes; 256 MiB when the
 // memory size is unknown (0).
 std::uint64_t default_global_buffer_bytes(std::uint64_t memory_bytes);
+
+// Default web.node_id: a stable hash (1..65535) of the machine id
+// (`root`/etc/machine-id, else `root`/var/lib/dbus/machine-id), else of the
+// host name. Nodes cloned from one image can share a machine id: give each
+// its own web.node_id then.
+std::uint16_t default_web_node_id(const std::filesystem::path& root = "/");
+// The hash itself, never 0.
+std::uint16_t web_node_id_from(std::string_view identity);
 } // namespace mtdd

@@ -14,21 +14,30 @@ EofDrainTelemetry& eof_drain_telemetry() noexcept {
     return telemetry;
 }
 
+ReactorSyscallTelemetry& reactor_syscall_telemetry() noexcept {
+    static ReactorSyscallTelemetry telemetry;
+    return telemetry;
+}
+
 } // namespace detail
 
 void Runtime::Impl::defer_close(std::uint64_t token) {
     const auto found = clients_.find(token);
     if (found == clients_.end()) return;
-    found->second->close_requested = true;
-    if (found->second->deferred) return;
-    found->second->deferred = true;
+    Client& client = *found->second;
+    client.close_requested = true;
+    if (client.deferred) return;
+    if (client.me && client.first_reply_slot < detail::kMeFirstReplySlots) {
+        finish_me_first_reply(*client.me, client, Time{});
+    }
+    client.deferred = true;
     deferred_closes_.push_back(token);
 }
 
 void Runtime::Impl::defer_close_conn(const detail::ConnId& id) {
     const auto found = clients_by_conn_.find(id);
-    if (found == clients_by_conn_.end()) return;
-    defer_close(found->second);
+    if (found == clients_by_conn_.end() || found->second == nullptr) return;
+    defer_close(found->second->token);
 }
 
 void Runtime::Impl::latch_fin_pending(Client& client, Time now) {
@@ -96,7 +105,7 @@ void Runtime::Impl::finish_eof_clients(Time now, bool force) {
             // metadata (retained_bytes) for every retained EOF client.
             if (client_wants_write(*client)) {
                 telemetry.output_pumps.fetch_add(1, std::memory_order_relaxed);
-                pump_client_out(*client);
+                pump_client_out(*client, now);
                 found = clients_.find(token);
                 telemetry.map_lookups.fetch_add(1, std::memory_order_relaxed);
                 if (found == clients_.end()) continue;
@@ -111,11 +120,11 @@ void Runtime::Impl::finish_eof_clients(Time now, bool force) {
             // client EPOLLOUT being dispatched. Re-evaluate the Direct mask even
             // when no DC FIN is pending, otherwise a half-closed client can keep
             // the DC read side disarmed forever (idle_timeout).
-            if (client->route == Client::Route::direct && client->direct_token != 0) {
+            if (client->route == Client::Route::direct && client->direct_view().token != 0) {
                 update_direct_interest(*client);
             }
             const bool direct_pending = client->route == Client::Route::direct &&
-                                        client->direct_out && !client->direct_out->empty();
+                                        client->direct_backlog();
             if (direct_pending) {
                 detail::direct_drain_telemetry().pumps.fetch_add(1, std::memory_order_relaxed);
             }
@@ -133,18 +142,19 @@ void Runtime::Impl::finish_eof_clients(Time now, bool force) {
             // read_eof_at + shutdown_timeout expiry below remains the bound, so
             // this is not an indefinite half-close wait.
             const bool direct_open =
-                client->route == Client::Route::direct && client->direct_fd.valid() &&
-                !client->direct_eof;
+                client->route == Client::Route::direct && client->direct_view().fd.valid() &&
+                !client->direct_view().eof;
             const bool drained = client->c2s.empty() && !client_wants_write(*client) &&
-                                 !client->awaiting_reply && !direct_open &&
-                                 (!client->direct_out || client->direct_out->empty());
+                                 !client->ring_send_pending && !client->awaiting_reply && !direct_open &&
+                                 !client->direct_backlog();
             // Nothing left to deliver except a hoped-for ME reply: the peer has
             // closed its side, so wait only a short grace instead of the full
             // shutdown_timeout. Each such client holds a socket in CLOSE_WAIT
             // and a conn id on the shared ME writer.
             const bool reply_only = client->awaiting_reply && client->c2s.empty() &&
-                                    !client_wants_write(*client) && !direct_open &&
-                                    (!client->direct_out || client->direct_out->empty());
+                                    !client_wants_write(*client) &&
+                                    !client->ring_send_pending && !direct_open &&
+                                    !client->direct_backlog();
             const Time expiry =
                 client->read_eof_at + (reply_only ? std::min<std::chrono::nanoseconds>(
                                                         detail::kEofReplyGrace,
@@ -206,26 +216,28 @@ void Runtime::Impl::finish_eof_clients(Time now, bool force) {
 
 void Runtime::Impl::process_deferred() {
     if (!deferred_closes_.empty()) {
-        auto pending = std::move(deferred_closes_);
-        deferred_closes_.clear();
-        for (const std::uint64_t token : pending) {
-            const auto found = clients_.find(token);
-            if (found == clients_.end()) continue;
-            found->second->deferred = false;
+        deferred_close_batch_.clear();
+        deferred_close_batch_.swap(deferred_closes_);
+        for (const std::uint64_t token : deferred_close_batch_) {
+            Client* client = find_client(token);
+            if (client == nullptr) continue;
+            client->deferred = false;
             close_client(token);
         }
+        deferred_close_batch_.clear();
     }
     if (!deferred_me_failures_.empty()) {
-        auto failures = std::move(deferred_me_failures_);
-        deferred_me_failures_.clear();
+        deferred_me_batch_.clear();
+        deferred_me_batch_.swap(deferred_me_failures_);
         const Time now = Clock::now();
-        for (const std::uint64_t token : failures) {
-            const auto found = me_by_token_.find(token);
-            if (found == me_by_token_.end() || found->second == nullptr) continue;
-            MeConn& me = *found->second;
+        for (const std::uint64_t token : deferred_me_batch_) {
+            MeConn* me_ptr = find_me(token);
+            if (me_ptr == nullptr) continue;
+            MeConn& me = *me_ptr;
             me.failure_deferred = false;
-            fail_me(me, now);
+            fail_me(me, now, control::MeEvent::deferred_failure);
         }
+        deferred_me_batch_.clear();
     }
 }
 

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <span>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
@@ -13,7 +14,9 @@ namespace mtdd::test {
 // Test-only identity/time. The hello is independently sealed with Python hmac.
 inline constexpr std::int64_t kFakeTlsNow = 1600000000;
 
-inline protocol::FakeTlsConnection ready_fake_tls() {
+// Optionally prepare the first application bytes using the already advanced
+// fixture encoder, so callers exercise the same receive path as a real peer.
+inline protocol::FakeTlsConnection ready_fake_tls(std::span<std::uint8_t> first_message = {}) {
     using Bytes = std::vector<std::uint8_t>;
     std::array<std::uint8_t, 16> secret{};
     for (std::size_t i = 0; i < secret.size(); ++i) secret[i] = static_cast<std::uint8_t>(i);
@@ -58,6 +61,7 @@ inline protocol::FakeTlsConnection ready_fake_tls() {
         connection.state() != protocol::FakeTlsConnection::State::Ready) {
         throw std::runtime_error("test FakeTLS obfuscation failed");
     }
+    if (!first_message.empty()) encryptor.apply(first_message);
     return connection;
 }
 

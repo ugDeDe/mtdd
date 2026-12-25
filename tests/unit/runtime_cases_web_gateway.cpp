@@ -1,10 +1,13 @@
 #include "../support/runtime_fixture.hpp"
 #include "../support/h2_client.hpp"
+#include "../../src/web/send_buffer.hpp"
 
 #include "mtdd/web.hpp"
 #include "mtdd/web_gateway.hpp"
 
 #include <poll.h>
+#include <sys/epoll.h>
+#include <sys/resource.h>
 
 #include <regex>
 
@@ -221,11 +224,13 @@ struct Harness {
     Daemon daemon;
     std::unique_ptr<mtdd::web::Gateway> gateway;
 
-    explicit Harness(const std::function<void(mtdd::WebConfig&)>& tweak = {}, std::size_t loops = 1)
-        : daemon(1, true, [loops](mtdd::Config& config) {
+    explicit Harness(const std::function<void(mtdd::WebConfig&)>& tweak = {}, std::size_t loops = 1,
+                     std::size_t global_buffer_bytes = 0)
+        : daemon(1, true, [loops, global_buffer_bytes](mtdd::Config& config) {
               config.direct_fallback_enabled = true;
               config.direct_fallback_dcs = {2};
               config.workers = static_cast<std::uint32_t>(loops);  // one gateway loop per reactor
+              if (global_buffer_bytes != 0) config.global_buffer_bytes = global_buffer_bytes;
           }) {
         EXPECT_TRUE(daemon.services.add_user("alice", std::string(kSecretHex)));
         EXPECT_TRUE(wait_for([&] { return daemon.services.metadata->snapshot() != nullptr; }, 3s));
@@ -289,6 +294,123 @@ TEST(WebGateway, BridgePageForAnAuthenticCapabilityOnly) {
     EXPECT_NE(html.find("TelegramWebProxy"), std::string::npos);
     EXPECT_EQ(h.site.accepted(), 0U);
     EXPECT_EQ(h.gateway->counters().bridge_pages, 1U);
+}
+
+TEST(WebGateway, MissingClientWatchIsRestoredForPartialWrite) {
+    Daemon daemon(1, true);
+    ASSERT_TRUE(daemon.services.add_user("alice", std::string(kSecretHex)));
+    auto config = daemon.services.config;
+    config.web.enabled = true;
+    config.web.listen_port = 0;
+    config.web.hosts = {kHost};
+    config.web.token_key_path = daemon.services.dir.path() / "web-token.key";
+
+    int sockets[2];
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sockets), 0);
+    mtdd::io::UniqueFd server(sockets[0]), client(sockets[1]);
+    const int small = 1024;
+    ASSERT_EQ(::setsockopt(server.get(), SOL_SOCKET, SO_SNDBUF, &small, sizeof(small)), 0);
+
+    // Drive the loop synchronously. Bootstrap generation runs after EPOLLIN
+    // dispatch but before the partial response needs EPOLLOUT.
+    int epoll_fd = -1;
+    bool removed = false;
+    mtdd::web::GatewayDeps deps;
+    deps.loops = 1;
+    deps.users = daemon.services.store.get();
+    deps.random = [&](std::span<std::uint8_t> bytes) {
+        std::fill(bytes.begin(), bytes.end(), 1);
+        if (epoll_fd >= 0 && !removed) {
+            removed = ::epoll_ctl(epoll_fd, EPOLL_CTL_DEL, sockets[0], nullptr) == 0;
+        }
+    };
+    mtdd::web::Gateway gateway(config, std::move(deps));
+    const auto driver = gateway.driver();
+    epoll_fd = driver.fd(0);
+    gateway.adopt(std::move(server), {"127.0.0.1", 443}, false);
+    driver.ready(0);
+    ASSERT_TRUE(send_all(client.get(), text_of(std::string("GET /?bridge=") + kCapPlain +
+                                               " HTTP/1.1\r\nHost: " + kHost + "\r\n\r\n")));
+    driver.ready(0);
+    driver.flush(0);
+    ASSERT_TRUE(removed);
+    std::array<char, 65536> chunk{};
+    ASSERT_GT(::recv(client.get(), chunk.data(), chunk.size(), 0), 0);
+    driver.ready(0);
+    EXPECT_GT(::recv(client.get(), chunk.data(), chunk.size(), 0), 0);
+    driver.stop(0);
+}
+
+TEST(WebGateway, PartialWritesKeepOnlyABoundedSentPrefix) {
+    Bytes bytes(4096, 0);
+    std::size_t offset = 0;
+    for (unsigned i = 1; i <= 256; ++i) {
+        bytes.insert(bytes.end(), 128, static_cast<std::uint8_t>(i));
+        offset += 128;
+        mtdd::web::detail::compact_sent(bytes, offset);
+        ASSERT_EQ(bytes.size() - offset, 4096U);
+        EXPECT_LT(offset, 4096U);
+        EXPECT_EQ(bytes[offset], static_cast<std::uint8_t>(i > 31 ? i - 31 : 0));
+        if (i == 1) {
+            EXPECT_EQ(offset, 128U);
+        }
+    }
+}
+
+TEST(WebGateway, DecoyResponseFinStillAllowsUploadUntilClientFin) {
+    auto listener = mtdd::io::listen_tcp("127.0.0.1", 0);
+    ASSERT_TRUE(listener.ok());
+    const auto local = mtdd::io::local_endpoint(listener.fd.get());
+    ASSERT_TRUE(local);
+    Harness h([&](mtdd::WebConfig& web) { web.decoy_port = local->port; });
+    mtdd::io::UniqueFd client(connect_loopback(h.gateway->port()));
+    ASSERT_TRUE(client.valid());
+    ASSERT_TRUE(send_all(client.get(), text_of("POST / HTTP/1.1\r\nHost: proxy.example.com\r\nContent-Length: 4\r\n\r\n")));
+    pollfd ready{listener.fd.get(), POLLIN, 0};
+    ASSERT_EQ(::poll(&ready, 1, 3000), 1);
+    mtdd::io::UniqueFd site(::accept(listener.fd.get(), nullptr, nullptr));
+    ASSERT_TRUE(site.valid());
+    const auto head = text_of("POST / HTTP/1.1\r\nHost: proxy.example.com\r\nContent-Length: 4\r\nConnection: close\r\n\r\n");
+    Bytes received(head.size());
+    ASSERT_TRUE(recv_exact(site.get(), received.data(), received.size(), 3000));
+    ASSERT_EQ(received, head);
+    ASSERT_EQ(::shutdown(site.get(), SHUT_WR), 0);
+    const auto eof = [](int fd) {
+        pollfd pfd{fd, POLLIN, 0};
+        char byte{};
+        return ::poll(&pfd, 1, 3000) == 1 && ::recv(fd, &byte, 1, 0) == 0;
+    };
+    ASSERT_TRUE(eof(client.get()));
+    ASSERT_TRUE(send_all(client.get(), text_of("tail")));
+    ASSERT_EQ(::shutdown(client.get(), SHUT_WR), 0);
+    received.resize(4);
+    ASSERT_TRUE(recv_exact(site.get(), received.data(), received.size(), 3000));
+    EXPECT_EQ(received, text_of("tail"));
+    EXPECT_TRUE(eof(site.get()));
+}
+
+TEST(WebGateway, RequestSplitAcrossShortReadsIsStillServed) {
+    // read_conn stops after a short read instead of probing for EAGAIN; the
+    // level-triggered socket must still deliver the bytes that arrive later.
+    Harness h;
+    const int fd = connect_loopback(h.gateway->port());
+    ASSERT_GE(fd, 0);
+    const std::string request = std::string("GET /about.html HTTP/1.1\r\nHost: ") + kHost +
+                                "\r\nAccept: */*\r\n\r\n";
+    const std::size_t cuts[] = {7, 23, request.size() - 3};
+    std::size_t sent = 0;
+    for (const std::size_t cut : cuts) {
+        ASSERT_TRUE(send_all(fd, text_of(std::string_view(request).substr(sent, cut - sent))));
+        sent = cut;
+        std::this_thread::sleep_for(30ms);
+    }
+    ASSERT_TRUE(send_all(fd, text_of(std::string_view(request).substr(sent))));
+    const std::string expected = std::string("GET /about.html HTTP/1.1\r\nHost: ") + kHost +
+                                 "\r\nAccept: */*\r\nConnection: close\r\n\r\n";
+    Bytes echoed(expected.size());
+    ASSERT_TRUE(recv_exact(fd, echoed.data(), echoed.size(), 3000));
+    EXPECT_EQ(std::string(echoed.begin(), echoed.end()), expected);
+    ::close(fd);
 }
 
 TEST(WebGateway, EverythingElseGoesToTheSiteVerbatim) {
@@ -557,6 +679,7 @@ TEST(WebGateway, WebSocketCarrierRelaysAStreamAndEndsWithTheSocket) {
     const auto counters = h.gateway->counters();
     EXPECT_EQ(counters.session_ends[static_cast<std::size_t>(mtdd::web::SessionEnd::ws_closed)], 1U);
     EXPECT_EQ(counters.misses[static_cast<std::size_t>(mtdd::web::Miss::session_gone)], 1U);
+    EXPECT_EQ(counters.session_gone[static_cast<std::size_t>(mtdd::web::GoneRequest::up)], 1U);
 }
 
 namespace {
@@ -1122,6 +1245,7 @@ TEST(WebGateway, WebSocketV2SessionReturnsFromHttps) {
     ASSERT_TRUE(send_all(front.fd(), up_wire(1, batch2)));
     ASSERT_TRUE(read_response(front.fd(), late, front.carry()));
     EXPECT_EQ(late.status, 404);
+    EXPECT_FALSE(late.headers.contains("x-session-gone"));
     const Bytes third(300, 0x21);
     ASSERT_TRUE(send_all(back_fd, ws_client_frame(0x2, v2_batch(3, last_seq, frame_bytes(FrameType::data, 5,
                                                                                          stream.next_bytes(third))))));
@@ -1321,6 +1445,49 @@ TEST(WebGateway, WebSocketV2RotationWithAStaleAckKeepsTheSession) {
     ::close(fd);
 }
 
+TEST(WebGateway, IdleHttpsTakeoverDoesNotInheritWebSocketError) {
+    Harness h([](mtdd::WebConfig& web) { web.reconnect_grace = 1s; });
+    Front front(h.gateway->port());
+    Response created;
+    const auto token = h.create(front, h.bridge(front), created);
+    ASSERT_FALSE(token.empty());
+    Bytes carry;
+    mtdd::io::UniqueFd fd(open_v2(h.gateway->port(), token, 0, carry));
+    ASSERT_TRUE(fd.valid());
+    Response up;
+    ASSERT_TRUE(front.request("POST", "/api/v1/up",
+                              {{"Authorization", "Bearer " + token}, {"X-Carrier", "v2.1"},
+                               {"Content-Type", "application/octet-stream"}},
+                              v2_framed({v2_batch(1, 0, frame_bytes(FrameType::open, 5))}), up));
+    ASSERT_EQ(up.status, 200);
+    ASSERT_EQ(h.gateway->counters().https_resumes, 1U);
+    ASSERT_TRUE(wait_for([&] {
+        return h.gateway->counters().session_ends[static_cast<std::size_t>(
+                   mtdd::web::SessionEnd::https_idle)] == 1;
+    }, 5000ms));
+    EXPECT_EQ(h.gateway->counters().session_ends[static_cast<std::size_t>(
+                  mtdd::web::SessionEnd::ws_error)], 0U);
+}
+
+TEST(WebGateway, AbortedWebSocketCountsOneTerminalReset) {
+    Harness h([](mtdd::WebConfig& web) { web.reconnect_grace = 1s; });
+    Front front(h.gateway->port());
+    Response created;
+    const auto token = h.create(front, h.bridge(front), created);
+    Bytes carry;
+    mtdd::io::UniqueFd fd(open_v2(h.gateway->port(), token, 0, carry));
+    ASSERT_TRUE(fd.valid());
+    const linger abortive{1, 0};
+    ASSERT_EQ(::setsockopt(fd.get(), SOL_SOCKET, SO_LINGER, &abortive, sizeof(abortive)), 0);
+    fd.close();
+    ASSERT_TRUE(wait_for([&] {
+        return h.gateway->counters().session_ends[static_cast<std::size_t>(
+                   mtdd::web::SessionEnd::ws_error)] == 1;
+    }, 5000ms));
+    const auto counters = h.gateway->counters();
+    EXPECT_EQ(counters.ws_errors[static_cast<std::size_t>(mtdd::web::WsError::reset)], 1U);
+}
+
 TEST(WebGateway, WebSocketV2SessionEndsWhenNoSocketReturns) {
     Harness h([](mtdd::WebConfig& web) { web.reconnect_grace = 1s; });
     Front front(h.gateway->port());
@@ -1351,6 +1518,13 @@ TEST(WebGateway, WebSocketV2SessionEndsWhenNoSocketReturns) {
     EXPECT_EQ(payload, (Bytes{0x11, 0x34}));
     ::close(gone);
     EXPECT_EQ(h.gateway->counters().misses[static_cast<std::size_t>(mtdd::web::Miss::session_gone)], 1U);
+    EXPECT_EQ(h.gateway->counters().session_gone[static_cast<std::size_t>(
+                  mtdd::web::GoneRequest::ws_4404)], 1U);
+    Response expired;
+    ASSERT_TRUE(front.request("POST", "/api/v1/down", {{"Authorization", "Bearer " + token},
+                              {"X-Carrier", "v2.1"}, {"X-Down-Ack", "0"}}, {}, expired));
+    EXPECT_EQ(expired.status, 404);
+    EXPECT_EQ(expired.headers["x-session-gone"], "1");
     // An older bridge (no "tproxy-gone") gets the plain 404: a 101 would
     // look like a working socket to it and it would retry at once.
     int status = 0;
@@ -1683,7 +1857,7 @@ void run_bridge_under_node(const std::string& carrier, const std::string& bounda
     if (scenario == "resume") {
         EXPECT_EQ(h.gateway->counters().ws_resumes, 1U);
     }
-    if (scenario.starts_with("https-after-ws")) {
+    if (scenario.starts_with("https-after-ws") || scenario == "lost-first-upgrade") {
         EXPECT_EQ(h.gateway->counters().ws_resumes, 0U);
         EXPECT_EQ(h.gateway->counters().https_resumes, 1U);
     }
@@ -1730,6 +1904,32 @@ TEST(WebGateway, FallbackWebRtcWaitsWhileTheWebSocketWorks) {
 
 TEST(WebGateway, FallbackWebRtcIsOfferedAfterAFrozenWebSocket) {
     run_bridge_under_node("websocket", "webview", "rtc-fallback-freeze");
+}
+
+TEST(WebGateway, FragmentedWebSocketPayloadDefersRtcAdmission) {
+    Harness h([](mtdd::WebConfig& web) {
+        web.rtc_listen = {{"127.0.0.1", 0}};
+        web.rtc_public_ip = "127.0.0.1";
+        web.queue_high_water_bytes = 512;
+    });
+    Front front(h.gateway->port());
+    Response created;
+    const auto token = h.create(front, h.bridge(front), created);
+    ASSERT_FALSE(token.empty());
+    Bytes carry;
+    mtdd::io::UniqueFd ws(open_v2(h.gateway->port(), token, 0, carry));
+    ASSERT_TRUE(ws);
+    auto fragment = ws_client_frame(0x2, Bytes(512, 0x11));
+    fragment.front() = 0x02;  // FIN clear: WsReader owns the incomplete message.
+    ASSERT_TRUE(send_all(ws.get(), fragment));
+    ASSERT_TRUE(wait_for([&] { return h.gateway->counters().queue_bytes >= 512; }, 3s));
+    Response busy;
+    ASSERT_TRUE(front.request("POST", "/api/v1/rtc", {{"Authorization", "Bearer " + token},
+                              {"Content-Type", "application/sdp"}}, text_of("offer"), busy));
+    EXPECT_EQ(busy.status, 429);
+    EXPECT_EQ(busy.headers["retry-after"], "1");
+    ws.close();
+    EXPECT_TRUE(wait_for([&] { return h.gateway->counters().queue_bytes == 0; }, 3s));
 }
 
 TEST(WebGateway, WebRtcOfferRequiresAV2WebSocketAndRateLimitsRetries) {
@@ -1950,6 +2150,110 @@ TEST(WebGateway, WebRtcBridgeGoesFromHttpsToAChannelInDesktopIframe) {
     EXPECT_EQ(told, 1U) << "X-Rtc-End is counted once";
     EXPECT_EQ(sum(counters.rtc_bridge_ends[7]), 0U) << "a reason the server does not know";
 }
+
+namespace {
+
+struct IdleRtcRun {
+    bool ready{false};
+    std::string output;
+    double cpu_seconds{0};          // whole process, over the window
+    std::uint64_t visits{0};        // channel visits by the tick, over the window
+    mtdd::web::GatewayCounters at_end;  // before the channels close
+};
+
+// Opens `channels` WebRTC carriers (tools/bench_rtc_idle.py), lets them
+// settle, then measures `window` of silence.
+IdleRtcRun run_idle_rtc(const char* python, std::size_t channels, std::chrono::seconds window,
+                        const std::function<void(mtdd::WebConfig&)>& tweak = {}) {
+    Harness h([&](mtdd::WebConfig& web) {
+        web.rtc_listen = {{"127.0.0.1", 0}};
+        web.rtc_public_ip = "127.0.0.1";
+        web.rtc_standby = 0s;
+        web.long_poll = 25s;
+        web.max_rtc_associations = channels + 16;
+        web.max_rtc_associations_per_user = channels + 16;
+        if (tweak) tweak(web);
+    }, 2);
+    IdleRtcRun run;
+    std::string tokens;
+    for (std::size_t i = 0; i < channels; ++i) {
+        Front front(h.gateway->port());
+        Response created;
+        const auto token = h.create(front, h.bridge(front), created);
+        if (token.empty()) return run;
+        tokens += token + "\n";
+    }
+    const auto file = h.daemon.services.dir.path() / "tokens.txt";
+    std::ofstream(file) << tokens;
+    const auto script = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path() / "tools" /
+                        "bench_rtc_idle.py";
+    constexpr auto kSettle = 2s;
+    const std::string command = std::string("\"") + python + "\" \"" + script.string() + "\" " +
+                                std::to_string(h.gateway->port()) + " " + file.string() + " " +
+                                std::to_string((kSettle + window).count() + 4) + " 2>&1";
+    FILE* pipe = ::popen(command.c_str(), "r");
+    if (pipe == nullptr) return run;
+    std::array<char, 512> line{};
+    while (std::fgets(line.data(), static_cast<int>(line.size()), pipe)) {
+        run.output += line.data();
+        if (std::string_view(line.data()).starts_with("READY")) {
+            run.ready = true;
+            break;
+        }
+    }
+    const auto cpu = [] {
+        rusage usage{};
+        ::getrusage(RUSAGE_SELF, &usage);
+        return static_cast<double>(usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) +
+               static_cast<double>(usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1e6;
+    };
+    if (run.ready) {
+        std::this_thread::sleep_for(kSettle);
+        const double start = cpu();
+        const auto visits = h.gateway->counters().rtc_visits;
+        std::this_thread::sleep_for(window);
+        run.cpu_seconds = cpu() - start;
+        run.at_end = h.gateway->counters();
+        run.visits = run.at_end.rtc_visits - visits;
+    }
+    while (std::fgets(line.data(), static_cast<int>(line.size()), pipe)) run.output += line.data();
+    ::pclose(pipe);
+    return run;
+}
+
+}  // namespace
+
+// A silent channel is not visited at every 20 ms tick, yet its keepalive
+// ACKs (web.long_poll) and SCTP heartbeats keep it alive.
+TEST(WebGateway, WebRtcIdleChannelsAreNotVisitedEveryTick) {
+    const char* python = std::getenv("MTDD_WEBRTC_TEST_PYTHON");
+    if (!python || !*python) GTEST_SKIP() << "set MTDD_WEBRTC_TEST_PYTHON to a Python with aiortc and aiohttp";
+    const auto run = run_idle_rtc(python, 4, 5s, [](mtdd::WebConfig& web) { web.long_poll = 2s; });
+    ASSERT_TRUE(run.ready) << run.output;
+    EXPECT_EQ(run.at_end.sessions_webrtc, 4U);
+    EXPECT_EQ(sum(run.at_end.rtc_ends), 0U);
+    EXPECT_EQ(sum(run.at_end.rtc_setup_failures), 0U);
+    // Every tick would be 4 channels * 50/s * 5 s = 1000 visits.
+    EXPECT_LT(run.visits, 200U) << "idle channels visited " << run.visits << " times in 5 s";
+}
+
+// Manual benchmark: the gateway's CPU while many WebRTC channels stay silent
+// (tools/bench_rtc_idle.py). MTDD_WEBRTC_BENCH_CHANNELS sets the count.
+TEST(WebGateway, BenchRtcIdleChannels) {
+    const char* python = std::getenv("MTDD_WEBRTC_BENCH_PYTHON");
+    if (!python || !*python) GTEST_SKIP() << "set MTDD_WEBRTC_BENCH_PYTHON to a Python with aiortc and aiohttp";
+    const char* count_env = std::getenv("MTDD_WEBRTC_BENCH_CHANNELS");
+    const std::size_t channels = count_env ? std::strtoull(count_env, nullptr, 10) : 200;
+    constexpr auto kWindow = 18s;
+    const auto run = run_idle_rtc(python, channels, kWindow);
+    ASSERT_TRUE(run.ready) << run.output;
+    std::printf("rtc idle: %zu channels (%llu live), process CPU %.3f s over %lld s = %.2f ms/s, %.0f visits/s\n",
+                channels, static_cast<unsigned long long>(run.at_end.sessions_webrtc), run.cpu_seconds,
+                static_cast<long long>(kWindow.count()), run.cpu_seconds * 1000.0 / static_cast<double>(kWindow.count()),
+                static_cast<double>(run.visits) / static_cast<double>(kWindow.count()));
+    EXPECT_EQ(run.at_end.sessions_webrtc, channels);
+    EXPECT_EQ(sum(run.at_end.rtc_ends), 0U);
+}
 #endif
 
 TEST(WebGateway, BridgeScriptRunsEndToEndOverHttps) { run_bridge_under_node("https"); }
@@ -1958,6 +2262,10 @@ TEST(WebGateway, BridgeScriptPadsAndCoalesces) { run_bridge_under_node("websocke
 
 TEST(WebGateway, BridgeScriptGoesOnOverHttpsWhenWebSocketsFail) {
     run_bridge_under_node("websocket", "webview", "https-after-ws");
+}
+
+TEST(WebGateway, BridgeScriptRecoversWhenTheFirstUpgradeResponseIsLost) {
+    run_bridge_under_node("websocket", "webview", "lost-first-upgrade");
 }
 
 TEST(WebGateway, BridgeScriptGoesOnOverHttpsWhenFailedSocketsReportOnlyAnError) {
@@ -2004,8 +2312,150 @@ TEST(WebGateway, StallNeedsBackoffWithoutAcksForTheWholePeriod) {
     }
 }
 
+TEST(WebGateway, StallCheckSettlesOnlyWithNothingInFlightOrQueued) {
+    using mtdd::web::TcpProgress;
+    const std::chrono::steady_clock::time_point none{};
+    const auto t0 = std::chrono::steady_clock::now();
+    EXPECT_TRUE(mtdd::web::stall_settled(TcpProgress{0, 5000, 0, 0, true}, none));
+    // Data unacknowledged or not yet sent, a backoff, a running stall clock,
+    // or a kernel that cannot say what is queued: keep checking.
+    EXPECT_FALSE(mtdd::web::stall_settled(TcpProgress{0, 5000, 1, 0, true}, none));
+    EXPECT_FALSE(mtdd::web::stall_settled(TcpProgress{0, 5000, 0, 10, true}, none));
+    EXPECT_FALSE(mtdd::web::stall_settled(TcpProgress{1, 5000, 0, 0, true}, none));
+    EXPECT_FALSE(mtdd::web::stall_settled(TcpProgress{0, 5000, 0, 0, true}, t0));
+    EXPECT_FALSE(mtdd::web::stall_settled(TcpProgress{0, 5000, 0, 0, false}, none));
+}
+
+// An idle carrier socket whose bytes were all acknowledged is read once by
+// the 1 Hz stall check, then skipped until the gateway writes to it again.
+TEST(WebGateway, StallCheckSkipsSettledSocketsUntilTheNextWrite) {
+    Harness h([](mtdd::WebConfig& web) { web.stall = 30s; });
+    Front front(h.gateway->port());
+    const auto bootstrap = h.bridge(front);
+    ASSERT_FALSE(bootstrap.empty());
+    Response created;
+    const auto token = h.create(front, bootstrap, created);
+    ASSERT_FALSE(token.empty());
+    const int fd = connect_loopback(h.gateway->port());
+    ASSERT_GE(fd, 0);
+    const std::string upgrade = std::string("GET /api/v1/ws HTTP/1.1\r\nHost: ") + kHost +
+                                "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
+                                "Sec-WebSocket-Protocol: tproxy-v1." + token + "\r\n\r\n";
+    ASSERT_TRUE(send_all(fd, text_of(upgrade)));
+    Bytes carry;
+    Response switched;
+    ASSERT_TRUE(read_response(fd, switched, carry));
+    ASSERT_EQ(switched.status, 101);
+    // Two sockets (the front's and the WebSocket), idle: a first read each,
+    // then none. Without the skip it is two per second.
+    ASSERT_TRUE(wait_for([&] { return h.gateway->counters().stall_probes >= 2; }, 3000ms));
+    std::this_thread::sleep_for(500ms);
+    const auto settled = h.gateway->counters().stall_probes;
+    std::this_thread::sleep_for(3200ms);
+    EXPECT_EQ(h.gateway->counters().stall_probes, settled);
+
+    // A write unsettles the socket: the next check reads it again.
+    StreamCrypto stream(2);
+    const Bytes payload(100, 0x6b);
+    Bytes batch = frame_bytes(FrameType::open, 5);
+    append(batch, frame_bytes(FrameType::data, 5, stream.first_bytes(payload)));
+    ASSERT_TRUE(send_all(fd, ws_client_frame(0x2, batch)));
+    std::uint8_t opcode = 0;
+    Bytes message;
+    ASSERT_TRUE(read_ws_frame(fd, carry, opcode, message));
+    EXPECT_TRUE(wait_for([&] { return h.gateway->counters().stall_probes > settled; }, 2500ms));
+    EXPECT_EQ(h.gateway->counters().stalled, 0U);
+    ::close(fd);
+}
+
 TEST(WebGateway, BridgeScriptServesTheLoopbackParentBoundary) {
     run_bridge_under_node("websocket", "port");
+}
+
+TEST(WebGateway, QueuePressureRejectsNewSessionsUntilTheBacklogDrains) {
+    Harness h([](mtdd::WebConfig& web) {
+        web.carrier = "https";
+        web.queue_high_water_bytes = 128;
+    }, 2);
+    Front front(h.gateway->port());
+    const auto bootstrap = h.bridge(front);
+    Response created;
+    const auto token = h.create(front, bootstrap, created);
+    ASSERT_FALSE(token.empty());
+    StreamCrypto stream(1);
+    Bytes up = frame_bytes(FrameType::open, 1);
+    append(up, frame_bytes(FrameType::data, 1, stream.first_bytes(Bytes(512, 0x5a))));
+    Response ack;
+    ASSERT_TRUE(front.request("POST", "/api/v1/up", {{"Authorization", "Bearer " + token},
+                              {"X-Up-Seq", "1"}}, up, ack));
+    ASSERT_EQ(ack.status, 204);
+    ASSERT_TRUE(wait_for([&] { return h.gateway->counters().queue_bytes >= 128; }, 3s));
+    Response retry;
+    EXPECT_EQ(h.create(front, bootstrap, retry), token);
+    Front other(h.gateway->port());
+    const auto next = h.bridge(other);
+    Response refused;
+    EXPECT_TRUE(h.create(other, next, refused).empty());
+    EXPECT_EQ(refused.status, 503);
+    EXPECT_EQ(refused.headers["retry-after"], "1");
+    Response gone;
+    ASSERT_TRUE(front.request("DELETE", "/api/v1/session", {{"Authorization", "Bearer " + token}}, {}, gone));
+    ASSERT_TRUE(wait_for([&] { return h.gateway->counters().queue_bytes == 0; }, 3s));
+    Response accepted;
+    EXPECT_FALSE(h.create(other, next, accepted).empty());
+}
+
+TEST(WebGateway, WebQueuesCountAgainstTheReactorBufferBudget) {
+    // Declared before the daemon: its reactor calls the driver until it stops.
+    std::atomic<std::uint64_t> queued{0};
+    const int loop_fd = ::epoll_create1(EPOLL_CLOEXEC);
+    ASSERT_GE(loop_fd, 0);
+    {
+        Daemon daemon(1, false);
+        ASSERT_TRUE(daemon.services.add_user("alice", std::string(kSecretHex)));
+        mtdd::WebLoopDriver driver;
+        driver.fd = [loop_fd](std::size_t) { return loop_fd; };
+        driver.ready = [](std::size_t) {};
+        driver.tick = [](std::size_t) {};
+        driver.flush = [](std::size_t) {};
+        driver.stop = [](std::size_t) {};
+        driver.queued = [&queued](std::size_t) { return queued.load(); };
+        daemon.set_web_driver(std::move(driver));
+        const auto snapshot = [&] { return daemon.services.stats.snapshot(); };
+        std::uint8_t variant = 0;
+        const auto fake_tls_works = [&] {
+            TestClient client(daemon.port(), secret_bytes());
+            return client.valid() && client.send_hello(0, ++variant);
+        };
+        ASSERT_TRUE(wait_for([&] { return snapshot().buffer_budget_used > 0; }, 3s));
+        const auto base = snapshot().buffer_budget_used;
+        queued = 3U << 20;
+        EXPECT_TRUE(wait_for([&] { return snapshot().buffer_budget_used >= base + (3U << 20); }, 3s));
+        EXPECT_TRUE(fake_tls_works());
+        // A WEB backlog the size of the budget leaves no room for anyone.
+        queued = daemon.services.config.global_buffer_bytes;
+        EXPECT_TRUE(wait_for([&] { return snapshot().budget_refusals["accept"] >= 1; }, 3s));
+        EXPECT_FALSE(fake_tls_works());
+        // As it drains, FakeTLS clients are admitted again.
+        queued = 0;
+        EXPECT_TRUE(wait_for(fake_tls_works, 5s));
+    }
+    ::close(loop_fd);
+}
+
+TEST(WebGateway, FullBufferBudgetRefusesNewSessions) {
+    // A reactor without budget left gives a new WEB session no stream: it is
+    // refused up front like one over web.max_sessions.
+    Harness h({}, 1, 64U * 1024U);
+    Front front(h.gateway->port());
+    const auto bootstrap = h.bridge(front);
+    ASSERT_FALSE(bootstrap.empty());
+    Response refused;
+    EXPECT_TRUE(h.create(front, bootstrap, refused).empty());
+    EXPECT_EQ(refused.status, 503);
+    EXPECT_EQ(refused.headers["retry-after"], "1");
+    EXPECT_GE(h.daemon.services.stats.snapshot().budget_refusals["web_session"], 1U);
 }
 
 TEST(WebGateway, SessionLimitsApplyOnlyWhenConfigured) {

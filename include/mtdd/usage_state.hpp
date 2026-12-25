@@ -75,7 +75,8 @@ class UsageStateKeeper {
   Statistics& stats_;
   UserStore& users_;
   std::chrono::milliseconds interval_;
-  std::mutex mutex_;  // guards thread control and serialises flush()
+  std::mutex mutex_;     // guards thread control only (never held across disk fsync)
+  std::mutex io_mutex_;  // serializes flush() disk I/O and last_written_
   std::condition_variable wake_;
   bool stopping_{false};
   bool started_{false};

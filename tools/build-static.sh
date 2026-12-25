@@ -42,6 +42,7 @@ JOBS=${MTDD_STATIC_JOBS:-8}
 CLEAN=0
 VERIFY=1
 WEBRTC=${MTDD_STATIC_WEBRTC:-1}
+LTO=${MTDD_STATIC_LTO:-1}
 
 while (($#)); do
     case "$1" in
@@ -90,7 +91,14 @@ OPENSSL_URL=https://github.com/openssl/openssl/releases/download/openssl-$OPENSS
 # global -static LDFLAGS, request threads explicitly, and keep -pthread in its
 # compile/link flags. The mtdd link itself is still fully static.
 OPENSSL_TARGET=linux-x86_64
-OPENSSL_CONFIG_OPTIONS=(threads no-shared no-module no-dso no-tests no-apps no-docs)
+ZLIB_VERSION=1.3.2
+ZLIB_TARBALL=zlib-$ZLIB_VERSION.tar.gz
+ZLIB_SHA256=bb329a0a2cd0274d05519d61c667c062e06990d72e125ee2dfa8de64f0119d16
+BROTLI_VERSION=1.2.0
+BROTLI_TARBALL=brotli-$BROTLI_VERSION.tar.gz
+BROTLI_SHA256=816c96e8e8f193b40151dad7e8ff37b1221d019dbcb9c35cd3fadbfe6477dfec
+OPENSSL_CONFIG_OPTIONS=(threads no-shared no-module no-dso no-tests no-apps no-docs
+    enable-zlib enable-brotli "-I$PREFIX/include" "-L$PREFIX/lib")
 OPENSSL_CONFIGURE_CFLAGS="-O2 -fno-pie -pthread"
 OPENSSL_CONFIGURE_LDFLAGS="-pthread"
 
@@ -159,6 +167,8 @@ MIRROR_URL=${MTDD_STATIC_MIRROR:-}
 fetch "$TOOLCHAIN_TARBALL" "$TOOLCHAIN_SHA256" \
     "${MIRROR_URL:+$MIRROR_URL/$TOOLCHAIN_TARBALL}" "$TOOLCHAIN_URL"
 fetch "$OPENSSL_TARBALL" "$OPENSSL_SHA256" "$OPENSSL_URL"
+fetch "$ZLIB_TARBALL" "$ZLIB_SHA256" "https://zlib.net/fossils/$ZLIB_TARBALL"
+fetch "$BROTLI_TARBALL" "$BROTLI_SHA256" "https://codeload.github.com/google/brotli/tar.gz/refs/tags/v$BROTLI_VERSION"
 fetch "$LIBEVENT_TARBALL" "$LIBEVENT_SHA256" "$LIBEVENT_URL"
 fetch "$NGHTTP2_TARBALL" "$NGHTTP2_SHA256" "$NGHTTP2_URL"
 fetch "$CURL_TARBALL" "$CURL_SHA256" "$CURL_URL"
@@ -177,6 +187,8 @@ extract() { # extract <tarball> <target-dir> <sentinel-path>
 
 extract "$TOOLCHAIN_TARBALL" "$TOOLCHAIN_ROOT" "$TOOLCHAIN_ROOT/$TOOLCHAIN_NAME/bin"
 extract "$OPENSSL_TARBALL" "$SRC" "$SRC/openssl-$OPENSSL_VERSION/Configure"
+extract "$ZLIB_TARBALL" "$SRC" "$SRC/zlib-$ZLIB_VERSION/configure"
+extract "$BROTLI_TARBALL" "$SRC" "$SRC/brotli-$BROTLI_VERSION/CMakeLists.txt"
 extract "$LIBEVENT_TARBALL" "$SRC" "$SRC/libevent-$LIBEVENT_VERSION/configure"
 extract "$NGHTTP2_TARBALL" "$SRC" "$SRC/nghttp2-$NGHTTP2_VERSION/CMakeLists.txt"
 extract "$CURL_TARBALL" "$SRC" "$SRC/curl-$CURL_VERSION/configure"
@@ -219,6 +231,7 @@ log "sysroot:   $SYSROOT"
 openssl_build_id() {
     printf '%s\n' \
         "version=$OPENSSL_VERSION" \
+        "codecs=$ZLIB_SHA256:$BROTLI_SHA256" \
         "target=$OPENSSL_TARGET" \
         "options=${OPENSSL_CONFIG_OPTIONS[*]}" \
         "cflags=$OPENSSL_CONFIGURE_CFLAGS" \
@@ -331,7 +344,10 @@ build_curl() {
     (
         cd "$SRC/curl-$CURL_VERSION"
         if [[ -f Makefile ]]; then make distclean >/dev/null 2>&1 || true; fi
-        ./configure "${args[@]}" >"$LOGS/curl-configure.log" 2>&1
+        # curl's configure uses non-static pkg-config and misses libcrypto's
+        # private codec dependencies during its OpenSSL link checks.
+        LIBS="-lbrotlidec -lbrotlienc -lbrotlicommon -lz -lm" LDFLAGS="$LDFLAGS -L$PREFIX/lib" \
+            ./configure "${args[@]}" >"$LOGS/curl-configure.log" 2>&1
         make -j"$JOBS" >"$LOGS/curl-build.log" 2>&1
         make install >"$LOGS/curl-install.log" 2>&1
     )
@@ -366,19 +382,47 @@ build_mimalloc() {
     printf '%s\n' "$MIMALLOC_VERSION" >"$PREFIX/.mimalloc-version"
 }
 
+build_codecs() {
+    local id="$ZLIB_SHA256:$BROTLI_SHA256"
+    if [[ -f $PREFIX/.codec-id && $(<"$PREFIX/.codec-id") == "$id" &&
+          -f $PREFIX/lib/libz.a && -f $PREFIX/lib/libbrotlidec.a &&
+          -f $PREFIX/lib/libbrotlienc.a && -f $PREFIX/lib/libbrotlicommon.a ]]; then
+        return
+    fi
+    log "building TLS certificate codecs (zlib $ZLIB_VERSION, Brotli $BROTLI_VERSION)"
+    (
+        cd "$SRC/zlib-$ZLIB_VERSION"
+        ./configure --static --prefix="$PREFIX"
+        make -j"$JOBS" libz.a
+        make install
+    ) >"$LOGS/zlib-build.log" 2>&1
+    cmake -S "$SRC/brotli-$BROTLI_VERSION" -B "$BUILD/brotli" -G Ninja \
+        -DCMAKE_C_COMPILER="$CC" -DCMAKE_INSTALL_PREFIX="$PREFIX" -DCMAKE_INSTALL_LIBDIR=lib \
+        -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DBROTLI_DISABLE_TESTS=ON \
+        >"$LOGS/brotli-configure.log" 2>&1
+    cmake --build "$BUILD/brotli" -j "$JOBS" --target install >"$LOGS/brotli-build.log" 2>&1
+    printf '%s\n' "$id" >"$PREFIX/.codec-id"
+}
+
+build_codecs
 build_openssl
 build_libevent
 build_nghttp2
 build_curl
 if ((WEBRTC)); then
-    log "building usrsctp $USRSCTP_VERSION (musl)"
-    cmake -S "$SRC/usrsctp-$USRSCTP_VERSION" -B "$BUILD/usrsctp" -G Ninja \
-        -DCMAKE_C_COMPILER="$CC" -DCMAKE_INSTALL_PREFIX="$PREFIX" \
-        -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
-        -Dsctp_build_shared_lib=OFF -Dsctp_build_programs=OFF -Dsctp_werror=OFF \
-        >"$LOGS/usrsctp-configure.log" 2>&1
-    cmake --build "$BUILD/usrsctp" -j "$JOBS" >"$LOGS/usrsctp-build.log" 2>&1
-    cmake --install "$BUILD/usrsctp" >>"$LOGS/usrsctp-build.log" 2>&1
+    if [[ ! -f $PREFIX/lib/libusrsctp.a || ! -f $PREFIX/.usrsctp-version ]] \
+        || [[ $(<"$PREFIX/.usrsctp-version") != "$USRSCTP_VERSION" ]]; then
+        log "building usrsctp $USRSCTP_VERSION (musl)"
+        cmake -S "$SRC/usrsctp-$USRSCTP_VERSION" -B "$BUILD/usrsctp" -G Ninja \
+            -DCMAKE_C_COMPILER="$CC" -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -Dsctp_build_shared_lib=OFF -Dsctp_build_programs=OFF -Dsctp_werror=OFF \
+            >"$LOGS/usrsctp-configure.log" 2>&1
+        cmake --build "$BUILD/usrsctp" -j "$JOBS" >"$LOGS/usrsctp-build.log" 2>&1
+        cmake --install "$BUILD/usrsctp" >>"$LOGS/usrsctp-build.log" 2>&1
+        [[ -f $PREFIX/lib/libusrsctp.a ]] || die "usrsctp static library was not installed"
+        printf '%s\n' "$USRSCTP_VERSION" >"$PREFIX/.usrsctp-version"
+    fi
 fi
 MIMALLOC_LINK=""
 if ((MIMALLOC)); then
@@ -432,15 +476,31 @@ set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
 set(CMAKE_C_FLAGS_INIT "-O2 -fno-pie -pthread -ffile-prefix-map=$ROOT=mtdd-static -ffile-prefix-map=$REPO_ROOT=mtdd")
 set(CMAKE_CXX_FLAGS_INIT "-O2 -fno-pie -pthread -ffile-prefix-map=$ROOT=mtdd-static -ffile-prefix-map=$REPO_ROOT=mtdd")
 set(CMAKE_EXE_LINKER_FLAGS_INIT "-static -no-pie -pthread -Wl,--build-id=none $MIMALLOC_LINK")
+set(CMAKE_CXX_STANDARD_LIBRARIES_INIT "-L$PREFIX/lib -lbrotlidec -lbrotlienc -lbrotlicommon -lz")
 EOF
 
+LTO_CXX_FLAGS=""
+LTO_LD_FLAGS=""
+LTO_AR="$AR"
+LTO_RANLIB="$RANLIB"
+if ((LTO)); then
+    LTO_CXX_FLAGS="-flto=auto"
+    LTO_LD_FLAGS="-flto=auto"
+    if [[ -x $TC_DIR/bin/x86_64-linux-gcc-ar && -x $TC_DIR/bin/x86_64-linux-gcc-ranlib ]]; then
+        LTO_AR="$TC_DIR/bin/x86_64-linux-gcc-ar"
+        LTO_RANLIB="$TC_DIR/bin/x86_64-linux-gcc-ranlib"
+    fi
+fi
 BUILD_DIR="$BUILD/mtdd"
-log "configuring mtdd (Release, BUILD_TESTING=OFF, static musl)"
+log "configuring mtdd (Release, BUILD_TESTING=OFF, static musl, lto=$LTO)"
 rm -rf "$BUILD_DIR"
 cmake -S "$REPO_ROOT" -B "$BUILD_DIR" -G Ninja \
     -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN_FILE" \
+    -DCMAKE_AR="$LTO_AR" \
+    -DCMAKE_RANLIB="$LTO_RANLIB" \
     -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_CXX_FLAGS_RELEASE="-O2 -DNDEBUG" \
+    -DCMAKE_CXX_FLAGS_RELEASE="-O2 -DNDEBUG $LTO_CXX_FLAGS" \
+    -DCMAKE_EXE_LINKER_FLAGS_RELEASE="$LTO_LD_FLAGS" \
     -DCMAKE_PREFIX_PATH="$PREFIX" \
     -DOPENSSL_ROOT_DIR="$PREFIX" \
     -DOPENSSL_USE_STATIC_LIBS=TRUE \

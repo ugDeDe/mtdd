@@ -7,9 +7,11 @@
 #include <openssl/crypto.h>
 #include <openssl/err.h>
 #include <openssl/rand.h>
+#include <sys/socket.h>
 #include <usrsctp.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstring>
 #include <deque>
@@ -22,6 +24,8 @@ namespace {
 
 constexpr std::uint16_t kSctpPort = 5000;
 constexpr int kDatagram = 1200;
+constexpr int kMaxDtlsWrite = 2048;
+constexpr std::size_t kDtlsReadBuffer = 16384;
 constexpr int kSctpMtu = 1100;
 constexpr std::uint32_t kSctpInitialWindow = 10;  // packets
 // Kernel buffers of each shared UDP socket: every association on the port
@@ -32,6 +36,7 @@ constexpr std::size_t kPacketQueue = 512;
 constexpr std::uint32_t kBinaryPpid = 53;
 constexpr auto kConnectTimeout = std::chrono::seconds(15);
 constexpr auto kConsentTimeout = std::chrono::seconds(35);
+constexpr auto kCertRotateInterval = std::chrono::hours(24 * 15);
 
 template <typename T, auto Free>
 using Handle = std::unique_ptr<T, decltype(Free)>;
@@ -77,7 +82,7 @@ int bio_read(BIO* bio, char* output, int size) {
 int bio_write(BIO* bio, const char* input, int size) {
     auto& io = *static_cast<DatagramBio*>(BIO_get_data(bio));
     BIO_clear_retry_flags(bio);
-    if (!io.path || io.path->socket >= io.sockets.size() || size <= 0 || size > kDatagram) return -1;
+    if (!io.path || io.path->socket >= io.sockets.size() || size <= 0 || size > kMaxDtlsWrite) return -1;
     // UDP loss (including a full kernel send buffer) is recovered by DTLS/SCTP.
     io.sockets[io.path->socket]->send({reinterpret_cast<const std::uint8_t*>(input), static_cast<std::size_t>(size)},
                                       io.path->address);
@@ -143,20 +148,42 @@ Handle<X509, X509_free> certificate(EVP_PKEY* key) {
 // The lock covers its entry points; the callback only queues plaintext.
 std::mutex sctp_mutex;
 Clock::time_point last_sctp_tick;
+std::atomic<std::int64_t> last_sctp_tick_ns{0};
 std::once_flag sctp_init;
 using Packets = std::deque<Bytes>;
 
-int sctp_output(void* address, void* buffer, std::size_t size, std::uint8_t, std::uint8_t) {
-    auto& queue = *static_cast<Packets*>(address);
-    if (size > kDatagram || queue.size() >= kPacketQueue) return ENOBUFS;
-    try {
-        const auto* first = static_cast<const std::uint8_t*>(buffer);
-        queue.emplace_back(first, first + size);
-    } catch (const std::bad_alloc&) {
-        return ENOMEM;
-    }
-    return 0;
+struct CertBundle {
+    Handle<SSL_CTX, SSL_CTX_free> ctx{SSL_CTX_new(DTLS_server_method()), SSL_CTX_free};
+    Fingerprint fingerprint{};
+    Clock::time_point created{};
+};
+
+std::shared_ptr<CertBundle> make_cert_bundle(Clock::time_point now) {
+    auto bundle = std::make_shared<CertBundle>();
+    bundle->created = now;
+    Handle<EVP_PKEY, EVP_PKEY_free> key(EVP_EC_gen("P-256"), EVP_PKEY_free);
+    const auto cert = key ? certificate(key.get()) : Handle<X509, X509_free>{nullptr, X509_free};
+    auto* ctx = bundle->ctx.get();
+    if (!ctx || !cert || !digest(cert.get(), bundle->fingerprint) ||
+        SSL_CTX_set_min_proto_version(ctx, DTLS1_2_VERSION) != 1 ||
+        SSL_CTX_set_max_proto_version(ctx, DTLS1_2_VERSION) != 1 ||
+        SSL_CTX_use_certificate(ctx, cert.get()) != 1 ||
+        SSL_CTX_use_PrivateKey(ctx, key.get()) != 1 ||
+        // Some WebRTC stacks require the DTLS extension even for data-only SDP.
+        SSL_CTX_set_tlsext_use_srtp(ctx, "SRTP_AES128_CM_SHA1_80") != 0)
+        throw std::runtime_error("WebRTC DTLS setup failed");
+    SSL_CTX_set_options(ctx, SSL_OP_NO_QUERY_MTU | SSL_OP_COOKIE_EXCHANGE | SSL_OP_NO_RENEGOTIATION);
+    SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF);
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
+                       [](int, X509_STORE_CTX*) { return 1; });  // verify against the offer after handshake
+    SSL_CTX_set_cookie_generate_cb(ctx, make_cookie);
+    SSL_CTX_set_cookie_verify_cb(ctx, verify_cookie);
+    return bundle;
 }
+
+// Peers with packets queued since their reactor last looked, per owner
+// (kOwnerCharacters indexes owners). Guarded by sctp_mutex.
+using ReadyList = std::vector<Peer*>;
 
 struct Sctp {
     struct socket* listener{nullptr};
@@ -165,19 +192,25 @@ struct Sctp {
     Bytes partial;
     bool registered{false};
     bool peer_closed{false};  // the last failed send met a closed association
+    // The owner's ready list and this peer's entry in it (sctp_mutex).
+    ReadyList* ready{nullptr};
+    Peer* peer{nullptr};
+    bool listed{false};
 
     ~Sctp() {
         const std::lock_guard lock{sctp_mutex};
         if (conn) usrsctp_close(conn);
         if (listener) usrsctp_close(listener);
-        if (registered) usrsctp_deregister_address(&outgoing);
+        if (registered) usrsctp_deregister_address(this);
+        // Last: closing may still have queued an ABORT (and listed us).
+        if (listed && ready) std::erase(*ready, peer);
     }
 
     // buffer: SO_SNDBUF and SO_RCVBUF of the listener; the association it
     // accepts inherits them, and the receive one sets the window it offers.
     bool listen(int buffer) {
         const std::lock_guard lock{sctp_mutex};
-        usrsctp_register_address(&outgoing);
+        usrsctp_register_address(this);
         registered = true;
         listener = usrsctp_socket(AF_CONN, SOCK_STREAM, IPPROTO_SCTP, nullptr, nullptr, 0, nullptr);
         if (!listener || usrsctp_set_non_blocking(listener, 1) != 0) return false;
@@ -199,7 +232,7 @@ struct Sctp {
         sockaddr_conn address{};
         address.sconn_family = AF_CONN;
         address.sconn_port = htons(kSctpPort);
-        address.sconn_addr = &outgoing;
+        address.sconn_addr = this;
         return usrsctp_bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0 &&
                usrsctp_listen(listener, 1) == 0;
     }
@@ -209,7 +242,7 @@ struct Sctp {
             (packet[0] << 8 | packet[1]) != remote_port ||
             (packet[2] << 8 | packet[3]) != kSctpPort) return false;
         const std::lock_guard lock{sctp_mutex};
-        usrsctp_conninput(&outgoing, packet.data(), packet.size(), 0);
+        usrsctp_conninput(this, packet.data(), packet.size(), 0);
         if (conn) return true;
         conn = usrsctp_accept(listener, nullptr, nullptr);
         if (!conn) return errno == EAGAIN || errno == EWOULDBLOCK;
@@ -234,7 +267,8 @@ struct Sctp {
     int receive(Bytes& message) {
         const std::lock_guard lock{sctp_mutex};
         if (!conn) return 0;
-        std::array<std::uint8_t, 4096> bytes{};
+        // Only the prefix written by recvv is consumed, including on partial reads.
+        std::array<std::uint8_t, 4096> bytes;
         for (;;) {
             sctp_rcvinfo info{};
             socklen_t length = sizeof(info);
@@ -256,6 +290,30 @@ struct Sctp {
         }
     }
 };
+
+// usrsctp's output callback; `address` is the association's Sctp. Runs under
+// sctp_mutex, also from another reactor's Context::tick().
+int sctp_output(void* address, void* buffer, std::size_t size, std::uint8_t, std::uint8_t) {
+    auto& sctp = *static_cast<Sctp*>(address);
+    auto& queue = sctp.outgoing;
+    if (size > static_cast<std::size_t>(kMaxDtlsWrite) || queue.size() >= kPacketQueue) return ENOBUFS;
+    try {
+        const auto* first = static_cast<const std::uint8_t*>(buffer);
+        queue.emplace_back(first, first + size);
+    } catch (const std::bad_alloc&) {
+        return ENOMEM;
+    }
+    if (!sctp.listed && sctp.ready) {
+        // Without the entry the packet still leaves at the owner's next
+        // visit of this peer; only the prompt flush is lost.
+        try {
+            sctp.ready->push_back(sctp.peer);
+            sctp.listed = true;
+        } catch (const std::bad_alloc&) {
+        }
+    }
+    return 0;
+}
 
 }  // namespace
 
@@ -295,6 +353,32 @@ std::size_t Udp::receive(std::span<std::uint8_t> buffer, Address& from) {
     return static_cast<std::size_t>(count);
 }
 
+std::size_t Udp::receive_batch(std::span<ReceivedPacket> batch) {
+    const std::size_t count = std::min<std::size_t>(batch.size(), 64);
+    if (count == 0) return 0;
+    std::array<mmsghdr, 64> msgs{};
+    std::array<iovec, 64> iovs{};
+    std::array<sockaddr_in, 64> addrs{};
+    for (std::size_t i = 0; i < count; ++i) {
+        iovs[i].iov_base = batch[i].data.data();
+        iovs[i].iov_len = batch[i].data.size();
+        msgs[i].msg_hdr.msg_name = &addrs[i];
+        msgs[i].msg_hdr.msg_namelen = sizeof(addrs[i]);
+        msgs[i].msg_hdr.msg_iov = &iovs[i];
+        msgs[i].msg_hdr.msg_iovlen = 1;
+    }
+    const int got = ::recvmmsg(fd(), msgs.data(), static_cast<unsigned int>(count), MSG_DONTWAIT | MSG_TRUNC, nullptr);
+    if (got <= 0) return 0;
+    const auto received = static_cast<std::size_t>(got);
+    for (std::size_t i = 0; i < received; ++i) {
+        batch[i].from = {ntohl(addrs[i].sin_addr.s_addr), ntohs(addrs[i].sin_port)};
+        batch[i].size = (msgs[i].msg_hdr.msg_flags & MSG_TRUNC) != 0
+                            ? batch[i].data.size() + 1
+                            : static_cast<std::size_t>(msgs[i].msg_len);
+    }
+    return received;
+}
+
 void Udp::send(std::span<const std::uint8_t> packet, Address to) {
     const auto address = sockaddr_for(to);
     (void)::sendto(fd(), packet.data(), packet.size(), 0, reinterpret_cast<const sockaddr*>(&address),
@@ -302,32 +386,30 @@ void Udp::send(std::span<const std::uint8_t> packet, Address to) {
 }
 
 struct Context::Impl {
-    Handle<SSL_CTX, SSL_CTX_free> ctx{SSL_CTX_new(DTLS_server_method()), SSL_CTX_free};
     Handle<BIO_METHOD, BIO_meth_free> bio{BIO_meth_new(BIO_TYPE_DGRAM, "mtdd datagram"), BIO_meth_free};
-    Fingerprint fingerprint{};
+    mutable std::mutex cert_mutex;
+    std::shared_ptr<const CertBundle> bundle;
     int sctp_buffer{1 << 20};
+    std::array<ReadyList, kOwnerCharacters.size()> ready;  // sctp_mutex
+
+    std::shared_ptr<const CertBundle> current_bundle(Clock::time_point now) {
+        std::unique_lock lock{cert_mutex};
+        if (bundle && now - bundle->created < kCertRotateInterval) return bundle;
+        lock.unlock();
+        auto fresh = make_cert_bundle(now);
+        lock.lock();
+        if (!bundle || now - bundle->created >= kCertRotateInterval) bundle = std::move(fresh);
+        return bundle;
+    }
 };
 
 Context::Context(std::size_t sctp_buffer) : impl_(std::make_unique<Impl>()) {
     impl_->sctp_buffer = static_cast<int>(std::clamp<std::size_t>(sctp_buffer, 64 << 10, 64 << 20));
-    auto& [ctx, bio, fingerprint, buffer] = *impl_;
-    Handle<EVP_PKEY, EVP_PKEY_free> key(EVP_EC_gen("P-256"), EVP_PKEY_free);
-    const auto cert = key ? certificate(key.get()) : Handle<X509, X509_free>{nullptr, X509_free};
-    if (!ctx || !bio || !cert || !digest(cert.get(), fingerprint) ||
-        SSL_CTX_set_min_proto_version(ctx.get(), DTLS1_2_VERSION) != 1 ||
-        SSL_CTX_set_max_proto_version(ctx.get(), DTLS1_2_VERSION) != 1 ||
-        SSL_CTX_use_certificate(ctx.get(), cert.get()) != 1 ||
-        SSL_CTX_use_PrivateKey(ctx.get(), key.get()) != 1 ||
-        // Some WebRTC stacks require the DTLS extension even for data-only SDP.
-        SSL_CTX_set_tlsext_use_srtp(ctx.get(), "SRTP_AES128_CM_SHA1_80") != 0 ||
-        BIO_meth_set_read(bio.get(), bio_read) != 1 || BIO_meth_set_write(bio.get(), bio_write) != 1 ||
-        BIO_meth_set_ctrl(bio.get(), bio_ctrl) != 1) throw std::runtime_error("WebRTC DTLS setup failed");
-    SSL_CTX_set_options(ctx.get(), SSL_OP_NO_QUERY_MTU | SSL_OP_COOKIE_EXCHANGE | SSL_OP_NO_RENEGOTIATION);
-    SSL_CTX_set_session_cache_mode(ctx.get(), SSL_SESS_CACHE_OFF);
-    SSL_CTX_set_verify(ctx.get(), SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
-                       [](int, X509_STORE_CTX*) { return 1; });  // verify against the offer after handshake
-    SSL_CTX_set_cookie_generate_cb(ctx.get(), make_cookie);
-    SSL_CTX_set_cookie_verify_cb(ctx.get(), verify_cookie);
+    auto& bio = impl_->bio;
+    if (!bio || BIO_meth_set_read(bio.get(), bio_read) != 1 || BIO_meth_set_write(bio.get(), bio_write) != 1 ||
+        BIO_meth_set_ctrl(bio.get(), bio_ctrl) != 1)
+        throw std::runtime_error("WebRTC DTLS setup failed");
+    impl_->bundle = make_cert_bundle(Clock::now());
     std::call_once(sctp_init, [] {
         usrsctp_init_nothreads(0, sctp_output, nullptr);
         // The default RFC 2581 control halves the window on a loss and then
@@ -341,14 +423,25 @@ Context::Context(std::size_t sctp_buffer) : impl_(std::make_unique<Impl>()) {
 }
 
 Context::~Context() = default;
-const Fingerprint& Context::fingerprint() const { return impl_->fingerprint; }
+Fingerprint Context::fingerprint() const {
+    const std::lock_guard lock{impl_->cert_mutex};
+    return impl_->bundle->fingerprint;
+}
 
 void Context::tick(Clock::time_point now) {
+    const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
+    const auto prev_ns = last_sctp_tick_ns.load(std::memory_order_relaxed);
+    if (prev_ns != 0 && now_ns - prev_ns < 15'000'000) return;
     const std::lock_guard lock{sctp_mutex};
-    if (last_sctp_tick == Clock::time_point{}) last_sctp_tick = now;
+    if (last_sctp_tick == Clock::time_point{}) {
+        last_sctp_tick = now;
+        last_sctp_tick_ns.store(now_ns, std::memory_order_relaxed);
+        return;
+    }
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_sctp_tick);
-    if (elapsed.count() < 10) return;
+    if (elapsed.count() < 15) return;
     last_sctp_tick = now;
+    last_sctp_tick_ns.store(now_ns, std::memory_order_relaxed);
     usrsctp_handle_timers(static_cast<std::uint32_t>(std::min<std::int64_t>(elapsed.count(), 60000)));
 }
 
@@ -372,7 +465,7 @@ Paths::Change Paths::checked(Path from, bool nominated, bool may_add, Clock::tim
     } else {
         found->seen = now;
     }
-    if (nominated) select(from, now, change);
+    if (nominated) select(from, now, now, change);
     if (selected_ && *selected_ == from) consent_ = now;
     return change;
 }
@@ -380,13 +473,14 @@ Paths::Change Paths::checked(Path from, bool nominated, bool may_add, Clock::tim
 std::optional<Paths::Change> Paths::received(Path from, Clock::time_point now) {
     const auto found = std::ranges::find(entries_, from, &Entry::path);
     if (found == entries_.end()) return std::nullopt;
-    found->seen = now;
     Change change;
-    select(from, now, change);
+    // RFC 7675: DTLS never refreshes consent; moving to another checked path
+    // carries over that path's last authenticated STUN check time.
+    select(from, now, found->seen, change);
     return change;
 }
 
-void Paths::select(Path path, Clock::time_point now, Change& change) {
+void Paths::select(Path path, Clock::time_point now, Clock::time_point checked_at, Change& change) {
     if (selected_ && *selected_ == path) return;
     if (selected_) {
         change.moved = true;
@@ -395,7 +489,7 @@ void Paths::select(Path path, Clock::time_point now, Change& change) {
         selected_at_ = now;
     }
     selected_ = path;
-    consent_ = now;
+    consent_ = checked_at;
 }
 
 bool Paths::known(Path path) const { return std::ranges::find(entries_, path, &Entry::path) != entries_.end(); }
@@ -408,8 +502,10 @@ std::vector<Path> Paths::all() const {
 }
 
 struct Peer::Impl {
-    Impl(std::vector<Udp*> sockets, SSL_CTX* context, const Offer& offer, std::size_t owner, Clock::time_point now)
-        : bio{std::move(sockets), {}, {}, {}, false}, ssl(SSL_new(context), SSL_free),
+    Impl(std::vector<Udp*> sockets, std::shared_ptr<const CertBundle> cert_bundle, const Offer& offer,
+         std::size_t owner, Clock::time_point now)
+        : bio{std::move(sockets), {}, {}, {}, false}, bundle(std::move(cert_bundle)),
+          ssl(SSL_new(bundle->ctx.get()), SSL_free),
           local_ufrag(random_ice(16)), local_password(random_ice(24)),
           remote_fingerprint(offer.fingerprint), remote_port(offer.port), created(now) {
         local_ufrag.front() = kOwnerCharacters.at(owner);
@@ -417,6 +513,7 @@ struct Peer::Impl {
     }
 
     DatagramBio bio;
+    std::shared_ptr<const CertBundle> bundle;
     Handle<SSL, SSL_free> ssl;
     int sctp_buffer{1 << 20};
     std::string local_ufrag;
@@ -442,28 +539,37 @@ struct Peer::Impl {
         if (failure == Failure::none) failure = why;
     }
 
-    void drive() {
-        if (failed() || !bio.path) return;
+    // Returns true only when DTLS actually progressed (handshake state advanced
+    // or SSL_read yielded authenticated plaintext).
+    bool drive(bool flush_after = true) {
+        if (failed() || !bio.path) return false;
+        bool progressed = false;
         if (!ready) {
+            const auto before_state = SSL_get_state(ssl.get());
             ERR_clear_error();
             const int result = SSL_accept(ssl.get());
             if (result != 1) {
+                const auto after_state = SSL_get_state(ssl.get());
                 read_error(result);
-                return;
+                if (!failed() && after_state != before_state && after_state != TLS_ST_SR_CLNT_HELLO) {
+                    progressed = true;
+                }
+                return progressed;
             }
             Fingerprint actual{};
             if (!digest(SSL_get0_peer_certificate(ssl.get()), actual) ||
                 CRYPTO_memcmp(actual.data(), remote_fingerprint.data(), actual.size()) != 0) {
                 fail(Failure::dtls);
-                return;
+                return false;
             }
             if (!sctp.listen(sctp_buffer)) {
                 fail(Failure::sctp);
-                return;
+                return false;
             }
             ready = true;
+            progressed = true;
         }
-        std::array<std::uint8_t, kDatagram> packet{};
+        std::array<std::uint8_t, kDtlsReadBuffer> packet{};
         for (;;) {
             ERR_clear_error();
             const int result = SSL_read(ssl.get(), packet.data(), static_cast<int>(packet.size()));
@@ -471,12 +577,14 @@ struct Peer::Impl {
                 read_error(result);
                 break;
             }
+            progressed = true;
             if (!sctp.input(std::span{packet}.first(static_cast<std::size_t>(result)), remote_port)) {
                 fail(Failure::sctp);
                 break;
             }
         }
-        flush();
+        if (flush_after) flush();
+        return progressed;
     }
 
     void read_error(int result) {
@@ -487,11 +595,13 @@ struct Peer::Impl {
 
     void flush() {
         if (!ready || failed()) return;
+        // Timer callbacks can enqueue from another reactor. Check under the
+        // lock before allocating a temporary deque on every idle tick/poll.
+        std::unique_lock lock{sctp_mutex};
+        if (sctp.outgoing.empty()) return;
         Packets packets;
-        {
-            const std::lock_guard lock{sctp_mutex};
-            packets.swap(sctp.outgoing);
-        }
+        packets.swap(sctp.outgoing);
+        lock.unlock();
         for (const auto& packet : packets) {
             const auto count = static_cast<int>(packet.size());
             if (SSL_write(ssl.get(), packet.data(), count) != count) {
@@ -504,8 +614,10 @@ struct Peer::Impl {
 
 Peer::Peer(Context& context, std::vector<Udp*> sockets, const Offer& offer, std::size_t owner,
            Clock::time_point now)
-    : impl_(std::make_unique<Impl>(std::move(sockets), context.impl_->ctx.get(), offer, owner, now)) {
+    : impl_(std::make_unique<Impl>(std::move(sockets), context.impl_->current_bundle(now), offer, owner, now)) {
     impl_->sctp_buffer = context.impl_->sctp_buffer;
+    impl_->sctp.peer = this;
+    impl_->sctp.ready = &context.impl_->ready.at(owner);
     auto& peer = *impl_;
     if (!peer.ssl || RAND_bytes(peer.bio.cookie.data(), static_cast<int>(peer.bio.cookie.size())) != 1)
         throw std::runtime_error("create WebRTC DTLS peer failed");
@@ -519,8 +631,17 @@ Peer::Peer(Context& context, std::vector<Udp*> sockets, const Offer& offer, std:
 }
 
 Peer::~Peer() = default;
+
+void Context::take_ready(std::size_t owner, std::vector<Peer*>& out) {
+    out.clear();
+    if (owner >= impl_->ready.size()) return;
+    const std::lock_guard lock{sctp_mutex};
+    out.swap(impl_->ready[owner]);
+    for (Peer* peer : out) peer->impl_->sctp.listed = false;
+}
 const std::string& Peer::ufrag() const { return impl_->local_ufrag; }
 const std::string& Peer::password() const { return impl_->local_password; }
+const Fingerprint& Peer::fingerprint() const { return impl_->bundle->fingerprint; }
 const Paths& Peer::paths() const { return impl_->paths; }
 bool Peer::failed() const { return impl_->failed(); }
 Peer::Failure Peer::failure() const { return impl_->failure; }
@@ -542,12 +663,26 @@ Peer::Checked Peer::binding(std::span<const std::uint8_t> packet, const Binding&
 std::optional<Paths::Change> Peer::datagram(std::span<const std::uint8_t> packet, Path from,
                                             Clock::time_point now) {
     auto& peer = *impl_;
-    const auto change = peer.paths.received(from, now);
-    if (!change) return std::nullopt;
-    peer.bio.path = peer.paths.selected();
+    if (peer.failed() || !peer.paths.known(from)) return std::nullopt;
+    const auto saved_path = peer.bio.path;
+    if (!peer.ready) {
+        // Handshake replies (including stateless HelloVerifyRequest) go back to `from`.
+        peer.bio.path = from;
+    } else {
+        // Keep established replies on the currently selected path until DTLS authenticates `packet`.
+        peer.bio.path = peer.paths.selected();
+    }
     peer.bio.incoming = packet;
-    peer.drive();
+    const bool progressed = peer.drive(false);
     peer.bio.incoming = {};
+    if (!progressed) {
+        peer.bio.path = saved_path;
+        peer.flush();
+        return std::nullopt;
+    }
+    const auto change = peer.paths.received(from, now);
+    peer.bio.path = peer.paths.selected();
+    peer.flush();
     return change;
 }
 

@@ -1,6 +1,116 @@
+#include <latch>
+#include <numeric>
+#include <sstream>
+
 #include "../support/control_fixture.hpp"
 
 namespace {
+
+TEST(StatisticsTest, MeOutputLimitReasonsAggregateAndRenderBySignedDc) {
+  using mtdd::control::MeOutputEvent;
+  using mtdd::control::MeOutputLimitReason;
+  constexpr auto limit = static_cast<std::size_t>(MeOutputEvent::limit_rejected);
+  Statistics stats;
+  stats.configure_workers(2);
+  stats.me_pool(0, -2, 1, 1);
+  EXPECT_NE(stats.prometheus_text().find(
+      "mtdd_me_output_limit_rejected_total{dc=\"-2\",reason=\"no_progress\"} 0\n"),
+      std::string::npos);
+
+  stats.me_output_limit_rejected(0, -2, MeOutputLimitReason::no_progress);
+  stats.me_output_limit_rejected(5, -2, MeOutputLimitReason::no_progress);
+  stats.me_output_limit_rejected(255, -2, MeOutputLimitReason::rate_paused);
+  stats.me_output_limit_rejected(1, 2, MeOutputLimitReason::staging_limit);
+  stats.me_output_limit_rejected(1, 999, MeOutputLimitReason::compaction);
+  stats.me_output(7, -2, MeOutputEvent::limit_rejected);
+  stats.me_output_limit_rejected(7, -2, MeOutputLimitReason::unspecified);
+  stats.me_output(0, -2, MeOutputEvent::budget_rejected);
+  stats.me_answer(0, 1, MeAnswerResult::received);
+  stats.me_pool(0, -2, 0, 0);
+  stats.configure_workers(1);
+
+  const auto snapshot = stats.snapshot();
+  for (const auto& [dc, entry] : snapshot.me_dcs) {
+    EXPECT_EQ(std::accumulate(entry.output_limit_reasons.begin(), entry.output_limit_reasons.end(),
+                              std::uint64_t{0}), entry.output_events[limit]) << dc;
+  }
+  EXPECT_EQ(snapshot.me_dcs.at("-2").output_events[limit], 5U);
+  EXPECT_EQ(snapshot.me_dcs.at("2").output_events[limit], 1U);
+  EXPECT_EQ(snapshot.me_dcs.at("other").output_events[limit], 1U);
+  EXPECT_EQ(snapshot.me_dcs.at("-1").output_events[limit], 0U);
+
+  const auto metrics = stats.prometheus_text();
+  constexpr std::string_view metric = "mtdd_me_output_limit_rejected_total";
+  EXPECT_NE(metrics.find("# TYPE mtdd_me_output_limit_rejected_total counter\n"), std::string::npos);
+  EXPECT_NE(metrics.find("mtdd_me_output_total{dc=\"-2\",event=\"limit_rejected\"} 5\n"),
+            std::string::npos);
+  EXPECT_NE(metrics.find("mtdd_me_output_total{dc=\"-2\",event=\"budget_rejected\"} 1\n"),
+            std::string::npos);
+  std::istringstream lines(metrics);
+  std::vector<std::string> negative_dc_samples;
+  for (std::string line; std::getline(lines, line);) {
+    if (line.starts_with("mtdd_me_output_limit_rejected_total{dc=\"-2\",")) {
+      negative_dc_samples.push_back(line.substr(metric.size()));
+    }
+  }
+  EXPECT_EQ(negative_dc_samples, (std::vector<std::string>{
+      "{dc=\"-2\",reason=\"admission_ineligible\"} 0",
+      "{dc=\"-2\",reason=\"rate_paused\"} 1",
+      "{dc=\"-2\",reason=\"answer_too_large\"} 0",
+      "{dc=\"-2\",reason=\"no_progress\"} 2",
+      "{dc=\"-2\",reason=\"staging_headroom\"} 0",
+      "{dc=\"-2\",reason=\"staging_limit\"} 0",
+      "{dc=\"-2\",reason=\"shaping_busy\"} 0",
+      "{dc=\"-2\",reason=\"progress_ineligible\"} 0",
+      "{dc=\"-2\",reason=\"progress_expired\"} 0",
+      "{dc=\"-2\",reason=\"shaping_revision\"} 0",
+      "{dc=\"-2\",reason=\"users_revision\"} 0",
+      "{dc=\"-2\",reason=\"compaction\"} 0",
+      "{dc=\"-2\",reason=\"unspecified\"} 2",
+  }));
+  EXPECT_NE(metrics.find("mtdd_me_output_limit_rejected_total{dc=\"2\",reason=\"staging_limit\"} 1\n"),
+            std::string::npos);
+  EXPECT_NE(metrics.find("mtdd_me_output_limit_rejected_total{dc=\"other\",reason=\"compaction\"} 1\n"),
+            std::string::npos);
+  EXPECT_NE(metrics.find("mtdd_me_output_total{dc=\"1\",event=\"limit_rejected\"} 0\n"),
+            std::string::npos);
+  EXPECT_NE(metrics.find("mtdd_me_output_limit_rejected_total{dc=\"1\",reason=\"unspecified\"} 0\n"),
+            std::string::npos);
+  EXPECT_EQ(metrics.find("mtdd_me_output_total{dc=\"-1\""), std::string::npos);
+  EXPECT_EQ(metrics.find("mtdd_me_output_limit_rejected_total{dc=\"-1\""), std::string::npos);
+}
+
+TEST(StatisticsTest, MeOutputLimitReasonsAndTotalAgreeDuringWrites) {
+  using mtdd::control::MeOutputEvent;
+  using mtdd::control::MeOutputLimitReason;
+  constexpr auto limit = static_cast<std::size_t>(MeOutputEvent::limit_rejected);
+  Statistics stats;
+  std::latch started{1};
+  std::uint64_t batches = 0;
+  std::jthread writer([&](std::stop_token stop) {
+    do {
+      stats.me_output_limit_rejected(0, -2, MeOutputLimitReason::no_progress);
+      stats.me_output_limit_rejected(5, -2, MeOutputLimitReason::compaction);
+      stats.me_output(7, -2, MeOutputEvent::limit_rejected);
+      stats.me_output(7, 2, MeOutputEvent::limit_rejected);
+      if (++batches == 1) started.count_down();
+    } while (!stop.stop_requested());
+  });
+  started.wait();
+  for (int i = 0; i < 64; ++i) {
+    const auto snapshot = stats.status_snapshot();
+    for (const char* dc : {"-2", "2"}) {
+      const auto& entry = snapshot.me_dcs.at(dc);
+      EXPECT_EQ(std::accumulate(entry.output_limit_reasons.begin(), entry.output_limit_reasons.end(),
+                                std::uint64_t{0}), entry.output_events[limit]) << dc;
+    }
+  }
+  writer.request_stop();
+  writer.join();
+  const auto snapshot = stats.status_snapshot();
+  EXPECT_EQ(snapshot.me_dcs.at("-2").output_events[limit], 3 * batches);
+  EXPECT_EQ(snapshot.me_dcs.at("2").output_events[limit], batches);
+}
 
 TEST(SharedRateBucketTest, DebtIsBoundedToOneSecondPastTheTolerance) {
   // 1 MB/s with a 1 MB tolerance; 10 000 connections each pre-pay 128 KiB at
@@ -431,6 +541,36 @@ TEST(StatisticsTest, MeControlCountersSurviveConnectionReplacement) {
   EXPECT_FALSE(snapshot.me_dcs.at("2").connected);
 }
 
+TEST(StatisticsTest, MeAnswerBaselineAndWriterRttAreIndependentOfPastPongs) {
+  Statistics stats;
+  stats.configure_workers(2);
+  stats.me_pool(0, 2, 1, 1);
+  stats.me_pool(1, 2, 1, 1);
+  stats.me_ping_pong(2, 800);
+  stats.me_ping_rtt(0, 2, 800);
+  stats.me_ping_rtt(1, 2, 900);
+  stats.clear_me_ping_rtt(0, 2);
+  EXPECT_EQ(stats.snapshot().me_dcs.at("2").ping_rtt_us, 900u);
+  stats.clear_me_ping_rtt(1, 2);
+  EXPECT_EQ(stats.snapshot().me_dcs.at("2").pongs_received_total, 1u);
+  auto text = stats.prometheus_text();
+  EXPECT_EQ(text.find("mtdd_me_ping_rtt_us{dc=\"2\"}"), std::string::npos);
+  stats.me_ping_rtt(1, 2, 0);
+  EXPECT_NE(stats.prometheus_text().find("mtdd_me_ping_rtt_us{dc=\"2\"} 0\n"),
+            std::string::npos);
+  EXPECT_NE(text.find("mtdd_me_proxy_ans_total{dc=\"2\",result=\"received\"} 0\n"),
+            std::string::npos);
+  EXPECT_NE(text.find("mtdd_me_proxy_ans_dropped_total{dc=\"2\",reason=\"unknown_client\"} 0\n"),
+            std::string::npos);
+  stats.me_answer(0, 2, MeAnswerResult::received);
+  stats.me_answer(0, 2, MeAnswerResult::dropped_unknown);
+  text = stats.prometheus_text();
+  EXPECT_NE(text.find("mtdd_me_proxy_ans_total{dc=\"2\",result=\"delivered\"} 0\n"),
+            std::string::npos);
+  EXPECT_NE(text.find("mtdd_me_proxy_ans_dropped_total{dc=\"2\",reason=\"unknown_client\"} 1\n"),
+            std::string::npos);
+}
+
 // Intersection of the multi-reactor statistics slots (workers) with the per-DC
 // ME pool/keepalive gauges (melife): each reactor owns one pool, so pool sizes
 // and ping counters add up, the connected flag is OR-ed, and the per-DC RTT
@@ -630,6 +770,14 @@ TEST(StatisticsTest, WorkerHeartbeatAndHousekeepingLatenessExposeStaleness) {
   stats.set_worker_heartbeat_at(1, now_ns);
   stats.set_worker_housekeeping_lateness(0, 12, 34);
   stats.set_worker_housekeeping_lateness(1, 0, 3);
+  mtdd::control::ReactorCounters loop{};
+  loop.epoll_wait = 1500;
+  loop.epoll_zero_timeout = 90;
+  loop.epoll_no_progress = 37;
+  loop.epoll_ctl_errors = 3;
+  loop.rate_resume_scanned = 900;
+  loop.rate_paused_clients = 25;
+  stats.set_reactor_counters(1, loop);
 
   const auto snapshot = stats.snapshot();
   ASSERT_EQ(snapshot.workers.size(), 2u);
@@ -644,6 +792,15 @@ TEST(StatisticsTest, WorkerHeartbeatAndHousekeepingLatenessExposeStaleness) {
   const std::string text = stats.prometheus_text();
   EXPECT_NE(text.find("mtdd_worker_heartbeat_age_ms{worker=\"0\"} "),
             std::string::npos);
+  for (const auto* metric : {"epoll_wait_total{worker=\"1\"} 1500",
+                             "epoll_zero_timeout_total{worker=\"1\"} 90",
+                             "epoll_no_progress_total{worker=\"1\"} 37",
+                             "epoll_ctl_errors_total{worker=\"1\"} 3",
+                             "rate_resume_scanned_total{worker=\"1\"} 900",
+                             "rate_paused_clients{worker=\"1\"} 25",
+                             "rate_paused_clients{worker=\"0\"} 0"}) {
+    EXPECT_NE(text.find(std::string("mtdd_worker_") + metric + "\n"), std::string::npos);
+  }
   EXPECT_NE(text.find("mtdd_worker_housekeeping_lateness_ms{worker=\"0\"} 12\n"),
             std::string::npos);
   EXPECT_NE(
@@ -682,4 +839,238 @@ TEST(StatisticsTest, DirectFallbackSeriesUseBoundedDcLabels) {
   ASSERT_EQ(bounded.me_dcs.count("other"), 1u);
   EXPECT_EQ(bounded.me_dcs.at("other").direct_active, 1u);
   EXPECT_LE(bounded.me_dcs.size(), 13u);
+}
+
+TEST(StatisticsTest, UserQuotaArithmeticIsUnsignedSafeAndConsistent) {
+  Statistics stats;
+  auto u = stats.user("heavy");
+  // Restore near the upper bound of kMaxQuotaBytes without signed overflow.
+  constexpr uint64_t kLarge = (uint64_t{1} << 60);
+  u->restore_quota(kLarge, 1700000000);
+  u->add_payload(Direction::client_to_server, 4096);
+  const auto state = u->quota_state();
+  EXPECT_EQ(state.first, kLarge + 4096);
+  EXPECT_EQ(state.second, 1700000000);
+  EXPECT_EQ(u->quota_used_bytes(), kLarge + 4096);
+
+  // Reset zeros usage atomically and updates reset timestamp.
+  u->reset_quota();
+  const auto after = u->quota_state();
+  EXPECT_EQ(after.first, 0u);
+  EXPECT_GT(after.second, 0);
+
+  // Adding payload after reset tracks only new bytes.
+  u->add_payload(Direction::server_to_client, 512);
+  EXPECT_EQ(u->quota_used_bytes(), 512u);
+}
+
+TEST(StatisticsTest, SharedRateBucketRefundDoesNotUnderflowAndSmallBytesAdvanceTat) {
+  mtdd::control::SharedRateBucket bucket;
+  constexpr uint64_t kHighRate = 10'000'000'000ULL;  // 10 GB/s -> 1 byte < 1 ns
+  constexpr int64_t kNow = 1'000'000'000LL;
+  // Even 1 byte at 10 GB/s charges at least 1 ns so pacing cannot be bypassed.
+  EXPECT_EQ(bucket.charge(1, kHighRate, 0, kNow), kNow + 1);
+  EXPECT_EQ(bucket.resume_at(kHighRate, 0, kNow), kNow + 1);
+  // Refunding a huge number of bytes must never push tat below kNow.
+  bucket.refund(1'000'000'000ULL, 1000, kNow);
+  EXPECT_EQ(bucket.charge(1000, 1000, 1000, kNow), 0);
+  // Next 1000 bytes at 1000 B/s with 1000 B burst must wait ~1s (not free due to negative tat).
+  EXPECT_GT(bucket.charge(1000, 1000, 1000, kNow), kNow);
+}
+
+TEST(StatisticsTest, MeWriterSlotAndShapingClampingAndRtcHistogramGrouping) {
+  Statistics stats;
+  // me_writer_slot must not underflow when released from 0.
+  stats.me_writer_slot(2, false);
+  stats.me_writer_slot(2, false);
+  EXPECT_EQ(stats.me_snapshot().me_dcs.at("2").writer_slots, 0u);
+
+  // Negative shaping gauges must be clamped to 0 in Prometheus output.
+  mtdd::control::ShapingClassSnapshot neg{};
+  neg.active_users = -3;
+  neg.heavy_users = -2;
+  stats.set_shaping_class(1, neg);
+
+  // WebRTC histograms must group by metric name, escape labels, and survive missing dot.
+  stats.set_web_lister([] {
+    Statistics::WebStats ws;
+    ws.rtc_paths = {{"443", 1}};
+    ws.rtc_bridges = {{"a\"b\\c\nd", 1}};
+    Statistics::WebStats::Histogram h1;
+    h1.name = "mtdd_web_rtc_channel_seconds";
+    h1.reason = "a\"b\\c\nd";
+    h1.scale = 1000.0;
+    h1.bounds = {1000};
+    h1.counts = {1, 0};
+    h1.sum = 500;
+    Statistics::WebStats::Histogram h2 = h1;
+    h2.name = "mtdd_web_rtc_channel_down_bytes";
+    h2.scale = 1.0;
+    Statistics::WebStats::Histogram h3 = h1;
+    h3.reason = "peer";
+    ws.rtc_histograms = {h1, h2, h3};  // interleaved metric names
+    return ws;
+  });
+
+  const std::string text = stats.prometheus_text();
+  EXPECT_NE(text.find("mtdd_shaping_active_users{class=\"media_download\"} 0\n"),
+            std::string::npos);
+  EXPECT_NE(text.find("mtdd_shaping_heavy_users{class=\"media_download\"} 0\n"),
+            std::string::npos);
+  // Each WebRTC histogram TYPE header must appear exactly once even when interleaved.
+  const auto count_occurrences = [&](std::string_view needle) {
+    size_t count = 0;
+    size_t pos = 0;
+    while ((pos = text.find(needle, pos)) != std::string::npos) {
+      ++count;
+      pos += needle.size();
+    }
+    return count;
+  };
+  EXPECT_EQ(count_occurrences("# TYPE mtdd_web_rtc_channel_seconds histogram"), 1u);
+  EXPECT_EQ(count_occurrences("# TYPE mtdd_web_rtc_channel_down_bytes histogram"), 1u);
+  // Label escaping: quotes, backslashes, and newlines are escaped.
+  EXPECT_NE(text.find("a\\\"b\\\\c\\nd"), std::string::npos);
+  stats.set_web_lister({});
+}
+
+TEST(StatisticsTest, TargetedSnapshotsAndReadOnlyFindUser) {
+  Statistics stats;
+  stats.set_build_info("1.2.3");
+  stats.set_ready(true);
+  EXPECT_EQ(stats.find_user("missing"), nullptr);
+  auto alice = stats.user("alice");
+  alice->add_payload(Direction::client_to_server, 777);
+  EXPECT_EQ(stats.find_user("alice").get(), alice.get());
+  EXPECT_EQ(stats.find_user("missing"), nullptr);
+
+  const auto basic = stats.basic_snapshot();
+  EXPECT_EQ(basic.build_version, "1.2.3");
+  EXPECT_TRUE(basic.ready);
+  const auto user_snap = stats.user_snapshot("alice");
+  EXPECT_EQ(user_snap.payload_c2s_bytes, 777u);
+  const auto empty_snap = stats.user_snapshot("missing");
+  EXPECT_EQ(empty_snap.payload_c2s_bytes, 0u);
+  EXPECT_EQ(stats.find_user("missing"), nullptr);
+
+  const auto quota = stats.quota_snapshot();
+  ASSERT_EQ(quota.count("alice"), 1u);
+  EXPECT_EQ(quota.at("alice").first, 777u);
+}
+
+TEST(StatisticsTest, AtomicUniqueIpDeltasAndReservationClampSafely) {
+  Statistics stats;
+  auto alice = stats.user("alice");
+  ASSERT_NE(alice, nullptr);
+
+  // Reserve up to limit, then refuse until a slot is released.
+  EXPECT_FALSE(alice->try_reserve_unique_ip(0));
+  EXPECT_TRUE(alice->try_reserve_unique_ip(2));
+  EXPECT_TRUE(alice->try_reserve_unique_ip(2));
+  EXPECT_FALSE(alice->try_reserve_unique_ip(2));
+  EXPECT_EQ(alice->active_unique_ips(), 2u);
+
+  alice->add_active_unique_ips(-1);
+  EXPECT_EQ(alice->active_unique_ips(), 1u);
+  EXPECT_TRUE(alice->try_reserve_unique_ip(2));
+  EXPECT_EQ(alice->active_unique_ips(), 2u);
+
+  // Negative deltas past zero (including INT64_MIN) clamp to zero.
+  alice->add_active_unique_ips(-10);
+  EXPECT_EQ(alice->active_unique_ips(), 0u);
+  alice->add_active_unique_ips(std::numeric_limits<int64_t>::min());
+  EXPECT_EQ(alice->active_unique_ips(), 0u);
+
+  alice->add_qualified_unique_ips(3);
+  alice->add_qualified_unique_ips(-1);
+  EXPECT_EQ(alice->qualified_unique_ips(), 2u);
+  alice->add_qualified_unique_ips(-5);
+  EXPECT_EQ(alice->qualified_unique_ips(), 0u);
+
+  stats.add_active_unique_ips(4);
+  stats.add_active_unique_ips(-1);
+  stats.add_qualified_unique_ips(2);
+  stats.add_qualified_unique_ips(-5);
+  const auto snap = stats.snapshot();
+  EXPECT_EQ(snap.active_unique_ips, 3u);
+  EXPECT_EQ(snap.qualified_unique_ips, 0u);
+}
+
+TEST(StatisticsTest, MeLostPrometheusBreakdownUsesBoundedLabelsAndMatchesLegacyTotal) {
+  using mtdd::control::MeLostCause;
+  using mtdd::control::RelayCloseReason;
+  Statistics stats;
+  stats.relay_closed_me_lost(4, MeLostCause::endpoint_idle);
+  stats.relay_closed_me_lost(4, MeLostCause::endpoint_deadline);
+  stats.relay_closed_me_lost(-4, MeLostCause::connection_failure);
+  stats.relay_closed_me_lost(8192, MeLostCause::other_retirement);
+  stats.relay_closed(RelayCloseReason::me_lost);
+  stats.relay_closed(5, RelayCloseReason::me_lost);
+  const std::string text = stats.prometheus_text();
+  EXPECT_NE(text.find("mtdd_me_lost_relay_closes_total{dc=\"4\",cause=\"endpoint_idle\"} 1\n"),
+            std::string::npos);
+  EXPECT_NE(text.find("mtdd_me_lost_relay_closes_total{dc=\"4\",cause=\"endpoint_deadline\"} 1\n"),
+            std::string::npos);
+  EXPECT_NE(text.find("mtdd_me_lost_relay_closes_total{dc=\"-4\",cause=\"connection_failure\"} 1\n"),
+            std::string::npos);
+  EXPECT_NE(text.find("mtdd_me_lost_relay_closes_total{dc=\"other\",cause=\"other_retirement\"} 3\n"),
+            std::string::npos);
+  EXPECT_EQ(text.find("mtdd_me_lost_relay_closes_total{dc=\"8192\""), std::string::npos);
+  EXPECT_NE(text.find("mtdd_relay_closes_total{reason=\"me_lost\"} 6\n"), std::string::npos);
+}
+
+TEST(StatisticsTest, WorkerShardedCountersAggregateWithLegacyCounters) {
+  using mtdd::control::RelayCloseReason;
+  Statistics stats;
+  stats.configure_workers(4);
+
+  // Legacy counters alongside worker-sharded counters.
+  stats.connection_accepted();
+  stats.handshake(HandshakeResult::success);
+  stats.relay_closed(RelayCloseReason::client_eof);
+  stats.hello_hmac_attempts(5);
+
+  // Sharded counters across multiple workers (including cross-worker close and
+  // a slot beyond configured worker_count published lazily via publish_slot).
+  stats.connection_accepted(0);
+  stats.connection_accepted(1);
+  stats.connection_accepted(2);
+  stats.connection_accepted(5);
+  stats.connection_closed(2);  // cross-worker close reduces aggregate active by 1
+  stats.connection_closed(0);
+
+  stats.handshake(0, HandshakeResult::success);
+  stats.handshake(1, HandshakeResult::failure);
+  stats.handshake(5, HandshakeResult::replay);
+
+  stats.relay_closed(0, RelayCloseReason::client_eof);
+  stats.relay_closed(3, RelayCloseReason::idle_timeout);
+  stats.relay_closed(5, RelayCloseReason::max_age);
+
+  stats.hello_hmac_attempts(0, 10);
+  stats.hello_hmac_attempts(1, 0);  // zero-count no-op
+  stats.hello_hmac_attempts(5, 25);
+
+  // Shrinking worker_count must not hide previously published cumulative slots.
+  stats.configure_workers(2);
+
+  const auto snap = stats.snapshot();
+  EXPECT_EQ(snap.connections_accepted_total, 5u);
+  EXPECT_EQ(snap.connections_active, 3u);
+  EXPECT_EQ(snap.handshakes_by_result.at("success"), 2u);
+  EXPECT_EQ(snap.handshakes_by_result.at("failure"), 1u);
+  EXPECT_EQ(snap.handshakes_by_result.at("replay"), 1u);
+  EXPECT_EQ(snap.relay_closes_total[static_cast<size_t>(RelayCloseReason::client_eof)], 2u);
+  EXPECT_EQ(snap.relay_closes_total[static_cast<size_t>(RelayCloseReason::idle_timeout)], 1u);
+  EXPECT_EQ(snap.relay_closes_total[static_cast<size_t>(RelayCloseReason::max_age)], 1u);
+  EXPECT_EQ(snap.hello_hmac_attempts_total, 40u);
+
+  // Extra closes beyond sharded accepts clamp worker delta to zero without
+  // touching the legacy active count.
+  stats.connection_closed(1);
+  stats.connection_closed(1);
+  stats.connection_closed(1);
+  const auto clamped = stats.status_snapshot();
+  EXPECT_EQ(clamped.connections_accepted_total, 5u);
+  EXPECT_EQ(clamped.connections_active, 1u);
 }

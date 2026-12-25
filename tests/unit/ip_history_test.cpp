@@ -451,6 +451,19 @@ TEST(IpHistory, HmacMatchesRfc4231TestCaseTwo) {
             "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
 }
 
+TEST(IpHistory, HmacMatchesRfc4231TestCaseSixLongKey) {
+  std::array<uint8_t, 131> key{};
+  key.fill(0xaa);
+  static constexpr char kDataText[] =
+      "Test Using Larger Than Block-Size Key - Hash Key First";
+  const std::span<const uint8_t> data(
+      reinterpret_cast<const uint8_t*>(kDataText), sizeof(kDataText) - 1);
+  detail::HistoryDigest digest{};
+  ASSERT_TRUE(detail::hmac_sha256(key, data, digest));
+  EXPECT_EQ(hex_text(digest),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54");
+}
+
 TEST(IpHistory, HllIndexAndRankBoundaries) {
   const detail::HistoryDigest zero = digest_from_value(0);
   EXPECT_EQ(detail::hll_index(zero), 0U);
@@ -1003,6 +1016,44 @@ TEST(IpHistory, VersionMismatchesInStateFileAreRejected) {
   v2_missing.erase("week_active_registers");
   write_text(path, v2_missing.dump() + "\n");
   EXPECT_THROW((void)IpHistory{path}, std::runtime_error);
+}
+
+TEST(IpHistory, BackwardNtpJumpOnLoadPreservesSketchesAndMonotonicTime) {
+  TempDir directory;
+  const std::filesystem::path path = directory.file("unique-ips.json");
+  IpHistorySnapshot before;
+  {
+    IpHistory history(path);
+    ASSERT_TRUE(history.rotate(kTue1030));
+    for (uint32_t i = 0; i < 40; ++i) {
+      ASSERT_TRUE(history.observe(make_ip(i)));
+      ASSERT_TRUE(history.observe_active(make_ip(1000 + i)));
+    }
+    ASSERT_TRUE(history.flush());
+    before = history.snapshot();
+    ASSERT_EQ(before.hour_started_at, detail::calendar_starts(kTue1030).hour);
+    ASSERT_GT(before.hour, 0u);
+    ASSERT_GT(before.hour_active, 0u);
+  }
+
+  // Real wall clock is years earlier than kTue1030 (simulating a backward NTP
+  // step before restart). Reloading must preserve the sketches and period
+  // starts rather than wiping them.
+  IpHistory restarted(path);
+  const IpHistorySnapshot after = restarted.snapshot();
+  EXPECT_EQ(after.hour, before.hour);
+  EXPECT_EQ(after.day, before.day);
+  EXPECT_EQ(after.week, before.week);
+  EXPECT_EQ(after.hour_active, before.hour_active);
+  EXPECT_EQ(after.day_active, before.day_active);
+  EXPECT_EQ(after.week_active, before.week_active);
+  EXPECT_EQ(after.hour_started_at, before.hour_started_at);
+  EXPECT_EQ(after.day_started_at, before.day_started_at);
+  EXPECT_EQ(after.week_started_at, before.week_started_at);
+
+  // Subsequent rotate() with an earlier timestamp must stay monotonic.
+  EXPECT_FALSE(restarted.rotate(before.hour_started_at - 7200));
+  EXPECT_EQ(restarted.snapshot().hour, before.hour);
 }
 
 }  // namespace

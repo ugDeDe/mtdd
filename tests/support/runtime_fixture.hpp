@@ -460,6 +460,7 @@ public:
             return runtime.open_web_stream(index, port, std::move(peer), std::move(user), mode);
         };
         deps.loops = runtime.worker_count();
+        deps.budget_full = [this](std::size_t index) { return runtime.web_budget_full(index); };
     }
     void set_web_driver(mtdd::WebLoopDriver driver) { runtime.set_web_driver(std::move(driver)); }
     bool inject_web_stream(mtdd::io::UniqueFd fd, mtdd::io::Endpoint peer, std::string user,

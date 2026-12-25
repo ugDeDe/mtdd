@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -57,14 +58,16 @@ std::optional<std::uint16_t> parse_port(std::string_view text) {
 
 std::optional<Endpoint> parse_address(std::string_view text, bool v6, std::uint16_t port) {
   if (text.empty() || text.size() > 45) return std::nullopt;
-  const std::string address(text);
+  char buf[46];
+  std::memcpy(buf, text.data(), text.size());
+  buf[text.size()] = '\0';
   if (v6) {
     std::array<std::uint8_t, 16> bytes{};
-    if (::inet_pton(AF_INET6, address.c_str(), bytes.data()) != 1) return std::nullopt;
+    if (::inet_pton(AF_INET6, buf, bytes.data()) != 1) return std::nullopt;
     return Endpoint::v6(bytes, port);
   }
   std::array<std::uint8_t, 4> bytes{};
-  if (::inet_pton(AF_INET, address.c_str(), bytes.data()) != 1) return std::nullopt;
+  if (::inet_pton(AF_INET, buf, bytes.data()) != 1) return std::nullopt;
   return Endpoint::v4(bytes, port);
 }
 
@@ -129,6 +132,21 @@ std::uint16_t be16(std::span<const std::uint8_t> wire, std::size_t pos) {
   return static_cast<std::uint16_t>((static_cast<unsigned>(wire[pos]) << 8U) | wire[pos + 1]);
 }
 
+// Minimum address block length for the 7 HAProxy PROXY v2 fam_proto values;
+// nullopt for any reserved/unknown fam_proto byte.
+std::optional<std::size_t> v2_min_body(std::uint8_t fam_proto) noexcept {
+  switch (fam_proto) {
+    case 0x00: return 0;    // AF_UNSPEC + UNSPEC
+    case 0x11:              // AF_INET + STREAM (TCP4)
+    case 0x12: return 12;   // AF_INET + DGRAM (UDP4)
+    case 0x21:              // AF_INET6 + STREAM (TCP6)
+    case 0x22: return 36;   // AF_INET6 + DGRAM (UDP6)
+    case 0x31:              // AF_UNIX + STREAM
+    case 0x32: return 216;  // AF_UNIX + DGRAM
+    default: return std::nullopt;
+  }
+}
+
 ProxyHeaderScan scan_v2(std::span<const std::uint8_t> wire) {
   const std::size_t prefix = std::min(wire.size(), kV2Signature.size());
   if (!std::equal(wire.begin(), wire.begin() + static_cast<std::ptrdiff_t>(prefix),
@@ -138,23 +156,27 @@ ProxyHeaderScan scan_v2(std::span<const std::uint8_t> wire) {
   // Version 2, command LOCAL (0) or PROXY (1).
   if (wire.size() > 12 && (wire[12] >> 4U) != 2U) return invalid();
   if (wire.size() > 12 && (wire[12] & 0x0FU) > 1U) return invalid();
+  const bool local = wire.size() > 12 && (wire[12] & 0x0FU) == 0U;
+  std::optional<std::size_t> min_body;
+  if (wire.size() > 13 && !local) {
+    min_body = v2_min_body(wire[13]);
+    if (!min_body) return invalid();
+  }
   if (wire.size() < kV2Prefix) return need(kV2Prefix - wire.size());
-  const std::size_t total = kV2Prefix + be16(wire, 14);
+  const std::size_t body = be16(wire, 14);
+  const std::size_t total = kV2Prefix + body;
   if (total > kProxyHeaderV2Max) return invalid();
+  if (!local && body < *min_body) return invalid();
   if (wire.size() < total) return need(total - wire.size());
 
-  const bool local = (wire[12] & 0x0FU) == 0U;
   if (local) return ok(total, std::nullopt);
-  const std::size_t body = total - kV2Prefix;
   switch (wire[13]) {
     case 0x11: {  // TCP over IPv4
-      if (body < 12) return invalid();
       const std::uint16_t port = be16(wire, 24);
       if (port == 0) return invalid();
       return ok(total, Endpoint::v4({wire[16], wire[17], wire[18], wire[19]}, port));
     }
     case 0x21: {  // TCP over IPv6
-      if (body < 36) return invalid();
       const std::uint16_t port = be16(wire, 48);
       if (port == 0) return invalid();
       std::array<std::uint8_t, 16> address{};
@@ -170,14 +192,16 @@ ProxyHeaderScan scan_v2(std::span<const std::uint8_t> wire) {
 }  // namespace
 
 std::vector<std::uint8_t> encode_proxy_v2(const Endpoint& source, const Endpoint& destination) {
-  std::vector<std::uint8_t> out(kV2Signature.begin(), kV2Signature.end());
+  // Mixed families are sent as IPv6 with IPv4-mapped addresses.
+  const bool v6 = source.ipv6 || destination.ipv6;
+  std::vector<std::uint8_t> out;
+  out.reserve(kV2Prefix + (v6 ? 36u : 12u));
+  out.insert(out.end(), kV2Signature.begin(), kV2Signature.end());
   out.push_back(0x21);  // version 2, PROXY
   const auto put16 = [&out](std::uint16_t value) {
     out.push_back(static_cast<std::uint8_t>(value >> 8));
     out.push_back(static_cast<std::uint8_t>(value));
   };
-  // Mixed families are sent as IPv6 with IPv4-mapped addresses.
-  const bool v6 = source.ipv6 || destination.ipv6;
   const auto put_address = [&out, v6](const Endpoint& endpoint) {
     if (!v6) {
       out.insert(out.end(), endpoint.address.begin(), endpoint.address.begin() + 4);

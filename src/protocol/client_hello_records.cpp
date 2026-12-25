@@ -32,6 +32,14 @@ ClientHelloScan verdict(HelloStatus status, std::size_t records, std::size_t wan
 }  // namespace
 
 ClientHelloScan scan_client_hello(std::span<const std::uint8_t> wire) {
+  const auto scan = scan_client_hello_prefix(wire);
+  if (scan.status == HelloStatus::Ok && scan.wire_size != wire.size()) {
+    return verdict(HelloStatus::Invalid, scan.records);
+  }
+  return scan;
+}
+
+ClientHelloScan scan_client_hello_prefix(std::span<const std::uint8_t> wire) {
   std::size_t pos = 0;
   std::size_t records = 0;
   std::size_t received = 0;  // handshake bytes received so far
@@ -92,7 +100,7 @@ ClientHelloScan scan_client_hello(std::span<const std::uint8_t> wire) {
 
     // Record complete.
     if (need != 0 && received == need) {
-      return verdict(pos == wire.size() ? HelloStatus::Ok : HelloStatus::Invalid, records);
+      return {HelloStatus::Ok, 0, records, pos};
     }
     if (records == kFakeTlsMaxHelloRecords) return verdict(HelloStatus::Invalid, records);
   }

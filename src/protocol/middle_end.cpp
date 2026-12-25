@@ -8,7 +8,10 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <memory>
+#include <new>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 
 namespace mtdd::protocol {
@@ -52,8 +55,14 @@ using ProcessId = std::array<std::uint8_t, 12>;
 // answer switch to the negotiated mode.
 enum class ChecksumMode { Crc32, Crc32c };
 
+std::uint32_t rpc_crc_update(ChecksumMode mode, std::uint32_t prev,
+                             std::span<const std::uint8_t> data) {
+  return mode == ChecksumMode::Crc32c ? crypto::crc32c_update(prev, data)
+                                      : crypto::crc32_update(prev, data);
+}
+
 std::uint32_t rpc_crc(ChecksumMode mode, std::span<const std::uint8_t> data) {
-  return mode == ChecksumMode::Crc32c ? crypto::crc32c(data) : crypto::crc32(data);
+  return rpc_crc_update(mode, 0, data);
 }
 
 // Telegram's struct process_id is 12 bytes: IPv4, u16 port, u16 pid, u32 utime.
@@ -121,8 +130,33 @@ std::int64_t system_now() {
       .count();
 }
 
-void release_if_large(Bytes& b) {
-  if (b.capacity() > 64u * 1024u && b.empty()) Bytes().swap(b);
+template <typename Vec>
+void release_if_large(Vec& b, std::size_t threshold = 64u * 1024u) {
+  if (b.capacity() > threshold && b.empty()) Vec().swap(b);
+}
+
+// Geometric capacity growth with bounded slack so repeated frame appends into a
+// shared outbound batch stay O(N) instead of O(N^2).
+void reserve_growing(Bytes& b, std::size_t needed) {
+  if (needed <= b.capacity()) return;
+  constexpr std::size_t kMaxSlack = 128u * 1024u;
+  const std::size_t grown = b.capacity() + b.capacity() / 2;
+  b.reserve(std::max(needed, std::min(grown, needed + kMaxSlack)));
+}
+
+void write_u32_le(std::uint8_t* dst, std::uint32_t v) noexcept {
+  dst[0] = static_cast<std::uint8_t>(v);
+  dst[1] = static_cast<std::uint8_t>(v >> 8);
+  dst[2] = static_cast<std::uint8_t>(v >> 16);
+  dst[3] = static_cast<std::uint8_t>(v >> 24);
+}
+
+bool tag_nonzero(const AdTag& tag) noexcept {
+  std::uint64_t lo = 0;
+  std::uint64_t hi = 0;
+  std::memcpy(&lo, tag.bytes.data(), sizeof(lo));
+  std::memcpy(&hi, tag.bytes.data() + sizeof(lo), sizeof(hi));
+  return (lo | hi) != 0;
 }
 
 std::size_t add_sat(std::size_t a, std::size_t b) {
@@ -165,6 +199,7 @@ struct MiddleEndSession::Impl {
 
   std::int32_t write_seq{-2};
   std::int32_t read_seq{-2};
+  std::size_t unsealed{0};  // bytes of Sealing::later frames not encrypted yet
 
   std::unique_ptr<MiddleProxyKeys> keys;
   std::unique_ptr<crypto::AesCbc> encryptor;
@@ -184,9 +219,13 @@ struct MiddleEndSession::Impl {
   // observable even when the answer is rejected.
   std::uint32_t handshake_flags{0};
 
-  Bytes nonce_wire;   // plaintext RPC_NONCE exchange only
-  Bytes cipher_wire;  // encrypted bytes waiting for a 16-byte block (< 16 bytes)
-  Bytes plaintext;    // decrypted RPC frames; consumed prefix tracked by offset
+  // Precomputed per-session RPC_PROXY_REQ fields.
+  std::array<std::uint8_t, 20> advertised_wire{};
+  bool has_session_tag{false};
+
+  Bytes nonce_wire;         // plaintext RPC_NONCE exchange only
+  Bytes cipher_wire;        // encrypted bytes waiting for a 16-byte block (< 16 bytes)
+  UninitBytes plaintext;    // decrypted RPC frames; consumed prefix tracked by offset
   std::size_t plaintext_pos{0};  // read offset into plaintext (avoids per-call erase)
   ChecksumMode crc_mode{ChecksumMode::Crc32};
 
@@ -194,7 +233,7 @@ struct MiddleEndSession::Impl {
     crypto::secure_zero(cfg.secret);
     crypto::secure_zero(nonce_wire);
     crypto::secure_zero(cipher_wire);
-    crypto::secure_zero(plaintext);
+    crypto::secure_zero(std::span<std::uint8_t>(plaintext));
   }
 
   Status fail(std::string msg) {
@@ -221,37 +260,55 @@ struct MiddleEndSession::Impl {
     return p;
   }
 
-  // Encrypts one RPC payload with the continuous write CBC stream and advances
-  // the write sequence. Encodes the whole frame directly into the caller's
-  // output vector (no intermediate rpc/frame copies): header, sequence, payload,
-  // CRC and padding are appended first, then only that tail is encrypted in
-  // place. The sequence advances only on success, so a failed append cannot
-  // leave a gap in the ME RPC stream.
-  void append_encrypted(std::span<const std::uint8_t> payload, std::vector<std::uint8_t>& to_me) {
+  // Appends `head` and `body` to `to_me` as one RPC frame and advances the write
+  // sequence. `head` starts with the 8 bytes of frame length and sequence,
+  // filled in here. The frame is built in place (no intermediate copies) and
+  // then encrypted with the continuous write CBC stream, or left in the clear
+  // for seal(). The sequence advances only on success, so a failed append
+  // cannot leave a gap in the ME RPC stream.
+  void append_frame(std::span<std::uint8_t> head, std::span<const std::uint8_t> body,
+                    std::vector<std::uint8_t>& to_me, Sealing sealing) {
+    if (sealing == Sealing::now && unsealed != 0) {
+      throw std::logic_error("ME frame encrypted ahead of unsealed ones");
+    }
+    // A caller may pass a span into `to_me` (zero-copy forwarding). Preserve it
+    // before reserve_growing() can reallocate and free that storage.
     Bytes alias_copy;
-    payload = detach_aliased(payload, to_me, alias_copy);
-    const std::size_t total = payload.size() + 12;  // len + seq + payload + crc
+    body = detach_aliased(body, to_me, alias_copy);
+    const std::size_t total = head.size() + body.size() + 4;
     const std::size_t padded = (total + 15u) & ~std::size_t{15};
     const std::size_t start = to_me.size();
     // Reserve before mutating: the appends below then cannot reallocate/throw.
-    to_me.reserve(start + padded);
-    put32(to_me, static_cast<std::uint32_t>(total));
-    put32(to_me, static_cast<std::uint32_t>(write_seq));
-    append(to_me, payload);
+    reserve_growing(to_me, start + padded);
+    write_u32_le(head.data(), static_cast<std::uint32_t>(total));
+    write_u32_le(head.data() + 4, static_cast<std::uint32_t>(write_seq));
+    append(to_me, head);
+    append(to_me, body);
     put32(to_me, rpc_crc(crc_mode, std::span<const std::uint8_t>(to_me).subspan(start)));
     while (to_me.size() - start < padded) put32(to_me, 4);
-    try {
-      encryptor->encrypt(std::span<std::uint8_t>(to_me).subspan(start));
-    } catch (...) {
-      // An EVP failure leaves the continuous CBC stream in an undefined state:
-      // the session is unrecoverable, so the caller fails it (defer_me_failure).
-      // Wipe the half-written frame instead of leaving plaintext/RPC bytes in
-      // the vector's slack before dropping it.
-      crypto::secure_zero(std::span<std::uint8_t>(to_me).subspan(start));
-      to_me.resize(start);
-      throw;
+    if (sealing == Sealing::later) {
+      unsealed += padded;
+    } else {
+      try {
+        encryptor->encrypt(std::span<std::uint8_t>(to_me).subspan(start));
+      } catch (...) {
+        // An EVP failure leaves the continuous CBC stream in an undefined state:
+        // the session is unrecoverable, so mark it Failed before rethrowing.
+        // Wipe the half-written frame instead of leaving plaintext/RPC bytes in
+        // the vector's slack before dropping it.
+        crypto::secure_zero(std::span<std::uint8_t>(to_me).subspan(start));
+        to_me.resize(start);
+        fail("ME cipher failure");
+        throw;
+      }
     }
     write_seq = next_seq(write_seq);
+  }
+
+  void append_encrypted(std::span<const std::uint8_t> payload, std::vector<std::uint8_t>& to_me,
+                        Sealing sealing = Sealing::now) {
+    std::array<std::uint8_t, 8> head;
+    append_frame(head, payload, to_me, sealing);
   }
 
   // Drops the consumed prefix of `plaintext` only when it is worth a memmove.
@@ -276,15 +333,26 @@ struct MiddleEndSession::Impl {
     const std::size_t limit = transient_limit(cfg.max_frame);
     const std::size_t base = plaintext.size() - plaintext_pos;
     if (base > limit || src.size() > limit - base) return fail("ME plaintext buffering limit");
+    // Reclaim consumed prefix space before growing if doing so avoids a realloc.
+    if (plaintext_pos != 0 && plaintext.size() + src.size() > plaintext.capacity()) {
+      if (plaintext_pos == plaintext.size()) {
+        plaintext.clear();
+      } else {
+        plaintext.erase(plaintext.begin(),
+                        plaintext.begin() + static_cast<std::ptrdiff_t>(plaintext_pos));
+      }
+      plaintext_pos = 0;
+    }
     const std::size_t old = plaintext.size();
     plaintext.resize(old + src.size());
     try {
       decryptor->decrypt(src, std::span<std::uint8_t>(plaintext).subspan(old));
     } catch (...) {
-      // Unrecoverable EVP failure: wipe the partially decrypted tail and let
-      // the caller fail the shared session.
+      // Unrecoverable EVP failure: wipe the partially decrypted tail and mark
+      // the shared session terminal Failed before rethrowing.
       crypto::secure_zero(std::span<std::uint8_t>(plaintext).subspan(old));
       plaintext.resize(old);
+      fail("ME cipher failure");
       throw;
     }
     return Status::Ok;
@@ -381,7 +449,7 @@ struct MiddleEndSession::Impl {
     compact_plaintext();
     std::size_t pos = plaintext_pos;
     while (plaintext.size() - pos >= 4) {
-      const std::size_t len = rd32(plaintext, pos);
+      const std::size_t len = rd32(std::span<const std::uint8_t>(plaintext), pos);
       if (len == 4) {
         pos += 4;
         continue;
@@ -443,12 +511,14 @@ struct MiddleEndSession::Impl {
 
       if (type == kRpcProxyAns) {
         if (payload.size() < 16) return fail("short RPC_PROXY_ANS");
-        ConnId cid{};
-        std::copy_n(payload.begin() + 8, 8, cid.begin());
-        try {
-          sink->on_proxy_payload(cid, payload.subspan(16));
-        } catch (...) {
-          return fail("sink threw");
+        if (payload.size() > 16) {
+          ConnId cid{};
+          std::copy_n(payload.begin() + 8, 8, cid.begin());
+          try {
+            sink->on_proxy_payload(cid, payload.subspan(16));
+          } catch (...) {
+            return fail("sink threw");
+          }
         }
       } else if (type == kRpcSimpleAck) {
         if (payload.size() != 16) return fail("short RPC_SIMPLE_ACK");
@@ -492,9 +562,19 @@ struct MiddleEndSession::Impl {
         }
       } else if (type == kRpcPing) {
         if (payload.size() != 12) return fail("short RPC_PING");
-        Bytes pong;
-        put32(pong, kRpcPong);
-        append(pong, payload.subspan(4, 8));
+        std::array<std::uint8_t, 12> pong{};
+        write_u32_le(pong.data(), kRpcPong);
+        std::copy_n(payload.begin() + 4, 8, pong.begin() + 4);
+        plaintext_pos = pos + len;
+        if (unsealed != 0) {
+          try {
+            sink->on_seal_needed();
+          } catch (...) {
+            return fail("sink threw");
+          }
+          if (state == State::Failed) return Status::ProtocolError;
+          if (unsealed != 0) return fail("ME frames left unsealed");
+        }
         append_encrypted(pong, to_me);
       } else if (type == kRpcPong) {
         if (payload.size() != 12) return fail("short RPC_PONG");
@@ -521,7 +601,7 @@ struct MiddleEndSession::Impl {
     // Keep only the unconsumed residue; the consumed prefix is dropped at most
     // once per feed and only when it is at least half the buffer.
     compact_plaintext();
-    release_if_large(plaintext);
+    release_if_large(plaintext, 512u * 1024u);
     return Status::NeedMoreData;
   }
 };
@@ -545,7 +625,9 @@ MiddleEndSession::MiddleEndSession(MiddleEndConfig config, std::unique_ptr<Sink>
   if (config.server.ipv6 != config.local.ipv6) {
     throw std::invalid_argument("ME endpoints must use the same address family");
   }
-  if (config.max_frame < 64) throw std::invalid_argument("ME max_frame is too small");
+  if (config.max_frame < 64 || config.max_frame > 0x7fffff00u) {
+    throw std::invalid_argument("ME max_frame out of range");
+  }
   // An all-zero ad tag means "no ad tag": the proxy runs without a sponsored
   // channel and RPC_PROXY_REQ omits the TL_PROXY_TAG block entirely (matches
   // telemt and the reference MTProxy no-tag frame).
@@ -554,17 +636,20 @@ MiddleEndSession::MiddleEndSession(MiddleEndConfig config, std::unique_ptr<Sink>
   impl_ = std::make_unique<Impl>();
   impl_->cfg = std::move(config);
   impl_->sink = std::move(sink);
+  impl_->advertised_wire = impl_->cfg.advertised.wire20();
+  impl_->has_session_tag = tag_nonzero(impl_->cfg.ad_tag);
   impl_->cfg.random(std::span<std::uint8_t>(impl_->nonce_client));
   impl_->cfg.random(std::span<std::uint8_t>(impl_->conn));
   impl_->nonce_ts = static_cast<std::uint32_t>(impl_->cfg.clock());
   // Real process identity, not twelve ASCII placeholder bytes. Both values can
   // be pinned by the caller (tests, reproducible probes); otherwise derive them
-  // from this process and the injected clock.
+  // from this process and the injected clock (never 0, which is the wildcard).
   // sender_pid describes the outbound ME socket (KDF tuple); `advertised` is
   // only our_addr in RPC_PROXY_REQ and must not enter the handshake identity.
+  const auto derived_pid = static_cast<std::uint16_t>(::getpid() & 0xffff);
   impl_->process_id = impl_->cfg.process_id != 0
                           ? impl_->cfg.process_id
-                          : static_cast<std::uint16_t>(::getpid() & 0xffff);
+                          : (derived_pid != 0 ? derived_pid : std::uint16_t{1});
   impl_->process_time = impl_->cfg.process_time != 0
                             ? impl_->cfg.process_time
                             : static_cast<std::uint32_t>(impl_->cfg.clock());
@@ -647,6 +732,26 @@ Status MiddleEndSession::feed(std::span<const std::uint8_t> wire, std::vector<st
   if (pending > limit) return s.fail("ME ciphertext buffering limit");
 
   bool decrypted = false;
+  // Keep small frames cache-local without paying a separate CBC call for
+  // every header and body. A validated large frame can consume its remaining
+  // blocks together instead of growing the buffer one window at a time.
+  constexpr std::size_t kWindow = 16u * 1024u;
+  while (!entered_nonce && s.state == State::Ready && wire.size() > kWindow) {
+    std::size_t take = kWindow;
+    const auto pending_plain = std::span<const std::uint8_t>(s.plaintext).subspan(s.plaintext_pos);
+    if (pending_plain.size() >= 4) {
+      const std::size_t len = rd32(pending_plain, 0);
+      if (len > pending_plain.size() && len <= s.cfg.max_frame) {
+        take = std::max(take, len - pending_plain.size());
+      }
+    }
+    if (take >= wire.size()) break;
+    const auto dst = s.decrypt_available(wire.first(take), decrypted);
+    if (dst != Status::Ok) return dst;
+    const auto st = s.process_encrypted_frames(to_me);
+    if (st != Status::NeedMoreData) return st;
+    wire = wire.subspan(take);
+  }
   const auto dst =
       s.decrypt_available(entered_nonce ? std::span<const std::uint8_t>() : wire, decrypted);
   if (dst != Status::Ok) return dst;
@@ -683,95 +788,82 @@ Status MiddleEndSession::encode_client_message(const ConnId& conn_id,
                                                const Endpoint& peer, ProtoTag tag, bool quick_ack,
                                                std::vector<std::uint8_t>& to_me,
                                                const AdTag* ad_tag) {
+  const auto peer_wire = peer.wire20();
+  return encode_client_message(conn_id, payload, std::span<const std::uint8_t, 20>(peer_wire), tag,
+                               quick_ack, to_me, ad_tag);
+}
+
+Status MiddleEndSession::encode_client_message(const ConnId& conn_id,
+                                               std::span<const std::uint8_t> payload,
+                                               std::span<const std::uint8_t, 20> peer_wire,
+                                               ProtoTag proto_tag, bool quick_ack,
+                                               std::vector<std::uint8_t>& to_me,
+                                               const AdTag* ad_tag, Sealing sealing) {
   auto& s = *impl_;
   if (s.state != State::Ready) return Status::ProtocolError;
+  s.error.clear();
   if (payload.empty() || payload.size() % 4 != 0) {
     return s.local_error("client payload must be 4-byte aligned");
   }
-  if (tag == ProtoTag::Abridged) return s.local_error("abridged transport is not supported");
-
-  // A caller may pass a span into `to_me` (zero-copy forwarding). Preserve it
-  // before reserve()/insert() can reallocate and free that storage; this must
-  // run before the reserve below.
-  Bytes alias_copy;
-  payload = detach_aliased(payload, to_me, alias_copy);
+  if (proto_tag == ProtoTag::Abridged) return s.local_error("abridged transport is not supported");
 
   // A non-null, non-zero per-request tag (per-user) overrides the session tag;
   // otherwise the session tag is used. An all-zero result means "no ad tag":
   // the TL_PROXY_TAG block and its extra_size field are omitted and the
   // HAS_AD_TAG flag is cleared.
-  const bool own_tag =
-      ad_tag != nullptr && std::any_of(ad_tag->bytes.begin(), ad_tag->bytes.end(),
-                                       [](std::uint8_t b) { return b != 0; });
+  const bool own_tag = ad_tag != nullptr && tag_nonzero(*ad_tag);
+  const bool has_tag = own_tag || s.has_session_tag;
   const AdTag& request_tag = own_tag ? *ad_tag : s.cfg.ad_tag;
-  const bool has_tag = std::any_of(request_tag.bytes.begin(), request_tag.bytes.end(),
-                                   [](std::uint8_t b) { return b != 0; });
 
   std::uint32_t flags = kFlagMagic | kFlagExtMode2;
   if (has_tag) flags |= kFlagHasAdTag;
-  flags |= (tag == ProtoTag::Secure) ? (kFlagIntermediate | kFlagPad) : kFlagIntermediate;
+  flags |= (proto_tag == ProtoTag::Secure) ? (kFlagIntermediate | kFlagPad) : kFlagIntermediate;
   if (quick_ack) flags |= kFlagQuickAck;
-  if (payload.size() >= 8 &&
-      std::all_of(payload.begin(), payload.begin() + 8, [](std::uint8_t b) { return b == 0; })) {
-    flags |= kFlagNotEncrypted;
+  if (payload.size() >= 8) {
+    std::uint64_t first8 = 0;
+    std::memcpy(&first8, payload.data(), sizeof(first8));
+    if (first8 == 0) flags |= kFlagNotEncrypted;
   }
 
-  // 56-byte header; with a tag, a 28-byte block (extra_size + TL_PROXY_TAG +
+  // 64-byte frame+RPC header (len + seq + type + flags + conn_id + peer +
+  // advertised); with a tag, a 28-byte block (extra_size + TL_PROXY_TAG +
   // 16-byte tag + padding) follows. Without a tag the whole block, including
   // its extra_size field, is omitted.
-  const std::size_t rpc_len = (has_tag ? 84 : 56) + payload.size();
-  if (rpc_len + 12 > s.cfg.max_frame) {
+  std::array<std::uint8_t, 92> header;
+  const auto head = std::span<std::uint8_t>(header).first(has_tag ? 92u : 64u);
+  const std::size_t overhead = head.size() + 4u;
+  if (s.cfg.max_frame < overhead || payload.size() > s.cfg.max_frame - overhead) {
     return s.local_error("client payload exceeds ME frame limit");
   }
 
-  // Encode the ME frame straight into the caller's output vector. The previous
-  // implementation built an `rpc` payload, copied it into `frame`, encrypted
-  // `frame`, and copied that into `to_me`; the layered copies are gone and only
-  // the appended tail is encrypted in place.
-  const std::size_t total = rpc_len + 12;  // len + seq + rpc + crc
-  const std::size_t padded = (total + 15u) & ~std::size_t{15};
-  const std::size_t start = to_me.size();
-  to_me.reserve(start + padded);
-  put32(to_me, static_cast<std::uint32_t>(total));
-  put32(to_me, static_cast<std::uint32_t>(s.write_seq));
-  put32(to_me, kRpcProxyReq);
-  put32(to_me, flags);
-  to_me.insert(to_me.end(), conn_id.begin(), conn_id.end());
-  const auto peer_wire = peer.wire20();
-  append(to_me, peer_wire);
-  const auto advertised_wire = s.cfg.advertised.wire20();
-  append(to_me, advertised_wire);
+  std::uint8_t* const dst = head.data();
+  write_u32_le(dst + 8, kRpcProxyReq);
+  write_u32_le(dst + 12, flags);
+  std::memcpy(dst + 16, conn_id.data(), 8);
+  std::memcpy(dst + 24, peer_wire.data(), 20);
+  std::memcpy(dst + 44, s.advertised_wire.data(), 20);
   if (has_tag) {
-    put32(to_me, 24);  // extra_size: TL_PROXY_TAG block
-    put32(to_me, kTlProxyTag);
-    to_me.push_back(16);  // TL string length
-    to_me.insert(to_me.end(), request_tag.bytes.begin(), request_tag.bytes.end());
-    to_me.insert(to_me.end(), {0, 0, 0});  // 4-byte alignment
+    write_u32_le(dst + 64, 24);  // extra_size: TL_PROXY_TAG block
+    write_u32_le(dst + 68, kTlProxyTag);
+    dst[72] = 16;  // TL string length
+    std::memcpy(dst + 73, request_tag.bytes.data(), 16);
+    dst[89] = 0;
+    dst[90] = 0;
+    dst[91] = 0;
   }
-  append(to_me, payload);
-  put32(to_me, rpc_crc(s.crc_mode, std::span<const std::uint8_t>(to_me).subspan(start)));
-  while (to_me.size() - start < padded) put32(to_me, 4);
-  try {
-    s.encryptor->encrypt(std::span<std::uint8_t>(to_me).subspan(start));
-  } catch (...) {
-    // Unrecoverable EVP failure: wipe the half-written frame (header, payload,
-    // CRC, padding) before dropping it; the caller fails the shared session.
-    crypto::secure_zero(std::span<std::uint8_t>(to_me).subspan(start));
-    to_me.resize(start);
-    throw;
-  }
-  s.write_seq = next_seq(s.write_seq);
+  s.append_frame(head, payload, to_me, sealing);
   return Status::Ok;
 }
 
-Status MiddleEndSession::encode_close(const ConnId& conn_id, std::vector<std::uint8_t>& to_me) {
+Status MiddleEndSession::encode_close(const ConnId& conn_id, std::vector<std::uint8_t>& to_me,
+                                      Sealing sealing) {
   auto& s = *impl_;
   if (s.state != State::Ready) return Status::ProtocolError;
   s.error.clear();
-  Bytes payload;
-  put32(payload, kRpcCloseConn);
-  payload.insert(payload.end(), conn_id.begin(), conn_id.end());
-  s.append_encrypted(payload, to_me);
+  std::array<std::uint8_t, 12> payload{};
+  write_u32_le(payload.data(), kRpcCloseConn);
+  std::copy(conn_id.begin(), conn_id.end(), payload.begin() + 4);
+  s.append_encrypted(payload, to_me, sealing);
   return Status::Ok;
 }
 
@@ -779,10 +871,12 @@ Status MiddleEndSession::encode_ping(std::int64_t ping_id, std::vector<std::uint
   auto& s = *impl_;
   if (s.state != State::Ready) return Status::ProtocolError;
   s.error.clear();
-  Bytes payload;
-  put32(payload, kRpcPing);
+  std::array<std::uint8_t, 12> payload{};
+  write_u32_le(payload.data(), kRpcPing);
   const auto id = static_cast<std::uint64_t>(ping_id);
-  for (int i = 0; i < 8; ++i) payload.push_back(static_cast<std::uint8_t>(id >> (8 * i)));
+  for (std::size_t i = 0; i < 8; ++i) {
+    payload[4 + i] = static_cast<std::uint8_t>(id >> (8 * i));
+  }
   s.append_encrypted(payload, to_me);
   return Status::Ok;
 }
@@ -791,7 +885,43 @@ void MiddleEndSession::set_ad_tag(const AdTag& tag) {
   // An all-zero tag switches the session to no-tag; later RPC_PROXY_REQ frames
   // omit the TL_PROXY_TAG block.
   impl_->cfg.ad_tag = tag;
+  impl_->has_session_tag = tag_nonzero(tag);
 }
+
+void MiddleEndSession::seal(std::span<const Unsealed> batch) noexcept {
+  std::array<crypto::AesCbc::Job, 32> jobs;
+  std::array<Impl*, 32> owners;
+  while (!batch.empty()) {
+    std::size_t count = 0;
+    for (; !batch.empty() && count < jobs.size(); batch = batch.subspan(1)) {
+      Impl& s = *batch.front().session->impl_;
+      const auto frames = batch.front().frames;
+      if (frames.size() != s.unsealed) {
+        s.state = State::Failed;
+        s.error = "ME seal failed";  // short enough not to allocate
+        continue;
+      }
+      if (frames.empty() || s.state != State::Ready) continue;
+      s.unsealed = 0;
+      // The longest first, see AesCbc::encrypt_many().
+      std::size_t at = count++;
+      for (; at != 0 && jobs[at - 1].data.size() < frames.size(); --at) {
+        jobs[at] = jobs[at - 1];
+        owners[at] = owners[at - 1];
+      }
+      jobs[at] = {s.encryptor.get(), frames};
+      owners[at] = &s;
+    }
+    crypto::AesCbc::encrypt_many(std::span(jobs).first(count));
+    for (std::size_t i = 0; i < count; ++i) {
+      if (jobs[i].done) continue;
+      owners[i]->state = State::Failed;
+      owners[i]->error = "ME seal failed";
+    }
+  }
+}
+
+std::size_t MiddleEndSession::unsealed_bytes() const { return impl_->unsealed; }
 
 MiddleEndSession::State MiddleEndSession::state() const { return impl_->state; }
 const MiddleEndSession::ControlCounters& MiddleEndSession::control_counters() const {

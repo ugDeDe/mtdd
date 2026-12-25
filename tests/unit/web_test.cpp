@@ -1,7 +1,12 @@
 #include "mtdd/web.hpp"
+#include "../../src/web/h2.hpp"
 
 #include <gtest/gtest.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
+#include <chrono>
 #include <string>
 #include <vector>
 
@@ -210,6 +215,9 @@ TEST(WebHttp, RejectsAmbiguousOrMalformedHeads) {
         "GET / HTTP/1.1\r\nHost: a\r\nContent-Length: +1\r\n\r\n",
         "GET / HTTP/1.1\r\nHost: a\x01\r\n\r\n",
         "G(T / HTTP/1.1\r\nHost: a\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: a\r\nX: a\nb\r\n\r\n",                        // bare LF
+        "GET / HTTP/1.1\r\nHost: a\r\nX: a\rb\r\n\r\n",                        // bare CR
+        "GET /\x0b HTTP/1.1\r\nHost: a\r\n\r\n",                               // control char in target
     };
     for (const char* head : bad) {
         HttpRequest request;
@@ -234,6 +242,17 @@ TEST(WebHttp, ConnectionSemantics) {
     ASSERT_EQ(parse_request_head(text("GET / HTTP/1.0\r\n\r\n"), request, used), HttpStatus::ok);
     EXPECT_FALSE(request.keep_alive);
     ASSERT_EQ(parse_request_head(text("GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n"), request, used),
+              HttpStatus::ok);
+    EXPECT_TRUE(request.keep_alive);
+    // Multiple Connection headers: any close disables keep-alive.
+    ASSERT_EQ(parse_request_head(
+                  text("GET / HTTP/1.1\r\nHost: a\r\nConnection: keep-alive\r\nConnection: close\r\n\r\n"),
+                  request, used),
+              HttpStatus::ok);
+    EXPECT_FALSE(request.keep_alive);
+    ASSERT_EQ(parse_request_head(
+                  text("GET / HTTP/1.0\r\nConnection: X-Other\r\nConnection: keep-alive\r\n\r\n"),
+                  request, used),
               HttpStatus::ok);
     EXPECT_TRUE(request.keep_alive);
 }
@@ -281,6 +300,34 @@ TEST(WebHttp, BodyDecoderLengthAndChunkedByteByByte) {
     EXPECT_EQ(fixed.feed(text("cdef"), body, n), HttpStatus::ok);
     EXPECT_EQ(n, 1U);
     EXPECT_EQ(body, text("abc"));
+
+    // RFC 9112 BWS before chunk extension ';' and trailer header count cap.
+    HttpRequest chunked_req;
+    ASSERT_EQ(parse_request_head(text("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n"),
+                                 chunked_req, used),
+              HttpStatus::ok);
+    {
+        BodyDecoder dec(chunked_req, 1024);
+        Bytes out;
+        std::size_t got = 0;
+        EXPECT_EQ(dec.feed(text("5 \t;ext=1\r\nhello\r\n0 ;last=1\r\n\r\n"), out, got), HttpStatus::ok);
+        EXPECT_EQ(out, text("hello"));
+    }
+    {
+        BodyDecoder dec(chunked_req, 1024);
+        std::string flood = "0\r\n";
+        for (std::size_t i = 0; i <= kMaxHeaders; ++i) flood += "X-T: v\r\n";
+        flood += "\r\n";
+        Bytes out;
+        std::size_t got = 0;
+        EXPECT_EQ(dec.feed(text(flood), out, got), HttpStatus::invalid);
+    }
+    {
+        BodyDecoder dec(chunked_req, 8);
+        Bytes out;
+        std::size_t got = 0;
+        EXPECT_EQ(dec.feed(text("5\r\nhello\r\n5\r\nworld\r\n0\r\n\r\n"), out, got), HttpStatus::invalid);
+    }
 }
 
 TEST(WebHttp, ResponseSerialization) {
@@ -365,6 +412,9 @@ TEST(WebSocket, RejectsProtocolViolations) {
     EXPECT_EQ(status_of(masked(0x83, text("x"))), WsReader::Status::invalid);             // opcode 3
     EXPECT_EQ(status_of(masked(0x09, text("x"))), WsReader::Status::invalid);             // fragmented ping
     EXPECT_EQ(status_of(masked(0x89, Bytes(126, 1))), WsReader::Status::invalid);         // big control
+    EXPECT_EQ(status_of(masked(0x88, Bytes{0x03})), WsReader::Status::invalid);           // 1-byte close (RFC 6455 §5.5.1)
+    EXPECT_EQ(status_of(masked(0x88, Bytes{})), WsReader::Status::ok);                    // 0-byte close
+    EXPECT_EQ(status_of(masked(0x88, Bytes{0x03, 0xe8})), WsReader::Status::ok);          // 2-byte close
     EXPECT_EQ(status_of(masked(0x80, text("x"))), WsReader::Status::invalid);             // lone continuation
     EXPECT_EQ(status_of(masked(0x82, Bytes(2000, 1))), WsReader::Status::too_big);
     // Non-minimal length encoding.
@@ -393,6 +443,243 @@ TEST(WebSocket, ServerFramesUseMinimalHeaders) {
         EXPECT_EQ(direct.size(), header + n);
         EXPECT_EQ(direct[0], 0x82);
     }
+}
+
+TEST(WebSocket, UnmasksUnalignedAndSplitPayloadsCorrectly) {
+    const std::array<std::uint8_t, 4> mask{0x5a, 0xa5, 0x3c, 0xc3};
+    for (const std::size_t len : {0U, 1U, 7U, 8U, 9U, 15U, 16U, 17U, 127U, 128U, 129U, 1000U}) {
+        Bytes payload(len);
+        for (std::size_t i = 0; i < len; ++i) payload[i] = static_cast<std::uint8_t>((i * 29 + 7) & 0xff);
+        const Bytes wire = masked(0x82, payload, mask);
+        for (const std::size_t step : {1U, 3U, 7U, 13U, 64U}) {
+            WsReader reader(4096);
+            WsMessage msg;
+            bool got = false;
+            for (std::size_t pos = 0; pos < wire.size();) {
+                std::size_t used = 0;
+                const std::size_t take = std::min(step, wire.size() - pos);
+                const auto st = reader.feed(std::span<const std::uint8_t>(wire).subspan(pos, take), msg, used);
+                ASSERT_NE(st, WsReader::Status::invalid) << len << "/" << step;
+                ASSERT_NE(st, WsReader::Status::too_big);
+                pos += used;
+                if (st == WsReader::Status::ok) {
+                    got = true;
+                    break;
+                }
+            }
+            ASSERT_TRUE(got) << len << "/" << step;
+            EXPECT_EQ(msg.opcode, WsOpcode::binary);
+            EXPECT_EQ(msg.payload, payload) << len << "/" << step;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP/2 framing tests
+// ---------------------------------------------------------------------------
+
+struct RawH2Frame {
+    std::uint8_t type{0};
+    std::uint8_t flags{0};
+    std::uint32_t stream{0};
+    Bytes payload;
+};
+
+Bytes make_h2_frame(std::uint8_t type, std::uint8_t flags, std::uint32_t stream, const Bytes& payload) {
+    const std::size_t n = payload.size();
+    Bytes out{
+        static_cast<std::uint8_t>((n >> 16) & 0xff),
+        static_cast<std::uint8_t>((n >> 8) & 0xff),
+        static_cast<std::uint8_t>(n & 0xff),
+        type,
+        flags,
+        static_cast<std::uint8_t>((stream >> 24) & 0x7f),
+        static_cast<std::uint8_t>((stream >> 16) & 0xff),
+        static_cast<std::uint8_t>((stream >> 8) & 0xff),
+        static_cast<std::uint8_t>(stream & 0xff),
+    };
+    out.insert(out.end(), payload.begin(), payload.end());
+    return out;
+}
+
+std::vector<RawH2Frame> parse_h2_frames(const Bytes& wire) {
+    std::vector<RawH2Frame> frames;
+    std::size_t pos = 0;
+    while (pos + 9 <= wire.size()) {
+        const std::size_t len = (std::size_t{wire[pos]} << 16) | (std::size_t{wire[pos + 1]} << 8) | wire[pos + 2];
+        if (pos + 9 + len > wire.size()) break;
+        RawH2Frame f;
+        f.type = wire[pos + 3];
+        f.flags = wire[pos + 4];
+        f.stream = ((std::uint32_t{wire[pos + 5]} & 0x7f) << 24) | (std::uint32_t{wire[pos + 6]} << 16) |
+                   (std::uint32_t{wire[pos + 7]} << 8) | wire[pos + 8];
+        f.payload.assign(wire.begin() + static_cast<std::ptrdiff_t>(pos + 9),
+                         wire.begin() + static_cast<std::ptrdiff_t>(pos + 9 + len));
+        frames.push_back(std::move(f));
+        pos += 9 + len;
+    }
+    return frames;
+}
+
+void append_hpack_literal(Bytes& out, std::string_view name, std::string_view value) {
+    out.push_back(0x00);  // literal header without indexing, new name
+    out.push_back(static_cast<std::uint8_t>(name.size()));
+    out.insert(out.end(), name.begin(), name.end());
+    out.push_back(static_cast<std::uint8_t>(value.size()));
+    out.insert(out.end(), value.begin(), value.end());
+}
+
+Bytes h2_client_preface() {
+    Bytes wire = text("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+    const Bytes settings = make_h2_frame(0x4, 0x0, 0, {});
+    wire.insert(wire.end(), settings.begin(), settings.end());
+    return wire;
+}
+
+Bytes h2_request_block(bool post) {
+    Bytes block;
+    block.push_back(post ? 0x83 : 0x82);  // :method POST (3) or GET (2)
+    block.push_back(0x87);                // :scheme https
+    block.push_back(0x84);                // :path /
+    // :authority example.com (static index 1, literal without indexing)
+    block.push_back(0x01);
+    const std::string_view auth = "example.com";
+    block.push_back(static_cast<std::uint8_t>(auth.size()));
+    block.insert(block.end(), auth.begin(), auth.end());
+    return block;
+}
+
+TEST(WebH2, DoesNotInjectHostLocalhostAndAdvertises16KiBMaxFrameSize) {
+    const RandomBytes random = [](std::span<std::uint8_t> out) {
+        for (std::size_t i = 0; i < out.size(); ++i) out[i] = static_cast<std::uint8_t>(i + 1);
+    };
+    io::UniqueFd upstream_fd;
+    H2 h2(
+        [](const HttpRequest&) { return false; },
+        [&](io::UniqueFd fd, Bytes, std::span<const std::uint8_t>, const HttpRequest&) {
+            upstream_fd = std::move(fd);
+            return true;
+        },
+        random, std::chrono::steady_clock::now());
+    ASSERT_TRUE(h2.valid());
+
+    Bytes input = h2_client_preface();
+    // Stream 1: GET / with END_HEADERS | END_STREAM
+    const Bytes req = make_h2_frame(0x1, 0x05, 1, h2_request_block(false));
+    input.insert(input.end(), req.begin(), req.end());
+    ASSERT_TRUE(h2.receive(input));
+
+    Bytes out;
+    bool more = false;
+    ASSERT_TRUE(h2.run(out, more));
+    ASSERT_TRUE(upstream_fd.valid());
+
+    // Verify server SETTINGS advertises MAX_FRAME_SIZE == 16384 (setting id 0x0005).
+    bool saw_max_frame_size = false;
+    for (const auto& f : parse_h2_frames(out)) {
+        if (f.type != 0x4 || (f.flags & 0x1) != 0) continue;
+        for (std::size_t i = 0; i + 6 <= f.payload.size(); i += 6) {
+            const std::uint16_t id = static_cast<std::uint16_t>((f.payload[i] << 8) | f.payload[i + 1]);
+            const std::uint32_t val = (std::uint32_t{f.payload[i + 2]} << 24) |
+                                      (std::uint32_t{f.payload[i + 3]} << 16) |
+                                      (std::uint32_t{f.payload[i + 4]} << 8) | f.payload[i + 5];
+            if (id == 0x0005) {
+                saw_max_frame_size = true;
+                EXPECT_EQ(val, 16384U);
+            }
+        }
+    }
+    EXPECT_TRUE(saw_max_frame_size);
+
+    // Send a response near kMaxRequestHead (no Host header) to verify no Host: localhost injection
+    // and no spurious failure near kMaxRequestHead.
+    std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nX-Pad: ";
+    resp.append(kMaxRequestHead - resp.size() - 6, 'z');
+    resp += "\r\n\r\nok";
+    ASSERT_EQ(::send(upstream_fd.get(), resp.data(), resp.size(), MSG_NOSIGNAL),
+              static_cast<ssize_t>(resp.size()));
+    upstream_fd.close();
+
+    Bytes resp_wire;
+    for (int round = 0; round < 4; ++round) {
+        ASSERT_TRUE(h2.run(resp_wire, more));
+    }
+    const auto frames = parse_h2_frames(resp_wire);
+    bool saw_headers = false;
+    Bytes body;
+    for (const auto& f : frames) {
+        if (f.stream != 1) continue;
+        if (f.type == 0x1 || f.type == 0x9) {
+            saw_headers = true;
+            const std::string_view raw(reinterpret_cast<const char*>(f.payload.data()), f.payload.size());
+            EXPECT_EQ(raw.find("localhost"), std::string_view::npos) << "must not leak host: localhost";
+        } else if (f.type == 0x0) {
+            body.insert(body.end(), f.payload.begin(), f.payload.end());
+        }
+    }
+    EXPECT_TRUE(saw_headers);
+    EXPECT_EQ(body, text("ok"));
+}
+
+TEST(WebH2, PaddedDataConsumesFlowControlWindowAndTrailersAreBounded) {
+    const RandomBytes random = [](std::span<std::uint8_t> out) {
+        for (std::size_t i = 0; i < out.size(); ++i) out[i] = static_cast<std::uint8_t>(i + 1);
+    };
+    std::vector<io::UniqueFd> upstreams;
+    H2 h2(
+        [](const HttpRequest&) { return false; },
+        [&](io::UniqueFd fd, Bytes, std::span<const std::uint8_t>, const HttpRequest&) {
+            upstreams.push_back(std::move(fd));
+            return true;
+        },
+        random, std::chrono::steady_clock::now());
+    ASSERT_TRUE(h2.valid());
+
+    Bytes init = h2_client_preface();
+    // Stream 1: POST / without END_STREAM
+    const Bytes post1 = make_h2_frame(0x1, 0x04, 1, h2_request_block(true));
+    init.insert(init.end(), post1.begin(), post1.end());
+    ASSERT_TRUE(h2.receive(init));
+    Bytes out;
+    bool more = false;
+    ASSERT_TRUE(h2.run(out, more));
+    ASSERT_EQ(upstreams.size(), 1U);
+
+    // Send 320 padded DATA frames (each 1 byte payload + 250 bytes padding = 252 bytes total > 64 KiB window).
+    bool saw_stream_window_update = false;
+    Bytes padded_payload;
+    padded_payload.push_back(250);        // Pad Length
+    padded_payload.push_back('x');        // 1 byte data
+    padded_payload.resize(252, 0);        // 250 bytes padding
+    const Bytes data_frame = make_h2_frame(0x0, 0x08, 1, padded_payload);  // PADDED
+    std::array<std::uint8_t, 4096> drain_buf{};
+    for (int i = 0; i < 320; ++i) {
+        ASSERT_TRUE(h2.receive(data_frame)) << "flow control stalled at frame " << i;
+        out.clear();
+        ASSERT_TRUE(h2.run(out, more));
+        while (::recv(upstreams[0].get(), drain_buf.data(), drain_buf.size(), 0) > 0) {
+        }
+        for (const auto& f : parse_h2_frames(out)) {
+            if (f.type == 0x8 && f.stream == 1) saw_stream_window_update = true;
+        }
+    }
+    EXPECT_TRUE(saw_stream_window_update);
+
+    // Stream 3: POST / followed by excessive trailer HEADERS (> kMaxHeaders) must trigger RST_STREAM.
+    const Bytes post3 = make_h2_frame(0x1, 0x04, 3, h2_request_block(true));
+    Bytes trailers;
+    for (std::size_t i = 0; i <= kMaxHeaders + 5; ++i) append_hpack_literal(trailers, "x-tr", "v");
+    const Bytes trailer_frame = make_h2_frame(0x1, 0x05, 3, trailers);
+    Bytes batch = post3;
+    batch.insert(batch.end(), trailer_frame.begin(), trailer_frame.end());
+    ASSERT_TRUE(h2.receive(batch));
+    out.clear();
+    ASSERT_TRUE(h2.run(out, more));
+    bool saw_rst_stream3 = false;
+    for (const auto& f : parse_h2_frames(out)) {
+        if (f.type == 0x3 && f.stream == 3) saw_rst_stream3 = true;
+    }
+    EXPECT_TRUE(saw_rst_stream3);
 }
 
 }  // namespace

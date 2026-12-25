@@ -6,6 +6,7 @@
 
 #include "connection_gate.hpp"
 #include "http_internal.hpp"
+#include "me_labels.hpp"
 
 #include <event2/buffer.h>
 #include <event2/bufferevent.h>
@@ -16,6 +17,7 @@
 #include <event2/thread.h>
 #include <event2/util.h>
 
+#include <signal.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -30,6 +32,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -49,7 +52,10 @@ using namespace detail;
 
 std::once_flag g_evthread_once;
 bool enable_evthread_once() {
-  std::call_once(g_evthread_once, [] { evthread_use_pthreads(); });
+  std::call_once(g_evthread_once, [] {
+    (void)::signal(SIGPIPE, SIG_IGN);
+    evthread_use_pthreads();
+  });
   return true;
 }
 
@@ -194,8 +200,10 @@ struct ControlServer::Impl {
       return bearer_matches(request, options.metrics_token) ? Scope::metrics
                                                             : Scope::none;
     }
-    if (bearer_matches(request, options.bearer_token)) return Scope::admin;
-    if (bearer_matches(request, options.read_token)) return Scope::read;
+    const bool is_admin = bearer_matches(request, options.bearer_token);
+    const bool is_read = bearer_matches(request, options.read_token);
+    if (is_admin) return Scope::admin;
+    if (is_read) return Scope::read;
     return Scope::none;
   }
 
@@ -206,9 +214,26 @@ struct ControlServer::Impl {
            route != ApiRoute::metrics;
   }
 
+  void send_if_match_error(evhttp_request* request, const HttpError& error,
+                           int& status) {
+    status = error.status;
+    std::optional<uint64_t> revision;
+    if (status == 412) revision = store.snapshot()->revision;
+    send_error(request, status, error.type, error.message, revision);
+  }
+
+  void send_store_result_error(evhttp_request* request, const Error& error,
+                               int& status) {
+    status = map_store_error(error).status;
+    std::optional<uint64_t> revision;
+    if (error.code == ErrorCode::revision_conflict) {
+      revision = store.snapshot()->revision;
+    }
+    send_store_error(request, error, revision);
+  }
+
   void send_mutation(evhttp_request* request, const MutationOutcome& outcome,
                      int success_status, bool include_secret) {
-    const StatisticsSnapshot snapshot = stats.snapshot();
     json data;
     data["revision"] = outcome.revision;
     data["applied"] = outcome.applied;
@@ -217,7 +242,8 @@ struct ControlServer::Impl {
       data["deleted"] = true;
       data["name"] = outcome.user.name;
     } else {
-      data["user"] = user_json(outcome.user, snapshot);
+      data["user"] =
+          user_json(outcome.user, stats.user_snapshot(outcome.user.name));
     }
     if (include_secret && outcome.secret_once) {
       data["secret"] = *outcome.secret_once;
@@ -243,14 +269,28 @@ struct ControlServer::Impl {
       RequestIdScope() { set_request_id(next_request_id()); }
       ~RequestIdScope() { set_request_id(0); }
     } request_id_scope;
-    const bool admitted = gate != nullptr && gate->note_request(request);
+    // Check admission status without disarming the deadline yet.
+    const bool admitted = gate != nullptr && gate->is_admitted(request);
+
+    if (!source_allowed(allow, request)) {
+      status = 403;
+      evhttp_add_header(evhttp_request_get_output_headers(request),
+                        "Connection", "close");
+      send_error(request, 403, "forbidden",
+                 "source address is not in the allowlist");
+      return;
+    }
 
     const auto now = Clock::now();
-    const bool global_ok = global_bucket.allow(now);
+    // Enforce per-source limits before drawing from the global bucket so one
+    // noisy peer cannot exhaust the global budget for everyone else.
     const bool source_ok =
         source_limits.allow(detail::peer_key(request), now);
-    if (!global_ok || !source_ok) {
+    const bool global_ok = source_ok && global_bucket.allow(now);
+    if (!source_ok || !global_ok) {
       status = 429;
+      evhttp_add_header(evhttp_request_get_output_headers(request),
+                        "Connection", "close");
       evhttp_add_header(evhttp_request_get_output_headers(request),
                         "Retry-After", "1");
       send_error(request, 429, "rate_limited",
@@ -258,16 +298,11 @@ struct ControlServer::Impl {
       return;
     }
 
-    if (!source_allowed(allow, request)) {
-      status = 403;
-      send_error(request, 403, "forbidden",
-                 "source address is not in the allowlist");
-      return;
-    }
-
     const Scope scope = authorize(request);
     if (scope == Scope::none) {
       status = 401;
+      evhttp_add_header(evhttp_request_get_output_headers(request),
+                        "Connection", "close");
       evhttp_add_header(evhttp_request_get_output_headers(request),
                         "WWW-Authenticate", "Bearer realm=\"mtdd\"");
       send_error(request, 401, "unauthorized",
@@ -275,8 +310,10 @@ struct ControlServer::Impl {
       return;
     }
 
-    if (!admitted) {
+    if (!admitted || !gate->note_request(request)) {
       status = 503;
+      evhttp_add_header(evhttp_request_get_output_headers(request),
+                        "Connection", "close");
       send_error(request, 503, "overloaded",
                  "connection is over the control-plane admission cap");
       return;
@@ -297,6 +334,8 @@ struct ControlServer::Impl {
 
     if (scope == Scope::read && !read_scope_allows(route.route, method)) {
       status = 403;
+      evhttp_add_header(evhttp_request_get_output_headers(request),
+                        "Connection", "close");
       send_error(request, 403, "forbidden_scope",
                  "read-only token cannot use this route or method");
       return;
@@ -310,6 +349,7 @@ struct ControlServer::Impl {
     switch (route.route) {
       case ApiRoute::health: handle_health(request, status); break;
       case ApiRoute::ready: handle_ready(request, status); break;
+      case ApiRoute::dns_ready: handle_dns_ready(request, status); break;
       case ApiRoute::status: handle_status(request, status); break;
       case ApiRoute::users: handle_users(request, method, status); break;
       case ApiRoute::user: handle_user(request, method, route.name, status); break;
@@ -331,6 +371,7 @@ struct ControlServer::Impl {
       case ApiRoute::stats_summary: handle_stats_summary(request, status); break;
       case ApiRoute::stats_me: handle_stats_me(request, status); break;
       case ApiRoute::stats_users: handle_stats_users(request, status); break;
+      case ApiRoute::stats_revoked: handle_stats_revoked(request, status); break;
       case ApiRoute::events: handle_events(request, status); break;
       case ApiRoute::user_enable:
       case ApiRoute::user_disable:
@@ -382,7 +423,7 @@ struct ControlServer::Impl {
 
   void handle_system_info(evhttp_request* request, int& status) {
     const auto users = store.snapshot();
-    const StatisticsSnapshot snapshot = stats.snapshot();
+    const Statistics::BasicSnapshot snapshot = stats.basic_snapshot();
     json data = system_view;
     data["version"] = snapshot.build_version;
     data["ready"] = snapshot.ready;
@@ -532,6 +573,7 @@ struct ControlServer::Impl {
       data["stats"] = {{"bridge_pages", web->bridge_pages},
                        {"sessions_created", web->sessions_created},
                        {"sessions_live", web->sessions_live},
+                       {"queue_bytes", web->queue_bytes},
                        {"sessions_websocket", web->sessions_websocket},
                        {"streams_live", web->streams_live},
                        {"stream_refused", web->stream_refused},
@@ -556,11 +598,21 @@ struct ControlServer::Impl {
                        {"stalled", web->stalled},
                        {"stripe_sockets", web->stripe_sockets},
                        {"stripe_retired", web->stripe_retired},
-                       {"stripe_frozen", web->stripe_frozen}};
+                       {"stripe_frozen", web->stripe_frozen},
+                       {"shells_live", web->shells_live},
+                       {"shells_entered", web->shells_entered}};
+      for (const auto& [name, list] : {std::pair{"shell_returns", &web->shell_returns},
+                                       std::pair{"shell_ends", &web->shell_ends}}) {
+        json counts = json::object();
+        for (const auto& [label, count] : *list) counts[label] = count;
+        data["stats"][name] = std::move(counts);
+      }
       json ends = json::object();
       for (const auto& [reason, count] : web->session_ends) ends[reason] = count;
       data["stats"]["session_ends"] = std::move(ends);
-      for (const auto& [name, list] : {std::pair{"rtc_bridges", &web->rtc_bridges},
+      for (const auto& [name, list] : {std::pair{"ws_errors", &web->ws_errors},
+                                       std::pair{"session_gone", &web->session_gone},
+                                       std::pair{"rtc_bridges", &web->rtc_bridges},
                                        std::pair{"rtc_bridges_live", &web->rtc_bridges_live},
                                        std::pair{"rtc_channels_live", &web->rtc_channels_live},
                                        std::pair{"rtc_bridge_ends", &web->rtc_bridge_ends},
@@ -583,6 +635,23 @@ struct ControlServer::Impl {
       json misses = json::object();
       for (const auto& [reason, count] : web->local_404_reasons) misses[reason] = count;
       data["stats"]["local_404_reasons"] = std::move(misses);
+      // {"ws_4404": {"local": {"found": n, "unknown": n}, "foreign": {"unknown": n}}}
+      json origins = json::object();
+      for (const auto& gone : web->session_gone_origin) origins[gone.request][gone.origin][gone.tombstone] = gone.count;
+      data["stats"]["session_gone_origin"] = std::move(origins);
+      // {"websocket": {"stall": n, ..., "none": n}, "https": {...}}
+      json resumes = json::object();
+      for (const auto& resume : web->resumes) resumes[resume.carrier][resume.why] = resume.count;
+      data["stats"]["resumes"] = std::move(resumes);
+      // {"mtdd_web_session_seconds": {"ws_error": {"le": [...], "counts": [...], "sum": s}}}
+      json histograms = json::object();
+      for (const auto& h : web->histograms) {
+        json le = json::array();
+        for (const auto limit : h.bounds) le.push_back(static_cast<double>(limit) / h.scale);
+        histograms[h.name][h.reason] = {{"le", std::move(le)}, {"counts", h.counts},
+                                        {"sum", static_cast<double>(h.sum) / h.scale}};
+      }
+      data["stats"]["histograms"] = std::move(histograms);
     }
     status = 200;
     send_json(request, status, json{{"data", std::move(data)}});
@@ -695,6 +764,14 @@ struct ControlServer::Impl {
   }
 
   void handle_config(evhttp_request* request, int& status) {
+    if (options.config_view_hook) {
+      json live = json::parse(options.config_view_hook(), nullptr, false);
+      if (!live.is_discarded() && live.is_object()) {
+        status = 200;
+        send_json(request, status, json{{"data", {{"config", std::move(live)}}}});
+        return;
+      }
+    }
     status = 200;
     send_json(request, status, json{{"data", {{"config", config_view}}}});
   }
@@ -718,12 +795,21 @@ struct ControlServer::Impl {
                 {"refusals_total", snapshot.budget_refusals}};
   }
 
-  static json me_json(const StatisticsSnapshot& snapshot) {
+  template <size_t N>
+  static json me_counts(const std::array<uint64_t, N>& counts,
+                        const std::array<const char*, N>& labels) {
+    json values = json::object();
+    for (size_t i = 0; i < N; ++i) values[labels[i]] = counts[i];
+    return values;
+  }
+
+  static json me_json(uint64_t me_pending_buffer_bytes,
+                      const std::map<std::string, MeDcSnapshot>& me_dcs_map) {
     uint64_t me_requests = 0;
     uint64_t me_reconnects = 0;
     size_t me_connected = 0;
     json me_dcs = json::array();
-    for (const auto& [label, dc] : snapshot.me_dcs) {
+    for (const auto& [label, dc] : me_dcs_map) {
       if (dc.connected) ++me_connected;
       me_requests += dc.requests_success + dc.requests_failure +
                      dc.requests_timeout;
@@ -738,10 +824,20 @@ struct ControlServer::Impl {
            {"ready_connections", dc.ready_connections},
            {"pool_target", dc.pool_target},
            {"bound_clients", dc.bound_clients},
+           {"waiting_clients", dc.waiting_clients},
+           {"writer_slots", dc.writer_slots},
+           {"writer_cap_refusals_total", dc.writer_cap_refusals_total},
+           {"family_fallbacks_total", dc.family_fallbacks_total},
+           {"requests_by_result", {{"success", dc.requests_success},
+                                   {"failure", dc.requests_failure},
+                                   {"timeout", dc.requests_timeout}}},
+           {"events", me_counts(dc.events, kMeEventLabels)},
+           {"relay_closes_by_cause", me_counts(dc.relay_closes_by_cause, kMeLostLabels)},
            {"scale_up_total", dc.scale_up_total},
            {"scale_down_total", dc.scale_down_total},
            {"creation_failures_total", dc.creation_failures_total},
            {"ping_rtt_us", dc.ping_rtt_us},
+           {"ping_rtt_valid", dc.ping_rtt_valid},
            {"pings_sent_total", dc.pings_sent_total},
            {"pongs_received_total", dc.pongs_received_total},
            {"ping_timeouts_total", dc.ping_timeouts_total},
@@ -760,6 +856,13 @@ struct ControlServer::Impl {
             dc.proxy_ans_dropped_unknown_total},
            {"proxy_ans_dropped_other_total",
             dc.proxy_ans_dropped_other_total},
+           {"proxy_ans_dropped_unknown_bytes", dc.proxy_ans_dropped_unknown_bytes},
+           {"proxy_ans_dropped_other_bytes", dc.proxy_ans_dropped_other_bytes},
+           {"output_events", me_counts(dc.output_events, kMeOutputLabels)},
+           {"output_limit_reasons", me_counts(dc.output_limit_reasons, kMeOutputLimitLabels)},
+           {"output_extension_events", me_counts(dc.output_extension_events, kMeOutputExtensionLabels)},
+           {"first_reply_events", me_counts(dc.first_reply_events, kMeFirstReplyLabels)},
+           {"proxy_ans_seen", dc.proxy_ans_seen},
            {"last_proxy_ans_age_seconds", dc.last_proxy_ans_age_seconds},
            {"direct_active", dc.direct_active},
            {"direct_accepted_total", dc.direct_accepted_total},
@@ -771,16 +874,21 @@ struct ControlServer::Impl {
            {"tx_bytes_total", dc.tx_bytes_total}});
     }
     return {{"connected_dcs", me_connected},
-            {"pending_buffer_bytes", snapshot.me_pending_buffer_bytes},
+            {"pending_buffer_bytes", me_pending_buffer_bytes},
             {"requests_total", me_requests},
             {"reconnects_total", me_reconnects},
             {"dcs", std::move(me_dcs)}};
   }
 
+  static json me_json(const StatisticsSnapshot& snapshot) {
+    return me_json(snapshot.me_pending_buffer_bytes, snapshot.me_dcs);
+  }
+
   void handle_stats_me(evhttp_request* request, int& status) {
-    const StatisticsSnapshot snapshot = stats.snapshot();
+    const Statistics::MeSnapshot snapshot = stats.me_snapshot();
     status = 200;
-    send_json(request, status, json{{"data", me_json(snapshot)}});
+    send_json(request, status,
+              json{{"data", me_json(snapshot.me_pending_buffer_bytes, snapshot.me_dcs)}});
   }
 
   void handle_stats_summary(evhttp_request* request, int& status) {
@@ -834,6 +942,59 @@ struct ControlServer::Impl {
     data["buffer_budget"] = budget_json(snapshot);
     status = 200;
     send_json(request, status, json{{"data", std::move(data)}}, users->revision);
+  }
+
+  // Revoked secrets that devices still use, the latest attempt first: who
+  // keeps connecting after a deletion, a rotation or a disable. Never the
+  // secrets themselves.
+  void handle_stats_revoked(evhttp_request* request, int& status) {
+    Query query;
+    if (reply_query_error(request, parse_query(request, {"limit", "offset"}, query), status)) {
+      return;
+    }
+    uint64_t limit = 100;
+    uint64_t offset = 0;
+    if (reply_query_error(request, query_uint(query, "limit", 1, 10000, limit), status) ||
+        reply_query_error(request, query_uint(query, "offset", 0, UINT32_MAX, offset),
+                          status)) {
+      return;
+    }
+    const auto users = store.snapshot();
+    const auto attempts = stats.revoked_attempts();
+    const StatisticsSnapshot snapshot = stats.snapshot();
+    std::map<std::pair<std::string_view, uint64_t>, int64_t> revoked_at;
+    for (const auto& entry : users->revoked) {
+      revoked_at.emplace(std::pair<std::string_view, uint64_t>(entry.name, entry.revision),
+                         entry.revoked_at);
+    }
+    json totals = json::object();
+    for (size_t i = 0; i < kRevokedReasons; ++i) {
+      totals[to_string(static_cast<RevokedReason>(i))] = snapshot.hello_revoked_total[i];
+    }
+    json rows = json::array();
+    for (size_t i = static_cast<size_t>(std::min<uint64_t>(offset, attempts.size()));
+         i < attempts.size() && rows.size() < limit; ++i) {
+      const auto& row = attempts[i];
+      json item{{"name", row.name},
+                {"reason", to_string(row.reason)},
+                {"revision", row.revision},
+                {"attempts", row.attempts},
+                {"last_attempt_at", format_rfc3339(row.last_at)}};
+      // Disabled users are not in the revoked list: their secret is still
+      // the user's, so there is no time it was taken away.
+      const auto known = revoked_at.find(
+          std::pair<std::string_view, uint64_t>(row.name, row.revision));
+      item["revoked_at"] =
+          known != revoked_at.end() ? json(format_rfc3339(known->second)) : json(nullptr);
+      rows.push_back(std::move(item));
+    }
+    status = 200;
+    send_json(request, status,
+              json{{"data",
+                    {{"attempts_total", std::move(totals)},
+                     {"total", attempts.size()},
+                     {"secrets", std::move(rows)}}}},
+              users->revision);
   }
 
   void handle_stats_users(evhttp_request* request, int& status) {
@@ -1141,14 +1302,12 @@ struct ControlServer::Impl {
     update.name = name;
     update.enabled = enable;
     if (auto error = parse_if_match(request, update.if_match)) {
-      status = error->status;
-      send_error(request, status, error->type, error->message);
+      send_if_match_error(request, *error, status);
       return;
     }
     auto outcome = store.update_user(update);
     if (!outcome.ok()) {
-      send_store_error(request, outcome.error());
-      status = map_store_error(outcome.error()).status;
+      send_store_result_error(request, outcome.error(), status);
       return;
     }
     audit(request, enable ? "user.enable" : "user.disable", outcome.value(), name,
@@ -1178,8 +1337,7 @@ struct ControlServer::Impl {
     }
     std::optional<uint64_t> if_match;
     if (auto error = parse_if_match(request, if_match)) {
-      status = error->status;
-      send_error(request, status, error->type, error->message);
+      send_if_match_error(request, *error, status);
       return;
     }
     const auto snapshot = store.snapshot();
@@ -1197,7 +1355,7 @@ struct ControlServer::Impl {
     }
     // No entry means no traffic was ever counted for this name (the stats map
     // may also be full); there is nothing to reset either way.
-    if (const auto metrics = stats.user(name)) metrics->reset_quota();
+    if (const auto metrics = stats.find_user(name)) metrics->reset_quota();
     MutationOutcome outcome;
     outcome.revision = snapshot->revision;
     outcome.user = *user;
@@ -1232,9 +1390,34 @@ struct ControlServer::Impl {
               snapshot->revision);
   }
 
+  void handle_dns_ready(evhttp_request* request, int& status) {
+    Query query;
+    if (reply_query_error(request, parse_query(request, {"dc"}, query), status)) return;
+    const auto* dc = query_value(query, "dc");
+    const auto snapshot = stats.dns_readiness(dc ? std::optional<std::string_view>(*dc) : std::nullopt);
+    if (!snapshot) {
+      status = 400;
+      send_error(request, status, "invalid_query", "dc must be a tracked signed ME DC");
+      return;
+    }
+    const bool ready = snapshot->runtime_ready && snapshot->stale_workers == 0 &&
+                       snapshot->workers_without_dc == 0;
+    json data{{"ready", ready}, {"runtime_ready", snapshot->runtime_ready},
+              {"workers", snapshot->workers}, {"stale_workers", snapshot->stale_workers},
+              {"max_heartbeat_age_ms", DnsReadiness::max_heartbeat_age_ms}};
+    if (dc) {
+      data["dc"] = *dc;
+      data["workers_without_dc"] = snapshot->workers_without_dc;
+    }
+    const auto revision = store.snapshot()->revision;
+    data["revision"] = revision;
+    status = ready ? 200 : 503;
+    send_json(request, status, json{{"data", data}}, revision);
+  }
+
   void handle_status(evhttp_request* request, int& status) {
     const auto users = store.snapshot();
-    const StatisticsSnapshot snapshot = stats.snapshot();
+    const StatisticsSnapshot snapshot = stats.status_snapshot();
     size_t enabled = 0;
     for (const auto& user : users->users) {
       if (user.enabled) ++enabled;
@@ -1250,6 +1433,9 @@ struct ControlServer::Impl {
     data["uptime_seconds"] = snapshot.uptime_seconds;
     data["users_total"] = users->users.size();
     data["users_enabled"] = enabled;
+    data["quota_checkpoint_failures"] = snapshot.quota_checkpoint_failures;
+    data["metadata_refresh_failures"] = snapshot.metadata_refresh_failures;
+    data["metadata_ipv6_failures"] = snapshot.metadata_ipv6_failures;
     data["connections_active"] = snapshot.connections_active;
     // "active" = past unique_ip_min_bytes; "seen" = counted at handshake.
     data["unique_ips_active"] = snapshot.qualified_unique_ips;
@@ -1337,13 +1523,13 @@ struct ControlServer::Impl {
         enabled_filter = *value == "true";
       }
       const auto users = store.snapshot();
-      const StatisticsSnapshot snapshot = stats.snapshot();
+      const Statistics::BasicSnapshot snapshot = stats.basic_snapshot();
       json array = json::array();
       size_t matched = 0;
       for (const auto& user : users->users) {
         if (enabled_filter && user.enabled != *enabled_filter) continue;
         if (matched++ < offset || array.size() >= limit) continue;
-        array.push_back(user_json(user, snapshot));
+        array.push_back(user_json(user, stats.user_snapshot(user.name)));
       }
       json data = {{"revision", users->revision},
                    {"ready", snapshot.ready},
@@ -1425,15 +1611,13 @@ struct ControlServer::Impl {
       create.policy = apply_policy_patch(patch);
     }
     if (auto error = parse_if_match(request, create.if_match)) {
-      status = error->status;
-      send_error(request, status, error->type, error->message);
+      send_if_match_error(request, *error, status);
       return;
     }
 
     auto outcome = store.create_user(create);
     if (!outcome.ok()) {
-      send_store_error(request, outcome.error());
-      status = map_store_error(outcome.error()).status;
+      send_store_result_error(request, outcome.error(), status);
       return;
     }
     stats.user(outcome.value().user.name);
@@ -1458,13 +1642,13 @@ struct ControlServer::Impl {
                    users->revision);
         return;
       }
-      const StatisticsSnapshot snapshot = stats.snapshot();
+      const Statistics::BasicSnapshot snapshot = stats.basic_snapshot();
       status = 200;
       send_json(request, status,
                 json{{"data", {{"revision", users->revision},
                                {"ready", snapshot.ready},
                                {"uptime_seconds", snapshot.uptime_seconds},
-                               {"user", user_json(*user, snapshot)}}}},
+                               {"user", user_json(*user, stats.user_snapshot(user->name))}}}},
                 users->revision);
       return;
     }
@@ -1524,14 +1708,12 @@ struct ControlServer::Impl {
         return;
       }
       if (auto error = parse_if_match(request, update.if_match)) {
-        status = error->status;
-        send_error(request, status, error->type, error->message);
+        send_if_match_error(request, *error, status);
         return;
       }
       auto outcome = store.update_user(update);
       if (!outcome.ok()) {
-        send_store_error(request, outcome.error());
-        status = map_store_error(outcome.error()).status;
+        send_store_result_error(request, outcome.error(), status);
         return;
       }
       stats.user(outcome.value().user.name);
@@ -1545,14 +1727,12 @@ struct ControlServer::Impl {
     DeleteUserRequest remove;
     remove.name = name;
     if (auto error = parse_if_match(request, remove.if_match)) {
-      status = error->status;
-      send_error(request, status, error->type, error->message);
+      send_if_match_error(request, *error, status);
       return;
     }
     auto outcome = store.delete_user(remove);
     if (!outcome.ok()) {
-      send_store_error(request, outcome.error());
-      status = map_store_error(outcome.error()).status;
+      send_store_result_error(request, outcome.error(), status);
       return;
     }
     stats.forget_user(outcome.value().user.name);
@@ -1624,7 +1804,7 @@ struct ControlServer::Impl {
                       {"idle_seconds", device.idle_seconds}, {"ip", device.ip},
                       {"platform", device.platform}});
     }
-    const auto metrics = stats.user(name);
+    const auto metrics = stats.find_user(name);
     status = 200;
     send_json(request, status,
               json{{"data", {{"name", name},
@@ -1662,14 +1842,12 @@ struct ControlServer::Impl {
       rotate.secret = body.value["secret"].get<std::string>();
     }
     if (auto error = parse_if_match(request, rotate.if_match)) {
-      status = error->status;
-      send_error(request, status, error->type, error->message);
+      send_if_match_error(request, *error, status);
       return;
     }
     auto outcome = store.rotate_secret(rotate);
     if (!outcome.ok()) {
-      send_store_error(request, outcome.error());
-      status = map_store_error(outcome.error()).status;
+      send_store_result_error(request, outcome.error(), status);
       return;
     }
     stats.user(outcome.value().user.name);
@@ -1843,8 +2021,11 @@ struct ControlServer::Impl {
     event_base_once(
         base, -1, EV_TIMEOUT,
         [](evutil_socket_t, short, void* arg) {
-          static_cast<Impl*>(arg)->loop_ready.store(true,
-                                                    std::memory_order_release);
+          auto* self = static_cast<Impl*>(arg);
+          self->loop_ready.store(true, std::memory_order_release);
+          if (!self->running.load(std::memory_order_acquire)) {
+            event_base_loopbreak(self->base);
+          }
         },
         this, &immediate);
     running.store(true, std::memory_order_release);

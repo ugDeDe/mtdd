@@ -1,4 +1,5 @@
 #include "internal.hpp"
+#include "accept_steering.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -11,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <exception>
 #include <iostream>
@@ -35,6 +37,7 @@ void Runtime::Impl::apply_shared_tunables() {
     // each writer closes after its own clients leave, so nobody is dropped.
     const std::size_t cap = config_.me_connections_per_dc;
     for (auto& [dc, pool] : me_pool_) {
+        pool.media_demand_samples = 0;
         if (pool.scale_target > cap) pool.scale_target = cap;
         std::vector<MeConn*> active;
         for (auto& connection : pool.conns) {
@@ -45,6 +48,9 @@ void Runtime::Impl::apply_shared_tunables() {
         }
         if (active.size() <= cap) continue;
         std::sort(active.begin(), active.end(), [](const MeConn* left, const MeConn* right) {
+            const bool left_ready = left->state == MeConn::State::ready;
+            const bool right_ready = right->state == MeConn::State::ready;
+            if (left_ready != right_ready) return !left_ready;
             return left->clients < right->clients;
         });
         for (std::size_t index = 0; index < active.size() - cap; ++index) {
@@ -78,6 +84,30 @@ void Runtime::Impl::apply_shared_ad_tag() {
     }
 }
 
+void Runtime::Impl::check_accept_skew(Time now) {
+    if (worker_index_ != 0 || now < next_accept_skew_check_ ||
+        !shared_->accept_steered.load(std::memory_order_relaxed)) {
+        return;
+    }
+    const bool first = accepted_seen_.empty();
+    next_accept_skew_check_ = now + std::chrono::seconds(60);
+    accepted_seen_.resize(shared_->workers, 0);
+    std::vector<std::uint64_t> window(shared_->workers, 0);
+    for (std::size_t index = 0; index < window.size(); ++index) {
+        const auto total = shared_->accepted_per_worker[index].load(std::memory_order_relaxed);
+        window[index] = total - std::exchange(accepted_seen_[index], total);
+    }
+    if (first) return;
+    if (const auto busy = detail::overloaded_reactor(window)) {
+        next_accept_skew_check_ = Time::max();  // once per run
+        std::fprintf(stderr,
+                     "mtdd: accept_steering: reactor %zu took %llu connections in the last minute, most of "
+                     "all: packets arrive on too few CPUs. Spread the RX queues (RSS/RPS), or use "
+                     "\"numa\" or \"hash\"\n",
+                     *busy, static_cast<unsigned long long>(window[*busy]));
+    }
+}
+
 void Runtime::Impl::housekeeping(Time now) {
     // A reload must never become a reactor failure; on allocation failure the
     // generation is already consumed and the next reload retries.
@@ -89,19 +119,30 @@ void Runtime::Impl::housekeeping(Time now) {
         apply_shared_ad_tag();
     } catch (...) {
     }
-    shared_->replay.evict(now);
     refresh_ip_history();
+    try {
+        seed_ip_history();
+    } catch (...) {
+        // Allocation failure: the same shard again on the next tick.
+    }
     // ServerHello key shares are generated here, a few per tick, instead of
     // inside the handshake that needs one.
     try {
         x25519_pool_.reserve(detail::kX25519PoolSize);
-        for (std::size_t i = 0;
-             i < detail::kX25519PoolRefill && x25519_pool_.size() < detail::kX25519PoolSize; ++i) {
-            std::array<std::uint8_t, 32> private_key{};
-            random_(private_key);
-            const auto public_key = protocol::crypto::x25519_public_key(private_key);
-            protocol::crypto::secure_zero(private_key);
-            x25519_pool_.push_back(public_key);
+        const std::size_t deficit = x25519_pool_.size() < detail::kX25519PoolSize
+                                        ? detail::kX25519PoolSize - x25519_pool_.size()
+                                        : 0;
+        const std::size_t count = std::min(detail::kX25519PoolRefill, deficit);
+        if (count != 0) {
+            std::array<std::array<std::uint8_t, 32>, detail::kX25519PoolRefill> privs{};
+            std::array<std::array<std::uint8_t, 32>, detail::kX25519PoolRefill> pubs{};
+            for (std::size_t i = 0; i < count; ++i) random_(privs[i]);
+            protocol::crypto::x25519_public_key_batch(
+                std::span(privs).first(count), std::span(pubs).first(count));
+            for (std::size_t i = 0; i < count; ++i) {
+                protocol::crypto::secure_zero(privs[i]);
+                x25519_pool_.push_back(pubs[i]);
+            }
         }
     } catch (...) {
         // Allocation or OpenSSL failure: handshakes derive their own key.
@@ -120,15 +161,14 @@ void Runtime::Impl::housekeeping(Time now) {
         } catch (...) {
         }
     }
-    stats_.set_replay_cache_entries(worker_index_, shared_->replay.size());
+    try {
+        check_accept_skew(now);
+    } catch (...) {
+    }
     if (!stopping_) {
         advance_warming(now);
         for (auto& [dc, pool] : me_pool_) {
-            (void)pool;
             scale_me_pool(dc, now);
-        }
-        for (auto& [dc, pool] : me_pool_) {
-            (void)dc;
             for (auto& me : pool.conns) {
                 if (!me || me->draining) continue;
                 if (me->state == MeConn::State::backoff && now >= me->next_attempt) {
@@ -206,8 +246,8 @@ void Runtime::Impl::retire_aged_clients(Time now) {
         if (client.awaiting_reply || now - client.last_activity < quiet ||
             client.rate_pause_c2s || client.rate_pause_s2c || client.in_s2c_batch ||
             !client.c2s.empty() || (client.out && !client.out->empty()) ||
-            client.s2c_offset < client.s2c_wire.size() ||
-            (client.direct_out && !client.direct_out->empty())) {
+            client.has_s2c_wire() ||
+            client.direct_backlog()) {
             continue;
         }
         due.push_back(token);
@@ -225,7 +265,7 @@ void Runtime::Impl::retire_aged_clients(Time now) {
                              std::chrono::milliseconds(
                                  ((static_cast<std::int64_t>(draw[0]) << 8) | draw[1]) %
                                  (spread + 1));
-        if (!shared_->max_age.try_take(detail::hello_ip_key(client.peer), now, now + spacing)) {
+        if (!shared_->max_age.try_take(detail::hello_ip_key(client.peer_wire), now, now + spacing)) {
             continue;  // another session of this address was just retired
         }
         if (client.watched) watch_log(*found->second, "close", "reason=max_age");
@@ -238,6 +278,13 @@ bool Runtime::Impl::budget_allows(std::size_t extra) const {
     const std::size_t limit = config_.global_buffer_bytes;
     if (budget_used_ >= limit) return false;
     return extra <= limit - budget_used_;
+}
+
+bool Runtime::Impl::budget_allows_without_web(std::size_t extra) const {
+    const std::size_t limit = config_.global_buffer_bytes;
+    const std::size_t used = budget_used_ > web_accounted_ ? budget_used_ - web_accounted_ : 0;
+    if (used >= limit) return false;
+    return extra <= limit - used;
 }
 
 void Runtime::Impl::note_budget_refusal(control::BudgetRefusal kind) {
@@ -268,9 +315,14 @@ void Runtime::Impl::log_budget_pressure(Time now) {
     const auto client_reads = delta[static_cast<std::size_t>(control::BudgetRefusal::client_read)];
     const auto accepts = delta[static_cast<std::size_t>(control::BudgetRefusal::accept)];
     const auto dials = delta[static_cast<std::size_t>(control::BudgetRefusal::me_dial)];
+    const auto web = delta[static_cast<std::size_t>(control::BudgetRefusal::web_session)];
     if (client_reads != 0) line += " client_reads_paused=" + std::to_string(client_reads);
     if (accepts != 0) line += " accept_paused=" + std::to_string(accepts);
     if (dials != 0) line += " me_connections_not_opened=" + std::to_string(dials);
+    if (web != 0) line += " web_sessions_refused=" + std::to_string(web);
+    if (web_accounted_ != 0) {
+        line += " web_queues_mib=" + std::to_string(web_accounted_ / kMiB);
+    }
     if (stalls != 0) line += " handshakes_timed_out_stalled=" + std::to_string(stalls);
     line += "; raise global_buffer_bytes (now split over workers)\n";
     // One write per line keeps reactors' lines whole in the journal.
@@ -278,35 +330,82 @@ void Runtime::Impl::log_budget_pressure(Time now) {
 }
 
 std::size_t Runtime::Impl::shared_bytes() const noexcept {
-    return read_buffer_.capacity() + plain_buffer_.capacity() + frame_buffer_.capacity() +
-           wire_buffer_.capacity() + to_me_buffer_.capacity() + me_encode_buffer_.capacity();
+    return (ring_ ? HybridReactor::buffer_bytes + ring_->send_bytes + ring_->me_recv_bytes : 0U) +
+           read_buffer_.capacity() + plain_buffer_.capacity() + frame_buffer_.capacity() +
+           wire_buffer_.capacity() + to_me_buffer_.capacity() + me_encode_buffer_.capacity() +
+           s2c_single_batch_.capacity() + s2c_batch_pool_bytes_ + spare_hellos_bytes_;
 }
 
 void Runtime::Impl::reaccount(Client& client) {
-    std::size_t next = client.hello.capacity();
-    if (client.tls) next += client.tls->retained_bytes();
-    if (client.decoder) next += client.decoder->retained_bytes();
-    if (client.out) next += client.out->capacity_bytes();
-    if (client.c2b) next += client.c2b->capacity_bytes();
-    if (client.direct_out) next += client.direct_out->capacity_bytes();
-    next += client.s2c_wire.capacity();
-    next += client.held_server_hello.capacity();
-    next += client.s2c_batch.capacity();
-    next += client.c2s_capacity;
-    if (next >= client.accounted) {
-        budget_used_ += next - client.accounted;
-    } else {
-        const std::size_t drop = client.accounted - next;
-        budget_used_ = drop > budget_used_ ? 0 : budget_used_ - drop;
+    // Queue drains can make a block releasable even without a capacity change.
+    client.idle_trimmed = false;
+    mark_untrimmed(client);
+    std::size_t next = client.hs ? client.hs->hello.capacity() : 0;
+    std::size_t queued = (client.burst ? client.burst->s2c_wire.size() : 0) + client.c2s_capacity;
+    std::size_t pending_write = 0;
+    std::size_t relay = 0;
+    if (client.tls) {
+        const std::size_t r = client.tls->retained_bytes();
+        next += r;
+        relay += r;
     }
-    client.accounted = next;
+    if (client.decoder) {
+        const std::size_t r = client.decoder->retained_bytes();
+        next += r;
+        relay += r;
+    }
+    if (client.out) {
+        next += client.out->capacity_bytes();
+        pending_write += client.out->bytes();
+    }
+    if (const auto* c2b = client.c2b()) {
+        next += c2b->capacity_bytes();
+        queued += c2b->bytes();
+    }
+    if (client.direct_view().out) {
+        const std::size_t b = client.direct_view().out->bytes();
+        next += client.direct_view().out->capacity_bytes();
+        queued += b;
+        pending_write += b;
+    }
+    if (client.burst) {
+        next += client.burst->s2c_wire.capacity();
+        next += client.burst->s2c_batch.capacity();
+    }
+    next += client.hs ? client.hs->held_server_hello.capacity() : 0;
+    next += client.c2s_capacity;
+
+    const auto update_total = [](auto& total, std::size_t& prev, std::size_t cur) noexcept {
+        if (cur >= prev) {
+            total += cur - prev;
+        } else {
+            const std::size_t drop = prev - cur;
+            total = drop > total ? 0 : total - drop;
+        }
+        prev = cur;
+    };
+    update_total(budget_used_, client.accounted, next);
+    update_total(clients_queued_bytes_, client.accounted_queued, queued);
+    update_total(clients_pending_write_bytes_, client.accounted_pending_write, pending_write);
+    update_total(clients_relay_bytes_, client.accounted_relay, relay);
+}
+
+void Runtime::Impl::forget_client_gauges(Client& client) noexcept {
+    const auto sub = [](std::uint64_t& total, std::size_t& prev) noexcept {
+        total = prev > total ? 0 : total - prev;
+        prev = 0;
+    };
+    sub(clients_queued_bytes_, client.accounted_queued);
+    sub(clients_pending_write_bytes_, client.accounted_pending_write);
+    sub(clients_relay_bytes_, client.accounted_relay);
 }
 
 void Runtime::Impl::reaccount(MeConn& me) {
     std::size_t next = 0;
     if (me.session) next += me.session->retained_bytes();
     if (me.out) next += me.out->capacity_bytes();
-    for (const auto& frame : me.frames) next += frame.bytes.capacity();
+    next += me.fast_out.capacity();
+    next += me.frame_capacity;
     if (next >= me.accounted) {
         budget_used_ += next - me.accounted;
     } else {
@@ -327,6 +426,31 @@ void Runtime::Impl::reaccount_shared() {
     shared_accounted_ = next;
 }
 
+void Runtime::Impl::account_web_queues() {
+    // The WEB sessions of this reactor's gateway loop: relay frames queued
+    // for their clients and client data not yet taken by the streams. They
+    // count against the same budget, so FakeTLS admission sees them and a
+    // full budget refuses new WEB sessions too (web_budget_full).
+    const auto& driver = shared_->web_driver;
+    const std::size_t next =
+        web_loop_token_ != 0 && driver.queued ? static_cast<std::size_t>(driver.queued(worker_index_)) : 0;
+    if (next >= web_accounted_) {
+        budget_used_ += next - web_accounted_;
+    } else {
+        const std::size_t drop = web_accounted_ - next;
+        budget_used_ = drop > budget_used_ ? 0 : budget_used_ - drop;
+    }
+    web_accounted_ = next;
+}
+
+bool Runtime::Impl::web_budget_full() {
+    // The listener's threshold (update_listener_interest): a session the
+    // reactor could not give a stream to is refused before it starts.
+    if (budget_allows(detail::kBudgetHeadroom + 8192)) return false;
+    note_budget_refusal(control::BudgetRefusal::web_session);
+    return true;
+}
+
 void Runtime::Impl::forget_accounting(std::size_t accounted) {
     budget_used_ = accounted > budget_used_ ? 0 : budget_used_ - accounted;
 }
@@ -334,7 +458,8 @@ void Runtime::Impl::forget_accounting(std::size_t accounted) {
 void Runtime::Impl::unpause_clients_if_possible(Time now) {
     // A paused ME read reserves one full read batch plus headroom, matching the
     // admission check in read_me(); a weaker threshold would only re-pause.
-    if (budget_allows(detail::kReadBatch + detail::kBudgetHeadroom / 2)) {
+    if (me_resume_needed_ && budget_allows(detail::kReadBatch + detail::kBudgetHeadroom / 2)) {
+        me_resume_needed_ = false;
         for (auto& [dc, pool] : me_pool_) {
             (void)dc;
             for (auto& me : pool.conns) {
@@ -350,39 +475,55 @@ void Runtime::Impl::unpause_clients_if_possible(Time now) {
     }
     // Clients resume only with more free budget than an ME read needs, so the
     // shared writer is always re-armed first and never starved by its clients.
-    if (!budget_allows(detail::kClientReadReservation)) {
+    // WEB streams resume on the budget without the WEB queues, as they paused
+    // (client_may_read): their input is already queued in the session.
+    if (paused_clients_.empty()) return;
+    if (!budget_allows_without_web(detail::kClientReadReservation)) {
         reaccount_shared();
         return;
     }
-    const bool direct_can_resume = budget_allows(detail::kDirectReadReservation);
-    std::vector<std::uint64_t> remaining;
-    remaining.reserve(paused_clients_.size());
+    const bool clients_can_resume = budget_allows(detail::kClientReadReservation);
+    const bool direct_can_resume =
+        clients_can_resume && budget_allows(detail::kDirectReadReservation);
+    unpause_remaining_.clear();
+    if (unpause_remaining_.capacity() < paused_clients_.size()) {
+        unpause_remaining_.reserve(paused_clients_.size());
+    }
     for (const std::uint64_t token : paused_clients_) {
-        const auto found = clients_.find(token);
-        if (found == clients_.end()) continue;
-        Client& client = *found->second;
+        Client* live = find_client(token);
+        if (live == nullptr) continue;
+        Client& client = *live;
         bool keep = false;
-        if (client.direct_budget_paused) {
+        if (client.direct_view().budget_paused) {
             if (!direct_can_resume) {
                 keep = true;
             } else {
-                client.direct_budget_paused = false;
+                client.direct().budget_paused = false;
                 // EPOLLIN (and a FIN-induced readable state) resumes the read.
                 // Do not call read_direct_backend() here: it may push a new
                 // pause token while this vector is being iterated.
                 update_direct_interest(client);
             }
         }
-        const bool was_other = client.budget_paused || client.backend_budget_paused;
-        client.budget_paused = false;
-        client.backend_budget_paused = false;
-        if (was_other) {
-            update_client_interest(client);
-            if (client.phase == Client::Phase::fallback) update_fallback_backend_interest(client);
+        bool* backend_paused =
+            client.fallback_link ? &client.fallback_link->backend_budget_paused : nullptr;
+        const bool was_other = client.budget_paused || (backend_paused && *backend_paused);
+        if (was_other && !client.pipe && !clients_can_resume) {
+            keep = true;
+        } else {
+            client.budget_paused = false;
+            if (backend_paused) *backend_paused = false;
+            if (was_other) {
+                update_client_interest(client);
+                if (client.phase == Client::Phase::fallback) {
+                    update_fallback_backend_interest(client);
+                }
+            }
         }
-        if (keep) remaining.push_back(token);
+        if (keep) unpause_remaining_.push_back(token);
     }
-    paused_clients_.swap(remaining);
+    paused_clients_.swap(unpause_remaining_);
+    unpause_remaining_.clear();
 }
 
 // ---------------------------------------------------------------------------
@@ -405,6 +546,14 @@ void Runtime::Impl::begin_shutdown(Time now) {
     }
     stats_.set_ready(worker_index_, false);
     shutdown_deadline_ = now + config_.shutdown_timeout;
+    // The ring keeps running until the loop ends: ME reads and client sends in
+    // flight carry stream bytes, and only their completions tell which. Stop
+    // the accept while its descriptor number is still ours.
+    if (ring_) {
+        ring_->want_accept = false;
+        sync_ring_accept();
+        ring_->io.submit();
+    }
     if (listener_.valid()) {
         set_interest(listener_token_, listener_.get(), listener_events_, 0);
         listener_.close();
@@ -439,8 +588,9 @@ void Runtime::Impl::begin_shutdown(Time now) {
             continue;
         }
         client.draining = true;
+        if (client.ring_read) ring_->io.cancel(token);  // a draining client is not read
         update_client_interest(client);
-        pump_client_out(client);
+        pump_client_out(client, now);
         const auto again = clients_.find(token);
         if (again == clients_.end()) continue;
         pump_c2s(*again->second, now);
@@ -472,20 +622,20 @@ void Runtime::Impl::shutdown_pump(Time now) {
         if (found == clients_.end() || !found->second->draining) continue;
         Client& client = *found->second;
         if (client.phase == Client::Phase::fallback) {
-            pump_fallback_c2b(client);
+            pump_fallback_c2b(client, now);
             const auto again = clients_.find(token);
             if (again == clients_.end()) continue;
-            pump_fallback_b2c(*again->second);
+            pump_fallback_b2c(*again->second, now);
             const auto current = clients_.find(token);
             if (current == clients_.end()) continue;
             const bool drained = (!current->second->out || current->second->out->empty()) &&
-                                 (!current->second->c2b || current->second->c2b->empty());
+                                 (!current->second->c2b() || current->second->c2b()->empty());
             if (drained || current->second->close_requested || now >= shutdown_deadline_) {
                 closing.push_back(token);
             }
             continue;
         }
-        pump_client_out(client);
+        pump_client_out(client, now);
         const auto again = clients_.find(token);
         if (again == clients_.end()) continue;
         pump_c2s(*again->second, now);
@@ -494,12 +644,12 @@ void Runtime::Impl::shutdown_pump(Time now) {
         // A FIN whose tail has not reached recv()==0 is not drained even if the
         // user-space queues happen to be empty.
         const bool direct_tail =
-            current->second->direct_fin_pending && !current->second->direct_eof;
+            current->second->direct_view().fin_pending && !current->second->direct_view().eof;
         const bool drained = (!current->second->out || current->second->out->empty()) &&
-                             current->second->s2c_wire.empty() &&
+                             current->second->s2c_wire_empty() &&
+                             !current->second->ring_send_pending &&
                              current->second->c2s.empty() && !current->second->awaiting_reply &&
-                             (!current->second->direct_out ||
-                              current->second->direct_out->empty()) &&
+                             !current->second->direct_backlog() &&
                              !direct_tail;
         if (drained || current->second->close_requested || now >= shutdown_deadline_) {
             closing.push_back(token);
@@ -580,21 +730,26 @@ void Runtime::Impl::finalize() {
     stats_.set_client_pool(worker_index_, 0,
                            lifecycle.allocations.load(std::memory_order_relaxed),
                            lifecycle.reuses.load(std::memory_order_relaxed));
+    protocol::UninitBytes().swap(s2c_single_batch_);
+    s2c_batch_pool_.clear();
+    s2c_batch_pool_bytes_ = 0;
+    spare_hellos_.clear();
+    spare_hellos_bytes_ = 0;
     release_client_pool();
     // The last reactor to finish clears the process-wide IP gauges. Every
     // reactor closed its clients above, so no decrement can race this clear.
     const std::size_t finished =
         shared_->exited.fetch_add(1, std::memory_order_relaxed) + 1;
     if (finished >= shared_->workers) {
-        {
-            const std::lock_guard lock{shared_->ip_mutex};
-            shared_->unique_ip_counts.clear();
-            shared_->user_unique_ip_counts.clear();
-            shared_->active_ip_counts.clear();
-            shared_->user_active_ip_counts.clear();
-            stats_.set_active_unique_ips(0);
-            stats_.set_qualified_unique_ips(0);
+        for (auto& shard : shared_->ip_shards) {
+            const std::lock_guard lock{shard.mutex};
+            shard.unique_ip_counts.clear();
+            shard.user_unique_ip_counts.clear();
+            shard.active_ip_counts.clear();
+            shard.user_active_ip_counts.clear();
         }
+        stats_.set_active_unique_ips(0);
+        stats_.set_qualified_unique_ips(0);
     }
     barrier_.stop();
     mark_exited();

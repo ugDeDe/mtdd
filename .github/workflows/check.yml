@@ -8,15 +8,29 @@ jobs:
     runs-on: ubuntu-24.04
     strategy:
       matrix:
-        sanitizer: ["OFF", "ON"]
+        include:
+          - sanitizer: "OFF"
+            webrtc: "OFF"
+          - sanitizer: "ON"
+            webrtc: "OFF"
+          - sanitizer: "OFF"
+            webrtc: "ON"
     steps:
       - uses: actions/checkout@v4
       - name: Dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends g++ cmake ninja-build pkg-config libssl-dev libcurl4-openssl-dev libevent-dev libnghttp2-dev nlohmann-json3-dev libgtest-dev
+          sudo apt-get install -y --no-install-recommends g++ cmake ninja-build pkg-config \
+            libssl-dev libcurl4-openssl-dev libevent-dev libnghttp2-dev nlohmann-json3-dev \
+            libgtest-dev python3 nodejs
+      - name: WebRTC dependencies
+        if: matrix.webrtc == 'ON'
+        run: sudo apt-get install -y --no-install-recommends libusrsctp-dev
       - name: Configure
-        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DMTDD_SANITIZE=${{ matrix.sanitizer }}
+        run: >-
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
+          -DMTDD_SANITIZE=${{ matrix.sanitizer }}
+          -DMTDD_WEBRTC=${{ matrix.webrtc }}
       - name: Build
         run: cmake --build build -j4
       - name: Tests
@@ -24,13 +38,7 @@ jobs:
           ASAN_OPTIONS: detect_leaks=1
           UBSAN_OPTIONS: halt_on_error=1
         run: ctest --test-dir build --output-on-failure
-      - name: Installer tests
+      - name: Python tests
         env:
           MTDD_INSTALLER_INTEGRATION_BINARY: build/mtdd
-        run: python3 -m unittest discover -s tests/unit -p 'installer_test.py'
-      - name: Python tooling tests
-        run: |
-          python3 -m unittest discover -s tests/unit -p 'workspace_paths_test.py'
-          python3 -m unittest discover -s tests/unit -p 'monitor_load_test.py'
-          python3 -m unittest discover -s tests/unit -p 'coverage_report_test.py'
-          python3 -m unittest discover -s tests/unit -p 'release_version_test.py'
+        run: python3 -m unittest discover -s tests/unit -p '*_test.py'

@@ -1,0 +1,208 @@
+diff --git a/src/aes_openssl.cpp b/src/aes_openssl.cpp
+index 0793b64..68d031b 100644
+--- a/src/aes_openssl.cpp
++++ b/src/aes_openssl.cpp
+@@ -1,12 +1,29 @@
+ // Optional acceleration for the synthetic harness, not product crypto.
+ #include "loadgen/crypto.hpp"
+ #include <openssl/evp.h>
++#include <openssl/hmac.h>
++#include <array>
+ #include <zlib.h>
+ #include <algorithm>
+ #include <climits>
+ #include <stdexcept>
+ 
+ namespace loadgen::crypto {
++// bench_suite: OpenSSL SHA-256/HMAC (SHA-NI) for the generator's hello work.
++std::array<std::uint8_t, 32> accelerated_sha256(std::span<const std::uint8_t> data) {
++  std::array<std::uint8_t, 32> out{};
++  unsigned int length = 0;
++  EVP_Digest(data.data(), data.size(), out.data(), &length, EVP_sha256(), nullptr);
++  return out;
++}
++std::array<std::uint8_t, 32> accelerated_hmac_sha256(std::span<const std::uint8_t> key,
++                                                     std::span<const std::uint8_t> data) {
++  std::array<std::uint8_t, 32> out{};
++  unsigned int length = 0;
++  HMAC(EVP_sha256(), key.data(), static_cast<int>(key.size()), data.data(), data.size(),
++       out.data(), &length);
++  return out;
++}
+ std::uint32_t accelerated_crc32(std::span<const std::uint8_t> data) {
+   uLong crc = ::crc32(0L, Z_NULL, 0);
+   while (!data.empty()) {
+diff --git a/src/crypto.cpp b/src/crypto.cpp
+index 47df26c..e233be8 100644
+--- a/src/crypto.cpp
++++ b/src/crypto.cpp
+@@ -393,6 +393,10 @@ void secure_zero(void* data, std::size_t size) {
+ }
+ 
+ std::array<std::uint8_t, 32> sha256(std::span<const std::uint8_t> data) {
++#ifdef LOADGEN_OPENSSL_AES
++  extern std::array<std::uint8_t, 32> accelerated_sha256(std::span<const std::uint8_t>);
++  return accelerated_sha256(data);
++#endif
+   Sha256State state;
+   state.update(data);
+   return state.finish();
+@@ -410,6 +414,11 @@ std::array<std::uint8_t, 16> md5(std::span<const std::uint8_t> data) {
+ 
+ std::array<std::uint8_t, 32> hmac_sha256(std::span<const std::uint8_t> key,
+                                          std::span<const std::uint8_t> data) {
++#ifdef LOADGEN_OPENSSL_AES
++  extern std::array<std::uint8_t, 32> accelerated_hmac_sha256(std::span<const std::uint8_t>,
++                                                              std::span<const std::uint8_t>);
++  return accelerated_hmac_sha256(key, data);
++#endif
+   std::array<std::uint8_t, 64> block{};
+   if (key.size() > block.size()) {
+     const auto hashed = sha256(key);
+diff --git a/src/fake_me.cpp b/src/fake_me.cpp
+index b56cef4..5e6a07b 100644
+--- a/src/fake_me.cpp
++++ b/src/fake_me.cpp
+@@ -101,6 +101,7 @@ struct Conn : Pollable {
+   wire::Endpoint server_endpoint;
+   wire::Endpoint local_endpoint;
+   bool handshake_ok{false};
++  bool use_crc32c{false};  // bench_suite: RPC_HANDSHAKE crc32c flag (0x800) negotiated
+   bool read_paused{false};
+   std::uint64_t last_activity_ns{0};
+   std::uint64_t wire_rx{0};
+@@ -108,6 +109,21 @@ struct Conn : Pollable {
+   std::uint64_t requests{0};
+ };
+ 
++// bench_suite: CRC-32C (Castagnoli) for frames after a handshake that
++// negotiated flag 0x800, as the real ME does (SSE4.2; x86-64 only).
++__attribute__((target("sse4.2"))) std::uint32_t crc32c_hw(std::span<const std::uint8_t> data) {
++  std::uint64_t crc = 0xffffffffU;
++  std::size_t i = 0;
++  for (; i + 8 <= data.size(); i += 8) {
++    std::uint64_t word;
++    std::memcpy(&word, data.data() + i, 8);
++    crc = __builtin_ia32_crc32di(crc, word);
++  }
++  auto c = static_cast<std::uint32_t>(crc);
++  for (; i < data.size(); ++i) c = __builtin_ia32_crc32qi(c, data[i]);
++  return c ^ 0xffffffffU;
++}
++
+ struct SessionPeer {
+   std::string ip;
+   std::uint64_t requests{0};
+@@ -129,6 +145,9 @@ struct FakeMeServer::Impl {
+   std::map<std::string, std::uint64_t> peer_counts;
+   std::unordered_map<std::uint64_t, SessionPeer> session_peers;
+   bool session_peers_truncated{false};
++  wire::Bytes dl_cache, ul_cache;
++  std::uint64_t dl_seed{0}, ul_seed{0};
++  std::uint32_t dl_rid{0}, ul_rid{0}, ul_crc{0};
+   std::uint64_t session_peer_mismatches{0};
+ 
+   std::uint64_t accepted{0};
+@@ -237,7 +256,7 @@ struct FakeMeServer::Impl {
+     wire::put32(frame, static_cast<std::uint32_t>(payload.size() + 12));
+     wire::put32(frame, static_cast<std::uint32_t>(sequence));
+     wire::append(frame, payload);
+-    wire::put32(frame, crypto::crc32(frame));
++    wire::put32(frame, conn.use_crc32c ? crc32c_hw(frame) : crypto::crc32(frame));
+     if (encrypted) {
+       if (!conn.encryptor) {
+         ++protocol_errors;
+@@ -433,8 +452,9 @@ struct FakeMeServer::Impl {
+   }
+ 
+   void handle_handshake(Conn& conn, std::span<const std::uint8_t> payload) {
++    const std::uint32_t flags = payload.size() == 32 ? wire::rd32(payload, 4) : 0;
+     if (payload.size() != 32 || wire::rd32(payload, 0) != kRpcHandshake ||
+-        wire::rd32(payload, 4) != 0) {
++        (flags & ~0x800U) != 0) {
+       ++protocol_errors;
+       fail(conn, "bad ME handshake payload");
+       return;
+@@ -443,11 +463,12 @@ struct FakeMeServer::Impl {
+         149, 154, 175, 50, 0xb8, 0x22, 0x34, 0x12, 0x00, 0x00, 0x00, 0x60};
+     wire::Bytes reply;
+     wire::put32(reply, kRpcHandshake);
+-    wire::put32(reply, 0);
++    wire::put32(reply, flags & 0x800U);
+     wire::append(reply, kServerPid);
+     wire::append(reply, payload.subspan(8, 12));
+     write_frame(conn, -1, reply, true);
+     if (conn.state == Conn::State::closed) return;
++    conn.use_crc32c = (flags & 0x800U) != 0;
+     conn.read_seq = 0;
+     conn.write_seq = 0;
+     conn.handshake_ok = true;
+@@ -586,9 +607,17 @@ struct FakeMeServer::Impl {
+           fail(conn, "invalid download request descriptor");
+           return;
+         }
+-        response_inner = wire::make_message(wire::MsgKind::download_response,
+-                                            header.request_id, header.seed,
+-                                            header.aux, 0, header.session_id);
++        // bench_suite: cache the deterministic body (same seed/request id/size
++        // repeats for bulk runs); only the session id differs.
++        if (dl_cache.empty() || dl_seed != header.seed || dl_rid != header.request_id ||
++            dl_cache.size() != wire::kPayloadHeaderSize + header.aux) {
++          dl_cache = wire::make_message(wire::MsgKind::download_response, header.request_id,
++                                        header.seed, header.aux, 0, 0);
++          dl_seed = header.seed;
++          dl_rid = header.request_id;
++        }
++        response_inner = dl_cache;
++        std::copy(inner.begin() + 32, inner.begin() + 40, response_inner.begin() + 32);
+         useful_c2s = static_cast<std::uint32_t>(wire::kPayloadHeaderSize);
+         response_useful = static_cast<std::uint32_t>(response_inner.size());
+         break;
+@@ -599,14 +628,21 @@ struct FakeMeServer::Impl {
+           fail(conn, "invalid upload request length");
+           return;
+         }
+-        wire::Bytes expected(header.body_len);
+-        wire::fill_payload_body(expected, header.seed, header.request_id);
+-        if (!wire::constant_time_equal(expected, body)) {
++        // bench_suite: cache the expected body and its CRC per (seed, id, size).
++        if (ul_cache.size() != header.body_len || ul_seed != header.seed ||
++            ul_rid != header.request_id) {
++          ul_cache.assign(header.body_len, 0);
++          wire::fill_payload_body(ul_cache, header.seed, header.request_id);
++          ul_crc = crypto::crc32(ul_cache);
++          ul_seed = header.seed;
++          ul_rid = header.request_id;
++        }
++        if (!std::equal(ul_cache.begin(), ul_cache.end(), body.begin(), body.end())) {
+           ++integrity_errors;
+           fail(conn, "upload body mismatch");
+           return;
+         }
+-        const auto received_crc = crypto::crc32(body);
++        const auto received_crc = ul_crc;
+         response_inner = wire::make_message(wire::MsgKind::ack, header.request_id,
+                                             header.seed, 0, header.body_len,
+                                             header.session_id);
+@@ -663,7 +699,7 @@ struct FakeMeServer::Impl {
+         return;
+       }
+       if (view.size() < length) return;
+-      if (crypto::crc32(view.first(length - 4)) != wire::rd32(view, length - 4)) {
++      if ((conn.use_crc32c ? crc32c_hw(view.first(length - 4)) : crypto::crc32(view.first(length - 4))) != wire::rd32(view, length - 4)) {
+         ++integrity_errors;
+         fail(conn, "ME frame CRC mismatch");
+         return;
+diff --git a/src/net.cpp b/src/net.cpp
+--- a/src/net.cpp
++++ b/src/net.cpp
+@@ -27,6 +27,8 @@
+ bool OutputQueue::append(std::span<const std::uint8_t> data) {
+   if (data.empty()) return true;
+-  if (data.size() > cap_ - (bytes_.size() - offset_)) {
++  // A busy writer may never drain completely. Bound the physical buffer,
++  // including the already sent prefix, not just the unsent byte count.
++  if (data.size() > cap_ - bytes_.size()) {
+     if (offset_ != 0) {
+       bytes_.erase(bytes_.begin(), bytes_.begin() + static_cast<std::ptrdiff_t>(offset_));
+       offset_ = 0;

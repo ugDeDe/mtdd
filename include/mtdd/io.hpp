@@ -111,6 +111,7 @@ public:
 
     /// @param max_bytes hard upper bound on pending (unsent) payload bytes.
     explicit ByteQueue(std::size_t max_bytes) noexcept : max_bytes_(max_bytes) {}
+    ~ByteQueue() noexcept;
 
     ByteQueue(const ByteQueue&) = delete;
     ByteQueue& operator=(const ByteQueue&) = delete;
@@ -172,8 +173,15 @@ private:
     void consume(std::size_t count) noexcept;
     /// Trims pending bytes back to @p target (strong-exception rollback).
     void trim_to(std::size_t target) noexcept;
+    /// Drops the front chunk (chunks_[head_]).
+    void pop_front_chunk() noexcept;
+    [[nodiscard]] bool no_chunks() const noexcept { return head_ == chunks_.size(); }
 
-    std::deque<Chunk> chunks_;
+    // Live chunks are chunks_[head_..]. A vector, not a std::deque: libstdc++
+    // allocates a 512-byte node and its map for every deque, even an empty
+    // one, and most queues of idle connections hold nothing.
+    std::vector<Chunk> chunks_;
+    std::size_t head_{0};
     std::vector<std::uint8_t> spare_;
     std::size_t bytes_{0};
     std::size_t max_bytes_{0};
@@ -233,6 +241,10 @@ struct ConnectOptions {
 /// Returns true when @p address is a literal IPv4/IPv6 address (no DNS).
 [[nodiscard]] bool is_numeric_address(std::string_view address) noexcept;
 
+/// Resolves @p host to all numeric IPv4/IPv6 address strings returned by DNS.
+/// Literal addresses pass through without consulting DNS. Returns empty on failure.
+[[nodiscard]] std::vector<std::string> resolve_numeric_hosts(std::string_view host);
+
 /// Resolves @p host to a numeric IPv4/IPv6 address string. Literal addresses
 /// pass through without consulting DNS. Returns nullopt on resolution failure.
 [[nodiscard]] std::optional<std::string> resolve_numeric_host(std::string_view host);
@@ -248,6 +260,10 @@ struct ConnectOptions {
 /// kernel default (retransmission/orphan retry limits). Returns false when the
 /// option could not be applied.
 [[nodiscard]] bool set_tcp_user_timeout(int fd, unsigned timeout_ms) noexcept;
+
+/// Sets TCP_NOTSENT_LOWAT to bound unsent bytes queued in the kernel send
+/// buffer for low-latency streaming. Returns false when unsupported or failed.
+[[nodiscard]] bool set_tcp_notsent_lowat(int fd, unsigned bytes) noexcept;
 
 /// Disables Nagle's algorithm. MTProto/FakeTLS records are small and
 /// latency-sensitive, so coalescing them adds avoidable round-trip delay.

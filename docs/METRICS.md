@@ -63,10 +63,17 @@ scrape_configs:
 | `mtdd_build_info{version}` | gauge | Всегда `1`; версия сборки в метке |
 | `mtdd_uptime_seconds` | gauge | Время работы процесса |
 | `mtdd_connections_active` | gauge | Открытые клиентские подключения (включая логические WEB-потоки) |
+| `mtdd_client_slot_extra_fds` | gauge | Дополнительные FD, которыми сейчас владеют клиентские слоты всех реакторов |
 | `mtdd_connections_accepted_total` | counter | Принятые TCP-подключения |
 | `mtdd_connections_rejected_total{reason}` | counter | Отказы по причинам (см. ниже) |
 | `mtdd_handshakes_pending` | gauge | Подключения, занимающие слот рукопожатия (`max_handshakes`) |
 | `mtdd_backpressure_events_total{direction}` | counter | Остановки чтения из-за переполненной очереди или бюджета буферов (отказ `client_read` учитывается и здесь как `c2s`); если не 0 |
+
+В `mtdd_client_slot_extra_fds` входят сокеты backend fallback и Direct,
+в том числе во время установления соединения, пока слот владеет FD.
+Клиентская сторона, общие ME-сокеты, слушатели и служебные FD в gauge
+не входят. Реакторы читаются последовательно, при одновременных изменениях
+сумма относится к интервалу чтения.
 
 Значения `reason` у `mtdd_connections_rejected_total`: `overload`
 (`max_connections`), `rate_limited`, `auth_failed`, `handshake_timeout`,
@@ -87,6 +94,8 @@ rate(mtdd_connections_accepted_total[5m])`.
 | `mtdd_own_tls_handshakes_total{result}` | counter | TLS-рукопожатия своего сайта `tls_domain` (`own_tls`, не FakeTLS, в `mtdd_handshakes_total` не входят): `done` (сессия под kTLS релеится на `own_tls.site`), `tls_failed`, `ktls_failed` — как у WEB-входа |
 | `mtdd_handshake_clock_skew_total{client_clock,skew}` | counter | ClientHello с отклонением часов клиента: `client_clock` — `behind`/`ahead`, `skew` — `le_300s`, `le_600s`, `le_1200s`, `gt_1200s`. Окно — `client_clock_skew_seconds` ([CONFIG.md](CONFIG.md)) |
 | `mtdd_handshake_throttled_total` | counter | ClientHello с адреса, превысившего порог неудачных проверок: ключи проверялись только по подсказкам |
+| `mtdd_handshake_throttled_scans_total` | counter | ClientHello с такого адреса, которым всё же проверены все ключи (раз в `hello_throttle_scan_interval_ms`) |
+| `mtdd_handshake_revoked_total{reason}` | counter | ClientHello и заголовки dd с отозванным секретом: `deleted` (пользователь удалён), `rotated` (секрет сменён), `disabled` (пользователь отключён). Маскируются как неудачные, но не считаются подбором. По секретам — `GET /v1/stats/revoked` |
 | `mtdd_handshake_hmac_attempts_total` | counter | Вычисления HMAC при проверке ClientHello (по одному на ключ-кандидат) |
 | `mtdd_replay_cache_entries` | gauge | Записей в кеше повторов ClientHello |
 | `mtdd_replay_cache_evicted_total` | counter | Живые записи, вытесненные из кеша повторов из-за нехватки места |
@@ -109,12 +118,15 @@ IPv6 считаются по `/64`. «Видели» (`seen`) — адрес п�
 | `mtdd_unique_ips_seen` | gauge | Уникальные адреса онлайн, учтённые при рукопожатии |
 | `mtdd_unique_ips_active` | gauge | Уникальные адреса онлайн, прошедшие порог трафика |
 | `mtdd_unique_ips_min_bytes` | gauge | Текущий порог `unique_ip_min_bytes` |
-| `mtdd_unique_ips_estimate{period}` | gauge | Оценка HyperLogLog (≈1 %) уникальных адресов за текущий календарный `hour`/`day`/`week` |
+| `mtdd_unique_ips_estimate{period}` | gauge | Оценка HyperLogLog (погрешность ≈3 %) уникальных адресов за текущий календарный `hour`/`day`/`week`. Адреса, которые уже на связи, засчитываются в новый период за первые секунды (до 10) |
 | `mtdd_unique_ips_active_estimate{period}` | gauge | То же только для адресов, прошедших порог трафика |
 | `mtdd_unique_ips_period_start_seconds{period}` | gauge | Начало текущего периода, Unix-время |
 | `mtdd_unique_ips_collection_started_seconds` | gauge | Когда начат сбор истории, Unix-время |
 | `mtdd_unique_ips_checkpoint_failures_total` | counter | Неудачные записи истории в `unique_ip_stats_path` |
 | `mtdd_unique_ips_observation_failures_total` | counter | Наблюдения адресов, которые не удалось учесть |
+| `mtdd_quota_checkpoint_failures_total` | counter | Ошибки сохранения расхода квот. В памяти расход сохраняется, после перезапуска возможна потеря изменений с последней удачной записи |
+| `mtdd_metadata_refresh_failures_total` | counter | Неудачные обновления обязательных метаданных ME. Последняя рабочая версия сохраняется, отмена при остановке не учитывается |
+| `mtdd_metadata_ipv6_failures_total` | counter | Ошибки загрузки или разбора необязательного списка IPv6. Продолжают работать IPv4 и ранее загруженный список IPv6 |
 
 ## Пользователи
 
@@ -138,7 +150,7 @@ IPv6 считаются по `/64`. «Видели» (`seen`) — адрес п�
 | --- | --- | --- |
 | `mtdd_buffer_bytes{state}` | gauge | Байты в буферах соединений: `queued` (в очереди), `pending_write` (ждут записи в сокет), `relay` (в пути relay) |
 | `mtdd_buffer_budget_bytes` | gauge | Занятая часть глобального бюджета буферов (`global_buffer_bytes`) |
-| `mtdd_buffer_budget_refusals_total{kind}` | counter | Отказы бюджета буферов: `client_read` (чтение клиента приостановлено), `accept` (слушатель перестал принимать подключения), `me_dial` (ME-соединение не открыто) |
+| `mtdd_buffer_budget_refusals_total{kind}` | counter | Отказы бюджета буферов: `client_read` (чтение клиента приостановлено), `accept` (слушатель перестал принимать подключения), `me_dial` (ME-соединение не открыто), `web_session` (новая WEB-сессия или WebRTC-канал не принят: доля reactor, вместе с очередями WEB, исчерпана) |
 | `mtdd_me_pending_buffer_bytes` | gauge | Байты, ждущие отправки в ME |
 | `mtdd_client_pool_objects` | gauge | Объекты клиентов в пуле повторного использования |
 | `mtdd_client_allocations_total` | counter | Новые выделения объектов клиентов |
@@ -157,7 +169,7 @@ IPv6 считаются по `/64`. «Видели» (`seen`) — адрес п�
 | `idle_timeout` | Нет трафика дольше `idle_timeout_seconds` |
 | `me_lost` | ME-соединение клиента упало или выведено из пула |
 | `backpressure` | Исчерпан бюджет буферов или лимит очереди |
-| `remote_close` | Middle-End прислал `RPC_CLOSE_CONN` |
+| `remote_close` | Middle-End прислал `RPC_CLOSE_CONN`; в Direct — DC закрыл соединение (FIN), и очередь клиента выгружена или истёк `shutdown_timeout_seconds` |
 | `revoked` | Пользователь отключён, удалён или его секрет сменён |
 | `shutdown` | Остановка процесса |
 | `device_limit` | Превышен `max_devices` пользователя |
@@ -188,6 +200,7 @@ IPv6 считаются по `/64`. «Видели» (`seen`) — адрес п�
 | --- | --- | --- |
 | `mtdd_web_bridge_pages_total` | counter | Выданные страницы моста (подлинный запрос) |
 | `mtdd_web_sessions_created_total` | counter | Созданные сессии |
+| `mtdd_web_queue_bytes` | gauge | Сумма данных в прикладных очередях WEB и RTC по всем реакторам. Сравнивается с `web.queue_high_water_bytes`; не включает буферы ядра и SCTP |
 | `mtdd_web_sessions{carrier}` | gauge | Живые сессии: `websocket`, `https` или `webrtc` |
 | `mtdd_web_streams` | gauge | Живые логические потоки |
 | `mtdd_web_streams_refused_total` | counter | `OPEN`, отклонённые ядром или лимитом |
@@ -209,6 +222,10 @@ IPv6 считаются по `/64`. «Видели» (`seen`) — адрес п�
 | `mtdd_web_rtc_channel_silence_seconds{reason}` | histogram | Сколько браузер молчал к концу канала: время с его последнего датаграммы (STUN или DTLS) по любому пути. Короткая тишина при `stalled` — браузер жив, а данные к нему не доходят (замерзание пути вниз); долгая — клиент пропал (фон, смена сети). Границы 1, 2, 5, 10, 15, 25, 35, 60 с |
 | `mtdd_web_https_resumes_total` | counter | Переходы сессии v2 с WebSocket на HTTPS. Мост использует этот путь, если новые WebSocket не дают прогресса и `https` разрешён в `web.carriers` |
 | `mtdd_web_https_returns_total` | counter | Сессии v2, вернувшиеся с HTTPS на новый WebSocket (фоновая проба моста) |
+| `mtdd_web_session_shells` | gauge | Сессии во второй фазе ожидания (`web.idle_grace_seconds`): без потоков и очередей, ждут возврата моста. В `mtdd_web_sessions` не входят |
+| `mtdd_web_session_shells_total` | counter | Сессии, перешедшие во вторую фазу после `web.reconnect_grace_seconds` без носителя |
+| `mtdd_web_session_shell_returns_total{carrier}` | counter | Возвраты моста во второй фазе: `websocket` или `https`. Эти возвраты учитываются и обычными счётчиками возобновлений (`mtdd_web_ws_resumes_total`, `mtdd_web_resumes_total` и др.), как раньше |
+| `mtdd_web_session_shell_ends_total{reason}` | counter | Оболочки, закончившиеся без возврата: `expired` (прошёл `web.idle_grace_seconds`), `evicted` (вытеснены лимитом оболочек или нехваткой памяти), `refused` (мост вернулся, но слота сессии нет), `other` (отключение пользователя, `DELETE`, ошибка протокола, остановка). Сам конец сессии считает и `mtdd_web_session_ends_total` |
 | `mtdd_web_ws_rotations_total` | counter | Плановые замены WebSocket (`web.rotate_*` и ротация после замерзания); после замерзания мост переподключается как после обрыва, это считает `mtdd_web_ws_resumes_total` |
 | `mtdd_web_native_tls_total` | counter | Соединения собственного TLS-входа WEB |
 | `mtdd_web_h2_connections_total` / `mtdd_web_h2_connections` | counter / gauge | Из них выбравшие HTTP/2 (ALPN, `web.http2`): всего / открыто сейчас |
@@ -222,6 +239,15 @@ IPv6 считаются по `/64`. «Видели» (`seen`) — адрес п�
 | `mtdd_web_decoy_requests_total` | counter | Запросы, переданные сайту-приманке |
 | `mtdd_web_local_404_total` | counter | Запросы с подлинными учётными данными, получившие локальный 404 |
 | `mtdd_web_local_404_reasons_total{reason}` | counter | Причины локального 404: `session_gone`, `bootstrap_spent`, `ws_taken`, `bad_request`, `leak` |
+| `mtdd_web_ws_errors_total{cause}` | counter | Разбивка завершений `ws_error`: `reset` (ECONNRESET), `timeout` (ETIMEDOUT), `broken_pipe` (EPIPE), `read`, `write`, `hangup` (прочие EPOLLERR/HUP), `h2_stream` (локальный канал HTTP/2), `watch` (ошибка регистрации epoll), `other`. Успешное возобновление не считается завершением |
+| `mtdd_web_session_gone_total{request}` | counter | Разбивка `session_gone` по запросам: `ws_4404` (новый мост, Upgrade и закрытие с кодом 4404), `ws_404`, `up`, `down`, `delete`, `other`. Повторы считаются отдельно |
+| `mtdd_web_session_gone_origin_total{request,origin,tombstone}` | counter | Те же запросы `session_gone`, по происхождению токена и надгробию. `origin`: `local` — токен этого узла (или узла без `web.node_id`), `foreign` — другого узла кластера с общим ключом ([кластер](CONFIG.md#кластер-за-балансировщиком)). `tombstone`: `found` — реактор помнит конец этой сессии (надгробия хранятся 1 ч, до 16384 на реактор, старые вытесняются), `unknown` — не помнит (старше часа, перезапуск, другой реактор/узел или сессии не было). У `foreign` всегда `unknown` |
+| `mtdd_web_session_gone_age_seconds{reason}` | histogram | Для запросов с `tombstone="found"`: сколько прошло от конца сессии до первого такого запроса (один раз на сессию), по причине конца (как в `mtdd_web_session_ends_total`). Границы 3, 10, 30, 60, 300, 600, 1800, 3600 с |
+| `mtdd_web_resumes_total{carrier,why}` | counter | Продолжения сессии после потери носителя: `carrier` — новый носитель (`websocket` — то же, что `mtdd_web_ws_resumes_total`; `https` — то же, что `mtdd_web_https_resumes_total`), `why` — причина, по которой мост бросил прежний, из элемента подпротокола `tproxy-re.<why>.<s>` или заголовка `X-Resume-Why: <why>.<s>`: `stall` (uplink без подтверждения дольше `web.stall_seconds`), `silence` (тишина сервера `long_poll + 10` с), `error`, `closed` (сокет упал или закрылся), `online`, `visible` (страница вернулась в сеть или на передний план), `other` (неизвестная причина), `none` (мост не сообщил: старый мост, расщеплённые сокеты, неверный формат) |
+| `mtdd_web_resume_silence_seconds{why}` | histogram | `s` из той же причины: сколько мост ничего не получал на прежнем носителе. Только сообщённые причины. Границы 1, 2, 5, 10, 15, 25, 35, 60 с |
+| `mtdd_web_resume_gap_seconds{carrier}` | histogram | Перерыв по часам сервера: от потери последнего носителя сессии до нового. `0` — сервер ещё держал старый носитель (мост ушёл первым после своей проверки замерзания или тишины). Границы 0, 1, 2, 5, 10, 30, 60, 120 с |
+| `mtdd_web_session_seconds{reason}` | histogram | Время жизни сессии от создания до конца, по причине конца. Границы 10, 60, 300, 900, 1800, 3600, 14400, 86400 с |
+| `mtdd_web_ws_carrier_seconds{reason}` | histogram | Время жизни одиночного WebSocket-носителя сессии (не расщеплённые сокеты): причина как в `mtdd_web_session_ends_total` — сокет потерян, или `replaced` — его сменил новый носитель (ротация, продолжение, переход на HTTPS или канал WebRTC). Границы 3, 10, 30, 60, 300, 600, 1800, 3600 с |
 
 Подробно о сессиях и причинах — в [web-proxy.md](web-proxy.md#сессия-и-потоки).
 
@@ -250,33 +276,64 @@ IPv6 считаются по `/64`. «Видели» (`seen`) — адрес п�
 | Метрика | Тип | Смысл |
 | --- | --- | --- |
 | `mtdd_me_connected` | gauge | `1`, если есть хотя бы одно готовое соединение |
+| `mtdd_me_first_reply_total{event}` | counter | Выборка первых ответов медиа-DC. Отсчёт от записи запроса в сокет (`sent`); интервалы `reply_lt_1s`, `reply_1_to_3s`, `reply_3_to_7s`, `reply_ge_7s`. `preferred_sibling` — выбор другого writer для новой сессии |
+| `mtdd_me_lost_relay_closes_total{cause}` | counter | Закрытые сессии при потере ME: `endpoint_idle`, `endpoint_deadline`, `connection_failure`, `other_retirement` |
+| `mtdd_me_output_total{event}` | counter | Переход на увеличенную очередь (`burst_entered`), её опустошение (`burst_drained`) и отказы по бюджету, лимиту или выделению памяти |
+| `mtdd_me_output_limit_rejected_total{reason}` | counter | Первая причина отказа по лимиту очереди; сумма по причинам равна `limit_rejected` |
+| `mtdd_me_output_extension_total{event}` | counter | Дополнительное расширение при `me_output_progress`: `entered` и `drained`. Запись в сокет не подтверждает чтение клиентом |
+| `mtdd_user_me_output_total{user,event}` | counter | По профилю, без метки DC: `limit_rejected`, его подмножество `rate_paused_rejected`, а также `large_write` |
 | `mtdd_me_connections` | gauge | ME-сокеты по всем реакторам |
 | `mtdd_me_ready_reactors` | gauge | Реакторы, у которых есть готовое соединение с DC |
 | `mtdd_me_pool_ready` | gauge | Готовые соединения пула |
 | `mtdd_me_pool_target` | gauge | Целевой размер пула |
 | `mtdd_me_pool_connections` | gauge | Устаревший синоним `mtdd_me_connections` |
 | `mtdd_me_bound_clients` | gauge | Клиенты, привязанные к соединениям DC |
+| `mtdd_me_waiting_clients` | gauge | Клиенты, ждущие ещё не готовое соединение DC |
+| `mtdd_me_events_total{event}` | counter | События ME, если не 0: `connect_error`, `connect_timeout`, `handshake_error`, `handshake_timeout`, `peer_eof`, `socket_error`, `protocol_error`, `ping_timeout`, `deferred_failure`, `internal_error`, `wait_full` (клиент отклонён по `me_wait_limit`), `wait_timeout` (клиент не дождался готовности), `clients_lost` (клиент закрыт из-за падения writer'а) |
 | `mtdd_me_scale_up_total`, `mtdd_me_scale_down_total` | counter | Расширения и сокращения пула |
 | `mtdd_me_creation_failures_total` | counter | Неудачные открытия соединений (в том числе по бюджету) |
 | `mtdd_me_writer_slots` | gauge | Слоты соединений DC на весь процесс — то, что ограничивает `me_connections_per_dc_total` |
 | `mtdd_me_writer_cap_refusals_total` | counter | Соединения, не открытые из-за `me_connections_per_dc_total` |
 | `mtdd_me_family_fallbacks_total` | counter | Переключения на другое семейство адресов (`me_ipv6`); если не 0 |
 | `mtdd_me_pings_total{result}` | counter | Keepalive: `sent`, `pong`, `timeout`, `stalled` (нет PONG, но данные идут); если не 0 |
-| `mtdd_me_ping_rtt_us` | gauge | Средний RTT keepalive по готовым соединениям; после первого PONG |
+| `mtdd_me_ping_rtt_us` | gauge | Средний RTT keepalive по готовым соединениям с замером. После замены старый RTT сбрасывается; измеренный ноль отличается от отсутствия серии |
 | `mtdd_me_reconnects_total` | counter | Переподключения; если не 0 |
 | `mtdd_me_requests_total{result}` | counter | Запросы к ME: `success`, `failure`, `timeout`; если не 0 |
 | `mtdd_me_ready_queue_depth` | gauge | Глубина очереди готовых к отправке клиентов |
 | `mtdd_me_ready_queue_clients` | gauge | Клиенты в этой очереди |
 | `mtdd_me_frames_queued_bytes` | gauge | Байты кадров в очереди на отправку |
 | `mtdd_me_out_queued_bytes` | gauge | Байты в исходящем буфере сокетов |
-| `mtdd_me_proxy_ans_total{result}` | counter | Ответы `RPC_PROXY_ANS`: `received`, `delivered` клиенту; если не 0 |
-| `mtdd_me_proxy_ans_dropped_total{reason}` | counter | Отброшенные ответы: `unknown_client`, `other`; если не 0 |
+| `mtdd_me_proxy_ans_total{result}` | counter | Ответы `RPC_PROXY_ANS`: `received` и принятые на отправку клиенту `delivered`. На активном DC публикуются и нули |
+| `mtdd_me_proxy_ans_dropped_total{reason}` | counter | Отброшенные ответы: `unknown_client`, `other`. На активном DC публикуются и нули |
+| `mtdd_me_proxy_ans_dropped_bytes_total{reason}` | counter | Байты отброшенных ответов по тем же причинам: трафик от Telegram, который не дошёл ни до кого. Доля потерь — отношение к `mtdd_me_rx_bytes_total` |
 | `mtdd_me_last_proxy_ans_age_seconds` | gauge | Сколько секунд назад пришёл последний ответ; после первого ответа |
 | `mtdd_me_control_frames{type}` | counter | Управляющие кадры от ME: `close_conn`, `close_ext`, `unknown`, `malformed`; если не 0 |
 | `mtdd_me_rx_bytes_total`, `mtdd_me_tx_bytes_total` | counter | Байты сокетов ME; если не 0 |
 
-Очереди (`*_queue_*`, `*_queued_bytes`) показывают поставленную работу, а не
-доставку; доставку подтверждает только `mtdd_me_proxy_ans_total`.
+`delivered` означает, что прокси обработал ответ для клиента, а не то,
+что клиент прочитал данные. Разницу `received − delivered` сверяйте с
+`mtdd_me_proxy_ans_dropped_total` за тот же интервал и по тому же signed DC.
+При потере одного writer могут закрыться сразу многие сессии. Сумма
+`mtdd_me_lost_relay_closes_total` по причинам и DC даёт число закрытий
+`mtdd_relay_closes_total{reason="me_lost"}` в том же снимке.
+
+`mtdd_me_first_reply_total` учитывает до восьми одновременных замеров на
+writer. `sampled` — запрос попал в выборку, `skipped` — пропущен, `sent` —
+записан в сокет ME, `censored` — замер завершён без пригодного результата.
+`preferred_sibling` считает решения о выборе writer, а не ответы.
+
+Для `mtdd_me_output_total` различайте нехватку бюджета (`budget_rejected`),
+ошибку выделения памяти (`allocation_rejected`) и превышение лимита
+(`limit_rejected`). Только последний счётчик разбивается по `reason`:
+
+- `admission_ineligible`, `rate_paused`, `answer_too_large` — состояние
+  соединения, пауза по скорости или размер ответа не допускают расширения;
+- `no_progress`, `progress_ineligible`, `progress_expired` — нет подтверждения
+  записи в сокет, условия не выполнены или замер устарел;
+- `staging_headroom`, `staging_limit`, `compaction` — не хватает запаса,
+  превышен предел или пока нельзя уплотнить буфер;
+- `shaping_busy`, `shaping_revision`, `users_revision` — правила обновляются
+  или изменились после замера; `unspecified` — причина не уточнена.
 
 ## Прямое подключение к DC
 
@@ -302,6 +359,13 @@ IPv6 считаются по `/64`. «Видели» (`seen`) — адрес п�
 | `mtdd_worker_active_clients` | gauge | Клиенты реактора |
 | `mtdd_worker_handshakes_pending` | gauge | Рукопожатия в работе |
 | `mtdd_worker_heartbeat_age_ms` | gauge | Возраст последнего сигнала жизни реактора; растущее значение — реактор завис |
+| `mtdd_worker_epoll_wait_total` | counter | Вызовы `epoll_wait` основного реактора, включая прерванные сигналом |
+| `mtdd_worker_epoll_zero_timeout_total` | counter | Вызовы с нулевым таймаутом. Возможны при отложенной работе и при обработке очереди истёкших таймеров |
+| `mtdd_worker_epoll_no_progress_total` | counter | События только `EPOLLOUT`, после которых запись по-прежнему включена, но объём очереди клиентского сокета не изменился или готовый ME не записал ни байта. Не включает отдельные сокеты backend и внутренний epoll WEB |
+| `mtdd_worker_epoll_ctl_errors_total` | counter | Неудачные системные вызовы при смене маски основного реактора, включая исправленные повторной регистрацией |
+| `mtdd_worker_loop_lag_seconds` | gauge | Опоздание последнего 150-мс тика обслуживания, в секундах (`mtdd_worker_housekeeping_lateness_ms` / 1000) |
+| `mtdd_worker_rate_paused_clients` | gauge | Число клиентов с паузой по скорости хотя бы в одном направлении |
+| `mtdd_worker_rate_resume_scanned_total` | counter | Сколько клиентских таймеров проверено для возобновления передачи, включая проверки после возврата предоплаты |
 | `mtdd_worker_housekeeping_lateness_ms`, `mtdd_worker_housekeeping_lateness_max_ms` | gauge | Опоздание обслуживающего тика (150 мс): последнее и максимальное с запуска |
 
 С меткой `worker` и `dc`:

@@ -20,6 +20,228 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 INSTALLER = ROOT / "install.sh"
 
 
+class KernelTuningTest(unittest.TestCase):
+    # Fake modprobe bodies; the real one must never run from a test.
+    MODPROBE_FAILS = "exit 1\n"
+    # Loading tcp_bbr makes bbr appear in the available list, as on a stock
+    # Debian/Ubuntu kernel (CONFIG_TCP_CONG_BBR=m).
+    MODPROBE_LOADS = (
+        'avail=proc/sys/net/ipv4/tcp_available_congestion_control\n'
+        'case "$2" in\n'
+        '  tcp_bbr) grep -qw bbr "$avail" || printf " bbr" >>"$avail"; exit 0 ;;\n'
+        '  sch_fq) exit 0 ;;\n'
+        'esac\n'
+        'exit 1\n')
+
+    def tune(self, root, page_size, files, modprobe=MODPROBE_FAILS):
+        """Runs tune_kernel's script in `root`; returns the sysctl conf."""
+        body = INSTALLER.read_text().split("tune_kernel() {", 1)[1]
+        script = body.split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+        for name, value in {
+            "proc/meminfo": "MemTotal: 1048576 kB",
+            "proc/sys/net/ipv4/tcp_mem": "1 2 3",
+            "proc/sys/net/ipv4/tcp_max_orphans": "100",
+            "proc/sys/net/core/somaxconn": "20000",
+            **files,
+        }.items():
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(value)
+        bindir = root / "bin"
+        bindir.mkdir(exist_ok=True)
+        fake = bindir / "modprobe"
+        fake.write_text('#!/bin/sh\necho "$*" >>modprobe.log\n' + modprobe)
+        fake.chmod(0o755)
+        (root / "modprobe.log").write_text("")
+        script = script.replace("/proc/", "proc/").replace("/sys/fs/", "sys/fs/")
+        env = dict(os.environ, PATH=f"{bindir}:{os.environ.get('PATH', '/usr/bin:/bin')}")
+        subprocess.run(["python3", "-", "conf", "modules"], cwd=root, check=True, env=env,
+                       input=f"import os; os.sysconf = lambda key: {page_size}\n" + script,
+                       text=True)
+        self.modprobe_calls = (root / "modprobe.log").read_text().splitlines()
+        modules = root / "modules"
+        self.modules = modules.read_text() if modules.exists() else None
+        return (root / "conf").read_text()
+
+    def generate(self, page_size, files, modprobe=MODPROBE_FAILS):
+        with tempfile.TemporaryDirectory() as tmp:
+            return self.tune(pathlib.Path(tmp), page_size, files, modprobe)
+
+    def test_tcp_mem_uses_kernel_pages(self):
+        for size, expected in [(4096, "16384 32768 65536"), (65536, "1024 2048 4096")]:
+            with self.subTest(size=size):
+                conf = self.generate(size, {"sys/fs/cgroup/memory.max": "max"})
+                self.assertIn("net.ipv4.tcp_mem = " + expected + "\n", conf)
+
+    def test_restricted_memory_skips_host_memory_limits(self):
+        for files in [
+            {"sys/fs/cgroup/memory.max": "268435456"},
+            {"sys/fs/cgroup/memory/memory.limit_in_bytes": "268435456"},
+            {"proc/self/cgroup": "0::/tenant/job\n", "sys/fs/cgroup/tenant/memory.max": "268435456"},
+        ]:
+            with self.subTest(files=files):
+                conf = self.generate(4096, files)
+                self.assertNotIn("tcp_mem", conf)
+                self.assertNotIn("tcp_max_orphans", conf)
+                self.assertNotIn("tcp_max_tw_buckets", conf)
+                self.assertIn("net.core.somaxconn = 20000", conf)
+
+    def test_tcp_max_orphans_scales_safely_with_ram(self):
+        conf = self.generate(4096, {"sys/fs/cgroup/memory.max": "max"})
+        # 1 GiB RAM -> 32768 orphans instead of 131072 (which risks kernel OOM).
+        self.assertIn("net.ipv4.tcp_max_orphans = 32768\n", conf)
+
+    def test_network_proxy_tunables_and_conditional_bbr(self):
+        conf = self.generate(4096, {
+            "sys/fs/cgroup/memory.max": "max",
+            "proc/sys/net/ipv4/tcp_slow_start_after_idle": "1",
+            "proc/sys/net/ipv4/tcp_notsent_lowat": "4294967295",
+            "proc/sys/net/ipv4/ip_local_port_range": "32768 60999",
+            "proc/sys/net/ipv4/tcp_available_congestion_control": "reno cubic bbr",
+            "proc/sys/net/ipv4/tcp_congestion_control": "cubic",
+            "proc/sys/net/core/default_qdisc": "fq_codel",
+        })
+        self.assertIn("net.ipv4.tcp_slow_start_after_idle = 0\n", conf)
+        self.assertIn("net.ipv4.tcp_notsent_lowat = 32768\n", conf)
+        self.assertIn("net.ipv4.ip_local_port_range = 10240 65535\n", conf)
+        self.assertIn("net.core.default_qdisc = fq\n", conf)
+        self.assertIn("net.ipv4.tcp_congestion_control = bbr\n", conf)
+
+        # Operator's non-default congestion control is preserved.
+        custom = self.generate(4096, {
+            "sys/fs/cgroup/memory.max": "max",
+            "proc/sys/net/ipv4/tcp_available_congestion_control": "reno cubic bbr",
+            "proc/sys/net/ipv4/tcp_congestion_control": "htcp",
+            "proc/sys/net/core/default_qdisc": "cake",
+        })
+        self.assertNotIn("tcp_congestion_control", custom)
+        self.assertNotIn("default_qdisc", custom)
+        self.assertEqual(self.modprobe_calls, [], "no module is loaded for a custom algorithm")
+        self.assertIsNone(self.modules)
+
+    def test_bbr_module_is_loaded_when_the_kernel_lists_only_loaded_algorithms(self):
+        conf = self.generate(4096, {
+            "sys/fs/cgroup/memory.max": "max",
+            "proc/sys/net/ipv4/tcp_available_congestion_control": "reno cubic",
+            "proc/sys/net/ipv4/tcp_congestion_control": "cubic",
+            "proc/sys/net/core/default_qdisc": "fq_codel",
+        }, modprobe=self.MODPROBE_LOADS)
+        self.assertEqual(self.modprobe_calls, ["-q tcp_bbr", "-q sch_fq"])
+        self.assertIn("net.core.default_qdisc = fq\n", conf)
+        self.assertIn("net.ipv4.tcp_congestion_control = bbr\n", conf)
+        self.assertIsNotNone(self.modules)
+        self.assertEqual([line for line in self.modules.splitlines() if not line.startswith("#")],
+                         ["tcp_bbr", "sch_fq"])
+
+    def test_failed_modprobe_keeps_cubic_without_error(self):
+        # A container or a kernel without BBR: nothing changes, nothing fails.
+        conf = self.generate(4096, {
+            "sys/fs/cgroup/memory.max": "max",
+            "proc/sys/net/ipv4/tcp_available_congestion_control": "reno cubic",
+            "proc/sys/net/ipv4/tcp_congestion_control": "cubic",
+            "proc/sys/net/core/default_qdisc": "fq_codel",
+        })
+        self.assertEqual(self.modprobe_calls, ["-q tcp_bbr"])
+        self.assertNotIn("tcp_congestion_control", conf)
+        self.assertNotIn("default_qdisc", conf)
+        self.assertIsNone(self.modules)
+        self.assertIn("net.core.somaxconn = 20000\n", conf)
+
+    def test_second_run_keeps_bbr_and_its_module_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            first = self.tune(root, 4096, {
+                "sys/fs/cgroup/memory.max": "max",
+                "proc/sys/net/ipv4/tcp_available_congestion_control": "reno cubic",
+                "proc/sys/net/ipv4/tcp_congestion_control": "cubic",
+                "proc/sys/net/core/default_qdisc": "fq_codel",
+            }, modprobe=self.MODPROBE_LOADS)
+            first_modules = self.modules
+            # What `sysctl -p` of the first run left behind; an update runs again.
+            second = self.tune(root, 4096, {
+                "proc/sys/net/ipv4/tcp_congestion_control": "bbr",
+                "proc/sys/net/core/default_qdisc": "fq",
+            }, modprobe=self.MODPROBE_LOADS)
+            self.assertEqual(second, first)
+            self.assertEqual(self.modules, first_modules)
+            self.assertIn("net.ipv4.tcp_congestion_control = bbr\n", second)
+
+    def test_module_file_goes_when_bbr_is_no_longer_used(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "modules").write_text("tcp_bbr\nsch_fq\n")
+            conf = self.tune(root, 4096, {
+                "sys/fs/cgroup/memory.max": "max",
+                "proc/sys/net/ipv4/tcp_available_congestion_control": "reno cubic bbr htcp",
+                "proc/sys/net/ipv4/tcp_congestion_control": "htcp",
+                "proc/sys/net/core/default_qdisc": "fq",
+            }, modprobe=self.MODPROBE_LOADS)
+            self.assertNotIn("tcp_congestion_control", conf)
+            self.assertIsNone(self.modules)
+
+    def test_socket_buffer_ceilings_scale_with_ram(self):
+        files = {
+            "sys/fs/cgroup/memory.max": "max",
+            "proc/sys/net/core/rmem_max": "212992",
+            "proc/sys/net/core/wmem_max": "212992",
+        }
+        conf = self.generate(4096, files)
+        self.assertIn("net.core.rmem_max = 4194304\n", conf)
+        self.assertIn("net.core.wmem_max = 4194304\n", conf)
+        small = self.generate(4096, {**files, "proc/meminfo": "MemTotal: 524288 kB"})
+        self.assertIn("net.core.rmem_max = 2097152\n", small)
+        # Only raised: an operator's larger ceiling stays.
+        larger = self.generate(4096, {**files, "proc/sys/net/core/rmem_max": "16777216"})
+        self.assertIn("net.core.rmem_max = 16777216\n", larger)
+        restricted = self.generate(4096, {**files, "sys/fs/cgroup/memory.max": "268435456"})
+        self.assertNotIn("rmem_max", restricted)
+
+
+class UninstallTest(unittest.TestCase):
+    """cmd_uninstall of install.sh against a fake /etc, /var/lib and systemctl."""
+
+    def setUp(self):
+        if not shutil.which("unshare") or subprocess.run(
+                ["unshare", "-Ur", "-m", "true"], capture_output=True).returncode:
+            self.skipTest("unprivileged mount namespaces unavailable")
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self.tmp.name)
+        for name in ("etc/systemd/system", "etc/modules-load.d", "etc/sysctl.d", "bin",
+                     "varlib/mtdd", "commands"):
+            (self.root / name).mkdir(parents=True)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_uninstall_removes_the_module_files(self):
+        etc = self.root / "etc"
+        (etc / "systemd/system/mtdd.service").write_text("[Unit]\n")
+        (etc / "modules-load.d/mtdd-bbr.conf").write_text("tcp_bbr\nsch_fq\n")
+        (etc / "modules-load.d/mtdd-tls.conf").write_text("tls\n")
+        (etc / "modules-load.d/other.conf").write_text("loop\n")
+        systemctl = self.root / "commands/systemctl"
+        systemctl.write_text("#!/bin/sh\nexit 0\n")
+        systemctl.chmod(0o755)
+        env = dict(os.environ, PATH=f"{self.root / 'commands'}:/usr/bin:/bin", TERM="dumb",
+                   MTDD_TEST_ROOT=str(self.root), MTDD_TEST_INSTALLER=str(INSTALLER),
+                   MTDD_INSTALLER_SOURCE_ONLY="1")
+        script = r'''
+set -eu
+mount --bind "$MTDD_TEST_ROOT/etc" /etc
+mount --bind "$MTDD_TEST_ROOT/bin" /usr/local/bin
+mount --bind "$MTDD_TEST_ROOT/varlib" /var/lib
+source "$MTDD_TEST_INSTALLER"
+cmd_uninstall --yes
+'''
+        result = subprocess.run(["unshare", "-Ur", "-m", "bash", "-c", script], env=env,
+                                text=True, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse((etc / "modules-load.d/mtdd-bbr.conf").exists())
+        self.assertFalse((etc / "modules-load.d/mtdd-tls.conf").exists())
+        self.assertTrue((etc / "modules-load.d/other.conf").exists())
+        self.assertFalse((etc / "systemd/system/mtdd.service").exists())
+
+
 class QuietHandler(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *_args):
         pass
@@ -259,7 +481,13 @@ printf 'dev\nee\nexample.org\n00112233445566778899aabbccddeeff\n14443\nalice\n' 
         systemctl.write_text("#!/bin/sh\nexit 0\n")
         systemctl.chmod(0o755)
         curl = sandbox / "commands/curl"
-        curl.write_text("#!/bin/sh\ncase \"$*\" in *api.ipify.org*) printf '8.8.8.8';; *) exec /usr/bin/curl \"$@\";; esac\n")
+        curl.write_text("""#!/bin/sh
+case "$*" in
+    */v1/health) echo '{"ok":true,"data":{"status":"ok"}}';;
+    *api.ipify.org*) printf '8.8.8.8';;
+    *) exec /usr/bin/curl "$@";;
+esac
+""")
         curl.chmod(0o755)
         env = os.environ.copy()
         env["MTDD_TEST_SANDBOX"] = str(sandbox)
@@ -406,7 +634,13 @@ printf '0\n' | script -q -e -c 'bash "$MTDD_TEST_INSTALLER" menu' /dev/null
         (sandbox / "etc/group").write_text("root:x:0:\nmtdd:x:0:\n")
         commands = {
             "systemctl": "#!/bin/sh\nexit 0\n",
-            "curl": "#!/bin/sh\ncase \"$*\" in *api.ipify.org*) printf '8.8.8.8';; *) exec /usr/bin/curl \"$@\";; esac\n",
+            "curl": """#!/bin/sh
+case "$*" in
+    *api.ipify.org*) printf '8.8.8.8';;
+    */v1/health) echo '{"ok":true,"data":{"status":"ok"}}';;
+    *) exec /usr/bin/curl "$@";;
+esac
+""",
         }
         commands.update(extra_commands or {})
         for command_name, content in commands.items():
@@ -643,6 +877,133 @@ bash "$MTDD_TEST_INSTALLER" --repo example/mtdd --branch dev --base-url "$MTDD_T
                        "RTT", "Уникальные IP", "Динамика"):
             self.assertIn(marker, result.stdout)
         self.assertNotIn("\x1b[", result.stdout)
+
+
+class UpdateRollbackTest(unittest.TestCase):
+    """Run the update path with private paths and a simulated service."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = pathlib.Path(tmp.name)
+        script = INSTALLER.read_text().replace("((EUID == 0))", "true")
+        for path in ("/usr/local/bin", "/etc", "/var/lib", "/run/systemd/system"):
+            (self.root / path[1:]).mkdir(parents=True)
+            script = script.replace(path, str(self.root) + path)
+        (self.root / "install.sh").write_text(script)
+        self.files = {
+            "usr/local/bin/mtdd": "old",
+            "usr/local/bin/mtdd-ctl": "old launcher",
+            "etc/mtdd/config.json": '{"public_host":"old.example.org"}',
+            "etc/mtdd/credentials.env": "MTDD_API_TOKEN=" + "a" * 64 + "\n",
+            "etc/systemd/system/mtdd.service": "old unit",
+            "var/lib/mtdd/users.json": "existing users",
+        }
+        for name, contents in self.files.items():
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(contents)
+            path.chmod(0o755 if name.startswith("usr/") else 0o600)
+
+    def update(self, failure):
+        return subprocess.run(["bash", "-c", r'''
+MTDD_INSTALLER_SOURCE_ONLY=1 source ./install.sh
+public_host=new.example.org
+if [[ $FAIL == certificates ]]; then
+    modes=ee
+    mode_inputs_from_config() { selfsteal_state=0; }
+    mode_sites_setup() {
+        echo replaced > "$MTDD_WEB_TLS/cert.pem"
+        echo replaced > "$MTDD_OWN_TLS/cert.pem"
+    }
+    write_mode_config() { cp "$1" "$2"; }
+fi
+download_and_stage() {
+    work=$(mktemp -d ./work.XXXXXXXX)
+    staged=$work/staged
+    printf '#!/bin/sh\nexit 0\n' > "$staged"
+    chmod +x "$staged"
+}
+install_launcher_copy() { echo new > "$MTDD_CTL"; }
+getent() { return 0; }
+chown() { :; }
+install() { if [[ $1 != -d ]]; then command install "$@"; fi; }
+tune_kernel() { :; }
+tune_network() { :; }
+print_links_from_files() { :; }
+sleep() { :; }
+systemctl() {
+    if [[ $1 == restart ]]; then
+        if [[ $(cat "$MTDD_BIN") == old ]]; then
+            echo old >> restarts
+            [[ $FAIL != both ]]
+        else
+            echo new >> restarts
+            echo 'live usage' > "$MTDD_STATE/usage.json"
+            [[ $FAIL != restart && $FAIL != both && $FAIL != certificates ]]
+        fi
+    fi
+}
+curl() {
+    [[ ${!#} == */v1/health ]] || return 1
+    if [[ $FAIL == transient && $(cat "$MTDD_BIN") != old ]]; then
+        [[ ! -e first-probe ]] || return 1
+        touch first-probe
+    fi
+    if [[ $FAIL == health && $(cat "$MTDD_BIN") != old ]]; then
+        echo '{"ok":false}'
+    else
+        echo '{"ok":true,"data":{"status":"ok"}}'
+    fi
+}
+run_install
+'''], cwd=self.root, env=dict(os.environ, FAIL=failure), text=True,
+                              capture_output=True, timeout=15)
+
+    def check_rollback(self, failure):
+        result = self.update(failure)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual((self.root / "restarts").read_text(), "new\nold\n", result.stderr)
+        for name, contents in self.files.items():
+            self.assertEqual((self.root / name).read_text(), contents)
+        self.assertEqual((self.root / "etc/mtdd/credentials.env").stat().st_mode & 0o777, 0o600)
+        self.assertEqual((self.root / "var/lib/mtdd/usage.json").read_text(), "live usage\n")
+        return result
+
+    def test_restart_failure_restores_previous_installation(self):
+        self.check_rollback("restart")
+
+    def test_unhealthy_update_restores_previous_installation(self):
+        self.check_rollback("health")
+
+    def test_one_success_before_startup_failure_is_not_healthy(self):
+        self.check_rollback("transient")
+
+    def test_mode_rollback_preserves_both_certificate_copies(self):
+        for name in ("own-tls", "web-tls"):
+            path = f"etc/mtdd/{name}/cert.pem"
+            self.files[path] = name
+            (self.root / path).parent.mkdir()
+            (self.root / path).write_text(name)
+        self.check_rollback("certificates")
+
+    def test_custom_admin_token_with_punctuation_passes_health_check(self):
+        (self.root / "etc/mtdd/config.json").write_text('{"api_token_env":"CUSTOM_ADMIN"}')
+        (self.root / "etc/mtdd/credentials.env").write_text("CUSTOM_ADMIN=" + "a.b-" * 12)
+        result = self.update("")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_failed_recovery_is_reported(self):
+        result = self.check_rollback("both")
+        self.assertIn("journalctl", result.stderr)
+
+    def test_healthy_update_keeps_new_installation(self):
+        result = self.update("")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.root / "restarts").read_text(), "new\n")
+        self.assertFalse(list(self.root.glob("work.*")))
+        config = json.loads((self.root / "etc/mtdd/config.json").read_text())
+        self.assertEqual(config["public_host"], "new.example.org")
 
 
 class LauncherTest(unittest.TestCase):

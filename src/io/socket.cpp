@@ -142,8 +142,9 @@ bool is_numeric_address(std::string_view address) noexcept {
     return parse_endpoint(address, 0, storage, length);
 }
 
-std::optional<std::string> resolve_numeric_host(std::string_view host) {
-    if (is_numeric_address(host)) return std::string(host);
+std::vector<std::string> resolve_numeric_hosts(std::string_view host) {
+    if (host.empty()) return {};
+    if (is_numeric_address(host)) return {std::string(host)};
 
     std::string text(host);
     addrinfo hints{};
@@ -151,20 +152,33 @@ std::optional<std::string> resolve_numeric_host(std::string_view host) {
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_flags = AI_ADDRCONFIG;
     addrinfo* list = nullptr;
-    if (::getaddrinfo(text.c_str(), nullptr, &hints, &list) != 0) return std::nullopt;
-    std::optional<std::string> out;
-    for (const addrinfo* item = list; item != nullptr && !out; item = item->ai_next) {
+    if (::getaddrinfo(text.c_str(), nullptr, &hints, &list) != 0) return {};
+    std::vector<std::string> out;
+    for (const addrinfo* item = list; item != nullptr; item = item->ai_next) {
         char buffer[INET6_ADDRSTRLEN] = {};
+        const char* parsed = nullptr;
         if (item->ai_family == AF_INET) {
             const auto* v4 = reinterpret_cast<const sockaddr_in*>(item->ai_addr);
-            if (::inet_ntop(AF_INET, &v4->sin_addr, buffer, sizeof(buffer)) != nullptr) out = buffer;
+            parsed = ::inet_ntop(AF_INET, &v4->sin_addr, buffer, sizeof(buffer));
         } else if (item->ai_family == AF_INET6) {
             const auto* v6 = reinterpret_cast<const sockaddr_in6*>(item->ai_addr);
-            if (::inet_ntop(AF_INET6, &v6->sin6_addr, buffer, sizeof(buffer)) != nullptr) out = buffer;
+            parsed = ::inet_ntop(AF_INET6, &v6->sin6_addr, buffer, sizeof(buffer));
+        }
+        if (parsed != nullptr) {
+            std::string addr(buffer);
+            if (std::find(out.begin(), out.end(), addr) == out.end()) {
+                out.push_back(std::move(addr));
+            }
         }
     }
     ::freeaddrinfo(list);
     return out;
+}
+
+std::optional<std::string> resolve_numeric_host(std::string_view host) {
+    auto hosts = resolve_numeric_hosts(host);
+    if (hosts.empty()) return std::nullopt;
+    return std::move(hosts.front());
 }
 
 FdResult connect_tcp(std::string_view address, std::uint16_t port) {
@@ -266,6 +280,17 @@ bool set_tcp_user_timeout(int fd, unsigned timeout_ms) noexcept {
     if (fd < 0) return false;
     return ::setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &timeout_ms,
                         sizeof(timeout_ms)) == 0;
+}
+
+bool set_tcp_notsent_lowat(int fd, unsigned bytes) noexcept {
+    if (fd < 0) return false;
+#ifdef TCP_NOTSENT_LOWAT
+    return ::setsockopt(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &bytes,
+                        sizeof(bytes)) == 0;
+#else
+    (void)bytes;
+    return false;
+#endif
 }
 
 bool set_tcp_nodelay(int fd) noexcept {

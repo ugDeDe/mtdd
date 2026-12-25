@@ -223,6 +223,18 @@ TEST(UsageStateTest, KeeperFailsClosedOnCorruptFile) {
   EXPECT_THROW(keeper.load(), std::runtime_error);
 }
 
+TEST(UsageStateTest, CheckpointFailureIsVisibleInStatistics) {
+  TempDir dir;
+  auto store = open_store_or_throw(dir.file("users.json"));
+  Statistics stats;
+  std::ofstream(dir.file("blocked")) << "not a directory";
+  UsageStateKeeper keeper(dir.file("blocked/usage.json"), stats, store);
+  EXPECT_FALSE(keeper.flush());
+  EXPECT_EQ(stats.status_snapshot().quota_checkpoint_failures, 1U);
+  EXPECT_NE(stats.prometheus_text().find("mtdd_quota_checkpoint_failures_total 1\n"),
+            std::string::npos);
+}
+
 TEST(UsageStateTest, EmptyPathKeeperIsInert) {
   TempDir dir;
   auto store = open_store_or_throw(dir.file("users.json"));
@@ -232,6 +244,39 @@ TEST(UsageStateTest, EmptyPathKeeperIsInert) {
   keeper.start();
   EXPECT_TRUE(keeper.flush());
   keeper.stop();
+}
+
+TEST(UsageStateTest, RejectsUsedBytesExceedingMaxQuotaAndDotUserNames) {
+  TempDir dir;
+  const std::string path = dir.file("usage.json");
+  const uint64_t over_limit = mtdd::control::kMaxQuotaBytes + 1;
+  write_text_file(path,
+                  "{\"version\":1,\"users\":{\"alice\":{\"used_bytes\":" +
+                      std::to_string(over_limit) + ",\"reset_at\":0}}}\n");
+  UsageMap out;
+  std::string error;
+  EXPECT_FALSE(mtdd::control::load_usage_state(path, out, error));
+
+  write_text_file(path,
+                  "{\"version\":1,\"users\":{\"..\":{\"used_bytes\":1,\"reset_at\":0}}}\n");
+  EXPECT_FALSE(mtdd::control::load_usage_state(path, out, error));
+}
+
+TEST(UsageStateTest, SaveCreatesMissingParentDirectoryAndStartRejectsNonPositiveInterval) {
+  TempDir dir;
+  const std::string nested = dir.path() + "/nested/state/usage.json";
+  UsageMap seed;
+  seed["alice"] = UsageRecord{42, 1700000000};
+  std::string error;
+  ASSERT_TRUE(mtdd::control::save_usage_state(nested, seed, error)) << error;
+  UsageMap loaded;
+  ASSERT_TRUE(mtdd::control::load_usage_state(nested, loaded, error)) << error;
+  EXPECT_EQ(loaded.at("alice").used_bytes, 42u);
+
+  auto store = open_store_or_throw(dir.file("users.json"));
+  Statistics stats;
+  UsageStateKeeper zero_interval(dir.file("u.json"), stats, store, std::chrono::milliseconds(0));
+  EXPECT_THROW(zero_interval.start(), std::invalid_argument);
 }
 
 }  // namespace

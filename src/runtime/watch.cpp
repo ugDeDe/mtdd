@@ -130,7 +130,7 @@ const char* tls_name(detail::TlsTemplate tls) {
 const char* phase_name(std::uint8_t phase) {
     // Indexed by Runtime::Impl::Client::Phase.
     static constexpr const char* kNames[] = {"proxy_header", "tls_hello", "tls_handshake", "relay",
-                                             "fallback"};
+                                             "fallback",     "tls_front"};
     return phase < std::size(kNames) ? kNames[phase] : "?";
 }
 
@@ -159,8 +159,9 @@ const char* tl_name(std::uint32_t constructor) {
 
 void Runtime::Impl::watch_log(const Client& client, std::string_view event,
                               std::string_view detail) {
+    const auto start = client.hs ? client.hs->watch_start : client.accepted_at;
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                             Clock::now() - client.watch_start)
+                             Clock::now() - start)
                              .count();
     std::string line = "mtdd watch: conn=" + std::to_string(client.token) +
                        " peer=" + peer_text(client.peer) + " +" + std::to_string(elapsed) +
@@ -175,8 +176,9 @@ void Runtime::Impl::watch_log(const Client& client, std::string_view event,
 }
 
 void Runtime::Impl::watch_accept(Client& client, Time now) {
-    client.watch_start = now;
-    const auto& syn = client.syn;
+    auto& hs = client.ensure_hs();
+    hs.watch_start = now;
+    const auto& syn = hs.syn;
     char detail[160];
     if (syn.valid) {
         std::snprintf(detail, sizeof(detail),

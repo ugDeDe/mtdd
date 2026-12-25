@@ -84,6 +84,7 @@ std::optional<Offer> parse_offer(std::string_view sdp) {
     Offer offer{};
     std::string_view password, group;
     bool application = false;
+    bool media_ufrag = false;
     bool actpass = false;
     bool fingerprint = false;
     while (!sdp.empty()) {
@@ -103,7 +104,12 @@ std::optional<Offer> parse_offer(std::string_view sdp) {
             group = line.substr(15);
         } else if (line.starts_with("a=ice-ufrag:")) {
             const auto value = line.substr(12);
-            if (!offer.ufrag.empty() && offer.ufrag != value && !application) return std::nullopt;
+            if (application) {
+                if (media_ufrag && offer.ufrag != value) return std::nullopt;
+                media_ufrag = true;
+            } else if (!offer.ufrag.empty() && offer.ufrag != value) {
+                return std::nullopt;
+            }
             offer.ufrag = value;
         } else if (line.starts_with("a=ice-pwd:")) {
             password = line.substr(10);
@@ -176,7 +182,14 @@ std::optional<Binding> parse_binding(std::span<const std::uint8_t> packet) {
                 read32(packet, at + 4) != crc(packet.first(at))) return std::nullopt;
             return result;
         }
-        if (result.integrity_offset) return std::nullopt;
+        if (result.integrity_offset) {
+            // RFC 8489 allows attributes (such as MESSAGE-INTEGRITY-SHA256, 0x001c)
+            // between MESSAGE-INTEGRITY and FINGERPRINT; ignore them while forbidding
+            // duplicate integrity or unauthenticated ICE attributes after integrity.
+            if (type == kIntegrity || type == 0x0006 || type == 0x0025) return std::nullopt;
+            at = next;
+            continue;
+        }
         if (type == kIntegrity) {
             if (length != Mac{}.size()) return std::nullopt;
             result.integrity_offset = at;

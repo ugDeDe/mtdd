@@ -9,11 +9,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <limits>
 #include <string>
 #include <unordered_set>
 
 #include <nlohmann/json.hpp>
+
+#include <mtdd/modes.hpp>
 
 namespace mtdd::control::detail {
 
@@ -245,13 +248,13 @@ std::optional<Error> validate_policy_json(const json& j, UserPolicy& out) {
     if (!j["tls_domain"].is_string()) {
       return Error{ErrorCode::invalid_field, "user.tls_domain must be a string"};
     }
-    out.tls_domain = j["tls_domain"].get<std::string>();
+    out.tls_domain = lower_ascii(j["tls_domain"].get<std::string>());
   }
   if (j.contains("ad_tag")) {
     if (!j["ad_tag"].is_string()) {
       return Error{ErrorCode::invalid_field, "user.ad_tag must be a string"};
     }
-    out.ad_tag = j["ad_tag"].get<std::string>();
+    out.ad_tag = lower_ascii(j["ad_tag"].get<std::string>());
   }
   if (j.contains("modes")) {
     const auto& list = j["modes"];
@@ -495,6 +498,13 @@ std::string serialize_snapshot(uint64_t revision,
   return text;
 }
 
+namespace {
+
+std::optional<Error> write_atomic(const std::string& path, const std::string& text,
+                                  const StoreOptions& options);
+
+}  // namespace
+
 // Atomically replaces the store file: temp in the same directory, fsync file,
 // rename, fsync directory. Never publishes on error; after a successful rename
 // a directory fsync failure is reported as uncertain.
@@ -504,6 +514,13 @@ std::optional<Error> persist_atomic(const std::string& path,
   if (g_persist_gate_hook != nullptr) {
     g_persist_gate_hook(g_persist_gate_context);
   }
+  return write_atomic(path, text, options);
+}
+
+namespace {
+
+std::optional<Error> write_atomic(const std::string& path, const std::string& text,
+                                  const StoreOptions& options) {
   const std::string dir = parent_dir(path);
   const std::string base = base_name(path);
   if (base.empty()) {
@@ -591,5 +608,155 @@ std::optional<Error> persist_atomic(const std::string& path,
   return std::nullopt;
 }
 
+std::optional<RevokedReason> parse_revoked_reason(std::string_view text) {
+  for (size_t i = 0; i < kRevokedReasons; ++i) {
+    const auto reason = static_cast<RevokedReason>(i);
+    if (text == to_string(reason)) return reason;
+  }
+  return std::nullopt;
+}
+
+// One entry of the sidecar; nullopt for anything malformed (skipped).
+std::optional<RevokedSecret> parse_revoked_entry(const json& j) {
+  if (!j.is_object()) return std::nullopt;
+  RevokedSecret out;
+  const auto name = j.find("name");
+  const auto secret = j.find("secret");
+  const auto reason = j.find("reason");
+  const auto revision = j.find("revision");
+  const auto revoked_at = j.find("revoked_at");
+  if (name == j.end() || !name->is_string() || secret == j.end() || !secret->is_string() ||
+      reason == j.end() || !reason->is_string() || revision == j.end() ||
+      !revision->is_number_unsigned() || revoked_at == j.end() ||
+      !revoked_at->is_number_integer()) {
+    return std::nullopt;
+  }
+  out.name = name->get<std::string>();
+  out.secret_hex = secret->get<std::string>();
+  if (!UserStore::is_valid_name(out.name) || !UserStore::is_valid_secret_hex(out.secret_hex)) {
+    return std::nullopt;
+  }
+  const auto parsed_reason = parse_revoked_reason(reason->get<std::string>());
+  if (!parsed_reason) return std::nullopt;
+  out.reason = *parsed_reason;
+  out.revision = revision->get<uint64_t>();
+  out.revoked_at = revoked_at->get<int64_t>();
+  if (const auto domain = j.find("tls_domain"); domain != j.end()) {
+    if (!domain->is_string()) return std::nullopt;
+    out.tls_domain = domain->get<std::string>();
+    if (!out.tls_domain.empty() && !valid_tls_domain(out.tls_domain)) return std::nullopt;
+  }
+  if (const auto modes = j.find("modes"); modes != j.end()) {
+    if (!modes->is_array()) return std::nullopt;
+    std::vector<std::string> names;
+    for (const auto& item : *modes) {
+      if (!item.is_string()) return std::nullopt;
+      names.push_back(item.get<std::string>());
+    }
+    const auto bits = parse_mode_names(names);
+    if (!bits) return std::nullopt;
+    out.modes = *bits;
+  }
+  return out;
+}
+
+}  // namespace
+
+std::string revoked_path(const std::string& users_path) { return users_path + ".revoked"; }
+
+int64_t store_clock(const StoreOptions& options) {
+  if (options.clock) return options.clock();
+  return std::chrono::duration_cast<std::chrono::seconds>(
+             std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
+
+std::vector<RevokedSecret> load_revoked(const std::string& users_path,
+                                        const StoreOptions& options) {
+  std::vector<RevokedSecret> out;
+  const std::string path = revoked_path(users_path);
+  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+  if (fd < 0) return out;
+  struct stat st {};
+  // The same trust rules as the users file: it holds secrets too.
+  if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != ::geteuid() ||
+      (st.st_mode & 0077) != 0 || st.st_size < 0 ||
+      static_cast<uint64_t>(st.st_size) > options.max_file_bytes) {
+    ::close(fd);
+    return out;
+  }
+  std::string content(static_cast<size_t>(st.st_size), '\0');
+  size_t offset = 0;
+  while (offset < content.size()) {
+    const ssize_t got = ::read(fd, content.data() + offset, content.size() - offset);
+    if (got < 0 && errno == EINTR) continue;
+    if (got <= 0) break;
+    offset += static_cast<size_t>(got);
+  }
+  ::close(fd);
+  content.resize(offset);
+  const json root = json::parse(content, nullptr, false);
+  if (!root.is_object()) return out;
+  const auto version = root.find("version");
+  const auto list = root.find("revoked");
+  if (version == root.end() || *version != 1 || list == root.end() || !list->is_array()) {
+    return out;
+  }
+  for (const auto& item : *list) {
+    if (auto entry = parse_revoked_entry(item)) out.push_back(std::move(*entry));
+  }
+  return out;
+}
+
+void persist_revoked(const std::string& users_path, const std::vector<RevokedSecret>& revoked,
+                     const StoreOptions& options) {
+  const std::string path = revoked_path(users_path);
+  if (revoked.empty()) {
+    struct stat st {};
+    if (::lstat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode)) (void)::unlink(path.c_str());
+    return;
+  }
+  json list = json::array();
+  for (const auto& entry : revoked) {
+    json item;
+    item["name"] = entry.name;
+    item["secret"] = entry.secret_hex;
+    if (!entry.tls_domain.empty()) item["tls_domain"] = entry.tls_domain;
+    if (entry.modes != 0) item["modes"] = mode_names(entry.modes);
+    item["reason"] = to_string(entry.reason);
+    item["revision"] = entry.revision;
+    item["revoked_at"] = entry.revoked_at;
+    list.push_back(std::move(item));
+  }
+  json root;
+  root["version"] = 1;
+  root["revoked"] = std::move(list);
+  std::string text = root.dump();
+  text.push_back('\n');
+  (void)write_atomic(path, text, options);
+}
+
+void prune_revoked(std::vector<RevokedSecret>& revoked, const std::vector<UserRecord>& users,
+                   int64_t now, const StoreOptions& options) {
+  if (options.revoked_retention.count() <= 0 || options.max_revoked == 0) {
+    revoked.clear();
+    return;
+  }
+  std::stable_sort(revoked.begin(), revoked.end(),
+                   [](const RevokedSecret& a, const RevokedSecret& b) {
+                     return a.revision > b.revision;
+                   });
+  std::unordered_set<std::string> seen;
+  for (const auto& user : users) seen.insert(user.secret_hex);
+  const int64_t oldest = now - static_cast<int64_t>(options.revoked_retention.count());
+  std::vector<RevokedSecret> kept;
+  kept.reserve(std::min(revoked.size(), options.max_revoked));
+  for (auto& entry : revoked) {
+    if (kept.size() >= options.max_revoked) break;
+    if (entry.revoked_at < oldest || !seen.insert(entry.secret_hex).second) continue;
+    kept.push_back(std::move(entry));
+  }
+  revoked = std::move(kept);
+}
 
 }  // namespace mtdd::control::detail

@@ -224,5 +224,41 @@ TEST(Ja4, MalformedHellosNeverCrash) {
   }
 }
 
+TEST(Ja4, DraftAndDtlsSupportedVersionRanking) {
+  // TLS 1.3 draft (0x7f1c) has a larger numeric value than 0x0304 but is not a
+  // recognized JA4 version: must pick 0x0304 ("13"), not "00".
+  const Bytes with_draft = build_hello(0x0303, {0x1301},
+                                       {{0x002b, versions_body({0x7f1c, 0x0304, 0x0303})}});
+  EXPECT_EQ(client_hello_ja4(with_draft).value_or("").substr(0, 4), "t13i");
+
+  // DTLS versions decrease numerically (1.0 = 0xfeff, 1.2 = 0xfefd, 1.3 = 0xfefc):
+  // must pick DTLS 1.3 ("d3"), not DTLS 1.0 ("d1").
+  const Bytes dtls = build_hello(0xfeff, {0x1301},
+                                 {{0x002b, versions_body({0xfeff, 0xfefd, 0xfefc})}});
+  EXPECT_EQ(client_hello_ja4(dtls).value_or("").substr(0, 4), "td3i");
+}
+
+TEST(Ja4, TrailingBytesAfterHandshakeOrExtensionsAreRejected) {
+  // Extra byte inside TLS record after the ClientHello handshake message.
+  Bytes after_hs = build_hello(0x0303, {0x1301}, {});
+  after_hs.push_back(0x00);
+  const std::size_t rec_len = after_hs.size() - 5;
+  after_hs[3] = static_cast<std::uint8_t>(rec_len >> 8);
+  after_hs[4] = static_cast<std::uint8_t>(rec_len);
+  EXPECT_FALSE(parse_client_hello_fields(after_hs).has_value());
+
+  // Extra byte inside the ClientHello handshake message after extensions.
+  Bytes after_ext = build_hello(0x0303, {0x1301}, {{0x0017, {}}});
+  after_ext.push_back(0x00);
+  const std::size_t r2 = after_ext.size() - 5;
+  after_ext[3] = static_cast<std::uint8_t>(r2 >> 8);
+  after_ext[4] = static_cast<std::uint8_t>(r2);
+  const std::size_t h2 = r2 - 4;
+  after_ext[6] = static_cast<std::uint8_t>(h2 >> 16);
+  after_ext[7] = static_cast<std::uint8_t>(h2 >> 8);
+  after_ext[8] = static_cast<std::uint8_t>(h2);
+  EXPECT_FALSE(parse_client_hello_fields(after_ext).has_value());
+}
+
 }  // namespace
 }  // namespace mtdd::protocol

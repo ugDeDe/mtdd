@@ -1,4 +1,5 @@
 #include "internal.hpp"
+#include "random.hpp"
 #include "retry.hpp"
 
 #include <arpa/inet.h>
@@ -171,10 +172,25 @@ void Runtime::Impl::erase_me_from_pool(DcPool& pool, MeConn* me) noexcept {
         connections.end());
 }
 
-Runtime::Impl::MeConn* Runtime::Impl::pick_me(std::int16_t dc) noexcept {
+bool Runtime::Impl::MeConn::first_reply_stalled(Time now) const noexcept {
+    if (dc >= 0 || state != State::ready || draining || budget_paused || failure_deferred) {
+        return false;
+    }
+    unsigned delayed = 0;
+    for (const auto& sample : first_replies) {
+        const auto age = now - sample.since;
+        if (sample.token != 0 && sample.write_end == 0 &&
+            age >= detail::kMeFirstReplySlowAge && age < detail::kMeFirstReplyMaxAge &&
+            ++delayed == 2) {
+            return true;
+        }
+    }
+    return false;
+}
+
+Runtime::Impl::MeConn* Runtime::Impl::pick_me(std::int16_t dc, bool new_client) noexcept {
     const auto found = me_pool_.find(dc);
     if (found == me_pool_.end()) return nullptr;
-    MeConn* best = nullptr;
     // Rank ready connections above connecting/handshaking ones, and those above
     // retry backoff. Among equals, least-loaded wins: live clients first (a
     // client is a hard protocol binding), then queued bytes/frames.
@@ -186,43 +202,133 @@ Runtime::Impl::MeConn* Runtime::Impl::pick_me(std::int16_t dc) noexcept {
         }
         return 2;
     };
+    const auto less_loaded = [](const MeConn& left, const MeConn& right) {
+        if (left.clients != right.clients) return left.clients < right.clients;
+        const auto left_queue = left.pending_out_bytes();
+        const auto right_queue = right.pending_out_bytes();
+        if (left_queue != right_queue) return left_queue < right_queue;
+        return left.frame_bytes < right.frame_bytes;
+    };
+    enum class Quality { responsive, relaying, slow, stalled };
+    Time now{};
+    const auto slow_rtt = ping_tuning_.slow_rtt;
+    const auto slow_rtt_us = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(slow_rtt).count());
+    const auto quality = [&](const MeConn& connection) {
+        // Paused readers may still be the least loaded. Prefer a comparable
+        // alternative until the local budget permits socket reads again.
+        if (connection.budget_paused) return Quality::slow;
+        const bool late_rtt = connection.rtt_last_us >= slow_rtt_us;
+        const bool pending = !connection.pending_pings.empty();
+        if (!late_rtt && !pending && connection.slow_since == Time{}) {
+            return Quality::responsive;
+        }
+        if (now == Time{}) now = Clock::now();
+        const bool late_ping = pending && now - connection.pending_pings.front().second >= slow_rtt;
+        if (!late_rtt && !late_ping && connection.slow_since == Time{}) {
+            return Quality::responsive;
+        }
+        if (late_ping && connection.last_staged_answer != Time{} &&
+            connection.last_staged_answer >= connection.pending_pings.front().second &&
+            now - connection.last_staged_answer < slow_rtt) {
+            // Some writers continue relaying payloads while ignoring PING.
+            return Quality::relaying;
+        }
+        const bool second_late_ping = connection.pending_pings.size() >= 2 &&
+            now - connection.pending_pings[1].second >= slow_rtt;
+        return late_ping && (late_rtt || second_late_ping) ? Quality::stalled : Quality::slow;
+    };
+
+    MeConn* best = nullptr;
+    MeConn* rejecting = nullptr;
+    MeConn* responsive = nullptr;
+    MeConn* relaying = nullptr;
+    MeConn* fast_first_reply = nullptr;
+    int best_rank = 0;
+    auto best_quality = Quality::responsive;
+    const auto queue_pressure = config_.connection_queue_bytes * 3 / 4;
     for (const auto& connection : found->second.conns) {
+        // A deferred failure has no usable future for a new client.
+        // Leave maintenance calls and all existing bindings untouched.
         if (!connection || connection->draining) continue;
-        if (best == nullptr) {
+        if (new_client && connection->failure_deferred) {
+            // If all writers have failed, preserve the caller's existing
+            // me_unavailable rejection rather than reporting a missing route.
+            if (!rejecting) rejecting = connection.get();
+            continue;
+        }
+        const int member_rank = rank(*connection);
+        const auto member_quality = member_rank == 0 ? quality(*connection) : Quality::responsive;
+        if (best == nullptr || member_rank < best_rank ||
+            (member_rank == best_rank && less_loaded(*connection, *best))) {
             best = connection.get();
-            continue;
+            best_rank = member_rank;
+            best_quality = member_quality;
         }
-        const int left = rank(*connection);
-        const int right = rank(*best);
-        if (left != right) {
-            if (left < right) best = connection.get();
-            continue;
+        // Use the same queue pressure threshold as pool scaling when diverting
+        // new sessions. A writer can have low RTT and still be busy sending.
+        if (member_rank != 0 || connection->budget_paused ||
+            (member_quality != Quality::responsive && member_quality != Quality::relaying) ||
+            connection->frame_bytes + connection->pending_out_bytes() >= queue_pressure) continue;
+        auto*& sibling = member_quality == Quality::responsive ? responsive : relaying;
+        if (sibling == nullptr || less_loaded(*connection, *sibling)) sibling = connection.get();
+        if (new_client && dc < 0 && member_quality == Quality::responsive &&
+            !connection->failure_deferred && connection->last_fast_first_reply != Time{}) {
+            if (now == Time{}) now = Clock::now();
+            if (now - connection->last_fast_first_reply >= detail::kMeFirstReplyFastProofAge) {
+                connection->last_fast_first_reply = Time{};
+            } else if ((fast_first_reply == nullptr || less_loaded(*connection, *fast_first_reply)) &&
+                       !connection->first_reply_stalled(now)) {
+                fast_first_reply = connection.get();
+            }
         }
-        if (connection->clients != best->clients) {
-            if (connection->clients < best->clients) best = connection.get();
-            continue;
-        }
-        const std::size_t left_queue = connection->out ? connection->out->bytes() : 0;
-        const std::size_t right_queue = best->out ? best->out->bytes() : 0;
-        if (left_queue != right_queue) {
-            if (left_queue < right_queue) best = connection.get();
-            continue;
-        }
-        if (connection->frame_bytes < best->frame_bytes) best = connection.get();
     }
-    return best;
+    if (!best) return rejecting;
+    // Two late ping observations permit up to twice the load on a responsive
+    // sibling. A single observation or a sibling with recent payload evidence
+    // gets the smaller margin. Compare the excess to avoid overflow.
+    const auto within_margin = [](const MeConn* sibling, const MeConn& selected,
+                                  std::size_t margin) {
+        return sibling && (sibling->clients <= selected.clients ||
+            sibling->clients - selected.clients - 1 <= margin);
+    };
+    MeConn* selected = best;
+    // A low RTT alone cannot make space in a full local send queue.
+    // Use the ordinary small diversion margin and preserve the fallback.
+    const bool media_pressure = new_client && dc < 0 && best_rank == 0 &&
+        best->frame_bytes + best->pending_out_bytes() >= queue_pressure;
+    if (best_quality != Quality::responsive || media_pressure) {
+        const auto small_margin = best->clients / 4;
+        if (within_margin(responsive, *best,
+                          best_quality == Quality::stalled ? best->clients : small_margin)) {
+            selected = responsive;
+        } else if (best_quality != Quality::relaying && best_quality != Quality::responsive &&
+                   within_margin(relaying, *best, small_margin)) {
+            selected = relaying;
+        }
+    }
+    // Keep the ordinary choice when every writer is delayed or no sibling has
+    // recent evidence of serving the start of a new logical connection.
+    if (selected && fast_first_reply && fast_first_reply != selected && selected->first_reply_stalled(now) &&
+        within_margin(fast_first_reply, *selected, selected->clients / 4)) {
+        stats_.me_first_reply(worker_index_, dc, control::MeFirstReplyEvent::preferred_sibling);
+        return fast_first_reply;
+    }
+    return selected;
 }
 
 void Runtime::Impl::publish_me_pool(std::int16_t dc) noexcept {
     std::uint64_t total = 0;
     std::uint64_t ready = 0;
     std::uint64_t clients = 0;
+    std::uint64_t waiting = 0;
     if (const auto found = me_pool_.find(dc); found != me_pool_.end()) {
         const auto& pool = found->second;
         for (const auto& connection : found->second.conns) {
             if (!connection) continue;
             ++total;
             clients += connection->clients;
+            if (connection->state != MeConn::State::ready) waiting += connection->clients;
             // Draining connections still exist as sockets but are not a
             // readiness source: new clients never attach to them. They only
             // start draining after a successor of the same DC is ready, so the
@@ -234,7 +340,7 @@ void Runtime::Impl::publish_me_pool(std::int16_t dc) noexcept {
             pool.desired_generation ? pool.scale_target : 0, clients,
             pool.scale_up_total, pool.scale_down_total, pool.creation_failures_total);
     }
-    stats_.me_pool(worker_index_, dc, total, ready);
+    stats_.me_pool(worker_index_, dc, total, ready, waiting);
     stats_.me_connected(worker_index_, dc, ready > 0);
     publish_me_rtt(dc);
     publish_me_control(dc);
@@ -368,7 +474,12 @@ void Runtime::Impl::publish_me_rtt(std::int16_t dc) noexcept {
             ++samples;
         }
     }
-    if (samples == 0) return; // no fresh sample: keep the last published value
+    if (samples == 0) {
+        // A newly ready writer may not have answered its first PING yet.
+        // Do not resurrect the previous writer's gauge from a lifetime counter.
+        stats_.clear_me_ping_rtt(worker_index_, dc);
+        return;
+    }
     const double mean = sum / static_cast<double>(samples);
     stats_.me_ping_rtt(worker_index_, dc,
                        static_cast<std::uint64_t>(mean < 0.0 ? 0.0 : mean + 0.5));
@@ -448,7 +559,7 @@ void Runtime::Impl::fold_me_counters(MeConn& me) noexcept {
     me.ping_window_rx = 0;
 }
 
-void Runtime::Impl::advance_me_generation(std::int16_t dc, Time now) {
+void Runtime::Impl::advance_me_generation(std::int16_t dc, Time now, bool secret_changed) {
     std::vector<MeEndpoint> candidates;
     const bool route_exists = me_candidates(dc, candidates);
     const auto found = me_pool_.find(dc);
@@ -466,10 +577,19 @@ void Runtime::Impl::advance_me_generation(std::int16_t dc, Time now) {
     // Successor first: the current working generation keeps accepting clients
     // and stays a readiness source until the new generation reaches ready.
     pool.desired_generation = ++next_me_generation_;
+    pool.endpoint_only = !secret_changed;
+    pool.media_demand_samples = 0;
     const Time deadline = now + detail::me_drain_deadline();
     std::vector<MeConn*> obsolete;
     for (const auto& connection : pool.conns) {
         if (!connection) continue;
+        if (connection->stall_probe_until != Time{}) {
+            obsolete.push_back(connection.get());
+            continue;
+        }
+        // Only the most recent endpoint replacement can earn extra time.
+        // Another change (including a rekey) must not renew an older drain.
+        if (secret_changed || connection->draining) connection->revoke_endpoint_drain();
         if (connection->scale_draining && connection->generation != pool.serving_generation) {
             connection->scale_draining = false;
             connection->draining_deadline = deadline;
@@ -495,41 +615,69 @@ void Runtime::Impl::advance_me_generation(std::int16_t dc, Time now) {
 }
 
 void Runtime::Impl::drain_me_generations_below(DcPool& pool, std::uint64_t keep, Time now) {
-    const Time deadline = now + detail::me_drain_deadline();
+    const auto grace = detail::me_drain_deadline();
     for (auto& connection : pool.conns) {
-        if (!connection) continue;
-        if (connection->generation >= keep) continue;
+        if (!connection || connection->generation >= keep) continue;
+        // A ready sibling must not restart this clock or lengthen a slow drain.
+        if (connection->draining && !connection->scale_draining) continue;
+        const bool eligible = pool.endpoint_only && !connection->draining &&
+            connection->state == MeConn::State::ready && connection->meta &&
+            metadata_snapshot_ && !metadata_snapshot_->secret.empty() &&
+            connection->meta->secret == metadata_snapshot_->secret && grace.count() > 0;
+        if (!eligible) {
+            connection->revoke_endpoint_drain();
+        } else if (!connection->endpoint_drain) {
+            // Spread final cutoffs across writers. A fallback and subsequent
+            // cutover share this same budget, even if the successor flaps.
+            const auto span = std::chrono::duration_cast<std::chrono::milliseconds>(grace);
+            const auto spread = std::chrono::milliseconds{detail::random_u32(random_) % span.count()};
+            connection->endpoint_drain = MeConn::EndpointDrain{now + grace, now + 2 * grace + spread};
+        }
         connection->draining = true;
         connection->scale_draining = false;
-        connection->draining_deadline = deadline;
+        connection->draining_deadline = connection->endpoint_drain
+            ? connection->endpoint_drain->original_deadline : now + grace;
     }
 }
 
 bool Runtime::Impl::restore_me_serving_generation() {
+    const auto now = Clock::now();
+    // poll_metadata() publishes the snapshot before advancing individual
+    // DCs. Another pool can trigger this check in the middle of a rekey.
+    const auto restorable = [this, now](const auto& connection) {
+        return connection && connection->draining && !connection->scale_draining &&
+               connection->endpoint_drain && now < connection->draining_deadline &&
+               connection->state == MeConn::State::ready && !connection->failure_deferred &&
+               connection->meta && metadata_snapshot_ &&
+               connection->meta->secret == metadata_snapshot_->secret;
+    };
     bool restored = false;
     for (auto& [dc, pool] : me_pool_) {
-        std::vector<MeEndpoint> candidates;
-        if (!me_candidates(dc, candidates)) {
-            // The DC was dropped from the metadata: no successor can arrive, so
-            // the draining connections must expire on their hard deadline.
-            continue;
-        }
+        if (!pool.endpoint_only) continue;
         bool found = false;
         std::uint64_t generation = 0;
         for (const auto& connection : pool.conns) {
-            if (!connection || !connection->draining || connection->scale_draining) continue;
-            if (connection->state != MeConn::State::ready) continue;
+            // A ready sibling still serves this signed DC, even if a different
+            // writer in the successor generation failed.
+            if (connection && !connection->draining &&
+                connection->state == MeConn::State::ready) {
+                found = false;
+                break;
+            }
+            if (!restorable(connection)) continue;
             if (!found || connection->generation > generation) {
                 generation = connection->generation;
                 found = true;
             }
         }
         if (!found) continue;
+        // Only look up endpoints for an actual rollback. A removed route
+        // must stay draining even before poll_metadata advances this pool.
+        std::vector<MeEndpoint> candidates;
+        if (!me_candidates(dc, candidates)) continue;
         bool promoted = false;
         for (auto& connection : pool.conns) {
-            if (!connection || !connection->draining || connection->scale_draining) continue;
-            if (connection->generation != generation) continue;
-            if (connection->state != MeConn::State::ready) continue;
+            if (!restorable(connection) || connection->generation != generation) continue;
             connection->draining = false;
             connection->draining_deadline = Time{};
             promoted = true;
@@ -548,13 +696,20 @@ void Runtime::Impl::drain_me_pool(std::int16_t dc, Time now) {
     DcPool& pool = found->second;
     // A reappearing DC must start from a fresh generation.
     pool.desired_generation = 0;
+    pool.endpoint_only = false;
     pool.scale_target = 1;
     pool.next_scale = Time{};
     pool.low_load_since = Time{};
     pool.pressure_samples = 0;
+    pool.media_demand_samples = 0;
     const Time deadline = now + detail::me_drain_deadline();
     for (auto& connection : pool.conns) {
         if (!connection) continue;
+        connection->revoke_endpoint_drain();
+        if (connection->draining && !connection->scale_draining) {
+            connection->draining_deadline = std::min(connection->draining_deadline, deadline);
+            continue;
+        }
         connection->draining = true;
         connection->scale_draining = false;
         connection->draining_deadline = deadline;
@@ -563,9 +718,18 @@ void Runtime::Impl::drain_me_pool(std::int16_t dc, Time now) {
     recompute_ready();
 }
 
-Runtime::Impl::MeConn* Runtime::Impl::ensure_me(std::int16_t dc, Time now) {
-    std::vector<MeEndpoint> candidates;
-    if (!me_candidates(dc, candidates)) return nullptr;
+Runtime::Impl::MeConn* Runtime::Impl::ensure_me(std::int16_t dc, Time now, MeConn* stalled_writer,
+                                               bool new_client, bool media_spare) {
+    // Admission only needs the route count to spread new writers. The
+    // actual dial builds its own family-ordered list in me_dial_candidates.
+    if (!metadata_snapshot_ || metadata_snapshot_->secret.empty()) return nullptr;
+    const auto count_routes = [dc](const auto& endpoints) {
+        return static_cast<std::size_t>(std::count_if(
+            endpoints.begin(), endpoints.end(), [dc](const auto& ep) { return ep.dc == dc; }));
+    };
+    auto routes = count_routes(metadata_snapshot_->endpoints);
+    if (config_.me_ipv6 != Config::MeIpv6::off) routes += count_routes(metadata_snapshot_->endpoints_v6);
+    if (routes == 0) return nullptr;
 
     auto [slot, inserted] = me_pool_.try_emplace(dc);
     (void)inserted;
@@ -574,7 +738,7 @@ Runtime::Impl::MeConn* Runtime::Impl::ensure_me(std::int16_t dc, Time now) {
     const std::uint64_t generation = pool.desired_generation;
 
     const std::size_t target = std::clamp<std::size_t>(
-        pool.scale_target, 1, config_.me_connections_per_dc);
+        stalled_writer || media_spare ? 2 : pool.scale_target, 1, config_.me_connections_per_dc);
     // Bound sockets and fixed session overhead even when metadata lists many
     // DCs. Reserve one slot for successor-first metadata replacement.
     std::size_t reactor_writers = 0;
@@ -582,7 +746,14 @@ Runtime::Impl::MeConn* Runtime::Impl::ensure_me(std::int16_t dc, Time now) {
     // target is reached as a batch, so this is what keeps a cold pool from
     // opening all missing writers in one burst.
     std::size_t pending = 0;
-    if (me_generation_count(pool, generation) < target) {
+    std::size_t members = me_generation_count(pool, generation);
+    if (members >= target && pool.serving_generation == generation) {
+        // A normal client attachment changes neither readiness nor pool
+        // membership. Bound-client gauges are refreshed by the 1 Hz pass.
+        auto* writer = pick_me(dc, new_client);
+        if (writer && writer->state == MeConn::State::ready) return writer;
+    }
+    if (members < target) {
         for (const auto& [other_dc, other_pool] : me_pool_) {
             (void)other_dc;
             reactor_writers += other_pool.conns.size();
@@ -616,12 +787,11 @@ Runtime::Impl::MeConn* Runtime::Impl::ensure_me(std::int16_t dc, Time now) {
     // may still be present (successor-first replacement), so counting every
     // non-draining slot would suppress the successor entirely.
     std::size_t dialed = 0;
-    while (me_generation_count(pool, generation) < target &&
+    while (members < target &&
            pool.conns.size() < 2U * config_.me_connections_per_dc &&
            reactor_writers < reactor_limit &&
            pending < detail::kMePendingBatch &&
            dialed < detail::kMeDialBatch) {
-        const std::size_t members = me_generation_count(pool, generation);
         if (members > 0 && !budget_allows(65536)) {
             note_budget_refusal(control::BudgetRefusal::me_dial);
             break;
@@ -630,7 +800,7 @@ Runtime::Impl::MeConn* Runtime::Impl::ensure_me(std::int16_t dc, Time now) {
         for (const auto& member : pool.conns) {
             if (member && member->generation < generation) ++older;
         }
-        const bool exempt = members == 0 || members < older;
+        const bool exempt = !media_spare && (members == 0 || members < older);
         if (!exempt && cap != 0 && now < pool.cap_retry_at) break;
         if (writers == nullptr) writers = &shared_->me_writer_counter(dc);
         if (!detail::SharedState::reserve_me_writer(*writers, exempt ? 0 : cap)) {
@@ -648,19 +818,24 @@ Runtime::Impl::MeConn* Runtime::Impl::ensure_me(std::int16_t dc, Time now) {
             owned->dc = dc;
             owned->generation = generation;
             owned->meta = metadata_snapshot_;
+            // A new media spare can admit clients after its handshake, but
+            // may justify evicting an existing writer only after its own PONG.
+            owned->stall_reserve = media_spare;
             owned->out.emplace(config_.connection_queue_bytes);
             // Spread pool members over the DC endpoint list instead of dialling
             // the same address from every slot (candidate rotates on failure).
-            owned->candidate = pool.conns.size() % candidates.size();
-            connection = owned.get();
+            owned->candidate = pool.conns.size() % routes;
             // unique_ptr keeps the address stable across vector growth. The
             // object is owned by the pool before any target/me_by_token_ entry
             // is created, so a throw here cannot leave a dangling registration.
             pool.conns.push_back(std::move(owned));
+            // Only publish the rollback pointer after the vector owns it.
+            connection = pool.conns.back().get();
             ++reactor_writers;
             connection->token = add_target(Target{Kind::me, connection});
             connection->ping_token = add_target(Target{Kind::me_ping, connection});
             me_by_token_[connection->token] = connection;
+            if (stalled_writer) stalled_writer->last_stall_probe = stalled_writer->slow_since;
             connect_me(*connection, now);
         } catch (const std::exception&) {
             ++pool.creation_failures_total;
@@ -683,7 +858,19 @@ Runtime::Impl::MeConn* Runtime::Impl::ensure_me(std::int16_t dc, Time now) {
             }
             break;
         }
+        if (stalled_writer) {
+            if (connection->state == MeConn::State::connecting) {
+                connection->stall_probe_until = now + config_.handshake_timeout;
+                connection->draining = true;
+            } else {
+                // A synchronous dial failure may already have scheduled a
+                // retry. Retire outside any event dispatch and release the slot.
+                retire_me(*connection, now);
+            }
+            break;
+        }
         ++dialed;
+        ++members;
         // A successful attempt is now a concurrent handshake and counts against
         // the pool bound; a synchronous failure leaves a backoff member, which
         // does not occupy a dial slot.
@@ -696,26 +883,65 @@ Runtime::Impl::MeConn* Runtime::Impl::ensure_me(std::int16_t dc, Time now) {
     recompute_ready();
     // The caller only needs an attachable conn. A null result means metadata
     // lost the route entirely, which is the same outcome as a missing DC.
-    return pick_me(dc);
+    return pick_me(dc, new_client);
+}
+
+void Runtime::Impl::close_idle_me_drains(Time now) {
+    // At most one sweep per due housekeeping tick, even when many DCs turn
+    // over together. PONGs, orphan answers and other clients cannot buy time.
+    const auto grace = detail::me_drain_deadline();
+    std::vector<std::uint64_t> idle;
+    for (const auto& [token, client] : clients_) {
+        const auto* me = client->me;
+        if (!me || !me->draining || !me->endpoint_drain || now < me->draining_deadline ||
+            now >= me->endpoint_drain->limit) continue;
+        if (client->last_me_payload == Time{} || now - client->last_me_payload >= grace) {
+            idle.push_back(token);
+        }
+    }
+    for (const auto token : idle) {
+        close_client(token, control::RelayCloseReason::me_lost, control::MeLostCause::endpoint_idle);
+    }
 }
 
 void Runtime::Impl::reap_me_pool(Time now) {
+    bool swept = false;
     for (auto& [dc, pool] : me_pool_) {
         (void)dc;
         std::vector<MeConn*> dead;
         for (const auto& connection : pool.conns) {
             if (!connection || !connection->draining) continue;
-            const bool queues_empty = connection->frames.empty() &&
-                connection->ready_clients.empty() &&
+            if (connection->stall_probe_until != Time{}) {
+                if (connection->state == MeConn::State::backoff ||
+                    now >= connection->stall_probe_until || config_.me_connections_per_dc < 2 ||
+                    connection->generation != pool.desired_generation || stopping_) {
+                    dead.push_back(connection.get());
+                }
+                continue;
+            }
+            const bool queues_empty = connection->ready_clients.empty() &&
                 connection->remote_close.pending_size() == 0 &&
-                (!connection->out || connection->out->empty());
+                !connection->has_pending_out();
             if (connection->scale_draining ? (connection->clients == 0 && queues_empty)
                                            : (connection->clients == 0 || now >= connection->draining_deadline)) {
+                if (connection->clients != 0 && connection->endpoint_drain &&
+                    now < connection->endpoint_drain->limit) {
+                    if (!swept) {
+                        close_idle_me_drains(now);
+                        swept = true;
+                    }
+                    connection->draining_deadline = std::min(
+                        connection->endpoint_drain->limit, now + detail::me_drain_deadline());
+                    if (connection->clients != 0) continue;
+                }
                 dead.push_back(connection.get());
             }
         }
         for (MeConn* connection : dead) retire_me(*connection, now);
     }
+    // A successor may have failed just as an old writer became due. Retry
+    // promotion now that clients with recent replies have earned more time.
+    if (swept) recompute_ready();
 }
 
 void Runtime::Impl::evict_slow_me_writers(Time now) {
@@ -731,6 +957,10 @@ void Runtime::Impl::evict_slow_me_writers(Time now) {
                 continue;
             }
             MeConn& me = *connection;
+            if (me.budget_paused) {
+                me.slow_since = Time{};
+                continue;
+            }
             std::uint64_t pending_age_us = 0;
             if (!me.pending_pings.empty() && now > me.pending_pings.front().second) {
                 pending_age_us = static_cast<std::uint64_t>(
@@ -742,30 +972,39 @@ void Runtime::Impl::evict_slow_me_writers(Time now) {
                 pending_age_us >= slow_rtt_us || me.rtt_last_us >= slow_rtt_us;
             if (!slow) {
                 me.slow_since = Time{};
-                ++healthy;
+                if (!me.stall_reserve || me.rtt_valid) {
+                    ++healthy;
+                }
                 continue;
             }
             if (me.slow_since == Time{}) me.slow_since = now;
-            // Both signals are required: PONG overdue, and client requests left
-            // unanswered for the whole window. Either alone is common on a
-            // healthy writer (some ME hosts never PONG while relaying fine).
-            const bool clients_stalled =
-                me.unanswered_since != Time{} &&
-                now - me.unanswered_since >= tuning.slow_evict_after;
-            if (clients_stalled && now - me.slow_since >= tuning.slow_evict_after &&
-                (worst == nullptr || me.slow_since < worst->slow_since)) {
+        }
+        // Never retire the last working writer or inspect its clients during
+        // a pool-wide slowdown or a replacement cooldown.
+        if (healthy == 0 || now < pool.next_slow_evict) continue;
+        const auto cutoff = now - tuning.slow_evict_after;
+        for (const auto& connection : pool.conns) {
+            if (!connection || connection->draining || connection->budget_paused ||
+                connection->state != MeConn::State::ready) {
+                continue;
+            }
+            MeConn& me = *connection;
+            // PONG delay alone is insufficient. Verify a live request has
+            // waited an entire window without useful progress on this writer.
+            if (me.slow_since != Time{} && me.slow_since <= cutoff &&
+                me.unanswered_since != Time{} && me.unanswered_since <= cutoff &&
+                (worst == nullptr || me.slow_since < worst->slow_since) &&
+                me.has_stalled_client(cutoff)) {
                 worst = &me;
             }
         }
-        // Never retire the last working writer of a DC: a slow route still
-        // beats none, and a slow Telegram side makes every writer slow, so the
-        // healthy-sibling requirement also stops a pool-wide replacement storm.
-        if (worst == nullptr || healthy == 0 || now < pool.next_slow_evict) continue;
+        if (worst == nullptr) continue;
         pool.next_slow_evict = now + tuning.slow_evict_gap;
         ++pool.slow_evictions_total;
         // Stop new admissions and bound the wait of the clients already bound:
         // their conn ids cannot migrate, and on a stalled stream they are not
         // being served anyway. The next scale tick dials the replacement.
+        worst->revoke_endpoint_drain();
         worst->draining = true;
         worst->scale_draining = false;
         worst->draining_deadline = now + tuning.slow_drain;
@@ -773,6 +1012,40 @@ void Runtime::Impl::evict_slow_me_writers(Time now) {
         recompute_ready();
         (void)ensure_me(dc, now);
     }
+}
+
+bool Runtime::Impl::persistent_me_stall(MeConn& me, Time now) {
+    const Time cutoff = now - ping_tuning_.slow_rtt;
+    return me.state == MeConn::State::ready && !me.draining && !me.budget_paused &&
+        !me.failure_deferred && me.slow_since != Time{} && me.slow_since <= cutoff &&
+        !me.pending_pings.empty() && me.pending_pings.front().second <= cutoff &&
+        me.unanswered_since != Time{} && me.unanswered_since <= cutoff &&
+        me.has_stalled_client(cutoff);
+}
+
+bool Runtime::Impl::promote_me_stall_probe(MeConn& me, Time now) {
+    if (!me.rtt_valid) return false;
+    const auto found = me_pool_.find(me.dc);
+    if (found == me_pool_.end()) return false;
+    auto& pool = found->second;
+    if (stopping_ || now >= me.stall_probe_until || config_.me_connections_per_dc < 2 ||
+        pool.scale_target != 1 || pool.conns.size() != 2 ||
+        me.generation != pool.desired_generation || me.generation != pool.serving_generation) {
+        return false;
+    }
+    auto& writer = pool.conns.front().get() == &me ? pool.conns.back() : pool.conns.front();
+    if (!writer || writer->generation != me.generation || !persistent_me_stall(*writer, now)) {
+        return false;
+    }
+    me.draining = false;
+    me.stall_probe_until = Time{};
+    me.stall_reserve = true;
+    ++pool.scale_target;
+    ++pool.scale_up_total;
+    pool.low_load_since = Time{};
+    publish_me_pool(me.dc);
+    schedule_me_ping(me, now);
+    return true;
 }
 
 void Runtime::Impl::scale_me_pool(std::int16_t dc, Time now) {
@@ -793,14 +1066,26 @@ void Runtime::Impl::scale_me_pool(std::int16_t dc, Time now) {
     std::size_t active = 0;
     bool pressure = false;
     bool connecting = false;
+    const bool media_spare_allowed = config_.me_media_spare && dc < 0 &&
+                                     config_.me_connections_per_dc >= 2;
+    const MeConn* media_writer = nullptr;
+    MeConn* probe = nullptr;
     for (const auto& connection : pool.conns) {
         if (!connection) continue;
         clients += connection->clients;
+        if (connection->stall_probe_until != Time{} && now < connection->stall_probe_until &&
+            connection->generation == pool.desired_generation &&
+            connection->state != MeConn::State::backoff && !connection->failure_deferred) {
+            probe = connection.get();
+        }
         if (connection->draining || connection->generation != pool.desired_generation) continue;
         ++active;
         connecting |= connection->state != MeConn::State::ready;
-        const std::size_t queued = connection->frame_bytes +
-            (connection->out ? connection->out->bytes() : 0);
+        if (media_spare_allowed && connection->state == MeConn::State::ready &&
+            !connection->budget_paused && !connection->failure_deferred) {
+            media_writer = connection.get();
+        }
+        const std::size_t queued = connection->frame_bytes + connection->pending_out_bytes();
         pressure |= connection->queued_clients > 0 &&
                     queued >= config_.connection_queue_bytes * 3 / 4;
     }
@@ -810,14 +1095,34 @@ void Runtime::Impl::scale_me_pool(std::int16_t dc, Time now) {
     // for the clients it carries; scale-down keeps its hysteresis below.
     const std::size_t per_writer =
         std::max<std::size_t>(config_.me_clients_per_writer, 1);
+    // Keep an alternative for busy media pools before they reach a full
+    // writer's configured load. Two decisions at a third of that load or more
+    // open one spare. The last two writers use a lower release threshold.
+    const auto media_grow_at = std::max<std::size_t>(2, (per_writer + 2) / 3);
+    const bool media_demand = pool.scale_target == 1 && active == 1 && media_writer &&
+        pool.serving_generation == pool.desired_generation && media_writer->clients >= media_grow_at;
+    pool.media_demand_samples =
+        media_demand ? std::min(pool.media_demand_samples + 1, 2U) : 0;
     const std::size_t needed = (clients + per_writer - 1) / per_writer;
     const std::size_t ramp = std::min(
         needed, static_cast<std::size_t>(config_.me_connections_per_dc));
+    const auto adopt_probe = [this, dc, now, probe] {
+        if (probe) {
+            probe->draining = false;
+            probe->stall_probe_until = Time{};
+            // Ordinary demand can use the slot earlier, but proof that it is
+            // safe to retire another writer still belongs to this TCP session.
+            probe->stall_reserve = true;
+            publish_me_pool(dc);
+            schedule_me_ping(*probe, now);
+        }
+    };
     if (ramp > pool.scale_target) {
         const std::size_t delta = ramp - pool.scale_target;
         pool.scale_target = ramp;
         pool.scale_up_total += delta;
         pool.low_load_since = Time{};
+        adopt_probe();
         // Reviving a scale-drained member is cheaper than dialling a new socket
         // and keeps its already-handshaked session.
         std::size_t revived = 0;
@@ -840,14 +1145,18 @@ void Runtime::Impl::scale_me_pool(std::int16_t dc, Time now) {
     }
     const bool needs_more = clients > active * config_.me_clients_per_writer ||
                             pool.pressure_samples >= 2;
-    if (needs_more && pool.scale_target < config_.me_connections_per_dc && !connecting) {
+    const bool can_grow = pool.scale_target < config_.me_connections_per_dc && !connecting;
+    const bool media_growth = !needs_more && pool.media_demand_samples >= 2;
+    if ((needs_more || media_growth) && can_grow) {
         pool.low_load_since = Time{};
         for (auto& connection : pool.conns) {
             if (connection && connection->scale_draining &&
                 connection->generation == pool.desired_generation &&
-                connection->state == MeConn::State::ready) {
+                connection->state == MeConn::State::ready &&
+                (!media_growth || (!connection->budget_paused && !connection->failure_deferred))) {
                 ++pool.scale_target;
                 ++pool.scale_up_total;
+                if (media_growth) connection->stall_reserve = true;
                 connection->scale_draining = false;
                 connection->draining = false;
                 connection->draining_deadline = Time{};
@@ -860,13 +1169,36 @@ void Runtime::Impl::scale_me_pool(std::int16_t dc, Time now) {
             note_budget_refusal(control::BudgetRefusal::me_dial);
             return;
         }
+        // A proactive spare has no queued target until it obtains a slot.
+        // In particular, a capped reactor must not dial it later at low load.
+        const bool preallocate = media_growth && !probe;
+        if (preallocate) {
+            (void)ensure_me(dc, now, nullptr, false, true);
+            if (me_generation_count(pool, pool.desired_generation) < 2) return;
+        }
         ++pool.scale_target;
         ++pool.scale_up_total;
-        (void)ensure_me(dc, now);
+        adopt_probe();
+        if (preallocate) publish_me_pool(dc);
+        else (void)ensure_me(dc, now);
         return;
     }
+    if (config_.me_stall_reserve && can_grow && pool.scale_target == 1 &&
+        active == 1 && pool.conns.size() == 1 &&
+        pool.serving_generation == pool.desired_generation) {
+        auto& writer = *pool.conns.front();
+        const auto cap = shared_->me_connections_per_dc_total.load(std::memory_order_relaxed);
+        if (writer.last_stall_probe != writer.slow_since &&
+            (cap == 0 || (now >= pool.cap_retry_at && shared_->me_writers_of(dc) < cap)) &&
+            persistent_me_stall(writer, now)) {
+            (void)ensure_me(dc, now, &writer);
+            return;
+        }
+    }
     const bool low = pool.scale_target > 1 && !pressure &&
-        clients * 10 <= (pool.scale_target - 1) * config_.me_clients_per_writer * 7;
+        clients * 10 <= (pool.scale_target - 1) * config_.me_clients_per_writer * 7 &&
+        (!media_spare_allowed || pool.scale_target != 2 ||
+         clients <= std::max<std::size_t>(1, per_writer / 5));
     if (!low) {
         pool.low_load_since = Time{};
         return;
@@ -880,7 +1212,12 @@ void Runtime::Impl::scale_me_pool(std::int16_t dc, Time now) {
     for (auto& connection : pool.conns) {
         if (!connection || connection->draining ||
             connection->generation != pool.desired_generation) continue;
-        if (!victim || connection->clients < victim->clients) victim = connection.get();
+        const bool ready = connection->state == MeConn::State::ready;
+        const bool victim_ready = victim && victim->state == MeConn::State::ready;
+        if (!victim || (!ready && victim_ready) ||
+            (ready == victim_ready && connection->clients < victim->clients)) {
+            victim = connection.get();
+        }
     }
     if (!victim || active <= 1) return;
     --pool.scale_target;
@@ -908,7 +1245,9 @@ void Runtime::Impl::retire_me(MeConn& me, Time now) {
     // Retiring is only reached after the hard deadline or at zero clients, but
     // closing is defensive: a connection that leaves the pool must not keep a
     // client bound to a dead MeConn pointer.
-    close_me_clients(me);
+    const bool endpoint_deadline = me.draining && me.endpoint_drain && now >= me.endpoint_drain->limit;
+    close_me_clients(me, endpoint_deadline ? control::MeLostCause::endpoint_deadline
+                                          : control::MeLostCause::other_retirement);
     const auto token_found = me_by_token_.find(me.token);
     if (token_found != me_by_token_.end() && token_found->second == &me) {
         me_by_token_.erase(token_found);

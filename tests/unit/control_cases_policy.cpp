@@ -357,7 +357,7 @@ TEST(UserPolicyHttpTest, PersonalTlsDomainIsValidatedNormalisedAndClearable) {
                             "66726f6e742e6578616d706c652e6f7267"),
             std::string::npos) << links.body;
 
-  for (const char* body : {R"({"tls_domain":5})", R"({"tls_domain":null})",
+  for (const char* body : {R"({"tls_domain":5})",
                            R"({"tls_domain":"-bad.example"})", R"({"tls_domain":"a..b"})",
                            R"({"tls_domain":"exa mple.org"})", R"({"tls_domain":"x.org."})",
                            R"({"tls_domain":"https://x.org"})"}) {
@@ -365,9 +365,13 @@ TEST(UserPolicyHttpTest, PersonalTlsDomainIsValidatedNormalisedAndClearable) {
     EXPECT_EQ(response.status, 400) << body << " -> " << response.body;
   }
 
-  const auto cleared = h.req("PATCH", "/v1/users/alice", R"({"tls_domain":""})");
-  ASSERT_EQ(cleared.status, 200) << cleared.body;
-  EXPECT_TRUE(parse_json(cleared)["data"]["user"]["tls_domain"].is_null());
+  for (const char* clear : {R"({"tls_domain":""})", R"({"tls_domain":null})"}) {
+    ASSERT_EQ(h.req("PATCH", "/v1/users/alice",
+                    R"({"tls_domain":"front.example.org"})").status, 200);
+    const auto cleared = h.req("PATCH", "/v1/users/alice", clear);
+    ASSERT_EQ(cleared.status, 200) << clear << " -> " << cleared.body;
+    EXPECT_TRUE(parse_json(cleared)["data"]["user"]["tls_domain"].is_null()) << clear;
+  }
   // Back to the global domain in the link.
   EXPECT_NE(h.req("GET", "/v1/users/alice/links").body.find("676c6f62616c2e6578616d706c65"),
             std::string::npos);
@@ -466,4 +470,19 @@ TEST(UserPolicyStoreTest, PersonalAdTagPersistsInVersionTwo) {
   EXPECT_EQ(file["users"][0]["ad_tag"], "00112233445566778899aabbccddeeff");
   auto reopened = open_store_or_throw(path);
   EXPECT_EQ(reopened.snapshot()->users[0].policy.ad_tag, "00112233445566778899aabbccddeeff");
+}
+
+TEST(UserPolicyStoreTest, UppercaseTlsDomainAndAdTagInStoreFileNormalizeOnLoad) {
+  TempDir dir;
+  const auto path = dir.file("users.json");
+  write_text_file(
+      path,
+      R"({"version":2,"revision":1,"users":[)"
+      R"({"name":"alice","secret":"00112233445566778899AABBCCDDEEFF","enabled":true,)"
+      R"("max_connections":null,"generation":1,"tls_domain":"Front.Example.ORG",)"
+      R"("ad_tag":"00112233445566778899AABBCCDDEEFF"}]})");
+  auto store = open_store_or_throw(path);
+  ASSERT_EQ(store.snapshot()->users.size(), 1u);
+  EXPECT_EQ(store.snapshot()->users[0].policy.tls_domain, "front.example.org");
+  EXPECT_EQ(store.snapshot()->users[0].policy.ad_tag, "00112233445566778899aabbccddeeff");
 }

@@ -18,6 +18,7 @@
 - [Шейпинг медиа](#шейпинг-медиа)
 - [Профиль пула](#профиль-пула)
 - [Статистика](#статистика)
+- [Отозванные секреты](#отозванные-секреты)
 - [Журнал событий](#журнал-событий)
 - [Метрики](#метрики)
 - [Отличия от telemt](#отличия-от-telemt)
@@ -98,6 +99,7 @@
 | --- | --- | --- |
 | `GET /v1/health` | read | Процесс API жив |
 | `GET /v1/ready` | read | Есть включённый пользователь и готов ME |
+| `GET /v1/ready/dns` | read | Готовность для DNS-балансировки; необязательный `?dc=-2` проверяет конкретный маршрут |
 | `GET /v1/status` | read | Сводные счётчики и пулы ME |
 | `GET /v1/system/info` | read | Версия, uptime, `started_at`, pid, потоки, ревизия, профиль безопасности |
 | `GET /v1/config` | read | Действующая конфигурация без секретов |
@@ -108,13 +110,14 @@
 | `POST /v1/pool` | admin | Задать набор профилей пулов |
 | `DELETE /v1/pool` | admin | Снять все профили |
 | `GET /v1/pool/hll` | read | Регистры HLL профилей для объединения между процессами |
-| `GET /v1/web` | read | WEB-прокси: включён ли шлюз, хосты, `base_path`, транспорт и счётчики (`ws_resumes`, `ws_rotations`, `https_resumes`, `https_returns`, `sessions_webrtc`, `rtc_offers`, `rtc_established`, `rtc_returns`, `rtc_fallbacks`, `rtc_path_moves`, `rtc_bridges`, `rtc_setup_failures`, `rtc_ends`, `rtc_paths`, `stalled`, `stripe_sockets`, `stripe_retired`, `stripe_frozen`, `session_ends` и `local_404_reasons` по причинам) |
+| `GET /v1/web` | read | WEB-прокси: включён ли шлюз, хосты, `base_path`, транспорт и счётчики (`ws_resumes`, `ws_rotations`, `https_resumes`, `https_returns`, `sessions_webrtc`, `rtc_offers`, `rtc_established`, `rtc_returns`, `rtc_fallbacks`, `rtc_path_moves`, `rtc_bridges`, `rtc_setup_failures`, `rtc_ends`, `rtc_paths`, `stalled`, `stripe_sockets`, `stripe_retired`, `stripe_frozen`, `shells_live`, `shells_entered`, `shell_returns` (`{носитель: n}`), `shell_ends` (`{причина: n}`), `session_ends` и `local_404_reasons` по причинам; `session_gone_origin` — `{запрос: {origin: {tombstone: n}}}`, `resumes` — `{носитель: {why: n}}`, `histograms` — `{метрика: {метка: {le, counts, sum}}}` для гистограмм сессий из [METRICS.md](METRICS.md#web-прокси)) |
 | `GET /v1/shaping` | read | Правила шейпинга медиа, их источник и живые счётчики (см. [Шейпинг медиа](#шейпинг-медиа)) |
 | `PATCH /v1/shaping` | admin | Временно изменить правила шейпинга |
 | `DELETE /v1/shaping` | admin | Вернуть правила шейпинга из конфигурации |
 | `GET /v1/stats/summary` | read | Пользователи, соединения, трафик, уникальные IP |
 | `GET /v1/stats/me` | read | Пулы Middle-End по DC |
 | `GET /v1/stats/users` | read | Пользователи, отсортированные по нагрузке |
+| `GET /v1/stats/revoked` | read | Кто ещё подключается с секретом удалённого или отключённого пользователя либо со старым секретом (см. [Отозванные секреты](#отозванные-секреты)) |
 | `GET /v1/events` | read | Журнал изменений |
 | `GET /v1/ja4` | read | Отпечатки JA4 клиентских ClientHello по исходам (см. ниже) |
 | `GET /v1/users` | read | Список пользователей |
@@ -139,6 +142,26 @@
 петлевом ли адресе API и метрики, заданы ли read- и metrics-токены, размер
 allowlist, включены ли маскировка и FakeTLS, глобальные лимиты.
 
+`GET /v1/config` возвращает `workers`, `cpu_affinity`, `worker_cpus`, `accept_steering`,
+`me_wait_limit`, `me_stall_reserve`, `me_media_spare` и `me_output_progress`
+на верхнем уровне. Это настройки запуска: `worker_cpus: ""` означает отсутствие
+явного списка, а не фактическую маску CPU. Для изменения этих полей нужен
+перезапуск с новым [конфигом](CONFIG.md).
+
+### Проверка для DNS-балансировки
+
+`GET /v1/ready/dns` возвращает `200`, если `/v1/ready` готов и каждый
+реактор публиковал heartbeat за последние 5 секунд. До первого heartbeat
+или при сбое проверок ответ — `503`. В `data` доступны `ready`, `runtime_ready`,
+`workers`, `stale_workers`, `max_heartbeat_age_ms` (порог) и `revision`.
+
+При `?dc=-2` дополнительно требуется хотя бы одно готовое, не дренируемое
+соединение ME **на каждом реакторе именно для −2**. В ответ добавляются
+`dc` (строка) и `workers_without_dc`. Допустимы `1`–`5`, `203` и их
+отрицательные значения; неизвестная метка даёт `400`. Без `dc` доступность
+отдельного маршрута не проверяется. Проверка читает локальные показатели,
+не выполняет сетевых запросов и не измеряет задержку ответа Telegram.
+
 ### Параметры списков
 
 | Маршрут | Параметры |
@@ -146,6 +169,7 @@ allowlist, включены ли маскировка и FakeTLS, глобаль
 | `GET /v1/users` | `limit` 1..10000 (по умолчанию все), `offset`, `enabled=true\|false`. Ответ: `users`, `total`, `offset`, `limit` (`null`, если не задан) |
 | `GET /v1/stats/users` | `sort=traffic\|connections\|unique_ips\|name` (по умолчанию `traffic`; `unique_ips` — по seen), `limit` 1..1000 (50), `offset`. Ответ: `users` (с `quota_used_bytes` и `data_quota_bytes`), `total` |
 | `GET /v1/events` | `after=ID`, `limit` 1..256 (50). Ответ: `events`, `next_after`, `oldest_id`, `capacity` |
+| `GET /v1/stats/revoked` | `limit` 1..10000 (100), `offset`. Ответ: `attempts_total`, `total`, `secrets` |
 
 ## Подозрительные адреса
 
@@ -512,6 +536,22 @@ POST /v1/pool
 
 ## Статистика
 
+При включённом WEB `GET /v1/web` возвращает `data.stats.ws_errors`
+с разбивкой завершений `ws_error` по причинам и `data.stats.session_gone`
+с разбивкой обращений к отсутствующим сессиям по типам запросов.
+Значения ключей описаны в [METRICS.md](METRICS.md).
+
+`GET /v1/status` содержит в `data` накопительные счётчики
+`quota_checkpoint_failures`, `metadata_refresh_failures` и `metadata_ipv6_failures`
+([описание](METRICS.md)).
+
+В `GET /v1/stats/me` (`data.dcs`) и `GET /v1/status` (`data.me.dcs`) для каждого
+DC доступны `waiting_clients`, `writer_slots`, `writer_cap_refusals_total`,
+`family_fallbacks_total`, `ping_rtt_valid`, `proxy_ans_seen` и разбивки
+`requests_by_result`, `events`, `relay_closes_by_cause`, `output_events`,
+`output_limit_reasons`, `output_extension_events`, `first_reply_events`.
+Ключи разбивок совпадают с метками Prometheus, включая варианты с нулевым счётчиком.
+
 Уникальные IP считаются двумя счётчиками:
 
 - **seen** — адреса, прошедшие рукопожатие с секретом пользователя;
@@ -525,6 +565,44 @@ POST /v1/pool
 Окна: `online` (точный подсчёт по текущим соединениям), `hour`, `day`, `week`
 (HyperLogLog, ≈1% погрешности). Метрика `mtdd_unique_ips_active` теперь
 означает «прошедшие порог трафика»; прежнее значение — `mtdd_unique_ips_seen`.
+
+## Отозванные секреты
+
+Секреты удалённых пользователей и старые секреты после `rotate-secret`
+хранятся `revoked_secrets_retention_days` дней (30 по умолчанию) в файле
+`<users_path>.revoked` рядом с `users.json`. Просроченные записи удаляются
+при запуске, изменении пользователей и раз в минуту в фоне. Секреты отключённых пользователей
+берутся из самого `users.json`. Подключение с таким секретом получает тот же
+ответ, что и с неверным (маскировка или закрытие), но не считается подбором:
+адрес не попадает под ограничение проверок, а в таблицу подозрительных
+адресов и в журнал `bad_secret` попытка не записывается. Проверяются 256
+новейших отозванных секретов, и только после всех действующих.
+
+`GET /v1/stats/revoked` показывает, кто из них всё ещё стучится:
+
+```json
+{"ok": true, "request_id": 7, "data": {
+  "attempts_total": {"deleted": 12, "rotated": 3, "disabled": 40},
+  "total": 2,
+  "secrets": [
+    {"name": "bob", "reason": "deleted", "revision": 31, "attempts": 12,
+     "last_attempt_at": "2026-12-17T09:15:02Z", "revoked_at": "2026-12-10T18:00:00Z"},
+    {"name": "carol", "reason": "disabled", "revision": 29, "attempts": 40,
+     "last_attempt_at": "2026-12-17T09:14:40Z", "revoked_at": null}
+  ]}}
+```
+
+- `attempts_total` — попытки по причинам с запуска процесса, как
+  `mtdd_handshake_revoked_total{reason}`;
+- `secrets` — по одной строке на отозванный секрет, последние попытки
+  первыми: `reason` (`deleted`, `rotated`, `disabled`), `revision` — ревизия,
+  в которой секрет отозван (удалением, сменой или отключением), `attempts`,
+  `last_attempt_at`, `revoked_at` (`null` для отключённых пользователей и для
+  секретов, которых уже нет в списке отозванных);
+- сам секрет не возвращается никогда.
+
+Счётчики живут в памяти процесса (не больше 4096 строк, вытесняются самые
+давние) и сбрасываются при перезапуске.
 
 ## Журнал событий
 

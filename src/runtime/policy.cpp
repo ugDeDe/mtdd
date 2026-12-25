@@ -46,6 +46,7 @@
 #include <chrono>
 #include <cstdint>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace mtdd {
@@ -118,17 +119,48 @@ std::uint64_t fair_share(std::uint64_t budget, std::int64_t active, std::int64_t
 
 } // namespace
 
-void Runtime::Impl::load_client_rates(Client& client, const control::UserRecord& user) {
-    client.policy_up = user.policy.rate_limit_up_bytes_per_sec.value_or(0);
-    client.policy_down = user.policy.rate_limit_down_bytes_per_sec.value_or(0);
+void Runtime::Impl::untrack_policy(Client& client) noexcept {
+    const auto found = live_policies_.find(client.metrics);
+    if (found != live_policies_.end() && --found->second.connections == 0) live_policies_.erase(found);
+    client.policy_tracked = false;
+}
+
+void Runtime::Impl::load_client_policy(Client& client, const control::UserRecord& user) {
+    const bool was_rate_limited = client.has_user_rate_limit;
+    if (client.metrics && (user.policy.expires_at || user.policy.data_quota_bytes)) {
+        auto& policy = live_policies_[client.metrics];
+        policy.expires_at = user.policy.expires_at;
+        policy.quota = user.policy.data_quota_bytes;
+        if (!client.policy_tracked) ++policy.connections;
+        client.policy_tracked = true;
+    } else if (client.policy_tracked) {
+        untrack_policy(client);
+    }
+    const std::uint64_t policy_up = user.policy.rate_limit_up_bytes_per_sec.value_or(0);
+    const std::uint64_t policy_down = user.policy.rate_limit_down_bytes_per_sec.value_or(0);
+    client.me_flush_policy_canary = user.policy.canary;
     client.max_devices = user.policy.max_devices.value_or(0);
     const std::array<std::optional<std::uint64_t>, 2> media{
         user.policy.media_rate_limit_up_bytes_per_sec,
         user.policy.media_rate_limit_down_bytes_per_sec};
-    for (std::size_t index = 0; index < media.size(); ++index) {
-        client.media_policy_set[index] = media[index].has_value();
-        client.media_policy[index] = media[index].value_or(0);
+    const bool any_media_policy = media[0].has_value() || media[1].has_value();
+    client.has_user_rate_limit = policy_up != 0 || policy_down != 0 ||
+                                 (media[0].has_value() && *media[0] != 0) ||
+                                 (media[1].has_value() && *media[1] != 0);
+    if (policy_up != 0 || policy_down != 0 || any_media_policy || client.rate) {
+        auto& rs = client.ensure_rate();
+        rs.policy_up = policy_up;
+        rs.policy_down = policy_down;
+        for (std::size_t index = 0; index < media.size(); ++index) {
+            rs.media_policy_set[index] = media[index].has_value();
+            rs.media_policy[index] = media[index].value_or(0);
+        }
     }
+    if ((was_rate_limited || client.has_user_rate_limit) &&
+        (client_wants_write(client) || !client.s2c_batch_empty())) {
+        client.me_output_policy_changed = true;
+    }
+    if (client.has_user_rate_limit) mark_rate_tracked(client);
     recompute_rate_share(client);
     load_client_ad_tag(client, user);
 }
@@ -141,51 +173,65 @@ void Runtime::Impl::load_client_ad_tag(Client& client, const control::UserRecord
     // A changed tag list (new generation) or a user moved to another pool
     // draws again on the next reload.
     auto& pool = stats_.pool();
+    if (!pool.active()) {
+        if (client.tags && client.tags->pool_generation != 0) release_pool_tag(client);
+        return;
+    }
     try {
         const std::uint64_t generation = pool.generation(client.user_name);
-        if (client.pool_generation != 0 && client.pool_generation != generation) {
+        if (client.tags && client.tags->pool_generation != 0 &&
+            client.tags->pool_generation != generation) {
             release_pool_tag(client);
         }
-        if (client.pool_generation == 0) {
+        if (!client.tags || client.tags->pool_generation == 0) {
             if (const auto pick = pool.acquire(client.user_name)) {
-                client.pool_slot = pick->slot;
-                client.pool_generation = pick->generation;
-                client.pool_tag = pick->tag;
+                auto& tags = client.ensure_tags();
+                tags.pool_slot = pick->slot;
+                tags.pool_generation = pick->generation;
+                tags.pool_tag = pick->tag;
             }
         }
     } catch (...) {
         // Allocation failure: the connection keeps its own tag.
     }
-    if (client.pool_generation != 0) {
-        client.ad_tag.bytes = client.pool_tag;
-        client.has_ad_tag = true;
+    if (client.tags && client.tags->pool_generation != 0) {
+        client.tags->ad_tag.bytes = client.tags->pool_tag;
+        client.tags->has_ad_tag = true;
     }
 }
 
 void Runtime::Impl::release_pool_tag(Client& client) noexcept {
-    if (client.pool_generation == 0) return;
-    stats_.pool().release(client.pool_slot, client.pool_generation);
-    client.pool_generation = 0;
+    if (!client.tags || client.tags->pool_generation == 0) return;
+    stats_.pool().release(client.tags->pool_slot, client.tags->pool_generation);
+    client.tags->pool_generation = 0;
 }
 
 void Runtime::Impl::load_client_own_ad_tag(Client& client, const control::UserRecord& user) noexcept {
     const std::string& hex = user.policy.ad_tag;
-    client.has_ad_tag = false;
-    if (hex.size() != client.ad_tag.bytes.size() * 2) return;
+    if (client.tags) client.tags->has_ad_tag = false;
+    if (hex.size() != protocol::AdTag{}.bytes.size() * 2) return;
     const auto digit = [](char c) -> int {
         if (c >= '0' && c <= '9') return c - '0';
         if (c >= 'a' && c <= 'f') return c - 'a' + 10;
         return -1;
     };
+    protocol::AdTag parsed{};
     bool nonzero = false;
-    for (std::size_t i = 0; i < client.ad_tag.bytes.size(); ++i) {
+    for (std::size_t i = 0; i < parsed.bytes.size(); ++i) {
         const int high = digit(hex[i * 2]);
         const int low = digit(hex[i * 2 + 1]);
         if (high < 0 || low < 0) return;
-        client.ad_tag.bytes[i] = static_cast<std::uint8_t>((high << 4) | low);
-        nonzero = nonzero || client.ad_tag.bytes[i] != 0;
+        parsed.bytes[i] = static_cast<std::uint8_t>((high << 4) | low);
+        nonzero = nonzero || parsed.bytes[i] != 0;
     }
-    client.has_ad_tag = nonzero;
+    if (!nonzero) return;
+    try {
+        auto& tags = client.ensure_tags();
+        tags.ad_tag = parsed;
+        tags.has_ad_tag = true;
+    } catch (...) {
+        // Allocation failure: fall back to the global tag.
+    }
 }
 
 void Runtime::Impl::assign_media_classes(Client& client, std::int16_t dc) noexcept {
@@ -195,10 +241,20 @@ void Runtime::Impl::assign_media_classes(Client& client, std::int16_t dc) noexce
 }
 
 void Runtime::Impl::recompute_rate_share(Client& client) noexcept {
-    if (client.metrics) client.share_generation = client.metrics->active_generation();
+    const bool has_media = client.media[0] || client.media[1];
+    if (!client.rate && !client.has_user_rate_limit && !has_media) return;
+    if (!client.rate) {
+        try {
+            (void)client.ensure_rate();
+        } catch (...) {
+            return;
+        }
+    }
+    auto& rs = *client.rate;
+    if (client.metrics) rs.share_generation = client.metrics->active_generation();
     const auto* metrics = client.metrics.get();
     const std::int64_t all = metrics ? metrics->active_rate_connections() : 1;
-    const std::array<std::uint64_t, 2> policy{client.policy_up, client.policy_down};
+    const std::array<std::uint64_t, 2> policy{rs.policy_up, rs.policy_down};
     // Index 0 = up (client_to_server), 1 = down, as SharedState::media. Both
     // the connection's own share and what a heavy connection of the user gets
     // (published for metrics) are computed.
@@ -208,13 +264,13 @@ void Runtime::Impl::recompute_rate_share(Client& client) noexcept {
     for (std::size_t index = 0; index < 2; ++index) {
         const std::int64_t heavy = metrics ? metrics->heavy_connections(kAllClasses[index]) : 0;
         const std::int64_t light = metrics ? metrics->light_bytes(kAllClasses[index]) : 0;
-        rate[index] = fair_share(policy[index], all, heavy, light, client.demand_heavy[index]);
+        rate[index] = fair_share(policy[index], all, heavy, light, rs.demand_heavy[index]);
         heavy_rate[index] = fair_share(policy[index], all, heavy, light, true);
         if (!client.media[index]) continue;
         const auto& rule = shared_->media[index];
-        client.share_media_generation[index] = rule.generation.load(std::memory_order_relaxed);
-        const std::uint64_t user_cap = client.media_policy_set[index]
-                                           ? client.media_policy[index]
+        rs.share_media_generation[index] = rule.generation.load(std::memory_order_relaxed);
+        const std::uint64_t user_cap = rs.media_policy_set[index]
+                                           ? rs.media_policy[index]
                                            : rule.user_rate.load(std::memory_order_relaxed);
         const std::uint64_t total = rule.total_rate.load(std::memory_order_relaxed);
         const std::int64_t connections =
@@ -226,12 +282,8 @@ void Runtime::Impl::recompute_rate_share(Client& client) noexcept {
         const std::int64_t heavy_users = rule.heavy_users.load(std::memory_order_relaxed);
         const std::int64_t class_light = rule.light_bytes.load(std::memory_order_relaxed);
         const auto media_share = [&](bool is_heavy) {
-            // Per-user cap: water-filled over the user's own connections.
             const std::uint64_t by_user =
                 fair_share(user_cap, connections, user_heavy, user_light, is_heavy);
-            // Total: equal part of an equal user part, or for a heavy
-            // connection what light users and light connections leave,
-            // split over heavy users and then the user's heavy connections.
             std::uint64_t by_total = 0;
             if (total != 0) {
                 by_total = share_of(share_of(total, users), connections);
@@ -245,7 +297,7 @@ void Runtime::Impl::recompute_rate_share(Client& client) noexcept {
             return tighter(by_user, by_total);
         };
         heavy_rate[index] = tighter(heavy_rate[index], media_share(true));
-        const std::uint64_t share = media_share(client.demand_heavy[index]);
+        const std::uint64_t share = media_share(rs.demand_heavy[index]);
         if (share == 0) continue;
         if (rate[index] == 0 || share <= rate[index]) {
             rate[index] = share;
@@ -256,10 +308,11 @@ void Runtime::Impl::recompute_rate_share(Client& client) noexcept {
             }
         }
     }
-    client.rate_up = rate[0];
-    client.rate_down = rate[1];
-    client.burst_up = burst[0];
-    client.burst_down = burst[1];
+    rs.rate_up = rate[0];
+    rs.rate_down = rate[1];
+    rs.burst_up = burst[0];
+    rs.burst_down = burst[1];
+    if (rs.rate_up != 0 || rs.rate_down != 0) mark_rate_tracked(client);
     if (client.metrics && client.counted_active) {
         client.metrics->set_rate_share(control::Direction::client_to_server, heavy_rate[0]);
         client.metrics->set_rate_share(control::Direction::server_to_client, heavy_rate[1]);
@@ -267,12 +320,12 @@ void Runtime::Impl::recompute_rate_share(Client& client) noexcept {
 }
 
 bool Runtime::Impl::rate_limited(const Client& client) const noexcept {
-    if (client.policy_up != 0 || client.policy_down != 0) return true;
+    if (client.rate && (client.rate->policy_up != 0 || client.rate->policy_down != 0)) return true;
     for (std::size_t index = 0; index < 2; ++index) {
         if (!client.media[index]) continue;
         const auto& rule = shared_->media[index];
-        const bool user_limited = client.media_policy_set[index]
-                                      ? client.media_policy[index] != 0
+        const bool user_limited = (client.rate && client.rate->media_policy_set[index])
+                                      ? client.rate->media_policy[index] != 0
                                       : rule.user_rate.load(std::memory_order_relaxed) != 0;
         if (user_limited || rule.total_rate.load(std::memory_order_relaxed) != 0) return true;
     }
@@ -297,27 +350,80 @@ void Runtime::Impl::set_counted_active(Client& client, bool active) noexcept {
     }
     // A newly active connection takes its share right away; the others of
     // the user adjust on the next 1 Hz pass.
-    if (active) recompute_rate_share(client);
+    if (active) {
+        mark_rate_tracked(client);
+        recompute_rate_share(client);
+    }
 }
 
 bool Runtime::Impl::rate_share_stale(const Client& client) const noexcept {
-    if (client.metrics && client.metrics->active_generation() != client.share_generation) {
+    if (!client.rate) return true;
+    const auto& rs = *client.rate;
+    if (client.metrics && client.metrics->active_generation() != rs.share_generation) {
         return true;
     }
     for (std::size_t index = 0; index < 2; ++index) {
         if (client.media[index] &&
             shared_->media[index].generation.load(std::memory_order_relaxed) !=
-                client.share_media_generation[index]) {
+                rs.share_media_generation[index]) {
             return true;
         }
     }
     return false;
 }
 
+bool Runtime::Impl::profiled_me_flush_allowed(Client& client, std::size_t bytes) noexcept {
+    if (!client.rate) return false;
+    const auto& rs = *client.rate;
+    if (client.me_output_shaping_rev() == 0 ||
+        (rs.policy_up == 0 && rs.policy_down == 0) ||
+        !client.metrics || !client.metrics_counted || !client.counted_active ||
+        client.me_flush_policy_canary || client.policy_tracked ||
+        !users_snapshot_ || client.user_name.empty() ||
+        rs.media_policy[0] != 0 || rs.media_policy[1] != 0 ||
+        rs.burst_up != 0 || rs.burst_down != 0 ||
+        shared_->media_shaping_active.load(std::memory_order_relaxed) ||
+        rate_share_stale(client)) {
+        return false;
+    }
+    // The optimization covers ordinary profile rates only. A media class
+    // can publish new rates and a new DC mask independently of user reloads.
+    const std::shared_lock shaping{shared_->media_shaping_mutex, std::try_to_lock};
+    if (!shaping || shared_->media_shaping_active.load(std::memory_order_relaxed) ||
+        client.me_output_shaping_rev() !=
+            shared_->media_shaping_revision.load(std::memory_order_relaxed)) {
+        return false;
+    }
+
+    const std::int64_t now_ns = steady_ns(Clock::now());
+    const std::array<std::uint64_t, 2> configured{rs.policy_up, rs.policy_down};
+    const std::array<std::uint64_t, 2> rate{rs.rate_up, rs.rate_down};
+    const std::array<std::int64_t, 2> tat{rs.rate_tat_up, rs.rate_tat_down};
+    for (std::size_t i = 0; i < rate.size(); ++i) {
+        if (configured[i] == 0 && rate[i] == 0) continue;
+        if (rate[i] < bytes || rate[i] > configured[i]) return false;
+
+        // Test the existing GCRA limits with a smaller tolerance, so both the
+        // connection and everyone sharing its budget have a full write's
+        // worth of headroom. The answer has already been accounted for.
+        const auto own_tolerance = std::max(rate[i], kRateMinBurstBytes) - bytes;
+        if (tat[i] - rate_ns_for(own_tolerance, rate[i]) > now_ns) return false;
+        std::array<SharedLimit, 3> limits;
+        if (shared_limits(client, i, limits) != 1 || limits[0].tolerance < bytes ||
+            limits[0].bucket->resume_at(limits[0].rate, limits[0].tolerance - bytes, now_ns) != 0) {
+            return false;
+        }
+    }
+    // A published PATCH can precede this worker's normal poll. Keep the
+    // ordinary write size until the recorded policy has been applied.
+    return !rate_share_stale(client) && users_.snapshot().get() == users_snapshot_.get();
+}
+
 std::size_t Runtime::Impl::shared_limits(Client& client, std::size_t direction,
                                          std::array<SharedLimit, 3>& out) noexcept {
     std::size_t count = 0;
-    const std::uint64_t policy = direction == 0 ? client.policy_up : client.policy_down;
+    const std::uint64_t policy =
+        client.rate ? (direction == 0 ? client.rate->policy_up : client.rate->policy_down) : 0;
     if (client.metrics && policy != 0) {
         out[count++] = {&client.metrics->rate_bucket(kAllClasses[direction]), policy,
                         std::max(policy, kRateMinBurstBytes)};
@@ -325,8 +431,8 @@ std::size_t Runtime::Impl::shared_limits(Client& client, std::size_t direction,
     if (!client.media[direction]) return count;
     auto& rule = shared_->media[direction];
     const std::uint64_t burst = rule.burst.load(std::memory_order_relaxed);
-    const std::uint64_t user_cap = client.media_policy_set[direction]
-                                       ? client.media_policy[direction]
+    const std::uint64_t user_cap = (client.rate && client.rate->media_policy_set[direction])
+                                       ? client.rate->media_policy[direction]
                                        : rule.user_rate.load(std::memory_order_relaxed);
     if (client.metrics && user_cap != 0) {
         out[count++] = {&client.metrics->rate_bucket(kMediaClasses[direction]), user_cap,
@@ -355,21 +461,26 @@ void Runtime::Impl::pause_rate(Client& client, bool up, std::int64_t resume_ns,
                                bool own) noexcept {
     bool& flag = up ? client.rate_pause_c2s : client.rate_pause_s2c;
     const std::size_t index = up ? 0 : 1;
-    if (own) {
-        client.rate_pause_own[index] = true;
-        client.rate_window_paused[index] = true;
+    Client::RateState* rs = client.rate.get();
+    if (!rs) {
+        try {
+            rs = &client.ensure_rate();
+        } catch (...) {
+            rs = nullptr;
+        }
+    }
+    if (own && rs) {
+        rs->rate_pause_own[index] = true;
+        rs->rate_window_paused[index] = true;
     }
     if (flag) return;
+    if (!client.rate_pause_c2s && !client.rate_pause_s2c && rs) rs->rate_wait_seq = ++rate_wait_seq_;
     flag = true;
     if (up && client.media[0]) stats_.media_upload_throttled();
     if (!up && client.media[1]) stats_.media_throttled();
-    if (!client.rate_listed) {
-        client.rate_listed = true;
-        rate_clients_.push_back(client.token);
-    }
     const Time at = std::min(Time(std::chrono::nanoseconds(resume_ns)),
                              Clock::now() + kRateRecheck);
-    if (at < next_rate_resume_) next_rate_resume_ = at;
+    if (!rate_clients_.expired(client.token, at)) rate_clients_.set(client.token, at);
     update_client_interest(client);
     if (client.route == Client::Route::direct) update_direct_interest(client);
 }
@@ -379,11 +490,13 @@ bool Runtime::Impl::rate_gate(Client& client, control::Direction direction, Time
     bool& flag = up ? client.rate_pause_c2s : client.rate_pause_s2c;
     if (flag) return true;
     if (rate_share_stale(client)) recompute_rate_share(client);
-    const std::uint64_t rate = up ? client.rate_up : client.rate_down;
+    if (!client.rate) return false;
+    const auto& rs = *client.rate;
+    const std::uint64_t rate = up ? rs.rate_up : rs.rate_down;
     if (rate == 0) return false;
     const std::int64_t now_ns = steady_ns(now);
-    const std::int64_t tat = up ? client.rate_tat_up : client.rate_tat_down;
-    const std::int64_t own = tat - burst_ns(rate, up ? client.burst_up : client.burst_down);
+    const std::int64_t tat = up ? rs.rate_tat_up : rs.rate_tat_down;
+    const std::int64_t own = tat - burst_ns(rate, up ? rs.burst_up : rs.burst_down);
     const std::int64_t resume = std::max(own, shared_resume(client, up ? 0 : 1, now_ns));
     if (resume <= now_ns) return false;
     pause_rate(client, up, resume, own > now_ns);
@@ -391,19 +504,17 @@ bool Runtime::Impl::rate_gate(Client& client, control::Direction direction, Time
 }
 
 bool Runtime::Impl::precharge_media_request(Client& client, Time now) noexcept {
-    if (!client.media[1] || client.rate_down == 0) return false;
+    if (!client.media[1] || !client.rate || client.rate->rate_down == 0) return false;
+    auto& rs = *client.rate;
     std::array<SharedLimit, 3> limits;
     const std::size_t count = shared_limits(client, 1, limits);
     if (count == 0) return false;
     const std::int64_t now_ns = steady_ns(now);
-    // At most one estimate outstanding per connection: a media connection
-    // also carries acks and pings that get no file-sized answer, and an
-    // advance per message would leave the budgets in a debt nobody repays.
-    // Later messages only check the budgets.
     std::int64_t resume = 0;
-    if (client.precharge_down < kMediaRequestEstimate) {
-        const std::uint64_t advance = kMediaRequestEstimate - client.precharge_down;
-        client.precharge_down += advance;
+    if (rs.precharge_down < kMediaRequestEstimate) {
+        mark_rate_tracked(client);
+        const std::uint64_t advance = kMediaRequestEstimate - rs.precharge_down;
+        rs.precharge_down += advance;
         for (std::size_t i = 0; i < count; ++i) {
             resume = std::max(resume, limits[i].bucket->charge(advance, limits[i].rate,
                                                                limits[i].tolerance, now_ns));
@@ -420,38 +531,36 @@ bool Runtime::Impl::precharge_media_request(Client& client, Time now) noexcept {
 }
 
 void Runtime::Impl::refund_precharge(Client& client) noexcept {
-    if (client.precharge_down == 0) return;
+    if (!client.rate || client.rate->precharge_down == 0) return;
+    auto& rs = *client.rate;
     std::array<SharedLimit, 3> limits;
     const std::size_t count = shared_limits(client, 1, limits);
     for (std::size_t i = 0; i < count; ++i) {
-        limits[i].bucket->refund(client.precharge_down, limits[i].rate);
+        limits[i].bucket->refund(rs.precharge_down, limits[i].rate);
     }
-    client.precharge_down = 0;
-    // The budgets moved back: connections waiting on them look again at once.
-    if (count != 0) next_rate_resume_ = Time{};
+    rs.precharge_down = 0;
+    if (count != 0 && !rate_clients_.empty()) rate_refund_pending_ = true;
 }
 
 void Runtime::Impl::charge_rate(Client& client, control::Direction direction,
                                 std::uint64_t bytes, Time now) {
-    // The split changed (a connection of this user, or a media user anywhere,
-    // became active or idle, or the rule was reloaded): take the new share
-    // before charging.
     if (rate_share_stale(client)) recompute_rate_share(client);
+    if (!client.rate) return;
+    auto& rs = *client.rate;
     const bool up = direction == control::Direction::client_to_server;
     const std::size_t index = up ? 0 : 1;
-    const std::uint64_t rate = up ? client.rate_up : client.rate_down;
+    const std::uint64_t rate = up ? rs.rate_up : rs.rate_down;
     if (rate == 0) return;
-    client.rate_window[index] += bytes;
+    rs.rate_window[index] += bytes;
     const std::int64_t now_ns = steady_ns(now);
-    std::int64_t& tat = up ? client.rate_tat_up : client.rate_tat_down;
+    std::int64_t& tat = up ? rs.rate_tat_up : rs.rate_tat_down;
     tat = std::max(tat, now_ns) + rate_ns_for(bytes, rate);
-    const std::int64_t own = tat - burst_ns(rate, up ? client.burst_up : client.burst_down);
+    const std::int64_t own = tat - burst_ns(rate, up ? rs.burst_up : rs.burst_down);
     std::int64_t resume = own;
-    // Shared budgets; an answer first uses up what its request pre-paid.
     std::uint64_t shared_bytes = bytes;
-    if (!up && client.precharge_down != 0) {
-        const std::uint64_t covered = std::min(shared_bytes, client.precharge_down);
-        client.precharge_down -= covered;
+    if (!up && rs.precharge_down != 0) {
+        const std::uint64_t covered = std::min(shared_bytes, rs.precharge_down);
+        rs.precharge_down -= covered;
         shared_bytes -= covered;
     }
     std::array<SharedLimit, 3> limits;
@@ -466,13 +575,14 @@ void Runtime::Impl::charge_rate(Client& client, control::Direction direction,
 
 void Runtime::Impl::set_rate_demand(Client& client, std::size_t direction, bool heavy,
                                     std::int64_t light) noexcept {
-    if (!client.metrics) return;
+    if (!client.metrics || !client.rate) return;
+    auto& rs = *client.rate;
     const std::int64_t heavy_delta =
-        static_cast<std::int64_t>(heavy) - static_cast<std::int64_t>(client.demand_heavy[direction]);
-    const std::int64_t light_delta = light - client.demand_light[direction];
+        static_cast<std::int64_t>(heavy) - static_cast<std::int64_t>(rs.demand_heavy[direction]);
+    const std::int64_t light_delta = light - rs.demand_light[direction];
     if (heavy_delta == 0 && light_delta == 0) return;
-    client.demand_heavy[direction] = heavy;
-    client.demand_light[direction] = light;
+    rs.demand_heavy[direction] = heavy;
+    rs.demand_light[direction] = light;
     client.metrics->add_heavy_connections(kAllClasses[direction], heavy_delta);
     client.metrics->add_light_bytes(kAllClasses[direction], light_delta);
     if (!client.media[direction]) return;
@@ -481,33 +591,27 @@ void Runtime::Impl::set_rate_demand(Client& client, std::size_t direction, bool 
     client.metrics->add_light_bytes(kMediaClasses[direction], light_delta);
     if (users != 0) rule.heavy_users.fetch_add(users, std::memory_order_relaxed);
     if (light_delta != 0) rule.light_bytes.fetch_add(light_delta, std::memory_order_relaxed);
-    // A heavy-set change moves everyone's share; light bytes alone are picked
-    // up by the 1 Hz recompute.
     if (heavy_delta != 0) rule.generation.fetch_add(1, std::memory_order_relaxed);
 }
 
 void Runtime::Impl::update_rate_demand(Client& client) noexcept {
-    const std::array<std::uint64_t, 2> rate{client.rate_up, client.rate_down};
-    const std::array<bool, 2>& paused = client.rate_pause_own;
+    if (!client.rate) return;
+    auto& rs = *client.rate;
+    const std::array<std::uint64_t, 2> rate{rs.rate_up, rs.rate_down};
+    const std::array<bool, 2>& paused = rs.rate_pause_own;
     for (std::size_t index = 0; index < 2; ++index) {
         bool heavy = false;
         std::int64_t light = 0;
         if (client.counted_active && rate[index] != 0) {
-            const std::uint64_t moved = client.rate_window[index];
-            heavy = client.rate_window_paused[index] || paused[index] ||
+            const std::uint64_t moved = rs.rate_window[index];
+            heavy = rs.rate_window_paused[index] || paused[index] ||
                     moved / 9U >= rate[index] / 10U;
             if (!heavy) light = static_cast<std::int64_t>(moved);
         }
         set_rate_demand(client, index, heavy, light);
-        // No answer for a whole second: whatever the requests pre-paid is
-        // not coming, give it back to the shared budgets. Also while paused:
-        // a waiting connection otherwise holds its unused advance (most of
-        // 128 KiB after a small photo) for as long as it waits, and many
-        // waiting connections then keep the budget overdrawn for everyone.
-        // An answer that still arrives later is charged as it comes.
-        if (index == 1 && client.rate_window[1] == 0) refund_precharge(client);
-        client.rate_window[index] = 0;
-        client.rate_window_paused[index] = false;
+        if (index == 1 && rs.rate_window[1] == 0) refund_precharge(client);
+        rs.rate_window[index] = 0;
+        rs.rate_window_paused[index] = false;
     }
 }
 
@@ -526,20 +630,46 @@ void Runtime::Impl::publish_shaping_state() noexcept {
 }
 
 void Runtime::Impl::process_rate_resumes(Time now) {
-    if (now < next_rate_resume_) return;
+    // A refund can bring shared deadlines forward. Give it one early batch;
+    // the rest still have the ordinary kRateRecheck bound. Extract before
+    // pumping: a held request can immediately create a fresh pause.
+    constexpr std::size_t kResumeBatch = 256;
+    const auto cutoff = std::exchange(rate_refund_pending_, false) ? Time::max() : now;
+    rate_clients_.due(cutoff, rate_due_tokens_, kResumeBatch);
+    if (rate_due_tokens_.empty()) return;
+    const auto& due = rate_due_tokens_;
+    loop_stats_.rate_resume_scanned += due.size();
+    // Offer the budgets in the order the connections began waiting, not in
+    // timer order. A shared budget admits the first connection that looks and
+    // pauses the rest again; in timer order that first one was often a
+    // connection that had just started, and connections already halfway
+    // through a download kept losing to new ones until their reads timed out.
+    // A connection that resumes and pauses again moves to the back.
+    struct Waiter {
+        std::uint64_t sequence;
+        std::uint64_t token;
+    };
+    std::array<Waiter, kResumeBatch> order;
+    auto end = order.begin();
+    for (const std::uint64_t token : due) {
+        const auto found = clients_.find(token);
+        if (found != clients_.end()) {
+            const auto seq = found->second->rate ? found->second->rate->rate_wait_seq : 0;
+            *end++ = Waiter{seq, token};
+        }
+    }
+    std::sort(order.begin(), end, [](const Waiter& a, const Waiter& b) {
+        return a.sequence < b.sequence;
+    });
     const std::int64_t now_ns = steady_ns(now);
-    Time next = Time::max();
-    rate_remaining_.clear();
-    // Iterate a copy: resuming may pump held ME requests, which never closes
-    // a client synchronously, but keep the list stable regardless.
-    std::vector<std::uint64_t> tokens;
-    tokens.swap(rate_clients_);
-    for (const std::uint64_t token : tokens) {
+    for (auto it = order.begin(); it != end; ++it) {
+        const auto token = it->token;
         const auto found = clients_.find(token);
         if (found == clients_.end()) continue;
         Client& client = *found->second;
         bool changed = false;
         bool s2c_resumed = false;
+        Time next = Time::max();
         const auto check = [&](bool& flag, std::int64_t tat, std::uint64_t rate,
                                std::uint64_t burst, bool s2c) {
             if (!flag) return;
@@ -547,20 +677,22 @@ void Runtime::Impl::process_rate_resumes(Time now) {
             resume = std::max(resume, shared_resume(client, s2c ? 1 : 0, now_ns));
             if (resume <= now_ns) {
                 flag = false;
-                client.rate_pause_own[s2c ? 1 : 0] = false;
+                if (client.rate) client.rate->rate_pause_own[s2c ? 1 : 0] = false;
                 changed = true;
                 if (s2c) s2c_resumed = true;
             } else {
-                // Shared budgets also move by refunds and by other reactors:
-                // look again soon instead of sleeping to a resume time that
-                // a refund may already have brought forward.
-                next = std::min({next, Time(std::chrono::nanoseconds(resume)),
-                                 now + kRateRecheck});
+                next = std::min({next, Time(std::chrono::nanoseconds(resume)), now + kRateRecheck});
             }
         };
-        check(client.rate_pause_c2s, client.rate_tat_up, client.rate_up, client.burst_up, false);
-        check(client.rate_pause_s2c, client.rate_tat_down, client.rate_down, client.burst_down,
-              true);
+        if (client.rate) {
+            auto& rs = *client.rate;
+            check(client.rate_pause_c2s, rs.rate_tat_up, rs.rate_up, rs.burst_up, false);
+            check(client.rate_pause_s2c, rs.rate_tat_down, rs.rate_down, rs.burst_down, true);
+        } else {
+            check(client.rate_pause_c2s, 0, 0, 0, false);
+            check(client.rate_pause_s2c, 0, 0, 0, true);
+        }
+        if (next != Time::max()) rate_clients_.set(token, next);
         if (changed) {
             update_client_interest(client);
             if (client.route == Client::Route::direct) {
@@ -572,55 +704,30 @@ void Runtime::Impl::process_rate_resumes(Time now) {
                 enqueue_ready(client);
             }
         }
-        if (clients_.find(token) == clients_.end()) continue;
-        if (client.rate_pause_c2s || client.rate_pause_s2c) {
-            rate_remaining_.push_back(token);
-        } else {
-            client.rate_listed = false;
-        }
     }
-    rate_clients_.swap(rate_remaining_);
-    next_rate_resume_ = next;
 }
 
 void Runtime::Impl::sweep_user_policy(Time now) {
-    if (!users_snapshot_ || clients_.empty()) return;
-    // The snapshot's find() is a linear scan; with many users a per-client
-    // lookup made this 1 Hz sweep O(clients x users). Index the users that
-    // actually carry an expiry or a quota once per snapshot, and skip the
-    // client walk entirely when there are none.
-    if (policy_index_snapshot_ != users_snapshot_) {
-        policy_index_.clear();
-        for (const auto& user : users_snapshot_->users) {
-            if (user.policy.expires_at || user.policy.data_quota_bytes) {
-                policy_index_.emplace(user.name, &user);
-            }
-        }
-        policy_index_snapshot_ = users_snapshot_;
-    }
-    if (policy_index_.empty()) return;
+    if (live_policies_.empty()) return;
     const std::int64_t now_unix = std::chrono::duration_cast<std::chrono::seconds>(
                                       std::chrono::system_clock::now().time_since_epoch())
                                       .count();
-    std::vector<std::uint64_t>& doomed = policy_doomed_;
+    // This reactor has flushed all payload batches. Other reactors can lag
+    // by one flush (1 s or 64 KiB per connection).
+    bool any_due = false;
+    for (auto& [metrics, policy] : live_policies_) {
+        policy.due = (policy.expires_at && *policy.expires_at <= now_unix) ||
+                     (policy.quota && metrics->quota_used_bytes() >= *policy.quota);
+        any_due |= policy.due;
+    }
+    if (!any_due) return;
+    // Only a revocation needs the client walk. Closing mutates both maps.
+    auto& doomed = policy_doomed_;
     doomed.clear();
     for (const auto& [token, client] : clients_) {
-        if (client->user_name.empty() || !client->metrics) continue;
-        const auto indexed = policy_index_.find(client->user_name);
-        if (indexed == policy_index_.end()) continue;
-        const auto* user = indexed->second;
-        const auto& policy = user->policy;
-        // Quota enforcement is checked once per sweep, so a live session can
-        // overshoot its quota by up to one tick of traffic; that is accepted.
-        // Payload is batched per connection (detail::PayloadBatch): this
-        // reactor's batches were flushed by the 1 Hz pass just before this
-        // sweep, other reactors' lag by at most one flush (1 s or 64 KiB per
-        // connection), so enforcement may trail the wire by that much more.
-        if ((policy.expires_at && *policy.expires_at <= now_unix) ||
-            (policy.data_quota_bytes &&
-             client->metrics->quota_used_bytes() >= *policy.data_quota_bytes)) {
-            doomed.push_back(token);
-        }
+        if (!client->policy_tracked) continue;
+        const auto found = live_policies_.find(client->metrics);
+        if (found != live_policies_.end() && found->second.due) doomed.push_back(token);
     }
     for (const std::uint64_t token : doomed) close_client(token);
     doomed.clear();

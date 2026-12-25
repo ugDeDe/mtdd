@@ -177,14 +177,18 @@ Session::Uplink Session::apply(std::span<const std::uint8_t> batch) {
                 windows_due_.erase(frame.stream);
                 remember_closed(frame.stream);
                 // CLOSE is an abort: queued output for the stream is dropped.
-                for (auto it = down_.begin(); it != down_.end();) {
-                    if (it->stream == frame.stream) {
-                        downlink_pending_ -= it->bytes.size();
-                        it = down_.erase(it);
-                    } else {
-                        ++it;
+                const auto drop_from = [&](std::deque<Queued>& queue) {
+                    for (auto it = queue.begin(); it != queue.end();) {
+                        if (it->stream == frame.stream) {
+                            downlink_pending_ -= it->bytes.size();
+                            it = queue.erase(it);
+                        } else {
+                            ++it;
+                        }
                     }
-                }
+                };
+                drop_from(urgent_down_);
+                drop_from(bulk_down_);
                 if (hooks_.closed) hooks_.closed(frame.stream);
                 break;
             }
@@ -260,25 +264,38 @@ std::size_t Session::downlink_room(std::uint32_t stream) const {
 void Session::push_downlink(std::uint32_t stream, std::span<const std::uint8_t> data) {
     const auto found = streams_.find(stream);
     if (found == streams_.end() || data.empty()) return;
-    found->second.send_credit -= std::min<std::uint64_t>(found->second.send_credit, data.size());
+    auto& s = found->second;
+    s.send_credit -= std::min<std::uint64_t>(s.send_credit, data.size());
     // Coalesce into the last queued DATA of the same stream up to the frame
     // size.
     const std::size_t frame_max = std::clamp<std::size_t>(limits_.data_frame, 1, kMaxRelayData);
-    if (!down_.empty() && down_.back().type == FrameType::data && down_.back().stream == stream) {
-        auto& last = down_.back().bytes;
+    const auto pick_bulk = [&](std::size_t next_bytes) {
+        return s.bulk_frames != 0 || s.down_queued + next_bytes >= kInteractiveBytes;
+    };
+    const bool initial_bulk = pick_bulk(std::min(data.size(), frame_max));
+    auto& queue = initial_bulk ? bulk_down_ : urgent_down_;
+    if (!queue.empty() && queue.back().type == FrameType::data && queue.back().stream == stream) {
+        auto& last = queue.back().bytes;
         const std::size_t have = last.size() - kFrameHeaderBytes;
-        const std::size_t add = std::min(data.size(), frame_max - std::min(have, frame_max));
+        std::size_t max_add = frame_max - std::min(have, frame_max);
+        if (!initial_bulk) {
+            const std::size_t interactive_left =
+                s.down_queued < kInteractiveBytes ? kInteractiveBytes - 1 - s.down_queued : 0;
+            max_add = std::min(max_add, interactive_left);
+        }
+        const std::size_t add = std::min(data.size(), max_add);
         if (add != 0) {
             last.insert(last.end(), data.begin(), data.begin() + static_cast<std::ptrdiff_t>(add));
             put_frame_header(last, 0, FrameType::data, stream, static_cast<std::uint32_t>(have + add));
             downlink_pending_ += add;
-            found->second.down_queued += add;
+            s.down_queued += add;
             data = data.subspan(add);
         }
     }
     while (!data.empty()) {
         const std::size_t take = std::min(data.size(), frame_max);
-        queue_frame(FrameType::data, stream, data.first(take));
+        const bool bulk = pick_bulk(kFrameHeaderBytes + take);
+        queue_frame(FrameType::data, stream, data.first(take), bulk);
         data = data.subspan(take);
     }
 }
@@ -286,11 +303,12 @@ void Session::push_downlink(std::uint32_t stream, std::span<const std::uint8_t> 
 void Session::backend_closed(std::uint32_t stream) {
     const auto found = streams_.find(stream);
     if (found == streams_.end()) return;
+    const bool had_bulk = found->second.bulk_frames != 0;
     uplink_pending_ -= found->second.up.size() - found->second.up_offset;
     streams_.erase(found);
     windows_due_.erase(stream);
     remember_closed(stream);
-    queue_frame(FrameType::close, stream, {});
+    queue_frame(FrameType::close, stream, {}, had_bulk);
 }
 
 std::vector<std::uint32_t> Session::streams() const {
@@ -300,7 +318,9 @@ std::vector<std::uint32_t> Session::streams() const {
     return out;
 }
 
-bool Session::has_downlink() const { return !down_.empty() || !windows_due_.empty(); }
+bool Session::has_downlink() const {
+    return !urgent_down_.empty() || !bulk_down_.empty() || !windows_due_.empty();
+}
 
 std::vector<std::uint8_t> Session::take_batch() { return build_batch(); }
 
@@ -453,18 +473,28 @@ void Session::begin_message(std::vector<std::uint8_t>& out, std::size_t& start) 
     out.push_back(0);
 }
 
-void Session::end_message(std::vector<std::uint8_t>& out, std::size_t start, std::uint64_t carrier, TimePoint at) {
+void Session::end_message(std::vector<std::uint8_t>& out, std::size_t start, std::uint64_t carrier, TimePoint at,
+                          bool journal_only) {
     pad_message(out, start, 17, limits_.pad_bucket_max);
     up_acked_sent_ = last_up_seq_;
     up_unacked_bytes_ = 0;
     Sent sent;
     sent.seq = down_seq_;
-    sent.bytes.assign(out.begin() + static_cast<std::ptrdiff_t>(start), out.end());
+    if (journal_only) sent.bytes = std::move(out);
+    else sent.bytes.assign(out.begin() + static_cast<std::ptrdiff_t>(start), out.end());
     sent.carrier = carrier;
     sent.at = at;
     journal_bytes_ += sent.bytes.size();
     if (carrier != 0) track(carrier, sent.bytes.size(), true);
     journal_.push_back(std::move(sent));
+}
+
+void Session::journal_message() {
+    std::vector<std::uint8_t> wire;
+    std::size_t start = 0;
+    begin_message(wire, start);
+    build_batch_into(wire);
+    end_message(wire, start, 0, {}, true);
 }
 
 void Session::append_message(std::vector<std::uint8_t>& out) {
@@ -515,6 +545,73 @@ void Session::close_all() {
     }
 }
 
+bool Session::shed(std::size_t max_journal) {
+    if (journal_.size() > max_journal) return false;
+    // Streams the client may still think open: the live ones, and those
+    // whose CLOSE waits in a queue or in a batch about to lose its frames.
+    std::set<std::uint32_t> ids;
+    if (streams_.size() > limits_.tombstones) return false;
+    for (const auto& [id, stream] : streams_) ids.insert(id);
+    for (const auto* queue : {&urgent_down_, &bulk_down_}) {
+        for (const auto& item : *queue) {
+            if (item.type == FrameType::close) ids.insert(item.stream);
+            if (ids.size() > limits_.tombstones) return false;
+        }
+    }
+    for (const auto& sent : journal_) {
+        const auto bytes = std::span<const std::uint8_t>(sent.bytes);
+        if (bytes.size() < kMessageBatchHeader) return false;
+        const std::size_t pad = (static_cast<std::size_t>(bytes[17]) << 8) | bytes[18];
+        if (pad > bytes.size() - kMessageBatchHeader) return false;
+        auto frames = bytes.subspan(kMessageBatchHeader, bytes.size() - kMessageBatchHeader - pad);
+        while (!frames.empty()) {
+            FrameView frame;
+            std::size_t used = 0;
+            if (parse_frame(frames, frame, used) != FrameStatus::ok) return false;
+            if (frame.type == FrameType::close) ids.insert(frame.stream);
+            if (ids.size() > limits_.tombstones) return false;
+            frames = frames.subspan(used);
+        }
+    }
+    close_all();
+    decltype(streams_){}.swap(streams_);
+    decltype(urgent_down_){}.swap(urgent_down_);
+    decltype(bulk_down_){}.swap(bulk_down_);
+    downlink_pending_ = 0;
+    early_ = {};
+    early_bytes_ = 0;
+    inflight_ = {};
+    orphans_ = 0;
+    // The same batches, empty: header (seq and the ack it carried), padding.
+    journal_bytes_ = 0;
+    for (auto& sent : journal_) {
+        std::vector<std::uint8_t> empty;
+        empty.reserve(kMessageBatchHeader + padding_for(kMessageBatchHeader, limits_.pad_bucket_max));
+        empty.insert(empty.end(), sent.bytes.begin(), sent.bytes.begin() + 17);
+        empty.push_back(0);
+        empty.push_back(0);
+        pad_message(empty, 0, 17, limits_.pad_bucket_max);
+        sent.bytes = std::move(empty);
+        sent.carrier = 0;
+        sent.orphaned = false;
+        journal_bytes_ += sent.bytes.size();
+    }
+    for (const auto id : ids) queue_frame(FrameType::close, id, {});
+    while (has_downlink()) journal_message();
+    // A pending CLOSE may predate hundreds of client-initiated closes.
+    // Prioritize all ids we just asked the bridge to retire, even if they
+    // already fell out of the normal tombstone window.
+    constexpr std::size_t kKeepTombstones = 256;
+    const auto keep = std::min(kKeepTombstones, limits_.tombstones);
+    std::deque<std::uint32_t> order(ids.begin(), ids.end());
+    for (auto it = closed_order_.rbegin(); it != closed_order_.rend() && ids.size() < keep; ++it) {
+        if (ids.insert(*it).second) order.push_front(*it);
+    }
+    closed_.swap(ids);
+    closed_order_.swap(order);
+    return true;
+}
+
 void Session::remember_closed(std::uint32_t stream) {
     if (closed_.insert(stream).second) closed_order_.push_back(stream);
     while (closed_order_.size() > limits_.tombstones) {
@@ -523,7 +620,7 @@ void Session::remember_closed(std::uint32_t stream) {
     }
 }
 
-void Session::queue_frame(FrameType type, std::uint32_t stream, std::span<const std::uint8_t> payload) {
+void Session::queue_frame(FrameType type, std::uint32_t stream, std::span<const std::uint8_t> payload, bool bulk) {
     Queued item;
     item.type = type;
     item.stream = stream;
@@ -532,9 +629,12 @@ void Session::queue_frame(FrameType type, std::uint32_t stream, std::span<const 
     downlink_pending_ += item.bytes.size();
     if (type == FrameType::data) {
         const auto found = streams_.find(stream);
-        if (found != streams_.end()) found->second.down_queued += item.bytes.size();
+        if (found != streams_.end()) {
+            found->second.down_queued += item.bytes.size();
+            if (bulk) ++found->second.bulk_frames;
+        }
     }
-    down_.push_back(std::move(item));
+    (bulk ? bulk_down_ : urgent_down_).push_back(std::move(item));
 }
 
 void Session::flush_windows() {
@@ -544,7 +644,7 @@ void Session::flush_windows() {
         Queued item{std::move(frame), FrameType::window, stream};
         downlink_pending_ += item.bytes.size();
         // Credit is urgent: it unblocks the client, so it goes first.
-        down_.push_front(std::move(item));
+        urgent_down_.push_front(std::move(item));
     }
     windows_due_.clear();
 }
@@ -561,7 +661,7 @@ void Session::build_batch_into(std::vector<std::uint8_t>& out, std::size_t max_b
     const std::size_t start = out.size();
     std::size_t frames = 0;
     bool full = false;
-    const auto take = [&](const Queued& item) {
+    const auto take = [&](const Queued& item, bool from_bulk) {
         const std::size_t size = out.size() - start;
         if (frames >= kMaxFramesPerBatch || (size != 0 && size + item.bytes.size() > limit)) {
             full = true;
@@ -573,37 +673,16 @@ void Session::build_batch_into(std::vector<std::uint8_t>& out, std::size_t max_b
             const auto found = streams_.find(item.stream);
             if (found != streams_.end()) {
                 found->second.down_queued -= std::min(found->second.down_queued, item.bytes.size());
+                if (from_bulk && found->second.bulk_frames != 0) --found->second.bulk_frames;
             }
         }
         ++frames;
         return true;
     };
-    // First what must not wait behind bulk data: frames of stream 0, WINDOWs,
-    // and every frame of interactive streams (all of a stream's frames or
-    // none, so each stream keeps its order). Then the rest in order.
-    const auto urgent = [&](const Queued& item) {
-        if (item.stream == 0 || item.type == FrameType::window) return true;
-        const auto found = streams_.find(item.stream);
-        return found != streams_.end() && found->second.down_queued < kInteractiveBytes;
-    };
-    bool any_bulk = false;
-    for (const auto& item : down_) {
-        if (!urgent(item)) {
-            any_bulk = true;
-            break;
-        }
-    }
-    if (any_bulk) {
-        std::vector<char> urgent_items(down_.size());
-        for (std::size_t i = 0; i < down_.size(); ++i) urgent_items[i] = urgent(down_[i]) ? 1 : 0;
-        std::deque<Queued> rest;
-        for (std::size_t i = 0; i < down_.size(); ++i) {
-            if (!full && urgent_items[i] && take(down_[i])) continue;
-            rest.push_back(std::move(down_[i]));
-        }
-        down_.swap(rest);
-    }
-    while (!full && !down_.empty() && take(down_.front())) down_.pop_front();
+    // First what must not wait behind bulk data (stream 0, WINDOWs, interactive
+    // frames and short closed streams), then bulk frames in order.
+    while (!full && !urgent_down_.empty() && take(urgent_down_.front(), false)) urgent_down_.pop_front();
+    while (!full && !bulk_down_.empty() && take(bulk_down_.front(), true)) bulk_down_.pop_front();
 }
 
 }  // namespace mtdd::web

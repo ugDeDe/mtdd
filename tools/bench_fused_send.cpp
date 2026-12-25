@@ -69,14 +69,15 @@ int main() {
       auto old_connection = mtdd::test::ready_fake_tls();
       auto new_connection = mtdd::test::ready_fake_tls();
       const Bytes payload(4096, 0x5a);
-      Bytes tmp, old_wire, new_wire;
+      Bytes tmp, old_wire;
+      protocol::UninitBytes new_wire;
       protocol::encode_transport_message(old_connection.proto_tag(), payload, tmp, &random);
       if (old_connection.send(tmp, old_wire) != protocol::Status::Ok) return 1;
       if (new_connection.send_transport_message(new_connection.proto_tag(), payload, new_wire,
                                                 random) != protocol::Status::Ok) {
         return 1;
       }
-      if (old_wire != new_wire) {
+      if (!std::equal(old_wire.begin(), old_wire.end(), new_wire.begin(), new_wire.end())) {
         std::cerr << "fused send is not byte-identical\n";
         return 1;
       }
@@ -103,7 +104,7 @@ int main() {
              },
              [&](std::size_t n) {
                auto connection = mtdd::test::ready_fake_tls();
-               Bytes out;
+               protocol::UninitBytes out;
                return measure(n, [&](std::size_t) {
                  out.clear();
                  if (connection.send_transport_message(connection.proto_tag(), payload, out,

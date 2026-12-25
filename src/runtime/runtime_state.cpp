@@ -1,4 +1,6 @@
 #include "internal.hpp"
+#include "accept_steering.hpp"
+#include "cpu_limits.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -15,11 +17,16 @@
 #include <cerrno>
 #include <cstring>
 #include <exception>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <system_error>
 #include <string>
 #include <utility>
+
+#ifndef SO_ATTACH_REUSEPORT_CBPF
+#define SO_ATTACH_REUSEPORT_CBPF 51  // Linux 4.5+
+#endif
 
 namespace mtdd {
 
@@ -37,18 +44,67 @@ std::vector<int> allowed_cpus() {
     return cpus;
 }
 
+std::size_t detect_workers() {
+    std::ifstream groups("/proc/self/cgroup");
+    std::string group;
+    for (std::string line; std::getline(groups, line);) {
+        if (line.starts_with("0::/")) {
+            group = line.substr(3);
+            break;
+        }
+    }
+    return detail::auto_workers(std::thread::hardware_concurrency(), allowed_cpus().size(),
+                                group, [](const std::string& path) {
+        std::ifstream file("/sys/fs/cgroup" + path + "/cpu.max");
+        std::string line;
+        std::getline(file, line);
+        return line;
+    });
+}
+
 // Thread name for top -H and /proc (15 characters at most).
 void name_current_thread(const std::string& name) noexcept {
     (void)::pthread_setname_np(::pthread_self(), name.substr(0, 15).c_str());
 }
 
-// Best effort: a refused pin (container policy, CPU hot-unplug) only loses
-// the locality gain.
-void pin_current_thread(int cpu) noexcept {
+void pin_current_thread(int cpu, bool required) {
     cpu_set_t set;
     CPU_ZERO(&set);
     CPU_SET(cpu, &set);
-    (void)::pthread_setaffinity_np(::pthread_self(), sizeof(set), &set);
+    if (::pthread_setaffinity_np(::pthread_self(), sizeof(set), &set) != 0 && required)
+        throw std::runtime_error("cannot pin reactor to CPU " + std::to_string(cpu));
+}
+
+std::vector<int> read_cpu_list(const std::string& path) {
+    std::ifstream file(path);
+    std::string line;
+    std::getline(file, line);
+    return detail::parse_cpu_list(line);
+}
+
+// The program for Config::accept_steering, or none when it would change nothing.
+std::vector<sock_filter> steering_program(AcceptSteering mode, const std::vector<int>& reactor_cpus) {
+    const std::string root = "/sys/devices/system/";
+    std::vector<std::vector<int>> nodes;
+    for (const int node : read_cpu_list(root + "node/online")) {
+        nodes.push_back(read_cpu_list(root + "node/node" + std::to_string(node) + "/cpulist"));
+    }
+    std::vector<detail::CpuTargets> targets;
+    // Every online CPU: the NIC may interrupt CPUs outside this process's mask.
+    for (const int cpu : read_cpu_list(root + "cpu/online")) {
+        std::vector<std::vector<int>> levels;
+        if (mode == AcceptSteering::cpu) {
+            const std::string dir = root + "cpu/cpu" + std::to_string(cpu);
+            levels.push_back({cpu});
+            levels.push_back(read_cpu_list(dir + "/topology/thread_siblings_list"));
+            levels.push_back(read_cpu_list(dir + "/cache/index3/shared_cpu_list"));
+        }
+        for (const auto& node : nodes) {
+            if (std::find(node.begin(), node.end(), cpu) != node.end()) levels.push_back(node);
+        }
+        targets.push_back({cpu, detail::nearest_reactors(reactor_cpus, levels)});
+    }
+    return detail::accept_program(targets, reactor_cpus.size());
 }
 
 }  // namespace
@@ -59,8 +115,7 @@ Runtime::RuntimeState::RuntimeState(const Config& config,
                                    MetadataProvider& metadata,
                                    RevisionBarrier& barrier) {
     std::size_t requested = config.workers == 0
-                                ? static_cast<std::size_t>(
-                                      std::max(std::thread::hardware_concurrency(), 1U))
+                                ? detect_workers()
                                 : static_cast<std::size_t>(config.workers);
     if (requested == 0) requested = 1;
     if (requested > detail::kMaxWorkers) requested = detail::kMaxWorkers;
@@ -89,6 +144,15 @@ Runtime::RuntimeState::RuntimeState(const Config& config,
     }
     workers = requested;
     cpu_affinity = config.cpu_affinity;
+    worker_cpus = config.worker_cpu_ids();
+    accept_steering = config.accept_steering;
+    if (!worker_cpus.empty()) {
+        const auto allowed = allowed_cpus();
+        for (const int cpu : worker_cpus) {
+            if (std::find(allowed.begin(), allowed.end(), cpu) == allowed.end())
+                throw std::invalid_argument("worker_cpus outside process affinity: " + std::to_string(cpu));
+        }
+    }
     // A corrupt usage file throws here (fail closed): silently starting from
     // zero would hand every user a fresh quota.
     usage_keeper = std::make_unique<control::UsageStateKeeper>(
@@ -122,7 +186,8 @@ Runtime::RuntimeState::RuntimeState(const Config& config,
             auto front = std::make_unique<detail::WebTlsFront>();
             front->contexts = std::make_unique<detail::TlsContextHolder>(config.web.tls_cert_path,
                                                                          config.web.tls_key_path,
-                                                                         config.web.http2);
+                                                                         config.web.http2,
+                                                                         config.web.tls_session_tickets);
             if (!front->contexts->loaded()) {
                 throw std::invalid_argument(front->contexts->last_error());
             }
@@ -206,23 +271,6 @@ Runtime::RuntimeState::RuntimeState(const Config& config,
             }
             return out;
         });
-    // masking_dns outlives the lister: the destructor clears it first.
-    statistics.set_server_timing_lister([resolver = masking_dns.get()]() {
-        std::vector<control::Statistics::ServerTimingInfo> out;
-        for (const auto& [domain, profile] : resolver->server_profiles()) {
-            control::Statistics::ServerTimingInfo info;
-            info.domain = domain;
-            if (const auto& timing = profile.timing) {
-                info.low_us = static_cast<std::uint64_t>(timing->low.count());
-                info.median_us = static_cast<std::uint64_t>(timing->median.count());
-                info.high_us = static_cast<std::uint64_t>(timing->high.count());
-                info.samples = static_cast<std::uint64_t>(timing->samples);
-            }
-            info.flight_records = static_cast<std::uint64_t>(profile.flight_records);
-            out.push_back(std::move(info));
-        }
-        return out;
-    });
     if (config.suspects) {
         statistics.set_suspect_lister(
             [weak = std::weak_ptr<detail::SharedState>(shared),
@@ -240,6 +288,28 @@ Runtime::RuntimeState::RuntimeState(const Config& config,
                 return out;
             });
     }
+    statistics.set_client_extra_fd_counter([weak = std::weak_ptr<detail::SharedState>(shared)] {
+        const auto state = weak.lock();
+        return state ? state->client_extra_fds.total() : std::uint64_t{0};
+    });
+    // Register the raw resolver last. If construction throws, RuntimeState's
+    // destructor does not clear callbacks. Every lister above uses weak ownership.
+    statistics.set_server_timing_lister([resolver = masking_dns.get()]() {
+        std::vector<control::Statistics::ServerTimingInfo> out;
+        for (const auto& [domain, profile] : resolver->server_profiles()) {
+            control::Statistics::ServerTimingInfo info;
+            info.domain = domain;
+            if (const auto& timing = profile.timing) {
+                info.low_us = static_cast<std::uint64_t>(timing->low.count());
+                info.median_us = static_cast<std::uint64_t>(timing->median.count());
+                info.high_us = static_cast<std::uint64_t>(timing->high.count());
+                info.samples = static_cast<std::uint64_t>(timing->samples);
+            }
+            info.flight_records = static_cast<std::uint64_t>(profile.flight_records);
+            out.push_back(std::move(info));
+        }
+        return out;
+    });
 }
 
 Runtime::RuntimeState::~RuntimeState() {
@@ -289,6 +359,35 @@ void Runtime::RuntimeState::run() {
     finish_run();
 }
 
+int Runtime::Impl::attach_accept_program(std::span<const sock_filter> program) const noexcept {
+    const sock_fprog filter{static_cast<unsigned short>(program.size()),
+                            const_cast<sock_filter*>(program.data())};
+    return ::setsockopt(listener_.get(), SOL_SOCKET, SO_ATTACH_REUSEPORT_CBPF, &filter,
+                        sizeof(filter)) == 0 ? 0 : errno;
+}
+
+// The listeners joined their SO_REUSEPORT group in reactor order, so a
+// program's result is a reactor index. Any failure leaves the kernel's hash.
+void Runtime::RuntimeState::steer_accepts(const std::vector<int>& cpus) {
+    const char* reason = nullptr;
+    if (cpus.size() < workers) {
+        reason = "reactors are not pinned (fewer CPUs than workers)";
+    } else {
+        const auto program =
+            steering_program(accept_steering, {cpus.begin(), cpus.begin() + static_cast<std::ptrdiff_t>(workers)});
+        if (program.empty()) {
+            reason = "it changes nothing on this CPU topology";
+        } else if (const int error = reactors.front()->attach_accept_program(program)) {
+            reason = std::strerror(error);
+        }
+    }
+    if (reason) {
+        std::cerr << "mtdd: accept_steering is off: " << reason << "\n";
+        return;
+    }
+    shared->accept_steered.store(true, std::memory_order_relaxed);
+}
+
 void Runtime::RuntimeState::run_impl() {
     std::mutex failure_mutex;
     std::exception_ptr failure;
@@ -298,22 +397,32 @@ void Runtime::RuntimeState::run_impl() {
     };
     if (usage_keeper) usage_keeper->start();
     masking_dns->start();
-    // Reactor i on the i-th allowed CPU, only with one reactor per CPU at
+    // Prefer distinct physical cores, only with one reactor per CPU at
     // most. Every helper thread already exists, so pinning the calling thread
     // (reactor 0) below cannot leak into threads created later.
-    std::vector<int> cpus;
-    if (cpu_affinity && workers > 1) {
+    auto cpus = worker_cpus;
+    if (cpus.empty() && cpu_affinity && workers > 1) {
         cpus = allowed_cpus();
         if (cpus.size() < workers) cpus.clear();
+        if (cpus.size() > workers) {
+            cpus = detail::core_first(cpus, [](int cpu) {
+                std::ifstream topology("/sys/devices/system/cpu/cpu" + std::to_string(cpu) +
+                                       "/topology/thread_siblings_list");
+                std::string siblings;
+                std::getline(topology, siblings);
+                return siblings;
+            });
+        }
     }
+    if (accept_steering != AcceptSteering::hash && workers > 1) steer_accepts(cpus);
     try {
         threads.reserve(workers > 0 ? workers - 1 : 0);
         for (std::size_t index = 1; index < workers; ++index) {
             const int cpu = cpus.empty() ? -1 : cpus[index];
             threads.emplace_back([this, index, cpu, &record] {
-                if (cpu >= 0) pin_current_thread(cpu);
-                name_current_thread("mtdd-r" + std::to_string(index));
                 try {
+                    if (cpu >= 0) pin_current_thread(cpu, !worker_cpus.empty());
+                    name_current_thread("mtdd-r" + std::to_string(index));
                     reactors[index]->run();
                 } catch (...) {
                     record(std::current_exception());
@@ -330,10 +439,10 @@ void Runtime::RuntimeState::run_impl() {
         threads.clear();
         throw;
     }
-    if (!cpus.empty()) pin_current_thread(cpus.front());
     // Reactor 0 runs on the caller's thread (the main thread in production):
     // it keeps the process name, so pidof and ps still find "mtdd".
     try {
+        if (!cpus.empty()) pin_current_thread(cpus.front(), !worker_cpus.empty());
         reactors.front()->run();
     } catch (...) {
         record(std::current_exception());

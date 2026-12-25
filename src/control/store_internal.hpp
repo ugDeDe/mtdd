@@ -36,6 +36,23 @@ std::optional<Error> persist_atomic(const std::string& path,
                                     const std::string& text,
                                     const StoreOptions& options);
 
+// Revoked secrets ("<users file>.revoked", see StoreOptions::revoked_retention).
+// Best effort throughout: the users file is the store; a missing, unsafe or
+// malformed sidecar reads as empty and a failed write is ignored.
+std::string revoked_path(const std::string& users_path);
+std::vector<RevokedSecret> load_revoked(const std::string& users_path,
+                                        const StoreOptions& options);
+// Writes the list, or removes the file when it is empty.
+void persist_revoked(const std::string& users_path,
+                     const std::vector<RevokedSecret>& revoked,
+                     const StoreOptions& options);
+// Newest first, unique secrets that no user has now, within the retention
+// and max_revoked.
+void prune_revoked(std::vector<RevokedSecret>& revoked,
+                   const std::vector<UserRecord>& users, int64_t now,
+                   const StoreOptions& options);
+int64_t store_clock(const StoreOptions& options);
+
 // Test-only deterministic gate: runs at the very start of persist_atomic(),
 // while the caller still holds the store mutation mutex and before any
 // filesystem work. Production code never installs it; it exists so tests can

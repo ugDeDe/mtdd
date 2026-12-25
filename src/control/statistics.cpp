@@ -1,15 +1,20 @@
 // Thread-safe runtime statistics with bounded label sets and Prometheus text
 // rendering. No per-packet locks: connection-lifetime handles use atomics.
 #include <mtdd/control.hpp>
+#include "me_labels.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <limits>
 #include <map>
 #include <mutex>
+#include <numeric>
+#include <shared_mutex>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -20,7 +25,7 @@ namespace {
 constexpr size_t kRejectReasonCount = 13;
 constexpr size_t kHandshakeResultCount = 4;
 constexpr size_t kBufferStateCount = 3;
-constexpr size_t kApiRouteCount = 26;
+constexpr size_t kApiRouteCount = 28;
 constexpr size_t kApiMethodCount = 5;
 constexpr size_t kApiStatusCount = 14;
 constexpr size_t kMeSlotCount = 13;  // -203, -5..-1, 1..5, 203, other
@@ -33,7 +38,7 @@ constexpr std::array<const char*, kRejectReasonCount> kRejectLabels = {
     "me_unavailable"};
 
 constexpr std::array<const char*, kBudgetRefusalKinds> kBudgetRefusalLabels = {
-    "client_read", "accept", "me_dial"};
+    "client_read", "accept", "me_dial", "web_session"};
 
 constexpr std::array<const char*, kHandshakeResultCount> kHandshakeLabels = {
     "success", "failure", "timeout", "replay"};
@@ -60,7 +65,8 @@ constexpr std::array<const char*, kApiRouteCount> kApiRouteLabels = {
     "/v1/stats/summary", "/v1/stats/me", "/v1/stats/users", "/v1/events",
     "/v1/users/{name}/enable", "/v1/users/{name}/disable",
     "/v1/users/{name}/reset-quota", "/v1/users/{name}/devices", "/v1/suspects",
-    "/v1/ad-tag", "/v1/ja4", "/v1/shaping", "/v1/pool", "/v1/pool/hll", "/v1/web"};
+    "/v1/ad-tag", "/v1/ja4", "/v1/shaping", "/v1/pool", "/v1/pool/hll", "/v1/web",
+    "/v1/ready/dns", "/v1/stats/revoked"};
 
 constexpr std::array<const char*, kApiMethodCount> kApiMethodLabels = {
     "GET", "POST", "PATCH", "DELETE", "OTHER"};
@@ -75,6 +81,17 @@ constexpr std::array<const char*, kApiStatusCount> kApiStatusLabels = {
 constexpr std::array<const char*, kMeSlotCount> kMeLabels = {
     "-203", "-5", "-4", "-3", "-2", "-1", "1",
     "2",    "3",  "4",  "5",  "203", "other"};
+constexpr auto kLimitRejectedEvent = MeOutputEvent::limit_rejected;
+constexpr auto kUnspecifiedLimitReason = static_cast<std::size_t>(MeOutputLimitReason::unspecified);
+static_assert(kMeOutputLimitLabels.size() == kMeOutputLimitReasons);
+static_assert(kUnspecifiedLimitReason + 1 == kMeOutputLimitReasons);
+constexpr std::array<const char*, kUserMeOutputEvents> kUserMeOutputLabels = {
+    "limit_rejected", "rate_paused_rejected", "large_write"};
+
+bool me_output_present(const MeDcSnapshot& me) {
+  return me.connections != 0 || me.proxy_ans_received_total != 0 ||
+         std::ranges::any_of(me.output_events, [](uint64_t total) { return total != 0; });
+}
 
 size_t reject_index(RejectReason reason) {
   switch (reason) {
@@ -142,6 +159,8 @@ size_t route_index(ApiRoute route) {
     case ApiRoute::pool: return 23;
     case ApiRoute::pool_hll: return 24;
     case ApiRoute::web: return 25;
+    case ApiRoute::dns_ready: return 26;
+    case ApiRoute::stats_revoked: return 27;
   }
   return 7;
 }
@@ -262,33 +281,152 @@ void UserMetrics::add_payload(Direction direction, uint64_t bytes) noexcept {
   }
 }
 namespace {
-int64_t payload_total(const std::atomic<uint64_t>& c2s, const std::atomic<uint64_t>& s2c) noexcept {
-  return static_cast<int64_t>(c2s.load(std::memory_order_relaxed) +
-                              s2c.load(std::memory_order_relaxed));
+uint64_t saturating_add_u64(uint64_t a, uint64_t b) noexcept {
+  return std::numeric_limits<uint64_t>::max() - a < b
+             ? std::numeric_limits<uint64_t>::max()
+             : a + b;
 }
-} // namespace
+
+void add_clamped_u64(std::atomic<uint64_t>& target, int64_t delta) noexcept {
+  if (delta == 0) return;
+  if (delta > 0) {
+    target.fetch_add(static_cast<uint64_t>(delta), std::memory_order_relaxed);
+    return;
+  }
+  const uint64_t sub = 0ULL - static_cast<uint64_t>(delta);
+  uint64_t current = target.load(std::memory_order_relaxed);
+  while (current > 0) {
+    const uint64_t next = current > sub ? (current - sub) : 0;
+    if (target.compare_exchange_weak(current, next, std::memory_order_relaxed,
+                                     std::memory_order_relaxed)) {
+      break;
+    }
+  }
+}
+
+uint64_t compute_quota_used(uint64_t c2s, uint64_t s2c, uint64_t sub,
+                            uint64_t add) noexcept {
+  const uint64_t total = saturating_add_u64(c2s, s2c);
+  if (total >= sub) {
+    return saturating_add_u64(total - sub, add);
+  }
+  const uint64_t deficit = sub - total;
+  return add > deficit ? add - deficit : 0;
+}
+
+struct StatsStringHash {
+  using is_transparent = void;
+  size_t operator()(std::string_view sv) const noexcept {
+    return std::hash<std::string_view>{}(sv);
+  }
+};
+
+struct StatsStringEqual {
+  using is_transparent = void;
+  bool operator()(std::string_view a, std::string_view b) const noexcept {
+    return a == b;
+  }
+};
+
+UserMetricsSnapshot capture_user_metrics(const UserMetrics& metrics) noexcept {
+  UserMetricsSnapshot entry;
+  entry.active_connections = metrics.active_connections();
+  entry.unique_ips_active = metrics.active_unique_ips();
+  entry.unique_ips_qualified = metrics.qualified_unique_ips();
+  entry.devices = metrics.devices();
+  entry.devices_connected = metrics.devices_connected();
+  entry.payload_c2s_bytes = metrics.payload_c2s_bytes();
+  entry.payload_s2c_bytes = metrics.payload_s2c_bytes();
+  const auto [quota_used, quota_reset] = metrics.quota_state();
+  entry.quota_used_bytes = quota_used;
+  entry.quota_reset_at = quota_reset;
+  entry.rate_active_connections =
+      std::max<int64_t>(metrics.active_rate_connections(), 0);
+  using RateClass = UserMetrics::RateClass;
+  entry.rate_heavy_connections = {
+      std::max<int64_t>(metrics.heavy_connections(RateClass::up), 0),
+      std::max<int64_t>(metrics.heavy_connections(RateClass::down), 0)};
+  entry.rate_share_bytes_per_sec = {
+      metrics.rate_share(Direction::client_to_server),
+      metrics.rate_share(Direction::server_to_client)};
+  entry.me_output_events = metrics.me_output_events();
+  return entry;
+}
+}  // namespace
+
+std::pair<uint64_t, int64_t> UserMetrics::quota_state() const noexcept {
+  while (true) {
+    const uint64_t seq1 = quota_seq_.load(std::memory_order_acquire);
+    if ((seq1 & 1u) != 0) continue;
+    const uint64_t sub = quota_sub_.load(std::memory_order_relaxed);
+    const uint64_t add = quota_add_.load(std::memory_order_relaxed);
+    const int64_t reset_at = quota_reset_at_.load(std::memory_order_relaxed);
+    const uint64_t c2s = payload_c2s_.load(std::memory_order_relaxed);
+    const uint64_t s2c = payload_s2c_.load(std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_acquire);
+    const uint64_t seq2 = quota_seq_.load(std::memory_order_relaxed);
+    if (seq1 == seq2) {
+      return {compute_quota_used(c2s, s2c, sub, add), reset_at};
+    }
+  }
+}
+
 uint64_t UserMetrics::quota_used_bytes() const noexcept {
-  const int64_t used = payload_total(payload_c2s_, payload_s2c_) -
-                       quota_base_.load(std::memory_order_relaxed);
-  return used > 0 ? static_cast<uint64_t>(used) : 0;
+  return quota_state().first;
 }
+
 void UserMetrics::set_quota_used_bytes(uint64_t value) noexcept {
-  quota_base_.store(payload_total(payload_c2s_, payload_s2c_) - static_cast<int64_t>(value),
-                    std::memory_order_relaxed);
+  uint64_t seq = quota_seq_.load(std::memory_order_relaxed);
+  while ((seq & 1u) != 0 ||
+         !quota_seq_.compare_exchange_weak(seq, seq + 1,
+                                           std::memory_order_acquire,
+                                           std::memory_order_relaxed)) {
+  }
+  const uint64_t total = saturating_add_u64(
+      payload_c2s_.load(std::memory_order_relaxed),
+      payload_s2c_.load(std::memory_order_relaxed));
+  if (total >= value) {
+    quota_sub_.store(total - value, std::memory_order_relaxed);
+    quota_add_.store(0, std::memory_order_relaxed);
+  } else {
+    quota_sub_.store(0, std::memory_order_relaxed);
+    quota_add_.store(value - total, std::memory_order_relaxed);
+  }
+  std::atomic_thread_fence(std::memory_order_release);
+  quota_seq_.store(seq + 2, std::memory_order_release);
 }
+
 void UserMetrics::restore_quota(uint64_t used_bytes, int64_t reset_at) noexcept {
-  set_quota_used_bytes(used_bytes);
+  uint64_t seq = quota_seq_.load(std::memory_order_relaxed);
+  while ((seq & 1u) != 0 ||
+         !quota_seq_.compare_exchange_weak(seq, seq + 1,
+                                           std::memory_order_acquire,
+                                           std::memory_order_relaxed)) {
+  }
+  const uint64_t total = saturating_add_u64(
+      payload_c2s_.load(std::memory_order_relaxed),
+      payload_s2c_.load(std::memory_order_relaxed));
+  if (total >= used_bytes) {
+    quota_sub_.store(total - used_bytes, std::memory_order_relaxed);
+    quota_add_.store(0, std::memory_order_relaxed);
+  } else {
+    quota_sub_.store(0, std::memory_order_relaxed);
+    quota_add_.store(used_bytes - total, std::memory_order_relaxed);
+  }
   quota_reset_at_.store(reset_at, std::memory_order_relaxed);
+  std::atomic_thread_fence(std::memory_order_release);
+  quota_seq_.store(seq + 2, std::memory_order_release);
 }
+
 void UserMetrics::reset_quota() noexcept {
   const auto now = std::chrono::system_clock::now().time_since_epoch();
-  quota_reset_at_.store(
-      static_cast<int64_t>(std::chrono::duration_cast<std::chrono::seconds>(now).count()),
-      std::memory_order_relaxed);
-  set_quota_used_bytes(0);
+  const int64_t reset_at = static_cast<int64_t>(
+      std::chrono::duration_cast<std::chrono::seconds>(now).count());
+  restore_quota(0, reset_at);
 }
+
 int64_t UserMetrics::quota_reset_at() const noexcept {
-  return quota_reset_at_.load(std::memory_order_relaxed);
+  return quota_state().second;
 }
 
 namespace {
@@ -361,23 +499,40 @@ constexpr int64_t kSharedRateMaxCostNs = 1'000'000'000'000'000;  // ~11.5 days
 constexpr int64_t kSharedRateMaxDebtNs = 1'000'000'000;
 
 int64_t shared_rate_ns(uint64_t bytes, uint64_t rate) noexcept {
+  if (bytes == 0 || rate == 0) return 0;
   const long double ns = static_cast<long double>(bytes) * 1e9L /
                          static_cast<long double>(rate);
   if (ns >= static_cast<long double>(kSharedRateMaxCostNs)) return kSharedRateMaxCostNs;
-  return static_cast<int64_t>(ns);
+  const int64_t result = static_cast<int64_t>(ns);
+  return result > 0 ? result : 1;
+}
+
+int64_t saturating_add_i64(int64_t a, int64_t b) noexcept {
+  if (b > 0 && a > std::numeric_limits<int64_t>::max() - b) {
+    return std::numeric_limits<int64_t>::max();
+  }
+  return a + b;
 }
 }  // namespace
 
 int64_t SharedRateBucket::charge(uint64_t bytes, uint64_t rate, uint64_t tolerance_bytes,
                                  int64_t now_ns) noexcept {
   if (rate == 0) return 0;
+  int64_t seen_now = last_now_ns_.load(std::memory_order_relaxed);
+  while (now_ns > seen_now &&
+         !last_now_ns_.compare_exchange_weak(seen_now, now_ns,
+                                             std::memory_order_relaxed,
+                                             std::memory_order_relaxed)) {
+  }
   const int64_t cost = shared_rate_ns(bytes, rate);
   const int64_t tolerance = shared_rate_ns(tolerance_bytes, rate);
-  const int64_t ceiling = now_ns + tolerance + kSharedRateMaxDebtNs;
+  const int64_t ceiling =
+      saturating_add_i64(saturating_add_i64(now_ns, tolerance), kSharedRateMaxDebtNs);
   int64_t current = tat_.load(std::memory_order_relaxed);
   int64_t next = 0;
   do {
-    next = std::min(std::max(current, now_ns) + cost, std::max(current, ceiling));
+    next = std::min(saturating_add_i64(std::max(current, now_ns), cost),
+                    std::max(current, ceiling));
   } while (!tat_.compare_exchange_weak(current, next, std::memory_order_relaxed,
                                        std::memory_order_relaxed));
   const int64_t resume = next - tolerance;
@@ -393,8 +548,24 @@ int64_t SharedRateBucket::resume_at(uint64_t rate, uint64_t tolerance_bytes,
 }
 
 void SharedRateBucket::refund(uint64_t bytes, uint64_t rate) noexcept {
+  refund(bytes, rate, last_now_ns_.load(std::memory_order_relaxed));
+}
+
+void SharedRateBucket::refund(uint64_t bytes, uint64_t rate,
+                              int64_t now_ns) noexcept {
   if (rate == 0 || bytes == 0) return;
-  tat_.fetch_sub(shared_rate_ns(bytes, rate), std::memory_order_relaxed);
+  const int64_t credit = shared_rate_ns(bytes, rate);
+  const int64_t floor_ns =
+      std::max(last_now_ns_.load(std::memory_order_relaxed), now_ns);
+  int64_t current = tat_.load(std::memory_order_relaxed);
+  while (current > floor_ns) {
+    const int64_t available = current - floor_ns;
+    const int64_t next = available > credit ? (current - credit) : floor_ns;
+    if (tat_.compare_exchange_weak(current, next, std::memory_order_relaxed,
+                                   std::memory_order_relaxed)) {
+      break;
+    }
+  }
 }
 uint64_t UserMetrics::active_connections() const noexcept {
   return active_.load(std::memory_order_relaxed);
@@ -402,11 +573,28 @@ uint64_t UserMetrics::active_connections() const noexcept {
 void UserMetrics::set_active_unique_ips(uint64_t value) noexcept {
   unique_ips_.store(value, std::memory_order_relaxed);
 }
+void UserMetrics::add_active_unique_ips(int64_t delta) noexcept {
+  add_clamped_u64(unique_ips_, delta);
+}
+bool UserMetrics::try_reserve_unique_ip(uint32_t limit) noexcept {
+  uint64_t current = unique_ips_.load(std::memory_order_relaxed);
+  while (current < limit) {
+    if (unique_ips_.compare_exchange_weak(current, current + 1,
+                                          std::memory_order_relaxed,
+                                          std::memory_order_relaxed)) {
+      return true;
+    }
+  }
+  return false;
+}
 uint64_t UserMetrics::active_unique_ips() const noexcept {
   return unique_ips_.load(std::memory_order_relaxed);
 }
 void UserMetrics::set_qualified_unique_ips(uint64_t value) noexcept {
   qualified_ips_.store(value, std::memory_order_relaxed);
+}
+void UserMetrics::add_qualified_unique_ips(int64_t delta) noexcept {
+  add_clamped_u64(qualified_ips_, delta);
 }
 uint64_t UserMetrics::qualified_unique_ips() const noexcept {
   return qualified_ips_.load(std::memory_order_relaxed);
@@ -428,12 +616,31 @@ uint64_t UserMetrics::payload_s2c_bytes() const noexcept {
   return payload_s2c_.load(std::memory_order_relaxed);
 }
 
+void UserMetrics::add_me_output(UserMeOutputEvent event) noexcept {
+  const auto index = static_cast<std::size_t>(event);
+  if (index < kUserMeOutputEvents) {
+    me_output_events_[index].fetch_add(1, std::memory_order_relaxed);
+  }
+}
+
+std::array<uint64_t, kUserMeOutputEvents> UserMetrics::me_output_events() const noexcept {
+  std::array<uint64_t, kUserMeOutputEvents> out{};
+  for (std::size_t event = 0; event < out.size(); ++event) {
+    out[event] = me_output_events_[event].load(std::memory_order_relaxed);
+  }
+  out[static_cast<std::size_t>(UserMeOutputEvent::limit_rejected)] +=
+      out[static_cast<std::size_t>(UserMeOutputEvent::rate_paused_rejected)];
+  return out;
+}
+
 struct Statistics::Impl {
   static constexpr size_t kMaxWorkers = 256;
 
   struct MeSlot {
     std::atomic<bool> connected{false};
     std::atomic<uint64_t> reconnects{0};
+    std::atomic<uint64_t> waiting_clients{0};
+    std::array<std::atomic<uint64_t>, kMeEventCount> events{};
     std::atomic<uint64_t> requests_success{0};
     std::atomic<uint64_t> requests_failure{0};
     std::atomic<uint64_t> requests_timeout{0};
@@ -445,8 +652,13 @@ struct Statistics::Impl {
     std::atomic<uint64_t> ans_delivered{0};
     std::atomic<uint64_t> ans_dropped_unknown{0};
     std::atomic<uint64_t> ans_dropped_other{0};
-    std::atomic<bool> ans_seen{false};
-    std::atomic<uint64_t> last_ans_age{0};
+    std::atomic<uint64_t> ans_dropped_unknown_bytes{0};
+    std::atomic<uint64_t> ans_dropped_other_bytes{0};
+    std::array<std::atomic<uint64_t>, kMeOutputEvents> output_events{};
+    std::array<std::atomic<uint64_t>, kMeOutputExtensionEvents> output_extension_events{};
+    std::array<std::atomic<uint64_t>, kMeFirstReplyEvents> first_reply_events{};
+    // Packed (seen, age): 0 = unseen, age + 1 = seen (saturating at UINT64_MAX).
+    std::atomic<uint64_t> last_ans_encoded{0};
     std::atomic<uint64_t> control_close_conn{0};
     std::atomic<uint64_t> control_close_ext{0};
     std::atomic<uint64_t> control_unknown{0};
@@ -508,7 +720,7 @@ struct Statistics::Impl {
   // atomics. snapshot() sums the sharded fields over the monotonic
   // high-water bound of ever-addressable/touched slots, so each increment is
   // counted exactly once without a fixed 256-slot sweep.
-  struct WorkerGauges {
+  struct alignas(64) WorkerGauges {
     std::atomic<bool> ready{false};
     std::array<std::atomic<uint64_t>, kBufferStateCount> buffer_bytes;
     std::atomic<uint64_t> buffer_budget_used{0};
@@ -521,8 +733,19 @@ struct Statistics::Impl {
     // Monotonic liveness. heartbeat_ns is a steady_clock epoch timestamp
     // (0 = never published); snapshot() derives the age against its own clock.
     std::atomic<uint64_t> heartbeat_ns{0};
+    std::atomic<uint64_t> epoll_wait{0};
+    std::atomic<uint64_t> epoll_zero_timeout{0};
+    std::atomic<uint64_t> epoll_no_progress{0};
+    std::atomic<uint64_t> epoll_ctl_errors{0};
+    std::atomic<uint64_t> rate_resume_scanned{0};
+    std::atomic<uint64_t> rate_paused_clients{0};
     std::atomic<uint64_t> housekeeping_lateness_ms{0};
     std::atomic<uint64_t> housekeeping_lateness_max_ms{0};
+    std::atomic<uint64_t> accepted{0};
+    std::atomic<uint64_t> closed{0};
+    std::atomic<uint64_t> hello_hmac_attempts{0};
+    std::array<std::atomic<uint64_t>, kHandshakeResultCount> handshakes{};
+    std::array<std::atomic<uint64_t>, kRelayCloseReasons> relay_closes{};
     std::array<MeSlot, kMeSlotCount> me;  // zero-initialized by MeSlot defaults
     std::array<MeWorkerGauges, kMeSlotCount> me_worker;
   };
@@ -532,6 +755,8 @@ struct Statistics::Impl {
     if (max_users == 0) max_users = 1;
     for (auto& worker : gauges) {
       for (auto& counter : worker.buffer_bytes) counter.store(0);
+      for (auto& counter : worker.handshakes) counter.store(0);
+      for (auto& counter : worker.relay_closes) counter.store(0);
     }
     for (auto& counter : rejected_by_reason) counter.store(0);
     for (auto& counter : handshakes) counter.store(0);
@@ -580,6 +805,8 @@ struct Statistics::Impl {
   Statistics::SuspectLister suspect_lister;
   Ja4Table ja4;
   Statistics::ServerTimingLister server_timing_lister;
+  mutable std::mutex client_extra_fd_mutex;
+  std::function<uint64_t()> client_extra_fd_counter;
   std::array<std::atomic<uint64_t>, kSuspectSignals> suspect_events{};
   std::atomic<uint64_t> suspect_shadow_bans{0};
   std::string build_version;
@@ -589,8 +816,10 @@ struct Statistics::Impl {
   std::atomic<uint64_t> qualified_ips{0};
   std::atomic<uint64_t> unique_ip_min_bytes{0};
   std::atomic<uint64_t> rejected{0};
-  mutable std::mutex users_mutex;
-  std::unordered_map<std::string, std::shared_ptr<UserMetrics>> users;
+  mutable std::shared_mutex users_mutex;
+  std::unordered_map<std::string, std::shared_ptr<UserMetrics>, StatsStringHash,
+                     StatsStringEqual>
+      users;
   size_t max_users;
   std::atomic<uint64_t> client_allocations{0};
   std::atomic<uint64_t> client_reuses{0};
@@ -603,11 +832,31 @@ struct Statistics::Impl {
   std::atomic<uint64_t> hello_paced{0};
   std::atomic<uint64_t> hello_paced_dropped{0};
   std::array<std::atomic<uint64_t>, kRelayCloseReasons> relay_closes{};
+  std::array<std::array<std::atomic<uint64_t>, kMeLostCauses>, kMeSlotCount>
+      relay_me_lost{};
   std::atomic<uint64_t> media_throttled{0};
   std::atomic<uint64_t> media_upload_throttled{0};
   mutable std::mutex shaping_mutex;
   std::array<ShapingClassSnapshot, 2> shaping{};
   std::atomic<uint64_t> hello_throttled{0};
+  std::atomic<uint64_t> hello_throttled_scans{0};
+  std::array<std::atomic<uint64_t>, kRevokedReasons> hello_revoked{};
+  // Rare (a former user's device retrying): one lock per attempt is fine.
+  struct RevokedKey {
+    std::string name;
+    uint64_t revision{0};
+    RevokedReason reason{RevokedReason::deleted};
+    bool operator<(const RevokedKey& other) const {
+      return std::tie(name, revision, reason) <
+             std::tie(other.name, other.revision, other.reason);
+    }
+  };
+  struct RevokedCount {
+    uint64_t attempts{0};
+    int64_t last_at{0};
+  };
+  mutable std::mutex revoked_mutex;
+  std::map<RevokedKey, RevokedCount> revoked_attempts;
   std::atomic<uint64_t> hello_hmac_attempts{0};
   std::atomic<uint64_t> replay_evicted{0};
   std::array<std::atomic<uint64_t>, kApiRouteCount * kApiMethodCount * kApiStatusCount>
@@ -620,6 +869,15 @@ struct Statistics::Impl {
   std::unique_ptr<IpHistory> ip_history;
   PoolProfiles pool;
   std::atomic<uint64_t> ip_history_failures{0};
+  std::atomic<uint64_t> quota_checkpoint_failures{0};
+  std::atomic<uint64_t> metadata_refresh_failures{0};
+  std::atomic<uint64_t> metadata_ipv6_failures{0};
+  // Keep the rejection-only counters off the existing hot statistics layout.
+  // The legacy output_events cell already holds the unspecified reason.
+  struct alignas(64) MeOutputLimitShard {
+    std::array<std::array<std::atomic<uint64_t>, kUnspecifiedLimitReason>, kMeSlotCount> dcs{};
+  };
+  std::array<MeOutputLimitShard, kMaxWorkers> me_output_limits{};
 };
 
 
@@ -658,6 +916,32 @@ bool Statistics::ready() const noexcept {
   }
   return true;
 }
+std::optional<DnsReadiness> Statistics::dns_readiness(
+    std::optional<std::string_view> dc) const noexcept {
+  // Skip "other": an aggregate cannot establish readiness for an exact route.
+  std::size_t slot = 0;
+  if (dc) {
+    while (slot < kMeSlotCount - 1 && *dc != kMeLabels[slot]) ++slot;
+    if (slot == kMeSlotCount - 1) return std::nullopt;
+  }
+  DnsReadiness result;
+  result.workers = impl_->worker_count.load(std::memory_order_relaxed);
+  result.runtime_ready = result.workers != 0;
+  const auto now = monotonic_ns();
+  for (std::size_t i = 0; i < result.workers; ++i) {
+    const auto& g = impl_->gauges[i];
+    if (!g.ready.load(std::memory_order_relaxed)) result.runtime_ready = false;
+    const auto last = g.heartbeat_ns.load(std::memory_order_relaxed);
+    if (!last || (now > last && now - last > DnsReadiness::max_heartbeat_age_ms * 1'000'000)) {
+      ++result.stale_workers;
+    }
+    if (dc && !g.me_worker[slot].ready_connections.load(std::memory_order_relaxed)) {
+      ++result.workers_without_dc;
+    }
+  }
+  return result;
+}
+
 void Statistics::set_build_info(std::string version) {
   std::lock_guard<std::mutex> lock(impl_->build_mutex);
   impl_->build_version = std::move(version);
@@ -710,6 +994,11 @@ std::vector<Statistics::ServerTimingInfo> Statistics::server_timings() const {
   return impl_->server_timing_lister();
 }
 
+void Statistics::set_client_extra_fd_counter(std::function<uint64_t()> counter) {
+  const std::lock_guard lock{impl_->client_extra_fd_mutex};
+  impl_->client_extra_fd_counter = std::move(counter);
+}
+
 void Statistics::suspect_event(SuspectSignal signal) noexcept {
   const auto index = static_cast<size_t>(signal);
   if (index < kSuspectSignals) impl_->suspect_events[index].fetch_add(1, std::memory_order_relaxed);
@@ -738,12 +1027,22 @@ void Statistics::connection_accepted() noexcept {
   impl_->accepted.fetch_add(1, std::memory_order_relaxed);
   impl_->active.fetch_add(1, std::memory_order_relaxed);
 }
+void Statistics::connection_accepted(std::size_t worker) noexcept {
+  const std::size_t slot = worker % Impl::kMaxWorkers;
+  impl_->gauges[slot].accepted.fetch_add(1, std::memory_order_relaxed);
+  impl_->publish_slot(slot);
+}
 void Statistics::connection_closed() noexcept {
   uint64_t current = impl_->active.load(std::memory_order_relaxed);
   while (current > 0 &&
          !impl_->active.compare_exchange_weak(current, current - 1,
                                               std::memory_order_relaxed)) {
   }
+}
+void Statistics::connection_closed(std::size_t worker) noexcept {
+  const std::size_t slot = worker % Impl::kMaxWorkers;
+  impl_->gauges[slot].closed.fetch_add(1, std::memory_order_relaxed);
+  impl_->publish_slot(slot);
 }
 void Statistics::connection_rejected(RejectReason reason) noexcept {
   impl_->rejected.fetch_add(1, std::memory_order_relaxed);
@@ -753,6 +1052,12 @@ void Statistics::connection_rejected(RejectReason reason) noexcept {
 void Statistics::handshake(HandshakeResult result) noexcept {
   impl_->handshakes[handshake_index(result)].fetch_add(1,
                                                        std::memory_order_relaxed);
+}
+void Statistics::handshake(std::size_t worker, HandshakeResult result) noexcept {
+  const std::size_t slot = worker % Impl::kMaxWorkers;
+  impl_->gauges[slot].handshakes[handshake_index(result)].fetch_add(
+      1, std::memory_order_relaxed);
+  impl_->publish_slot(slot);
 }
 void Statistics::web_tls(WebTlsResult result) noexcept {
   const auto index = static_cast<size_t>(result);
@@ -764,11 +1069,24 @@ void Statistics::own_tls(WebTlsResult result) noexcept {
   if (index < kWebTlsResults) impl_->own_tls[index].fetch_add(1, std::memory_order_relaxed);
 }
 
+std::shared_ptr<UserMetrics> Statistics::find_user(
+    std::string_view name) const noexcept {
+  if (!UserStore::is_valid_name(name)) return nullptr;
+  std::shared_lock<std::shared_mutex> lock(impl_->users_mutex);
+  const auto existing = impl_->users.find(name);
+  return existing != impl_->users.end() ? existing->second : nullptr;
+}
+
 std::shared_ptr<UserMetrics> Statistics::user(std::string_view name) {
   // Do not let unvalidated caller input create attacker-chosen label series.
   if (!UserStore::is_valid_name(name)) return nullptr;
-  std::lock_guard<std::mutex> lock(impl_->users_mutex);
-  const auto existing = impl_->users.find(std::string(name));
+  {
+    std::shared_lock<std::shared_mutex> lock(impl_->users_mutex);
+    const auto existing = impl_->users.find(name);
+    if (existing != impl_->users.end()) return existing->second;
+  }
+  std::unique_lock<std::shared_mutex> lock(impl_->users_mutex);
+  const auto existing = impl_->users.find(name);
   if (existing != impl_->users.end()) return existing->second;
   if (impl_->users.size() >= impl_->max_users) return nullptr;
   auto metrics = std::make_shared<UserMetrics>();
@@ -777,16 +1095,26 @@ std::shared_ptr<UserMetrics> Statistics::user(std::string_view name) {
 }
 
 void Statistics::forget_user(std::string_view name) noexcept {
-  std::lock_guard<std::mutex> lock(impl_->users_mutex);
-  impl_->users.erase(std::string(name));
+  std::unique_lock<std::shared_mutex> lock(impl_->users_mutex);
+  if (const auto it = impl_->users.find(name); it != impl_->users.end()) {
+    impl_->users.erase(it);
+  }
 }
 
 void Statistics::set_active_unique_ips(uint64_t value) noexcept {
   impl_->unique_ips.store(value, std::memory_order_relaxed);
 }
 
+void Statistics::add_active_unique_ips(int64_t delta) noexcept {
+  add_clamped_u64(impl_->unique_ips, delta);
+}
+
 void Statistics::set_qualified_unique_ips(uint64_t value) noexcept {
   impl_->qualified_ips.store(value, std::memory_order_relaxed);
+}
+
+void Statistics::add_qualified_unique_ips(int64_t delta) noexcept {
+  add_clamped_u64(impl_->qualified_ips, delta);
 }
 
 void Statistics::set_unique_ip_min_bytes(uint64_t value) noexcept {
@@ -898,16 +1226,88 @@ void Statistics::set_shaping_class(size_t index, const ShapingClassSnapshot& val
 void Statistics::hello_throttled() noexcept {
   impl_->hello_throttled.fetch_add(1, std::memory_order_relaxed);
 }
+void Statistics::hello_throttled_scan() noexcept {
+  impl_->hello_throttled_scans.fetch_add(1, std::memory_order_relaxed);
+}
+void Statistics::hello_revoked(RevokedReason reason, std::string_view name, uint64_t revision,
+                               int64_t now_unix) noexcept {
+  const auto index = static_cast<size_t>(reason);
+  if (index >= kRevokedReasons) return;
+  impl_->hello_revoked[index].fetch_add(1, std::memory_order_relaxed);
+  try {
+    std::lock_guard<std::mutex> lock(impl_->revoked_mutex);
+    auto& map = impl_->revoked_attempts;
+    Impl::RevokedKey key{std::string(name), revision, reason};
+    auto found = map.find(key);
+    if (found == map.end()) {
+      if (map.size() >= kMaxRevokedAttempts) {
+        // Full: forget the secret seen least recently.
+        auto oldest = map.begin();
+        for (auto it = map.begin(); it != map.end(); ++it) {
+          if (it->second.last_at < oldest->second.last_at) oldest = it;
+        }
+        map.erase(oldest);
+      }
+      found = map.emplace(std::move(key), Impl::RevokedCount{}).first;
+    }
+    ++found->second.attempts;
+    found->second.last_at = now_unix;
+  } catch (...) {
+    // The counter above is what monitoring reads; the list is best effort.
+  }
+}
+std::vector<RevokedAttempts> Statistics::revoked_attempts() const {
+  std::vector<RevokedAttempts> out;
+  {
+    std::lock_guard<std::mutex> lock(impl_->revoked_mutex);
+    out.reserve(impl_->revoked_attempts.size());
+    for (const auto& [key, count] : impl_->revoked_attempts) {
+      out.push_back(RevokedAttempts{key.name, key.reason, key.revision, count.attempts,
+                                    count.last_at});
+    }
+  }
+  std::stable_sort(out.begin(), out.end(), [](const RevokedAttempts& a, const RevokedAttempts& b) {
+    return a.last_at > b.last_at;
+  });
+  return out;
+}
 void Statistics::hello_hmac_attempts(uint64_t count) noexcept {
   if (count != 0) impl_->hello_hmac_attempts.fetch_add(count, std::memory_order_relaxed);
+}
+void Statistics::hello_hmac_attempts(std::size_t worker, uint64_t count) noexcept {
+  if (count == 0) return;
+  const std::size_t slot = worker % Impl::kMaxWorkers;
+  impl_->gauges[slot].hello_hmac_attempts.fetch_add(count, std::memory_order_relaxed);
+  impl_->publish_slot(slot);
 }
 void Statistics::replay_cache_evicted() noexcept {
   impl_->replay_evicted.fetch_add(1, std::memory_order_relaxed);
 }
 
 void Statistics::relay_closed(RelayCloseReason reason) noexcept {
+  if (reason == RelayCloseReason::me_lost) {
+    relay_closed_me_lost(0, MeLostCause::other_retirement);
+    return;
+  }
   const auto index = static_cast<std::size_t>(reason);
   if (index < kRelayCloseReasons) impl_->relay_closes[index].fetch_add(1, std::memory_order_relaxed);
+}
+void Statistics::relay_closed(std::size_t worker, RelayCloseReason reason) noexcept {
+  if (reason == RelayCloseReason::me_lost) {
+    relay_closed_me_lost(0, MeLostCause::other_retirement);
+    return;
+  }
+  const auto index = static_cast<std::size_t>(reason);
+  if (index >= kRelayCloseReasons) return;
+  const std::size_t slot = worker % Impl::kMaxWorkers;
+  impl_->gauges[slot].relay_closes[index].fetch_add(1, std::memory_order_relaxed);
+  impl_->publish_slot(slot);
+}
+
+void Statistics::relay_closed_me_lost(int dc, MeLostCause cause) noexcept {
+  auto index = static_cast<std::size_t>(cause);
+  if (index >= kMeLostCauses) index = static_cast<std::size_t>(MeLostCause::other_retirement);
+  impl_->relay_me_lost[me_slot(dc)][index].fetch_add(1, std::memory_order_relaxed);
 }
 
 void Statistics::add_backpressure(Direction direction) noexcept {
@@ -974,6 +1374,25 @@ void Statistics::set_worker_diagnostics(std::size_t worker,
                                   std::memory_order_relaxed);
 }
 
+void Statistics::set_reactor_counters(std::size_t worker, const ReactorCounters& loop) noexcept {
+  auto& g = impl_->gauges[worker % impl_->worker_count.load(std::memory_order_relaxed)];
+  g.epoll_wait.store(loop.epoll_wait, std::memory_order_relaxed);
+  g.epoll_zero_timeout.store(loop.epoll_zero_timeout, std::memory_order_relaxed);
+  g.epoll_no_progress.store(loop.epoll_no_progress, std::memory_order_relaxed);
+  g.epoll_ctl_errors.store(loop.epoll_ctl_errors, std::memory_order_relaxed);
+  g.rate_resume_scanned.store(loop.rate_resume_scanned, std::memory_order_relaxed);
+  g.rate_paused_clients.store(loop.rate_paused_clients, std::memory_order_relaxed);
+}
+
+void Statistics::quota_checkpoint_failed() noexcept {
+  impl_->quota_checkpoint_failures.fetch_add(1, std::memory_order_relaxed);
+}
+
+void Statistics::set_metadata_failures(uint64_t refresh, uint64_t ipv6) noexcept {
+  impl_->metadata_refresh_failures.store(refresh, std::memory_order_relaxed);
+  impl_->metadata_ipv6_failures.store(ipv6, std::memory_order_relaxed);
+}
+
 void Statistics::set_worker_heartbeat(std::size_t worker) noexcept {
   set_worker_heartbeat_at(worker, monotonic_ns());
 }
@@ -1023,6 +1442,11 @@ void Statistics::me_reconnect(int dc) noexcept {
   impl_->gauges[0].me[me_slot(dc)].reconnects.fetch_add(
       1, std::memory_order_relaxed);
 }
+void Statistics::me_event(int dc, MeEvent event, uint64_t amount) noexcept {
+  const auto index = static_cast<std::size_t>(event);
+  if (index < kMeEventCount)
+    impl_->gauges[0].me[me_slot(dc)].events[index].fetch_add(amount, std::memory_order_relaxed);
+}
 void Statistics::me_request(int dc, MeResult result) noexcept {
   me_request(0, dc, result);
 }
@@ -1069,6 +1493,53 @@ void Statistics::me_answer(std::size_t worker, int dc,
       slot.ans_dropped_other.fetch_add(1, std::memory_order_relaxed);
       break;
   }
+  impl_->publish_slot(shard);
+}
+void Statistics::me_answer_dropped(std::size_t worker, int dc, MeAnswerResult result,
+                                   uint64_t bytes) noexcept {
+  auto& slot = impl_->gauges[worker % Impl::kMaxWorkers].me[me_slot(dc)];
+  if (result == MeAnswerResult::dropped_unknown) {
+    slot.ans_dropped_unknown_bytes.fetch_add(bytes, std::memory_order_relaxed);
+  } else if (result == MeAnswerResult::dropped_other) {
+    slot.ans_dropped_other_bytes.fetch_add(bytes, std::memory_order_relaxed);
+  }
+  me_answer(worker, dc, result);
+}
+void Statistics::me_output(std::size_t worker, int dc, MeOutputEvent event) noexcept {
+  const auto index = static_cast<std::size_t>(event);
+  if (index >= kMeOutputEvents) return;
+  const auto shard = worker % Impl::kMaxWorkers;
+  auto& slot = impl_->gauges[shard].me[me_slot(dc)];
+  slot.output_events[index].fetch_add(1, std::memory_order_relaxed);
+  impl_->publish_slot(shard);
+}
+void Statistics::me_output_limit_rejected(std::size_t worker, int dc,
+                                          MeOutputLimitReason reason) noexcept {
+  const auto index = static_cast<std::size_t>(reason);
+  if (index >= kUnspecifiedLimitReason) {
+    if (index == kUnspecifiedLimitReason) me_output(worker, dc, kLimitRejectedEvent);
+    return;
+  }
+  const auto shard = worker % Impl::kMaxWorkers;
+  impl_->me_output_limits[shard].dcs[me_slot(dc)][index].fetch_add(1, std::memory_order_relaxed);
+  impl_->publish_slot(shard);
+}
+void Statistics::me_output_extension(std::size_t worker, int dc,
+                                     MeOutputExtensionEvent event) noexcept {
+  const auto index = static_cast<std::size_t>(event);
+  if (index >= kMeOutputExtensionEvents) return;
+  const auto shard = worker % Impl::kMaxWorkers;
+  auto& slot = impl_->gauges[shard].me[me_slot(dc)];
+  slot.output_extension_events[index].fetch_add(1, std::memory_order_relaxed);
+  impl_->publish_slot(shard);
+}
+void Statistics::me_first_reply(std::size_t worker, int dc, MeFirstReplyEvent event,
+                                uint64_t count) noexcept {
+  const auto index = static_cast<std::size_t>(event);
+  if (dc >= 0 || index >= kMeFirstReplyEvents || count == 0) return;
+  const std::size_t shard = worker % Impl::kMaxWorkers;
+  auto& slot = impl_->gauges[shard].me[me_slot(dc)];
+  slot.first_reply_events[index].fetch_add(count, std::memory_order_relaxed);
   impl_->publish_slot(shard);
 }
 void Statistics::me_control(int dc, uint64_t close_conn, uint64_t close_ext,
@@ -1142,8 +1613,11 @@ void Statistics::me_last_answer_age(std::size_t worker, int dc,
   const std::size_t count =
       impl_->worker_count.load(std::memory_order_relaxed);
   auto& slot = impl_->gauges[worker % count].me[me_slot(dc)];
-  slot.last_ans_age.store(age_seconds, std::memory_order_relaxed);
-  slot.ans_seen.store(true, std::memory_order_relaxed);
+  const uint64_t encoded =
+      age_seconds == std::numeric_limits<uint64_t>::max()
+          ? std::numeric_limits<uint64_t>::max()
+          : age_seconds + 1;
+  slot.last_ans_encoded.store(encoded, std::memory_order_relaxed);
 }
 void Statistics::me_last_answer_clear(int dc) noexcept {
   me_last_answer_clear(0, dc);
@@ -1152,22 +1626,19 @@ void Statistics::me_last_answer_clear(std::size_t worker, int dc) noexcept {
   const std::size_t count =
       impl_->worker_count.load(std::memory_order_relaxed);
   auto& slot = impl_->gauges[worker % count].me[me_slot(dc)];
-  // Order matters for a concurrent reader: drop the age first, then the flag,
-  // so a snapshot can never pair "seen" with a stale age. The other order can
-  // only produce "not seen", which is the value we are publishing anyway.
-  slot.last_ans_age.store(0, std::memory_order_relaxed);
-  slot.ans_seen.store(false, std::memory_order_relaxed);
+  slot.last_ans_encoded.store(0, std::memory_order_relaxed);
 }
 void Statistics::me_pool(int dc, uint64_t connections, uint64_t ready) noexcept {
   me_pool(0, dc, connections, ready);
 }
 void Statistics::me_pool(std::size_t worker, int dc, uint64_t connections,
-                         uint64_t ready) noexcept {
+                         uint64_t ready, uint64_t waiting) noexcept {
   const std::size_t count =
       impl_->worker_count.load(std::memory_order_relaxed);
   auto& slot = impl_->gauges[worker % count].me[me_slot(dc)];
   slot.pool_connections.store(connections, std::memory_order_relaxed);
   slot.pool_ready.store(ready, std::memory_order_relaxed);
+  slot.waiting_clients.store(waiting, std::memory_order_relaxed);
 }
 void Statistics::me_worker(std::size_t worker, int dc,
                            const MeWorkerSnapshot& values) noexcept {
@@ -1213,7 +1684,12 @@ void Statistics::me_writer_slot(int dc, bool acquired) noexcept {
   if (acquired) {
     slots.fetch_add(1, std::memory_order_relaxed);
   } else {
-    slots.fetch_sub(1, std::memory_order_relaxed);
+    uint64_t current = slots.load(std::memory_order_relaxed);
+    while (current > 0 &&
+           !slots.compare_exchange_weak(current, current - 1,
+                                        std::memory_order_relaxed,
+                                        std::memory_order_relaxed)) {
+    }
   }
 }
 void Statistics::me_writer_cap_refused(int dc) noexcept {
@@ -1243,6 +1719,12 @@ void Statistics::me_ping_rtt(std::size_t worker, int dc, uint64_t rtt_us) noexce
   slot.ping_rtt_us.store(rtt_us, std::memory_order_relaxed);
   slot.ping_rtt_valid.store(true, std::memory_order_relaxed);
 }
+void Statistics::clear_me_ping_rtt(std::size_t worker, int dc) noexcept {
+  const std::size_t count =
+      impl_->worker_count.load(std::memory_order_relaxed);
+  auto& slot = impl_->gauges[worker % count].me[me_slot(dc)];
+  slot.ping_rtt_valid.store(false, std::memory_order_relaxed);
+}
 void Statistics::me_ping_stall(int dc) noexcept {
   impl_->gauges[0].me[me_slot(dc)].ping_stall.fetch_add(1, std::memory_order_relaxed);
 }
@@ -1260,8 +1742,8 @@ void Statistics::me_pending_buffer_bytes(std::size_t worker,
       bytes, std::memory_order_relaxed);
 }
 
-StatisticsSnapshot Statistics::snapshot() const {
-  StatisticsSnapshot out;
+Statistics::BasicSnapshot Statistics::basic_snapshot() const {
+  BasicSnapshot out;
   {
     std::lock_guard<std::mutex> lock(impl_->build_mutex);
     out.build_version = impl_->build_version;
@@ -1271,19 +1753,214 @@ StatisticsSnapshot Statistics::snapshot() const {
           std::chrono::steady_clock::now() - impl_->started_at)
           .count());
   out.ready = ready();
+  return out;
+}
+
+UserMetricsSnapshot Statistics::user_snapshot(
+    std::string_view name) const noexcept {
+  const auto metrics = find_user(name);
+  return metrics ? capture_user_metrics(*metrics) : UserMetricsSnapshot{};
+}
+
+std::map<std::string, std::pair<uint64_t, int64_t>>
+Statistics::quota_snapshot() const {
+  std::map<std::string, std::pair<uint64_t, int64_t>> out;
+  std::shared_lock<std::shared_mutex> lock(impl_->users_mutex);
+  for (const auto& [name, metrics] : impl_->users) {
+    out.emplace(name, metrics->quota_state());
+  }
+  return out;
+}
+
+Statistics::MeSnapshot Statistics::me_snapshot() const {
+  MeSnapshot out;
   const std::size_t workers =
       impl_->worker_count.load(std::memory_order_relaxed);
-  // Cumulative request/answer shards are swept once per snapshot up to the
-  // monotonic high-water bound of touched/addressable slots, not the full
-  // fixed capacity. The single acquire load pairs with the release raises in
-  // publish_slot()/configure_workers(), so slots covered by the observed bound
-  // are visible to the relaxed loads below.
   const std::size_t cumulative_slots = std::min(
       impl_->shard_high_water.slots.load(std::memory_order_acquire),
       Impl::kMaxWorkers);
+  for (std::size_t worker = 0; worker < workers; ++worker) {
+    out.me_pending_buffer_bytes +=
+        impl_->gauges[worker].me_pending_bytes.load(std::memory_order_relaxed);
+  }
+  for (size_t i = 0; i < kMeSlotCount; ++i) {
+    MeDcSnapshot entry;
+    for (std::size_t cause = 0; cause < kMeLostCauses; ++cause) {
+      entry.relay_closes_by_cause[cause] =
+          impl_->relay_me_lost[i][cause].load(std::memory_order_relaxed);
+    }
+    bool answer_seen = false;
+    uint64_t min_answer_age = 0;
+    uint64_t rtt_sum = 0;
+    uint64_t rtt_samples = 0;
+    for (std::size_t worker = 0; worker < workers; ++worker) {
+      const auto& slot = impl_->gauges[worker].me[i];
+      const bool slot_connected = slot.connected.load(std::memory_order_relaxed);
+      entry.connected = entry.connected || slot_connected;
+      if (slot_connected) ++entry.reactors_connected;
+      entry.connections +=
+          slot.pool_connections.load(std::memory_order_relaxed);
+      entry.ready_connections +=
+          slot.pool_ready.load(std::memory_order_relaxed);
+      entry.pool_target += slot.pool_target.load(std::memory_order_relaxed);
+      entry.bound_clients += slot.bound_clients.load(std::memory_order_relaxed);
+      entry.waiting_clients += slot.waiting_clients.load(std::memory_order_relaxed);
+      if (worker == 0) {
+        for (size_t j = 0; j < kMeEventCount; ++j)
+          entry.events[j] = slot.events[j].load(std::memory_order_relaxed);
+      }
+      entry.scale_up_total += slot.scale_up.load(std::memory_order_relaxed);
+      entry.scale_down_total += slot.scale_down.load(std::memory_order_relaxed);
+      entry.creation_failures_total +=
+          slot.creation_failures.load(std::memory_order_relaxed);
+      entry.writer_slots += slot.writer_slots.load(std::memory_order_relaxed);
+      entry.writer_cap_refusals_total +=
+          slot.writer_cap_refusals.load(std::memory_order_relaxed);
+      entry.family_fallbacks_total +=
+          slot.family_fallbacks.load(std::memory_order_relaxed);
+      if (slot.ping_rtt_valid.load(std::memory_order_relaxed) &&
+          slot.pool_ready.load(std::memory_order_relaxed) != 0) {
+        rtt_sum += slot.ping_rtt_us.load(std::memory_order_relaxed);
+        ++rtt_samples;
+      }
+      entry.pings_sent_total +=
+          slot.ping_sent.load(std::memory_order_relaxed);
+      entry.pongs_received_total +=
+          slot.ping_pong.load(std::memory_order_relaxed);
+      entry.ping_timeouts_total +=
+          slot.ping_timeout.load(std::memory_order_relaxed);
+      entry.ping_stalls_total +=
+          slot.ping_stall.load(std::memory_order_relaxed);
+      entry.reconnects_total +=
+          slot.reconnects.load(std::memory_order_relaxed);
+      entry.ready_queue_depth +=
+          slot.ready_depth.load(std::memory_order_relaxed);
+      entry.ready_queue_clients +=
+          slot.ready_clients.load(std::memory_order_relaxed);
+      entry.frames_queued_bytes +=
+          slot.frames_bytes.load(std::memory_order_relaxed);
+      entry.out_queued_bytes +=
+          slot.out_bytes.load(std::memory_order_relaxed);
+      const uint64_t encoded_age =
+          slot.last_ans_encoded.load(std::memory_order_relaxed);
+      if (encoded_age != 0) {
+        const uint64_t age = encoded_age - 1;
+        if (!answer_seen || age < min_answer_age) min_answer_age = age;
+        answer_seen = true;
+      }
+      entry.control_close_conn +=
+          slot.control_close_conn.load(std::memory_order_relaxed);
+      entry.control_close_ext +=
+          slot.control_close_ext.load(std::memory_order_relaxed);
+      entry.control_unknown +=
+          slot.control_unknown.load(std::memory_order_relaxed);
+      entry.control_malformed +=
+          slot.control_malformed.load(std::memory_order_relaxed);
+      entry.rx_bytes_total +=
+          slot.rx_bytes.load(std::memory_order_relaxed);
+      entry.tx_bytes_total +=
+          slot.tx_bytes.load(std::memory_order_relaxed);
+      entry.direct_active +=
+          slot.direct_active.load(std::memory_order_relaxed);
+      entry.direct_accepted_total +=
+          slot.direct_accepted.load(std::memory_order_relaxed);
+      entry.direct_connect_fail_total +=
+          slot.direct_fail.load(std::memory_order_relaxed);
+      entry.direct_rx_bytes_total +=
+          slot.direct_rx.load(std::memory_order_relaxed);
+      entry.direct_tx_bytes_total +=
+          slot.direct_tx.load(std::memory_order_relaxed);
+      entry.direct_budget_pauses_total +=
+          slot.direct_budget_pauses.load(std::memory_order_relaxed);
+    }
+    for (std::size_t worker = 0; worker < cumulative_slots; ++worker) {
+      const auto& cumulative = impl_->gauges[worker].me[i];
+      entry.requests_success +=
+          cumulative.requests_success.load(std::memory_order_relaxed);
+      entry.requests_failure +=
+          cumulative.requests_failure.load(std::memory_order_relaxed);
+      entry.requests_timeout +=
+          cumulative.requests_timeout.load(std::memory_order_relaxed);
+      entry.proxy_ans_received_total +=
+          cumulative.ans_received.load(std::memory_order_relaxed);
+      entry.proxy_ans_delivered_total +=
+          cumulative.ans_delivered.load(std::memory_order_relaxed);
+      entry.proxy_ans_dropped_unknown_total +=
+          cumulative.ans_dropped_unknown.load(std::memory_order_relaxed);
+      entry.proxy_ans_dropped_other_total +=
+          cumulative.ans_dropped_other.load(std::memory_order_relaxed);
+      entry.proxy_ans_dropped_unknown_bytes +=
+          cumulative.ans_dropped_unknown_bytes.load(std::memory_order_relaxed);
+      entry.proxy_ans_dropped_other_bytes +=
+          cumulative.ans_dropped_other_bytes.load(std::memory_order_relaxed);
+      for (std::size_t event = 0; event < kMeOutputEvents; ++event) {
+        entry.output_events[event] +=
+            cumulative.output_events[event].load(std::memory_order_relaxed);
+      }
+      const auto& limits = impl_->me_output_limits[worker].dcs[i];
+      for (std::size_t reason = 0; reason < limits.size(); ++reason) {
+        entry.output_limit_reasons[reason] += limits[reason].load(std::memory_order_relaxed);
+      }
+      for (std::size_t event = 0; event < kMeOutputExtensionEvents; ++event) {
+        entry.output_extension_events[event] +=
+            cumulative.output_extension_events[event].load(std::memory_order_relaxed);
+      }
+      for (std::size_t event = 0; event < kMeFirstReplyEvents; ++event) {
+        entry.first_reply_events[event] +=
+            cumulative.first_reply_events[event].load(std::memory_order_relaxed);
+      }
+    }
+    // Both metric families use these same atomic samples, so concurrent writes
+    // cannot make the legacy total disagree with the reason breakdown.
+    auto& limit_total = entry.output_events[static_cast<std::size_t>(kLimitRejectedEvent)];
+    entry.output_limit_reasons[kUnspecifiedLimitReason] = limit_total;
+    limit_total = std::accumulate(entry.output_limit_reasons.begin(), entry.output_limit_reasons.end(),
+                                  uint64_t{0});
+    entry.ping_rtt_valid = rtt_samples != 0;
+    entry.ping_rtt_us = rtt_samples == 0 ? 0 : rtt_sum / rtt_samples;
+    entry.proxy_ans_seen = answer_seen;
+    entry.last_proxy_ans_age_seconds = answer_seen ? min_answer_age : 0;
+    out.me_dcs.emplace(kMeLabels[i], entry);
+  }
+  return out;
+}
+
+StatisticsSnapshot Statistics::status_snapshot() const {
+  StatisticsSnapshot out;
+  const BasicSnapshot basic = basic_snapshot();
+  out.build_version = basic.build_version;
+  out.uptime_seconds = basic.uptime_seconds;
+  out.ready = basic.ready;
+  const std::size_t workers =
+      impl_->worker_count.load(std::memory_order_relaxed);
+  const std::size_t cumulative_slots = std::min(
+      impl_->shard_high_water.slots.load(std::memory_order_acquire),
+      Impl::kMaxWorkers);
+  uint64_t worker_accepted = 0;
+  uint64_t worker_closed = 0;
+  uint64_t worker_hello_hmac_attempts = 0;
+  std::array<uint64_t, kHandshakeResultCount> worker_handshakes{};
+  std::array<uint64_t, kRelayCloseReasons> worker_relay_closes{};
+  for (std::size_t slot = 0; slot < cumulative_slots; ++slot) {
+    const auto& gauges = impl_->gauges[slot];
+    worker_accepted += gauges.accepted.load(std::memory_order_relaxed);
+    worker_closed += gauges.closed.load(std::memory_order_relaxed);
+    worker_hello_hmac_attempts +=
+        gauges.hello_hmac_attempts.load(std::memory_order_relaxed);
+    for (size_t i = 0; i < kHandshakeResultCount; ++i) {
+      worker_handshakes[i] +=
+          gauges.handshakes[i].load(std::memory_order_relaxed);
+    }
+    for (size_t i = 0; i < kRelayCloseReasons; ++i) {
+      worker_relay_closes[i] +=
+          gauges.relay_closes[i].load(std::memory_order_relaxed);
+    }
+  }
   out.connections_accepted_total =
-      impl_->accepted.load(std::memory_order_relaxed);
-  out.connections_active = impl_->active.load(std::memory_order_relaxed);
+      impl_->accepted.load(std::memory_order_relaxed) + worker_accepted;
+  out.connections_active =
+      impl_->active.load(std::memory_order_relaxed) +
+      (worker_accepted > worker_closed ? worker_accepted - worker_closed : 0);
   out.active_unique_ips = impl_->unique_ips.load(std::memory_order_relaxed);
   out.qualified_unique_ips = impl_->qualified_ips.load(std::memory_order_relaxed);
   out.unique_ip_min_bytes =
@@ -1296,7 +1973,9 @@ StatisticsSnapshot Statistics::snapshot() const {
     if (value != 0) out.rejected_by_reason[kRejectLabels[i]] = value;
   }
   for (size_t i = 0; i < kHandshakeResultCount; ++i) {
-    const uint64_t value = impl_->handshakes[i].load(std::memory_order_relaxed);
+    const uint64_t value =
+        impl_->handshakes[i].load(std::memory_order_relaxed) +
+        worker_handshakes[i];
     if (value != 0) out.handshakes_by_result[kHandshakeLabels[i]] = value;
   }
   for (size_t i = 0; i < kWebTlsResults; ++i) {
@@ -1328,36 +2007,11 @@ StatisticsSnapshot Statistics::snapshot() const {
   out.server_hello_auto_delay_us_total = impl_->auto_delay_us.load(std::memory_order_relaxed);
   out.hello_paced_total = impl_->hello_paced.load(std::memory_order_relaxed);
   out.hello_paced_dropped_total = impl_->hello_paced_dropped.load(std::memory_order_relaxed);
-  {
-    std::lock_guard<std::mutex> lock(impl_->users_mutex);
-    for (const auto& [name, metrics] : impl_->users) {
-      UserMetricsSnapshot entry;
-      entry.active_connections = metrics->active_connections();
-      entry.unique_ips_active = metrics->active_unique_ips();
-      entry.unique_ips_qualified = metrics->qualified_unique_ips();
-      entry.devices = metrics->devices();
-      entry.devices_connected = metrics->devices_connected();
-      entry.payload_c2s_bytes = metrics->payload_c2s_bytes();
-      entry.payload_s2c_bytes = metrics->payload_s2c_bytes();
-      entry.quota_used_bytes = metrics->quota_used_bytes();
-      entry.quota_reset_at = metrics->quota_reset_at();
-      entry.rate_active_connections =
-          std::max<int64_t>(metrics->active_rate_connections(), 0);
-      using RateClass = UserMetrics::RateClass;
-      entry.rate_heavy_connections = {
-          std::max<int64_t>(metrics->heavy_connections(RateClass::up), 0),
-          std::max<int64_t>(metrics->heavy_connections(RateClass::down), 0)};
-      entry.rate_share_bytes_per_sec = {metrics->rate_share(Direction::client_to_server),
-                                        metrics->rate_share(Direction::server_to_client)};
-      out.users.emplace(name, entry);
-    }
-  }
   for (size_t i = 0; i < kBufferStateCount; ++i) out.buffer_bytes[i] = 0;
   uint64_t buffer_budget_used = 0;
   uint64_t handshakes_pending = 0;
   uint64_t client_pool_objects = 0;
   uint64_t replay_entries = 0;
-  uint64_t me_pending_bytes = 0;
   out.workers.resize(workers);
   const uint64_t now_ns = monotonic_ns();
   for (std::size_t worker = 0; worker < workers; ++worker) {
@@ -1368,25 +2022,29 @@ StatisticsSnapshot Statistics::snapshot() const {
     const uint64_t worker_budget_used =
         gauges.buffer_budget_used.load(std::memory_order_relaxed);
     buffer_budget_used += worker_budget_used;
-    const uint64_t worker_handshakes =
+    const uint64_t worker_handshakes_pending =
         gauges.handshakes_pending.load(std::memory_order_relaxed);
-    handshakes_pending += worker_handshakes;
+    handshakes_pending += worker_handshakes_pending;
     client_pool_objects +=
         gauges.client_pool_objects.load(std::memory_order_relaxed);
     // The replay cache is shared by every reactor, so all workers publish the
     // same size: take the maximum instead of summing N copies.
     replay_entries = std::max(
         replay_entries, gauges.replay_cache.load(std::memory_order_relaxed));
-    me_pending_bytes +=
-        gauges.me_pending_bytes.load(std::memory_order_relaxed);
 
     WorkerSnapshot& worker_out = out.workers[worker];
+    worker_out.loop.epoll_wait = gauges.epoll_wait.load(std::memory_order_relaxed);
+    worker_out.loop.epoll_zero_timeout = gauges.epoll_zero_timeout.load(std::memory_order_relaxed);
+    worker_out.loop.epoll_no_progress = gauges.epoll_no_progress.load(std::memory_order_relaxed);
+    worker_out.loop.epoll_ctl_errors = gauges.epoll_ctl_errors.load(std::memory_order_relaxed);
+    worker_out.loop.rate_resume_scanned = gauges.rate_resume_scanned.load(std::memory_order_relaxed);
+    worker_out.loop.rate_paused_clients = gauges.rate_paused_clients.load(std::memory_order_relaxed);
     worker_out.budget_used_bytes = worker_budget_used;
     worker_out.budget_limit_bytes =
         gauges.budget_limit_bytes.load(std::memory_order_relaxed);
     worker_out.active_clients =
         gauges.active_clients.load(std::memory_order_relaxed);
-    worker_out.handshakes_pending = worker_handshakes;
+    worker_out.handshakes_pending = worker_handshakes_pending;
     const uint64_t heartbeat_ns =
         gauges.heartbeat_ns.load(std::memory_order_relaxed);
     if (heartbeat_ns != 0) {
@@ -1433,7 +2091,9 @@ StatisticsSnapshot Statistics::snapshot() const {
   out.backpressure_s2c_total =
       impl_->backpressure_s2c.load(std::memory_order_relaxed);
   for (std::size_t index = 0; index < kRelayCloseReasons; ++index) {
-    out.relay_closes_total[index] = impl_->relay_closes[index].load(std::memory_order_relaxed);
+    out.relay_closes_total[index] =
+        impl_->relay_closes[index].load(std::memory_order_relaxed) +
+        worker_relay_closes[index];
   }
   for (size_t index = 0; index < kSuspectSignals; ++index) {
     out.suspect_events_total[index] = impl_->suspect_events[index].load(std::memory_order_relaxed);
@@ -1449,9 +2109,14 @@ StatisticsSnapshot Statistics::snapshot() const {
   out.replay_cache_entries = replay_entries;
   out.replay_cache_evicted_total = impl_->replay_evicted.load(std::memory_order_relaxed);
   out.hello_throttled_total = impl_->hello_throttled.load(std::memory_order_relaxed);
-  out.hello_hmac_attempts_total = impl_->hello_hmac_attempts.load(std::memory_order_relaxed);
+  out.hello_throttled_scans_total = impl_->hello_throttled_scans.load(std::memory_order_relaxed);
+  for (size_t i = 0; i < kRevokedReasons; ++i) {
+    out.hello_revoked_total[i] = impl_->hello_revoked[i].load(std::memory_order_relaxed);
+  }
+  out.hello_hmac_attempts_total =
+      impl_->hello_hmac_attempts.load(std::memory_order_relaxed) +
+      worker_hello_hmac_attempts;
   out.api_requests_total = impl_->api_total.load(std::memory_order_relaxed);
-  out.me_pending_buffer_bytes = me_pending_bytes;
   out.buffer_budget_used = buffer_budget_used;
   out.handshakes_pending = handshakes_pending;
   out.client_pool_objects = client_pool_objects;
@@ -1462,118 +2127,27 @@ StatisticsSnapshot Statistics::snapshot() const {
   if (impl_->ip_history) out.unique_ip_history = impl_->ip_history->snapshot();
   out.ip_history_observation_failures =
       impl_->ip_history_failures.load(std::memory_order_relaxed);
-  for (size_t i = 0; i < kMeSlotCount; ++i) {
-    MeDcSnapshot entry;
-    bool answer_seen = false;
-    uint64_t min_answer_age = 0;
-    uint64_t rtt_sum = 0;
-    uint64_t rtt_samples = 0;
-    for (std::size_t worker = 0; worker < workers; ++worker) {
-      const auto& slot = impl_->gauges[worker].me[i];
-      // One ME pool per reactor: pool sizes and ready members add up, while
-      // the reactor count is the number of slots that currently have a ready
-      // connection (the honest multi-reactor topology gauge).
-      const bool slot_connected = slot.connected.load(std::memory_order_relaxed);
-      entry.connected = entry.connected || slot_connected;
-      if (slot_connected) ++entry.reactors_connected;
-      entry.connections +=
-          slot.pool_connections.load(std::memory_order_relaxed);
-      entry.ready_connections +=
-          slot.pool_ready.load(std::memory_order_relaxed);
-      entry.pool_target += slot.pool_target.load(std::memory_order_relaxed);
-      entry.bound_clients += slot.bound_clients.load(std::memory_order_relaxed);
-      entry.scale_up_total += slot.scale_up.load(std::memory_order_relaxed);
-      entry.scale_down_total += slot.scale_down.load(std::memory_order_relaxed);
-      entry.creation_failures_total += slot.creation_failures.load(std::memory_order_relaxed);
-      entry.writer_slots += slot.writer_slots.load(std::memory_order_relaxed);
-      entry.writer_cap_refusals_total +=
-          slot.writer_cap_refusals.load(std::memory_order_relaxed);
-      entry.family_fallbacks_total +=
-          slot.family_fallbacks.load(std::memory_order_relaxed);
-      // Only reactors whose pool currently has a ready member contribute to
-      // the DC RTT mean: an emptied pool keeps its last value for diagnostics
-      // but must not dilute the aggregate.
-      if (slot.ping_rtt_valid.load(std::memory_order_relaxed) &&
-          slot.pool_ready.load(std::memory_order_relaxed) != 0) {
-        rtt_sum += slot.ping_rtt_us.load(std::memory_order_relaxed);
-        ++rtt_samples;
-      }
-      entry.pings_sent_total +=
-          slot.ping_sent.load(std::memory_order_relaxed);
-      entry.pongs_received_total +=
-          slot.ping_pong.load(std::memory_order_relaxed);
-      entry.ping_timeouts_total +=
-          slot.ping_timeout.load(std::memory_order_relaxed);
-      entry.ping_stalls_total +=
-          slot.ping_stall.load(std::memory_order_relaxed);
-      entry.reconnects_total +=
-          slot.reconnects.load(std::memory_order_relaxed);
-      entry.ready_queue_depth +=
-          slot.ready_depth.load(std::memory_order_relaxed);
-      entry.ready_queue_clients +=
-          slot.ready_clients.load(std::memory_order_relaxed);
-      entry.frames_queued_bytes +=
-          slot.frames_bytes.load(std::memory_order_relaxed);
-      entry.out_queued_bytes +=
-          slot.out_bytes.load(std::memory_order_relaxed);
-      if (slot.ans_seen.load(std::memory_order_relaxed)) {
-        const uint64_t age =
-            slot.last_ans_age.load(std::memory_order_relaxed);
-        if (!answer_seen || age < min_answer_age) min_answer_age = age;
-        answer_seen = true;
-      }
-      entry.control_close_conn +=
-          slot.control_close_conn.load(std::memory_order_relaxed);
-      entry.control_close_ext +=
-          slot.control_close_ext.load(std::memory_order_relaxed);
-      entry.control_unknown +=
-          slot.control_unknown.load(std::memory_order_relaxed);
-      entry.control_malformed +=
-          slot.control_malformed.load(std::memory_order_relaxed);
-      entry.rx_bytes_total +=
-          slot.rx_bytes.load(std::memory_order_relaxed);
-      entry.tx_bytes_total +=
-          slot.tx_bytes.load(std::memory_order_relaxed);
-      entry.direct_active +=
-          slot.direct_active.load(std::memory_order_relaxed);
-      entry.direct_accepted_total +=
-          slot.direct_accepted.load(std::memory_order_relaxed);
-      entry.direct_connect_fail_total +=
-          slot.direct_fail.load(std::memory_order_relaxed);
-      entry.direct_rx_bytes_total +=
-          slot.direct_rx.load(std::memory_order_relaxed);
-      entry.direct_tx_bytes_total +=
-          slot.direct_tx.load(std::memory_order_relaxed);
-      entry.direct_budget_pauses_total +=
-          slot.direct_budget_pauses.load(std::memory_order_relaxed);
+  out.quota_checkpoint_failures = impl_->quota_checkpoint_failures.load(std::memory_order_relaxed);
+  out.metadata_refresh_failures = impl_->metadata_refresh_failures.load(std::memory_order_relaxed);
+  out.metadata_ipv6_failures = impl_->metadata_ipv6_failures.load(std::memory_order_relaxed);
+  MeSnapshot me = me_snapshot();
+  out.me_pending_buffer_bytes = me.me_pending_buffer_bytes;
+  out.me_dcs = std::move(me.me_dcs);
+  // Both Prometheus views use the same samples even when closes race the scrape.
+  auto& me_lost = out.relay_closes_total[static_cast<std::size_t>(RelayCloseReason::me_lost)];
+  for (const auto& [dc, counters] : out.me_dcs) {
+    for (const auto count : counters.relay_closes_by_cause) me_lost += count;
+  }
+  return out;
+}
+
+StatisticsSnapshot Statistics::snapshot() const {
+  StatisticsSnapshot out = status_snapshot();
+  {
+    std::shared_lock<std::shared_mutex> lock(impl_->users_mutex);
+    for (const auto& [name, metrics] : impl_->users) {
+      out.users.emplace(name, capture_user_metrics(*metrics));
     }
-    // Request/answer outcomes are cumulative and were written into the
-    // reactor's fixed slot (worker % 256). They are not gauges of the current
-    // worker set, so sweep up to the monotonic high-water bound: shrinking the
-    // worker count must not hide history, while untouched high slots cost
-    // nothing. Summing outside the active loop keeps the totals independent of
-    // reconfiguration.
-    for (std::size_t worker = 0; worker < cumulative_slots; ++worker) {
-      const auto& cumulative = impl_->gauges[worker].me[i];
-      entry.requests_success +=
-          cumulative.requests_success.load(std::memory_order_relaxed);
-      entry.requests_failure +=
-          cumulative.requests_failure.load(std::memory_order_relaxed);
-      entry.requests_timeout +=
-          cumulative.requests_timeout.load(std::memory_order_relaxed);
-      entry.proxy_ans_received_total +=
-          cumulative.ans_received.load(std::memory_order_relaxed);
-      entry.proxy_ans_delivered_total +=
-          cumulative.ans_delivered.load(std::memory_order_relaxed);
-      entry.proxy_ans_dropped_unknown_total +=
-          cumulative.ans_dropped_unknown.load(std::memory_order_relaxed);
-      entry.proxy_ans_dropped_other_total +=
-          cumulative.ans_dropped_other.load(std::memory_order_relaxed);
-    }
-    entry.ping_rtt_us = rtt_samples == 0 ? 0 : rtt_sum / rtt_samples;
-    entry.proxy_ans_seen = answer_seen;
-    entry.last_proxy_ans_age_seconds = answer_seen ? min_answer_age : 0;
-    out.me_dcs.emplace(kMeLabels[i], entry);
   }
   return out;
 }
@@ -1602,6 +2176,12 @@ std::string Statistics::prometheus_text() const {
       << escape_label(snapshot.build_version) << "\"} 1\n";
   append_metric(out, "mtdd_uptime_seconds", "", snapshot.uptime_seconds);
   append_metric(out, "mtdd_connections_active", "", snapshot.connections_active);
+  uint64_t client_extra_fds = 0;
+  {
+    const std::lock_guard lock{impl_->client_extra_fd_mutex};
+    if (impl_->client_extra_fd_counter) client_extra_fds = impl_->client_extra_fd_counter();
+  }
+  append_metric(out, "mtdd_client_slot_extra_fds", "", client_extra_fds);
   out << "# HELP mtdd_unique_ips_active Online unique client IPs (IPv6 as /64) "
          "whose connections moved at least mtdd_unique_ips_min_bytes of payload.\n";
   out << "# TYPE mtdd_unique_ips_active gauge\n";
@@ -1639,6 +2219,9 @@ std::string Statistics::prometheus_text() const {
                 history.persistence_failures);
   append_metric(out, "mtdd_unique_ips_observation_failures_total", "",
                 snapshot.ip_history_observation_failures);
+  append_metric(out, "mtdd_quota_checkpoint_failures_total", "", snapshot.quota_checkpoint_failures);
+  append_metric(out, "mtdd_metadata_refresh_failures_total", "", snapshot.metadata_refresh_failures);
+  append_metric(out, "mtdd_metadata_ipv6_failures_total", "", snapshot.metadata_ipv6_failures);
   append_metric(out, "mtdd_connections_accepted_total", "",
                 snapshot.connections_accepted_total);
   for (const auto& [reason, value] : snapshot.rejected_by_reason) {
@@ -1695,6 +2278,17 @@ std::string Statistics::prometheus_text() const {
     append_metric(out, "mtdd_user_quota_used_bytes", label,
                   metrics.quota_used_bytes);
   }
+  out << "# HELP mtdd_user_me_output_total ME output queue-limit rejections, the subset "
+         "while rate-paused downstream, and boosted scheduled writes accepting more than 64 KiB.\n";
+  out << "# TYPE mtdd_user_me_output_total counter\n";
+  for (const auto& [name, metrics] : snapshot.users) {
+    const std::string label = "user=\"" + escape_label(name) + "\"";
+    for (std::size_t event = 0; event < kUserMeOutputEvents; ++event) {
+      append_metric(out, "mtdd_user_me_output_total",
+                    label + ",event=\"" + kUserMeOutputLabels[event] + "\"",
+                    metrics.me_output_events[event]);
+    }
+  }
   for (const auto& [name, metrics] : snapshot.users) {
     const std::string label = "user=\"" + escape_label(name) + "\"";
     append_metric(out, "mtdd_user_connections_active", label,
@@ -1748,6 +2342,7 @@ std::string Statistics::prometheus_text() const {
   if (const auto web = web_stats()) {
     append_metric(out, "mtdd_web_bridge_pages_total", "", web->bridge_pages);
     append_metric(out, "mtdd_web_sessions_created_total", "", web->sessions_created);
+    append_metric(out, "mtdd_web_queue_bytes", "", web->queue_bytes);
     append_metric(out, "mtdd_web_sessions", "carrier=\"websocket\"", web->sessions_websocket);
     append_metric(out, "mtdd_web_sessions", "carrier=\"webrtc\"", web->sessions_webrtc);
     append_metric(out, "mtdd_web_sessions", "carrier=\"https\"",
@@ -1771,12 +2366,46 @@ std::string Statistics::prometheus_text() const {
     append_metric(out, "mtdd_web_rtc_fallbacks_total", "", web->rtc_fallbacks);
     append_metric(out, "mtdd_web_rtc_returns_total", "", web->rtc_returns);
     append_metric(out, "mtdd_web_rtc_path_moves_total", "", web->rtc_path_moves);
+    // Group histograms by metric name (preserving first-seen order) so each
+    // metric emits a single # TYPE line and contiguous samples.
+    const auto append_histograms = [&out](const std::vector<WebStats::Histogram>& histograms) {
+      std::vector<std::string_view> metric_order;
+      std::unordered_map<std::string_view, std::vector<const WebStats::Histogram*>> grouped;
+      for (const auto& h : histograms) {
+        auto [it, inserted] = grouped.emplace(h.name, std::vector<const WebStats::Histogram*>{});
+        if (inserted) metric_order.push_back(h.name);
+        it->second.push_back(&h);
+      }
+      for (const std::string_view metric_name : metric_order) {
+        out << "# TYPE " << metric_name << " histogram\n";
+        for (const WebStats::Histogram* hp : grouped[metric_name]) {
+          const auto& h = *hp;
+          const double scale = h.scale > 0.0 ? h.scale : 1.0;
+          const std::string reason = (h.label.empty() ? std::string("reason") : h.label) + "=\"" +
+                                     escape_label(h.reason) + "\"";
+          uint64_t total = 0;
+          for (std::size_t i = 0; i < h.counts.size(); ++i) {
+            total += h.counts[i];
+            std::ostringstream le;
+            if (i < h.bounds.size()) le << static_cast<double>(h.bounds[i]) / scale;
+            else le << "+Inf";
+            append_metric(out, h.name + "_bucket", reason + ",le=\"" + le.str() + "\"", total);
+          }
+          out << h.name << "_sum{" << reason << "} " << static_cast<double>(h.sum) / scale << '\n';
+          append_metric(out, h.name + "_count", reason, total);
+        }
+      }
+    };
     // Labelled WebRTC series only where it runs (rtc_paths lists its ports).
     if (!web->rtc_paths.empty()) {
       // "api.embed" -> api="...",embed="..."
       const auto kind = [](const std::string& name) {
         const auto dot = name.find('.');
-        return "api=\"" + name.substr(0, dot) + "\",embed=\"" + name.substr(dot + 1) + "\"";
+        const std::string_view api =
+            dot == std::string::npos ? std::string_view(name) : std::string_view(name).substr(0, dot);
+        const std::string_view embed =
+            dot == std::string::npos ? std::string_view{} : std::string_view(name).substr(dot + 1);
+        return "api=\"" + escape_label(api) + "\",embed=\"" + escape_label(embed) + "\"";
       };
       for (const auto& [name, count] : web->rtc_bridges)
         append_metric(out, "mtdd_web_rtc_bridges_total", kind(name), count);
@@ -1786,44 +2415,66 @@ std::string Statistics::prometheus_text() const {
         append_metric(out, "mtdd_web_rtc_channel_sessions", kind(name), count);
       for (const auto& [name, count] : web->rtc_bridge_ends) {
         const auto dot = name.find('.');
+        const std::string_view bridge =
+            dot == std::string::npos ? std::string_view(name) : std::string_view(name).substr(0, dot);
+        const std::string_view server =
+            dot == std::string::npos ? std::string_view{} : std::string_view(name).substr(dot + 1);
         append_metric(out, "mtdd_web_rtc_bridge_ends_total",
-                      "bridge=\"" + name.substr(0, dot) + "\",server=\"" + name.substr(dot + 1) + "\"", count);
+                      "bridge=\"" + escape_label(bridge) + "\",server=\"" + escape_label(server) + "\"", count);
       }
       for (const auto& [reason, count] : web->rtc_setup_failures)
-        append_metric(out, "mtdd_web_rtc_setup_failures_total", "reason=\"" + reason + "\"", count);
+        append_metric(out, "mtdd_web_rtc_setup_failures_total",
+                      "reason=\"" + escape_label(reason) + "\"", count);
       for (const auto& [reason, count] : web->rtc_ends)
-        append_metric(out, "mtdd_web_rtc_ends_total", "reason=\"" + reason + "\"", count);
+        append_metric(out, "mtdd_web_rtc_ends_total",
+                      "reason=\"" + escape_label(reason) + "\"", count);
       for (const auto& [port, count] : web->rtc_paths)
-        append_metric(out, "mtdd_web_rtc_paths_total", "port=\"" + port + "\"", count);
-      std::string typed;
-      for (const auto& h : web->rtc_histograms) {
-        if (h.name != typed) {
-          out << "# TYPE " << h.name << " histogram\n";
-          typed = h.name;
-        }
-        const std::string reason = "reason=\"" + h.reason + "\"";
-        uint64_t total = 0;
-        for (std::size_t i = 0; i < h.counts.size(); ++i) {
-          total += h.counts[i];
-          std::ostringstream le;
-          if (i < h.bounds.size()) le << static_cast<double>(h.bounds[i]) / h.scale;
-          else le << "+Inf";
-          append_metric(out, h.name + "_bucket", reason + ",le=\"" + le.str() + "\"", total);
-        }
-        out << h.name << "_sum{" << reason << "} " << static_cast<double>(h.sum) / h.scale << '\n';
-        append_metric(out, h.name + "_count", reason, total);
-      }
+        append_metric(out, "mtdd_web_rtc_paths_total",
+                      "port=\"" + escape_label(port) + "\"", count);
+      append_histograms(web->rtc_histograms);
     }
     append_metric(out, "mtdd_web_stalled_total", "", web->stalled);
     append_metric(out, "mtdd_web_stripe_sockets_total", "", web->stripe_sockets);
     append_metric(out, "mtdd_web_stripe_retired_total", "", web->stripe_retired);
     append_metric(out, "mtdd_web_stripe_frozen_total", "", web->stripe_frozen);
+    append_metric(out, "mtdd_web_session_shells", "", web->shells_live);
+    append_metric(out, "mtdd_web_session_shells_total", "", web->shells_entered);
+    for (const auto& [carrier, count] : web->shell_returns) {
+      append_metric(out, "mtdd_web_session_shell_returns_total",
+                    "carrier=\"" + escape_label(carrier) + "\"", count);
+    }
+    for (const auto& [reason, count] : web->shell_ends) {
+      append_metric(out, "mtdd_web_session_shell_ends_total",
+                    "reason=\"" + escape_label(reason) + "\"", count);
+    }
     for (const auto& [reason, count] : web->session_ends) {
-      append_metric(out, "mtdd_web_session_ends_total", "reason=\"" + reason + "\"", count);
+      append_metric(out, "mtdd_web_session_ends_total",
+                    "reason=\"" + escape_label(reason) + "\"", count);
+    }
+    for (const auto& [cause, count] : web->ws_errors) {
+      append_metric(out, "mtdd_web_ws_errors_total",
+                    "cause=\"" + escape_label(cause) + "\"", count);
+    }
+    for (const auto& [request, count] : web->session_gone) {
+      append_metric(out, "mtdd_web_session_gone_total",
+                    "request=\"" + escape_label(request) + "\"", count);
+    }
+    for (const auto& gone : web->session_gone_origin) {
+      append_metric(out, "mtdd_web_session_gone_origin_total",
+                    "request=\"" + escape_label(gone.request) + "\",origin=\"" + escape_label(gone.origin) +
+                        "\",tombstone=\"" + escape_label(gone.tombstone) + "\"",
+                    gone.count);
+    }
+    for (const auto& resume : web->resumes) {
+      append_metric(out, "mtdd_web_resumes_total",
+                    "carrier=\"" + escape_label(resume.carrier) + "\",why=\"" + escape_label(resume.why) + "\"",
+                    resume.count);
     }
     for (const auto& [reason, count] : web->local_404_reasons) {
-      append_metric(out, "mtdd_web_local_404_reasons_total", "reason=\"" + reason + "\"", count);
+      append_metric(out, "mtdd_web_local_404_reasons_total",
+                    "reason=\"" + escape_label(reason) + "\"", count);
     }
+    append_histograms(web->histograms);
   }
   // JA4 fingerprints stay in GET /v1/ja4: only aggregates here, never a
   // fingerprint label (a scanner can mint unlimited distinct values).
@@ -1869,15 +2520,17 @@ std::string Statistics::prometheus_text() const {
            "connection in the media shaping class.\n";
     out << "# TYPE mtdd_shaping_active_users gauge\n";
     for (size_t index = 0; index < snapshot.shaping.size(); ++index) {
-      append_metric(out, "mtdd_shaping_active_users", kShapingClasses[index],
-                    static_cast<uint64_t>(snapshot.shaping[index].active_users));
+      append_metric(
+          out, "mtdd_shaping_active_users", kShapingClasses[index],
+          static_cast<uint64_t>(std::max<int64_t>(snapshot.shaping[index].active_users, 0)));
     }
     out << "# HELP mtdd_shaping_heavy_users Users with a connection held at its "
            "share in the media shaping class.\n";
     out << "# TYPE mtdd_shaping_heavy_users gauge\n";
     for (size_t index = 0; index < snapshot.shaping.size(); ++index) {
-      append_metric(out, "mtdd_shaping_heavy_users", kShapingClasses[index],
-                    static_cast<uint64_t>(snapshot.shaping[index].heavy_users));
+      append_metric(
+          out, "mtdd_shaping_heavy_users", kShapingClasses[index],
+          static_cast<uint64_t>(std::max<int64_t>(snapshot.shaping[index].heavy_users, 0)));
     }
     out << "# HELP mtdd_shaping_light_bytes_per_second Last-second payload of the "
            "class's connections below their share (left over for heavy ones).\n";
@@ -1903,6 +2556,13 @@ std::string Statistics::prometheus_text() const {
                 "", snapshot.replay_cache_entries);
   append_metric(out, "mtdd_replay_cache_evicted_total", "", snapshot.replay_cache_evicted_total);
   append_metric(out, "mtdd_handshake_throttled_total", "", snapshot.hello_throttled_total);
+  append_metric(out, "mtdd_handshake_throttled_scans_total", "",
+                snapshot.hello_throttled_scans_total);
+  for (size_t i = 0; i < kRevokedReasons; ++i) {
+    append_metric(out, "mtdd_handshake_revoked_total",
+                  std::string("reason=\"") + to_string(static_cast<RevokedReason>(i)) + "\"",
+                  snapshot.hello_revoked_total[i]);
+  }
   append_metric(out, "mtdd_handshake_hmac_attempts_total", "",
                 snapshot.hello_hmac_attempts_total);
 
@@ -1925,11 +2585,37 @@ std::string Statistics::prometheus_text() const {
     }
   }
 
+  out << "# HELP mtdd_me_output_limit_rejected_total ME relay staging limit rejections by first "
+         "failed check and signed DC.\n";
+  out << "# TYPE mtdd_me_output_limit_rejected_total counter\n";
+  for (const char* dc : kMeLabels) {
+    const auto found = snapshot.me_dcs.find(dc);
+    if (found == snapshot.me_dcs.end()) continue;
+    const auto& me = found->second;
+    if (!me_output_present(me)) continue;
+    const std::string dc_label = std::string("dc=\"") + dc + "\"";
+    for (std::size_t reason = 0; reason < kMeOutputLimitReasons; ++reason) {
+      append_metric(out, "mtdd_me_output_limit_rejected_total",
+                    dc_label + ",reason=\"" + kMeOutputLimitLabels[reason] + "\"",
+                    me.output_limit_reasons[reason]);
+    }
+  }
+
+  out << "# HELP mtdd_me_output_extension_total ME relay bursts granted extra staging and "
+         "extended bursts fully written to the socket.\n";
+  out << "# TYPE mtdd_me_output_extension_total counter\n";
+  out << "# HELP mtdd_me_lost_relay_closes_total Relay sessions closed after ME loss.\n";
+  out << "# TYPE mtdd_me_lost_relay_closes_total counter\n";
   for (size_t i = 0; i < kMeSlotCount; ++i) {
     const auto found = snapshot.me_dcs.find(kMeLabels[i]);
     if (found == snapshot.me_dcs.end()) continue;
     const MeDcSnapshot& me = found->second;
     const std::string dc_label = std::string("dc=\"") + kMeLabels[i] + "\"";
+    for (std::size_t cause = 0; cause < kMeLostCauses; ++cause) {
+      append_metric(out, "mtdd_me_lost_relay_closes_total",
+                    dc_label + ",cause=\"" + kMeLostLabels[cause] + "\"",
+                    me.relay_closes_by_cause[cause]);
+    }
     append_metric(out, "mtdd_me_connected", dc_label, me.connected ? 1 : 0);
     // ME sockets across every reactor's pool: the historical meaning of this
     // series (under `workers` it counted ME connections, not reactors). With N
@@ -1946,6 +2632,14 @@ std::string Statistics::prometheus_text() const {
     append_metric(out, "mtdd_me_pool_ready", dc_label, me.ready_connections);
     append_metric(out, "mtdd_me_pool_target", dc_label, me.pool_target);
     append_metric(out, "mtdd_me_bound_clients", dc_label, me.bound_clients);
+    append_metric(out, "mtdd_me_waiting_clients", dc_label, me.waiting_clients);
+    constexpr auto& names = kMeEventLabels;
+    static_assert(names.size() == kMeEventCount);
+    for (size_t j = 0; j < names.size(); ++j) {
+      if (me.events[j] != 0)
+        append_metric(out, "mtdd_me_events_total", dc_label + ",event=\"" + names[j] + "\"",
+                      me.events[j]);
+    }
     append_metric(out, "mtdd_me_scale_up_total", dc_label, me.scale_up_total);
     append_metric(out, "mtdd_me_scale_down_total", dc_label, me.scale_down_total);
     append_metric(out, "mtdd_me_creation_failures_total", dc_label, me.creation_failures_total);
@@ -1974,7 +2668,7 @@ std::string Statistics::prometheus_text() const {
       append_metric(out, "mtdd_me_pings_total",
                     dc_label + ",result=\"stalled\"", me.ping_stalls_total);
     }
-    if (me.pongs_received_total != 0) {
+    if (me.pongs_received_total != 0 && me.ping_rtt_valid) {
       append_metric(out, "mtdd_me_ping_rtt_us", dc_label, me.ping_rtt_us);
     }
     if (me.reconnects_total != 0) {
@@ -2000,23 +2694,52 @@ std::string Statistics::prometheus_text() const {
     append_metric(out, "mtdd_me_out_queued_bytes", dc_label,
                   me.out_queued_bytes);
     // Answer counters are the only delivery claim; queue gauges are not.
+    // Export a baseline on active DCs before the first event. A sparse
+    // counter loses its first increment and can hide a zero-delivery DC.
+    const bool answer_baseline = me.connections != 0 || me.proxy_ans_received_total != 0;
     const std::pair<const char*, uint64_t> answers[] = {
         {"received", me.proxy_ans_received_total},
         {"delivered", me.proxy_ans_delivered_total},
     };
     for (const auto& [result, value] : answers) {
-      if (value == 0) continue;
+      if (!answer_baseline && value == 0) continue;
       append_metric(out, "mtdd_me_proxy_ans_total",
                     dc_label + ",result=\"" + result + "\"", value);
     }
-    const std::pair<const char*, uint64_t> dropped[] = {
-        {"unknown_client", me.proxy_ans_dropped_unknown_total},
-        {"other", me.proxy_ans_dropped_other_total},
+    if (me_output_present(me)) {
+      for (std::size_t event = 0; event < kMeOutputEvents; ++event) {
+        append_metric(out, "mtdd_me_output_total",
+                      dc_label + ",event=\"" + kMeOutputLabels[event] + "\"",
+                      me.output_events[event]);
+      }
+    }
+    if ((kMeLabels[i][0] == '-' && me.connections != 0) ||
+        std::ranges::any_of(me.output_extension_events, [](uint64_t total) { return total != 0; })) {
+      for (std::size_t event = 0; event < kMeOutputExtensionEvents; ++event) {
+        append_metric(out, "mtdd_me_output_extension_total",
+                      dc_label + ",event=\"" + kMeOutputExtensionLabels[event] + "\"",
+                      me.output_extension_events[event]);
+      }
+    }
+    const bool first_reply_baseline =
+        (kMeLabels[i][0] == '-' && me.connections != 0) ||
+        std::ranges::any_of(me.first_reply_events, [](uint64_t total) { return total != 0; });
+    if (first_reply_baseline) {
+      for (std::size_t event = 0; event < kMeFirstReplyEvents; ++event) {
+        append_metric(out, "mtdd_me_first_reply_total",
+                      dc_label + ",event=\"" + kMeFirstReplyLabels[event] + "\"",
+                      me.first_reply_events[event]);
+      }
+    }
+    const std::tuple<const char*, uint64_t, uint64_t> dropped[] = {
+        {"unknown_client", me.proxy_ans_dropped_unknown_total, me.proxy_ans_dropped_unknown_bytes},
+        {"other", me.proxy_ans_dropped_other_total, me.proxy_ans_dropped_other_bytes},
     };
-    for (const auto& [reason, value] : dropped) {
-      if (value == 0) continue;
-      append_metric(out, "mtdd_me_proxy_ans_dropped_total",
-                    dc_label + ",reason=\"" + reason + "\"", value);
+    for (const auto& [reason, answers_dropped, bytes_dropped] : dropped) {
+      if (!answer_baseline && answers_dropped == 0) continue;
+      const auto label = dc_label + ",reason=\"" + reason + "\"";
+      append_metric(out, "mtdd_me_proxy_ans_dropped_total", label, answers_dropped);
+      append_metric(out, "mtdd_me_proxy_ans_dropped_bytes_total", label, bytes_dropped);
     }
     if (me.proxy_ans_seen) {
       append_metric(out, "mtdd_me_last_proxy_ans_age_seconds", dc_label,
@@ -2071,6 +2794,14 @@ std::string Statistics::prometheus_text() const {
   for (size_t w = 0; w < snapshot.workers.size(); ++w) {
     const WorkerSnapshot& worker = snapshot.workers[w];
     const std::string label = worker_label(w);
+    append_metric(out, "mtdd_worker_epoll_wait_total", label, worker.loop.epoll_wait);
+    append_metric(out, "mtdd_worker_epoll_zero_timeout_total", label, worker.loop.epoll_zero_timeout);
+    append_metric(out, "mtdd_worker_epoll_no_progress_total", label, worker.loop.epoll_no_progress);
+    append_metric(out, "mtdd_worker_epoll_ctl_errors_total", label, worker.loop.epoll_ctl_errors);
+    append_metric(out, "mtdd_worker_rate_resume_scanned_total", label, worker.loop.rate_resume_scanned);
+    append_metric(out, "mtdd_worker_rate_paused_clients", label, worker.loop.rate_paused_clients);
+    out << "mtdd_worker_loop_lag_seconds{" << label << "} "
+        << static_cast<double>(worker.housekeeping_lateness_ms) / 1000.0 << '\n';
     append_metric(out, "mtdd_worker_budget_used_bytes", label,
                   worker.budget_used_bytes);
     append_metric(out, "mtdd_worker_budget_limit_bytes", label,

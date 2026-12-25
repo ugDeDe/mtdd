@@ -19,11 +19,58 @@ using json = nlohmann::json;
 constexpr uint64_t kMaxUsageFileBytes = 8ull * 1024 * 1024;
 
 bool valid_user_name(std::string_view name) {
-  if (name.empty() || name.size() > 64) return false;
+  if (name.empty() || name.size() > 64 || name == "." || name == "..") return false;
   for (const char c : name) {
     const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
                     (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-';
     if (!ok) return false;
+  }
+  return true;
+}
+
+bool ensure_directory(const std::filesystem::path& dir, std::string& error) {
+  const std::string text = dir.string();
+  if (text.empty() || text == ".") return true;
+  std::string current;
+  size_t i = 0;
+  if (text.front() == '/') {
+    current = "/";
+    i = 1;
+  }
+  while (i <= text.size()) {
+    const size_t next = text.find('/', i);
+    const std::string component =
+        text.substr(i, next == std::string::npos ? std::string::npos : next - i);
+    if (!component.empty()) {
+      if (!current.empty() && current.back() != '/') current += '/';
+      current += component;
+      struct stat st {};
+      if (::lstat(current.c_str(), &st) != 0) {
+        if (errno != ENOENT) {
+          error = std::string("cannot stat usage state directory: ") + std::strerror(errno);
+          return false;
+        }
+        if (::mkdir(current.c_str(), static_cast<mode_t>(0700)) != 0 && errno != EEXIST) {
+          error = std::string("cannot create usage state directory: ") + std::strerror(errno);
+          return false;
+        }
+        if (::chmod(current.c_str(), static_cast<mode_t>(0700)) != 0) {
+          error = std::string("cannot chmod usage state directory: ") + std::strerror(errno);
+          return false;
+        }
+      } else {
+        if (S_ISLNK(st.st_mode)) {
+          error = "usage state directory component is a symlink";
+          return false;
+        }
+        if (!S_ISDIR(st.st_mode)) {
+          error = "usage state path component is not a directory";
+          return false;
+        }
+      }
+    }
+    if (next == std::string::npos) break;
+    i = next + 1;
   }
   return true;
 }
@@ -95,6 +142,10 @@ std::optional<UsageMap> parse_usage_state(std::string_view text, std::string* er
     }
     UsageRecord record;
     record.used_bytes = used.get<uint64_t>();
+    if (record.used_bytes > kMaxQuotaBytes) {
+      fail(error, "usage state \"used\" exceeds maximum quota range");
+      return std::nullopt;
+    }
     if (reset_at.is_number_unsigned()) {
       const uint64_t raw = reset_at.get<uint64_t>();
       if (raw > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
@@ -185,6 +236,7 @@ bool save_usage_state(const std::filesystem::path& path, const UsageMap& usage,
     error = "usage state path has no file name";
     return false;
   }
+  if (!ensure_directory(directory, error)) return false;
   struct stat target {};
   if (::lstat(path.c_str(), &target) == 0) {
     if (S_ISLNK(target.st_mode) || !S_ISREG(target.st_mode)) {
@@ -261,6 +313,9 @@ void UsageStateKeeper::load() {
 
 void UsageStateKeeper::start() {
   if (path_.empty()) return;
+  if (interval_ <= std::chrono::milliseconds::zero()) {
+    throw std::invalid_argument("usage state flush interval must be positive");
+  }
   const std::lock_guard lock{mutex_};
   if (started_) return;
   started_ = true;
@@ -300,16 +355,20 @@ void UsageStateKeeper::stop() noexcept {
 bool UsageStateKeeper::flush() noexcept {
   if (path_.empty()) return true;
   try {
-    const std::lock_guard lock{mutex_};
+    // Capture quotas without holding either mutex_ or io_mutex_.
     UsageMap current;
     const auto snapshot = users_.snapshot();
-    for (const auto& [name, metrics] : stats_.snapshot().users) {
+    for (const auto& [name, quota] : stats_.quota_snapshot()) {
       if (!snapshot || snapshot->find(name) == nullptr) continue;  // deleted user
-      current.emplace(name, UsageRecord{metrics.quota_used_bytes, metrics.quota_reset_at});
+      current.emplace(name, UsageRecord{quota.first, quota.second});
     }
+    // Serialize disk writes on io_mutex_ only so stop() is never blocked
+    // behind disk fsync() on mutex_.
+    const std::lock_guard io_lock{io_mutex_};
     if (have_written_ && current == last_written_) return true;
     std::string error;
     if (!save_usage_state(path_, current, error)) {
+      stats_.quota_checkpoint_failed();
       failures_.fetch_add(1, std::memory_order_relaxed);
       return false;
     }
@@ -317,6 +376,7 @@ bool UsageStateKeeper::flush() noexcept {
     have_written_ = true;
     return true;
   } catch (...) {
+    stats_.quota_checkpoint_failed();
     failures_.fetch_add(1, std::memory_order_relaxed);
     return false;
   }

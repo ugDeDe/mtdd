@@ -18,22 +18,22 @@
 namespace mtdd {
 namespace {
 
-detail::IpKey make_ip_key(const protocol::Endpoint& peer) {
-    const auto wire = peer.wire20();
+detail::IpKey make_ip_key(const std::array<std::uint8_t, 20>& wire) noexcept {
     detail::IpKey key{};
     std::copy_n(wire.begin(), key.size(), key.begin());
     return detail::collapse_ip_key(key);
 }
 
-template <class Map>
-void drop_one(Map& map, const detail::IpKey& key) noexcept {
+template <class Map, class Key>
+bool drop_one(Map& map, const Key& key) noexcept {
     const auto entry = map.find(key);
-    if (entry == map.end()) return;
+    if (entry == map.end()) return false;
     if (entry->second > 1) {
         --entry->second;
-    } else {
-        map.erase(entry);
+        return false;
     }
+    map.erase(entry);
+    return true;
 }
 
 } // namespace
@@ -44,72 +44,42 @@ Runtime::Impl::IpCountResult Runtime::Impl::count_client_unique_ip(
     if (client.metrics == nullptr) return IpCountResult::failure;
     if (client.user_name.empty()) return IpCountResult::failure;
 
-    const detail::IpKey key = make_ip_key(client.peer);
+    const detail::IpKey key = make_ip_key(client.peer_wire);
     {
-        // Publish the gauges while the maps are still locked: a store after
-        // unlock could be overwritten by another reactor's older value, leaving
-        // a non-zero gauge after the last client closed.
-        const std::lock_guard lock{shared_->ip_mutex};
+        auto& shard = shared_->ip_shard_for(key);
+        const std::lock_guard lock{shard.mutex};
+        bool global_inserted = false;
         bool global_incremented = false;
-        bool user_incremented = false;
-        if (max_unique_ips) {
-            // Check and insert under the same lock so two reactors cannot both
-            // admit the limit-th+1 distinct address.
-            const auto existing = shared_->user_unique_ip_counts.find(client.user_name);
-            if (existing != shared_->user_unique_ip_counts.end() &&
-                existing->second.find(key) == existing->second.end() &&
-                existing->second.size() >= *max_unique_ips) {
+        bool user_inserted = false;
+        bool user_reserved = false;
+
+        const detail::SharedState::UserIpKeyView user_view{client.user_name, key};
+        const auto existing_user = shard.user_unique_ip_counts.find(user_view);
+        if (existing_user == shard.user_unique_ip_counts.end() && max_unique_ips) {
+            if (!client.metrics->try_reserve_unique_ip(*max_unique_ips)) {
                 return IpCountResult::limit;
             }
-            if (existing == shared_->user_unique_ip_counts.end() && *max_unique_ips == 0) {
-                return IpCountResult::limit;
-            }
+            user_reserved = true;
         }
         try {
-            const auto [global, inserted] =
-                shared_->unique_ip_counts.try_emplace(key, 0);
-            (void)inserted;
+            const auto [global, g_ins] = shard.unique_ip_counts.try_emplace(key, 0);
             ++global->second;
+            global_inserted = g_ins;
             global_incremented = true;
 
-            auto& per_user = shared_->user_unique_ip_counts[client.user_name];
-            const auto [entry, user_inserted] = per_user.try_emplace(key, 0);
-            (void)user_inserted;
-            ++entry->second;
-            user_incremented = true;
-            stats_.set_active_unique_ips(
-                static_cast<std::uint64_t>(shared_->unique_ip_counts.size()));
-            client.metrics->set_active_unique_ips(
-                static_cast<std::uint64_t>(per_user.size()));
+            if (existing_user != shard.user_unique_ip_counts.end()) {
+                ++existing_user->second;
+            } else {
+                const auto [entry, u_ins] = shard.user_unique_ip_counts.try_emplace(
+                    detail::SharedState::UserIpKey{client.user_name, key}, 1);
+                (void)entry;
+                user_inserted = u_ins;
+            }
+            if (global_inserted) stats_.add_active_unique_ips(1);
+            if (user_inserted && !user_reserved) client.metrics->add_active_unique_ips(1);
         } catch (...) {
-            // Roll back without allocating. Leave no empty user map behind.
-            if (user_incremented) {
-                const auto user =
-                    shared_->user_unique_ip_counts.find(client.user_name);
-                if (user != shared_->user_unique_ip_counts.end()) {
-                    const auto entry = user->second.find(key);
-                    if (entry != user->second.end()) {
-                        if (entry->second > 1) {
-                            --entry->second;
-                        } else {
-                            user->second.erase(entry);
-                        }
-                    }
-                    if (user->second.empty()) {
-                        shared_->user_unique_ip_counts.erase(user);
-                    }
-                }
-            }
-            if (global_incremented) {
-                const auto global = shared_->unique_ip_counts.find(key);
-                if (global != shared_->unique_ip_counts.end()) {
-                    if (global->second > 1) {
-                        --global->second;
-                    } else {
-                        shared_->unique_ip_counts.erase(global);
-                    }
-                }
-            }
+            if (user_reserved) client.metrics->add_active_unique_ips(-1);
+            if (global_incremented) (void)drop_one(shard.unique_ip_counts, key);
             return IpCountResult::failure;
         }
     }
@@ -122,25 +92,32 @@ Runtime::Impl::IpCountResult Runtime::Impl::count_client_unique_ip(
 void Runtime::Impl::qualify_client_unique_ip(Client& client) {
     if (client.ip_qualified || !client.ip_counted || client.metrics == nullptr) return;
     {
-        // Same publish-under-lock rule as count_client_unique_ip().
-        const std::lock_guard lock{shared_->ip_mutex};
+        auto& shard = shared_->ip_shard_for(client.ip_key);
+        const std::lock_guard lock{shard.mutex};
+        bool global_inserted = false;
         bool global_incremented = false;
         try {
-            ++shared_->active_ip_counts.try_emplace(client.ip_key, 0).first->second;
+            const auto [global, g_ins] = shard.active_ip_counts.try_emplace(client.ip_key, 0);
+            ++global->second;
+            global_inserted = g_ins;
             global_incremented = true;
-            auto& per_user = shared_->user_active_ip_counts[client.user_name];
-            ++per_user.try_emplace(client.ip_key, 0).first->second;
-            stats_.set_qualified_unique_ips(
-                static_cast<std::uint64_t>(shared_->active_ip_counts.size()));
-            client.metrics->set_qualified_unique_ips(
-                static_cast<std::uint64_t>(per_user.size()));
+
+            const detail::SharedState::UserIpKeyView user_view{client.user_name, client.ip_key};
+            const auto existing_user = shard.user_active_ip_counts.find(user_view);
+            bool user_inserted = false;
+            if (existing_user != shard.user_active_ip_counts.end()) {
+                ++existing_user->second;
+            } else {
+                const auto [entry, u_ins] = shard.user_active_ip_counts.try_emplace(
+                    detail::SharedState::UserIpKey{client.user_name, client.ip_key}, 1);
+                (void)entry;
+                user_inserted = u_ins;
+            }
+            if (global_inserted) stats_.add_qualified_unique_ips(1);
+            if (user_inserted) client.metrics->add_qualified_unique_ips(1);
         } catch (...) {
             // Roll back without allocating; the next payload retries.
-            if (global_incremented) drop_one(shared_->active_ip_counts, client.ip_key);
-            const auto user = shared_->user_active_ip_counts.find(client.user_name);
-            if (user != shared_->user_active_ip_counts.end() && user->second.empty()) {
-                shared_->user_active_ip_counts.erase(user);
-            }
+            if (global_incremented) (void)drop_one(shard.active_ip_counts, client.ip_key);
             return;
         }
         client.ip_qualified = true;
@@ -154,108 +131,77 @@ void Runtime::Impl::decrement_client_unique_ip(Client& client) noexcept {
     if (!client.ip_counted) return;
     client.ip_counted = false;
 
-    // Same ordering rule as count_client_unique_ip(): publish under the lock.
-    const std::lock_guard lock{shared_->ip_mutex};
+    auto& shard = shared_->ip_shard_for(client.ip_key);
+    const std::lock_guard lock{shard.mutex};
+    const detail::SharedState::UserIpKeyView user_view{client.user_name, client.ip_key};
     if (client.ip_qualified) {
         client.ip_qualified = false;
-        drop_one(shared_->active_ip_counts, client.ip_key);
-        stats_.set_qualified_unique_ips(
-            static_cast<std::uint64_t>(shared_->active_ip_counts.size()));
-        std::uint64_t remaining = 0;
-        const auto active_user = shared_->user_active_ip_counts.find(client.user_name);
-        if (active_user != shared_->user_active_ip_counts.end()) {
-            drop_one(active_user->second, client.ip_key);
-            remaining = active_user->second.size();
-            if (active_user->second.empty()) shared_->user_active_ip_counts.erase(active_user);
+        if (drop_one(shard.active_ip_counts, client.ip_key)) {
+            stats_.add_qualified_unique_ips(-1);
         }
-        if (client.metrics) client.metrics->set_qualified_unique_ips(remaining);
-    }
-    const auto global = shared_->unique_ip_counts.find(client.ip_key);
-    if (global != shared_->unique_ip_counts.end()) {
-        if (global->second > 1) {
-            --global->second;
-        } else {
-            shared_->unique_ip_counts.erase(global);
+        if (drop_one(shard.user_active_ip_counts, user_view) && client.metrics) {
+            client.metrics->add_qualified_unique_ips(-1);
         }
     }
-    stats_.set_active_unique_ips(
-        static_cast<std::uint64_t>(shared_->unique_ip_counts.size()));
-
-    const auto user =
-        shared_->user_unique_ip_counts.find(client.user_name);
-    if (user != shared_->user_unique_ip_counts.end()) {
-        const auto entry = user->second.find(client.ip_key);
-        if (entry != user->second.end()) {
-            if (entry->second > 1) {
-                --entry->second;
-            } else {
-                user->second.erase(entry);
-            }
-        }
-        if (user->second.empty()) {
-            shared_->user_unique_ip_counts.erase(user);
-            if (client.metrics) client.metrics->set_active_unique_ips(0);
-        } else if (client.metrics) {
-            client.metrics->set_active_unique_ips(
-                static_cast<std::uint64_t>(user->second.size()));
-        }
-    } else if (client.metrics) {
-        client.metrics->set_active_unique_ips(0);
+    if (drop_one(shard.unique_ip_counts, client.ip_key)) {
+        stats_.add_active_unique_ips(-1);
+    }
+    if (drop_one(shard.user_unique_ip_counts, user_view) && client.metrics) {
+        client.metrics->add_active_unique_ips(-1);
     }
 }
 
 void Runtime::Impl::refresh_ip_history() {
-    const auto now = std::chrono::duration_cast<std::chrono::seconds>(
-                         std::chrono::system_clock::now().time_since_epoch())
-                         .count();
-    // The pool history (control::PoolProfile) has its own calendar state:
-    // seed it from the pool users' exact maps when it rotated.
-    if (stats_.pool().rotate(now)) seed_pool_history();
-    if (!stats_.rotate_ip_history(now)) return;
-    // A calendar period changed. Exactly one reactor observes rotate() == true
-    // and seeds every currently active exact IP once, so long-lived sessions are
-    // represented in the new period without N-fold duplicate observations.
-    // The active sketch is seeded only with IPs currently past the threshold.
-    std::vector<detail::IpKey> active;
-    std::vector<detail::IpKey> qualified;
-    {
-        const std::lock_guard lock{shared_->ip_mutex};
-        active.reserve(shared_->unique_ip_counts.size());
-        for (const auto& [key, count] : shared_->unique_ip_counts) {
-            if (count != 0) active.push_back(key);
-        }
-        qualified.reserve(shared_->active_ip_counts.size());
-        for (const auto& [key, count] : shared_->active_ip_counts) {
-            if (count != 0) qualified.push_back(key);
-        }
-    }
-    for (const auto& key : active) stats_.observe_ip_history(key);
-    for (const auto& key : qualified) stats_.observe_ip_history_active(key);
+    refresh_ip_history(std::chrono::duration_cast<std::chrono::seconds>(
+                           std::chrono::system_clock::now().time_since_epoch())
+                           .count());
 }
 
-void Runtime::Impl::seed_pool_history() {
+void Runtime::Impl::refresh_ip_history(std::int64_t unix_seconds) {
+    // The pool history (control::PoolProfile) has its own calendar state.
+    const bool pool = stats_.pool().rotate(unix_seconds);
+    const bool global = stats_.rotate_ip_history(unix_seconds);
+    // A calendar period changed. Exactly one reactor observes rotate() == true
+    // and counts everyone online in the new period: a long-lived session
+    // belongs to it too.
+    if (pool || global) ip_seed_shard_ = 0;
+}
+
+// Each address costs a keyed hash. All of them at once would stop this
+// reactor's clients at the top of every hour: 18 ms for 47 000 addresses, 47 ms
+// on a CPU without SHA instructions. So a few shards per housekeeping tick; an
+// address counted twice changes nothing.
+void Runtime::Impl::seed_ip_history() {
     auto& pool = stats_.pool();
-    std::vector<std::pair<std::string, detail::IpKey>> seen;
-    std::vector<std::pair<std::string, detail::IpKey>> qualified;
-    try {
-        const std::lock_guard lock{shared_->ip_mutex};
-        for (const auto& [user, keys] : shared_->user_unique_ip_counts) {
-            if (!pool.member(user)) continue;
-            for (const auto& [key, count] : keys) {
-                if (count != 0) seen.emplace_back(user, key);
+    const bool pooled = pool.active();
+    std::vector<std::pair<detail::IpKey, bool>> ips;  // and whether it is active
+    std::vector<std::pair<detail::SharedState::UserIpKey, bool>> pool_ips;
+    for (std::size_t hashed = 0;
+         ip_seed_shard_ < shared_->ip_shards.size() && hashed < detail::kIpSeedBatch;
+         ++ip_seed_shard_) {
+        ips.clear();
+        pool_ips.clear();
+        const auto collect = [&](const auto& addresses, const auto& users, bool active) {
+            for (const auto& [ip, count] : addresses) {
+                if (count != 0) ips.emplace_back(ip, active);
             }
-        }
-        for (const auto& [user, keys] : shared_->user_active_ip_counts) {
-            if (!pool.member(user)) continue;
-            for (const auto& [key, count] : keys) {
-                if (count != 0) qualified.emplace_back(user, key);
+            if (!pooled) return;
+            for (const auto& [key, count] : users) {
+                if (count != 0 && pool.member(key.user)) pool_ips.emplace_back(key, active);
             }
+        };
+        {
+            auto& shard = shared_->ip_shards[ip_seed_shard_];
+            const std::lock_guard lock{shard.mutex};
+            collect(shard.unique_ip_counts, shard.user_unique_ip_counts, false);
+            collect(shard.active_ip_counts, shard.user_active_ip_counts, true);
         }
-    } catch (...) {
-        return;  // allocation failure: the new period starts unseeded
+        for (const auto& [ip, active] : ips) {
+            (void)(active ? stats_.observe_ip_history_active(ip) : stats_.observe_ip_history(ip));
+        }
+        for (const auto& [key, active] : pool_ips) pool.observe(key.user, key.ip, active);
+        hashed += ips.size() + pool_ips.size();
     }
-    for (const auto& [user, key] : seen) pool.observe(user, key, false);
-    for (const auto& [user, key] : qualified) pool.observe(user, key, true);
 }
 
 } // namespace mtdd

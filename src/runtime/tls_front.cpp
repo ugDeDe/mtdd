@@ -9,9 +9,13 @@
 #include <linux/tls.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <openssl/core_names.h>
+#include <openssl/crypto.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
+#include <openssl/params.h>
+#include <openssl/rand.h>
 #include <openssl/ssl.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -229,7 +233,120 @@ bool set_keys(int fd, int direction, Info info, std::string& error) {
     return ok;
 }
 
+// The kernel's rec_seq: the 64-bit record sequence, big-endian.
+void put_sequence(unsigned char (&rec_seq)[8], std::uint64_t seq) {
+    for (int i = 0; i < 8; ++i) rec_seq[7 - i] = static_cast<unsigned char>(seq >> (8 * i));
+}
+
+// The TicketKeys of an SSL_CTX that issues session tickets.
+int ticket_keys_index() {
+    static const int index = SSL_CTX_get_ex_new_index(0, nullptr, nullptr, nullptr, nullptr);
+    return index;
+}
+
+// SSL_CTX_set_tlsext_ticket_key_evp_cb: `enc` seals a new ticket, else opens
+// one the client offered.
+int ticket_key_callback(SSL* ssl, unsigned char* name, unsigned char* iv, EVP_CIPHER_CTX* cipher,
+                        EVP_MAC_CTX* mac, int enc) {
+    auto* keys = static_cast<TicketKeys*>(SSL_CTX_get_ex_data(SSL_get_SSL_CTX(ssl), ticket_keys_index()));
+    if (keys == nullptr) return enc != 0 ? -1 : 0;
+    if (enc != 0) {
+        // OpenSSL takes as many IV bytes as the cipher's IV (16 for AES-CBC).
+        if (RAND_bytes(iv, EVP_MAX_IV_LENGTH) != 1) return -1;
+        return keys->seal(name, iv, cipher, mac) ? 1 : -1;
+    }
+    return keys->open(name, iv, cipher, mac);
+}
+
 }  // namespace
+
+TicketKeys::TicketKeys(std::chrono::seconds rotation, Clock clock)
+    : rotation_(rotation),
+      clock_(clock ? std::move(clock) : Clock([] { return std::chrono::steady_clock::now(); })) {
+    const std::lock_guard lock{mutex_};
+    refresh_locked();
+}
+
+TicketKeys::~TicketKeys() { OPENSSL_cleanse(keys_.data(), sizeof(keys_)); }
+
+bool TicketKeys::rotate_locked() {
+    Key fresh;
+    const bool drawn = RAND_bytes(fresh.name.data(), static_cast<int>(fresh.name.size())) == 1 &&
+                       RAND_bytes(fresh.cipher.data(), static_cast<int>(fresh.cipher.size())) == 1 &&
+                       RAND_bytes(fresh.mac.data(), static_cast<int>(fresh.mac.size())) == 1;
+    if (drawn) {
+        // The oldest key leaves the ring: each slot is overwritten in place,
+        // the last one wiped first.
+        OPENSSL_cleanse(&keys_[kRing - 1], sizeof(Key));
+        for (std::size_t i = kRing - 1; i > 0; --i) keys_[i] = keys_[i - 1];
+        keys_[0] = fresh;
+        count_ = std::min(count_ + 1, kRing);
+    }
+    OPENSSL_cleanse(&fresh, sizeof(fresh));
+    return drawn;
+}
+
+void TicketKeys::refresh_locked() {
+    const auto now = clock_();
+    if (count_ == 0) {
+        if (rotate_locked()) next_rotation_ = now + rotation_;
+        return;
+    }
+    if (now < next_rotation_) return;
+    // Rotations stay on a fixed schedule, so a key leaves the ring kRing
+    // rotations after it entered, however the handshakes fall. Whole periods
+    // missed with no ticket to seal or open age the ring too.
+    const auto missed = (now - next_rotation_) / rotation_;  // >= 0 here
+    const auto steps = std::min(static_cast<std::size_t>(missed) + 1, kRing);
+    for (std::size_t i = 0; i < steps; ++i) {
+        if (!rotate_locked()) return;  // no randomness: keep the keys, try again next time
+    }
+    next_rotation_ += rotation_ * (missed + 1);
+}
+
+namespace {
+
+// Keys the ticket's cipher and MAC contexts the way OpenSSL's own ticket
+// keys do: AES-256-CBC over the session, HMAC-SHA256 over the ticket.
+bool key_ticket_contexts(const unsigned char* cipher_key, const unsigned char* mac_key, std::size_t mac_key_length,
+                         const unsigned char* iv, EVP_CIPHER_CTX* cipher, EVP_MAC_CTX* mac, bool seal) {
+    char digest[] = "SHA256";
+    const OSSL_PARAM params[] = {
+        OSSL_PARAM_construct_octet_string(OSSL_MAC_PARAM_KEY, const_cast<unsigned char*>(mac_key), mac_key_length),
+        OSSL_PARAM_construct_utf8_string(OSSL_MAC_PARAM_DIGEST, digest, 0), OSSL_PARAM_construct_end()};
+    const int keyed = seal ? EVP_EncryptInit_ex(cipher, EVP_aes_256_cbc(), nullptr, cipher_key, iv)
+                           : EVP_DecryptInit_ex(cipher, EVP_aes_256_cbc(), nullptr, cipher_key, iv);
+    return keyed == 1 && EVP_MAC_CTX_set_params(mac, params) == 1;
+}
+
+}  // namespace
+
+bool TicketKeys::seal(unsigned char* name, const unsigned char* iv, EVP_CIPHER_CTX* cipher, EVP_MAC_CTX* mac) {
+    const std::lock_guard lock{mutex_};
+    refresh_locked();
+    if (count_ == 0) return false;
+    const Key& key = keys_[0];
+    std::memcpy(name, key.name.data(), key.name.size());
+    return key_ticket_contexts(key.cipher.data(), key.mac.data(), key.mac.size(), iv, cipher, mac, true);
+}
+
+int TicketKeys::open(const unsigned char* name, const unsigned char* iv, EVP_CIPHER_CTX* cipher, EVP_MAC_CTX* mac) {
+    const std::lock_guard lock{mutex_};
+    refresh_locked();
+    for (std::size_t i = 0; i < count_; ++i) {
+        const Key& key = keys_[i];
+        if (CRYPTO_memcmp(name, key.name.data(), key.name.size()) != 0) continue;
+        if (!key_ticket_contexts(key.cipher.data(), key.mac.data(), key.mac.size(), iv, cipher, mac, false)) {
+            return -1;
+        }
+        // Always 2, "renew": OpenSSL then issues one fresh ticket after a
+        // resumption (none on 1). TLS 1.3 clients use a ticket once
+        // (RFC 8446, C.4; BoringSSL in Chromium WebViews), so without it
+        // every third reconnection would be a full handshake again.
+        return 2;
+    }
+    return 0;
+}
 
 bool TlsFront::negotiated_h2() const {
     const unsigned char* selected = nullptr;
@@ -240,7 +357,8 @@ bool TlsFront::negotiated_h2() const {
 
 std::shared_ptr<TlsServerContext> TlsServerContext::load(const std::filesystem::path& cert,
                                                          const std::filesystem::path& key,
-                                                         std::string& error, bool h2) {
+                                                         std::string& error, bool h2,
+                                                         std::shared_ptr<TicketKeys> tickets) {
     std::shared_ptr<TlsServerContext> context(new TlsServerContext());
     context->ctx_ = SSL_CTX_new(TLS_server_method());
     SSL_CTX* ctx = context->ctx_;
@@ -253,8 +371,29 @@ std::shared_ptr<TlsServerContext> TlsServerContext::load(const std::filesystem::
     context->key_time = std::filesystem::last_write_time(key, code);
     SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION);
     SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION);
-    SSL_CTX_set_num_tickets(ctx, 0);
-    SSL_CTX_set_options(ctx, SSL_OP_NO_TICKET | SSL_OP_NO_RENEGOTIATION);
+    if (tickets) {
+        // Stateless tickets (no SSL_OP_NO_TICKET): the session lives in the
+        // ticket, sealed with the ring, nothing per client on the server.
+        // Resumption keeps an (EC)DHE exchange (SSL_OP_ALLOW_NO_DHE_KEX stays
+        // off): a leaked ticket key opens no recorded traffic.
+        if (SSL_CTX_set_ex_data(ctx, ticket_keys_index(), tickets.get()) != 1 ||
+            SSL_CTX_set_tlsext_ticket_key_evp_cb(ctx, ticket_key_callback) != 1) {
+            error = "cannot set up TLS session tickets";
+            return nullptr;
+        }
+        SSL_CTX_set_num_tickets(ctx, kTicketsPerHandshake);
+        SSL_CTX_set_timeout(ctx, static_cast<long>(tickets->lifetime().count()));
+        SSL_CTX_set_options(ctx, SSL_OP_NO_RENEGOTIATION);
+        context->tickets_ = std::move(tickets);
+    } else {
+        SSL_CTX_set_num_tickets(ctx, 0);
+        SSL_CTX_set_options(ctx, SSL_OP_NO_TICKET | SSL_OP_NO_RENEGOTIATION);
+    }
+    // No 0-RTT: a ticket never allows early data, so the client's first
+    // record under its application key comes after its Finished, in the
+    // kernel. Early data offered anyway (a ticket of another server) is
+    // skipped unread, as RFC 8446, 4.2.10 has it.
+    SSL_CTX_set_max_early_data(ctx, 0);
     SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF);
     // Every suite here has a kernel TLS cipher.
     SSL_CTX_set_ciphersuites(ctx, "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256");
@@ -276,40 +415,74 @@ TlsServerContext::~TlsServerContext() {
     if (ctx_ != nullptr) SSL_CTX_free(ctx_);
 }
 
-TlsContextHolder::TlsContextHolder(std::filesystem::path cert, std::filesystem::path key, bool h2)
-    : cert_(std::move(cert)), key_(std::move(key)), h2_(h2) {
-    context_ = TlsServerContext::load(cert_, key_, error_, h2_);
-    checked_ = std::chrono::steady_clock::now();
+TlsContextHolder::TlsContextHolder(std::filesystem::path cert, std::filesystem::path key, bool h2,
+                                   bool tickets, std::chrono::seconds check_interval)
+    : cert_(std::move(cert)),
+      key_(std::move(key)),
+      h2_(h2),
+      tickets_(tickets ? std::make_shared<TicketKeys>() : nullptr),
+      check_interval_ns_(std::chrono::duration_cast<std::chrono::nanoseconds>(check_interval).count()) {
+    context_ = TlsServerContext::load(cert_, key_, error_, h2_, tickets_);
+    const auto now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
+    next_check_ns_.store(now_ns + check_interval_ns_, std::memory_order_relaxed);
 }
 
 std::shared_ptr<TlsServerContext> TlsContextHolder::current() {
-    const std::lock_guard lock{mutex_};
-    const auto now = std::chrono::steady_clock::now();
-    if (now - checked_ >= std::chrono::seconds(30)) {
-        checked_ = now;
-        std::error_code code;
-        const auto cert_time = std::filesystem::last_write_time(cert_, code);
-        const auto key_time = std::filesystem::last_write_time(key_, code);
-        if (!context_ || cert_time != context_->cert_time || key_time != context_->key_time) {
-            std::string error;
-            if (auto fresh = TlsServerContext::load(cert_, key_, error, h2_)) {
-                context_ = std::move(fresh);
-                error_.clear();
-            } else {
-                error_ = error;  // keep serving the last good certificate
-            }
+    const auto now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
+    if (now_ns < next_check_ns_.load(std::memory_order_relaxed)) {
+        const std::shared_lock lock{mutex_};
+        if (context_) return context_;
+    }
+    std::unique_lock reload_lock{reload_mutex_, std::try_to_lock};
+    if (!reload_lock.owns_lock()) {
+        const std::shared_lock lock{mutex_};
+        if (context_) return context_;
+    }
+    if (!reload_lock.owns_lock()) reload_lock.lock();
+    const auto check_now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
+    if (check_now_ns < next_check_ns_.load(std::memory_order_relaxed)) {
+        const std::shared_lock lock{mutex_};
+        if (context_) return context_;
+    }
+    next_check_ns_.store(check_now_ns + check_interval_ns_, std::memory_order_relaxed);
+    bool has_context = false;
+    std::filesystem::file_time_type prev_cert{};
+    std::filesystem::file_time_type prev_key{};
+    {
+        const std::shared_lock lock{mutex_};
+        if (context_) {
+            has_context = true;
+            prev_cert = context_->cert_time;
+            prev_key = context_->key_time;
         }
     }
+    std::error_code code;
+    const auto cert_time = std::filesystem::last_write_time(cert_, code);
+    const auto key_time = std::filesystem::last_write_time(key_, code);
+    if (!has_context || cert_time != prev_cert || key_time != prev_key) {
+        std::string error;
+        // The same ticket keys: tickets sealed before the reload still open.
+        if (auto fresh = TlsServerContext::load(cert_, key_, error, h2_, tickets_)) {
+            const std::unique_lock lock{mutex_};
+            context_ = std::move(fresh);
+            error_.clear();
+            return context_;
+        }
+        const std::unique_lock lock{mutex_};
+        error_ = std::move(error);  // keep serving the last good certificate
+        return context_;
+    }
+    const std::shared_lock lock{mutex_};
     return context_;
 }
 
 bool TlsContextHolder::loaded() {
-    const std::lock_guard lock{mutex_};
+    const std::shared_lock lock{mutex_};
     return context_ != nullptr;
 }
 
 std::string TlsContextHolder::last_error() {
-    const std::lock_guard lock{mutex_};
+    const std::shared_lock lock{mutex_};
     return error_;
 }
 
@@ -318,8 +491,10 @@ TlsFront::TlsFront(std::shared_ptr<TlsServerContext> context) : context_(std::mo
     in_ = BIO_new(BIO_s_mem());
     out_ = BIO_new(BIO_s_mem());
     if (ssl_ == nullptr || in_ == nullptr || out_ == nullptr) {
+        if (ssl_) SSL_free(ssl_);
         if (in_) BIO_free(in_);
         if (out_) BIO_free(out_);
+        ssl_ = nullptr;
         in_ = out_ = nullptr;
         return;
     }
@@ -350,13 +525,43 @@ void TlsFront::keylog(const char* line) {
     take("SERVER_HANDSHAKE_TRAFFIC_SECRET ", server_handshake_secret_);
 }
 
+bool TlsFront::track_application_records(std::span<const std::uint8_t> records) {
+    RecordKeys keys;
+    bool keyed = false;
+    std::vector<std::uint8_t> inner;
+    std::size_t pos = 0;
+    while (pos < records.size()) {
+        if (records.size() - pos < 5) return false;
+        const std::size_t length = (static_cast<std::size_t>(records[pos + 3]) << 8) | records[pos + 4];
+        if (records.size() - pos < 5 + length) return false;
+        const auto record = records.subspan(pos, 5 + length);
+        pos += 5 + length;
+        // Past the server's Finished OpenSSL writes nothing in the clear.
+        if (record[0] != 0x17) return false;
+        if (!keyed) {
+            if (server_secret_.empty() || !record_keys(ssl_, server_secret_, keys)) return false;
+            keyed = true;
+        }
+        // A record that does not open at the next sequence would make the
+        // kernel repeat a nonce: refuse the connection instead.
+        const bool opened = open_record(keys, application_seq_, record, inner);
+        OPENSSL_cleanse(inner.data(), inner.size());
+        if (!opened) return false;
+        ++application_seq_;
+    }
+    return true;
+}
+
 bool TlsFront::repack(std::span<const std::uint8_t> records, std::vector<std::uint8_t>& out) {
     // The whole server handshake epoch (EncryptedExtensions..Finished) is
-    // written by one SSL_do_handshake call; right after its Finished OpenSSL
-    // writes under the application keys, whose sequence the repacking left
-    // untouched. Earlier output (HelloRetryRequest, clear alerts) has no
-    // encrypted record and passes through below.
+    // written by one SSL_do_handshake call; OpenSSL writes under the
+    // application keys only in later calls (session tickets once the client's
+    // Finished verified, an alert), from sequence 0: the repacking left that
+    // epoch alone. The kernel continues its sequence (tx_sequence()).
+    // Earlier output (HelloRetryRequest, clear alerts) has no encrypted record
+    // and passes through below.
     if (passthrough_) {
+        if (!track_application_records(records)) return false;
         out.insert(out.end(), records.begin(), records.end());
         return true;
     }
@@ -467,7 +672,7 @@ bool TlsFront::enable_ktls(int fd, std::string& error) {
         error = std::string("setsockopt TCP_ULP: ") + std::strerror(errno);
         return false;
     }
-    const auto apply = [&](int direction, const std::vector<std::uint8_t>& secret) {
+    const auto apply = [&](int direction, const std::vector<std::uint8_t>& secret, std::uint64_t seq) {
         auto key = expand_label(md, secret, "key", key_length);
         auto iv = expand_label(md, secret, "iv", 12);
         if (key.size() != key_length || iv.size() != 12) {
@@ -482,6 +687,7 @@ bool TlsFront::enable_ktls(int fd, std::string& error) {
             std::memcpy(info.salt, iv.data(), 4);
             std::memcpy(info.iv, iv.data() + 4, 8);
             std::memcpy(info.key, key.data(), 16);
+            put_sequence(info.rec_seq, seq);
             ok = set_keys(fd, direction, info, error);
         } else if (suite == 0x1302) {
             tls12_crypto_info_aes_gcm_256 info{};
@@ -490,6 +696,7 @@ bool TlsFront::enable_ktls(int fd, std::string& error) {
             std::memcpy(info.salt, iv.data(), 4);
             std::memcpy(info.iv, iv.data() + 4, 8);
             std::memcpy(info.key, key.data(), 32);
+            put_sequence(info.rec_seq, seq);
             ok = set_keys(fd, direction, info, error);
         } else {
             ChaChaInfo info{};
@@ -497,13 +704,16 @@ bool TlsFront::enable_ktls(int fd, std::string& error) {
             info.info.cipher_type = TLS_CIPHER_CHACHA20_POLY1305;
             std::memcpy(info.iv, iv.data(), 12);
             std::memcpy(info.key, key.data(), 32);
+            put_sequence(info.rec_seq, seq);
             ok = set_keys(fd, direction, info, error);
         }
         OPENSSL_cleanse(key.data(), key.size());
         OPENSSL_cleanse(iv.data(), iv.size());
         return ok;
     };
-    return apply(TLS_TX, server_secret_) && apply(TLS_RX, client_secret_);
+    // TX after the records OpenSSL already sent under the server key (the
+    // session tickets); RX from the client's first record after its Finished.
+    return apply(TLS_TX, server_secret_, application_seq_) && apply(TLS_RX, client_secret_, 0);
 }
 
 std::size_t tls_record_want(std::span<const std::uint8_t> pending) {
@@ -512,6 +722,7 @@ std::size_t tls_record_want(std::span<const std::uint8_t> pending) {
         const std::size_t left = pending.size() - pos;
         if (left < 5) return 5 - left;
         const std::size_t body = (static_cast<std::size_t>(pending[pos + 3]) << 8) | pending[pos + 4];
+        if (body > kMaxTlsRecordBody) return 0;
         if (left < 5 + body) return 5 + body - left;
         pos += 5 + body;
         if (pos == pending.size()) return 5;
@@ -522,6 +733,7 @@ std::size_t tls_complete_records(std::span<const std::uint8_t> pending) {
     std::size_t pos = 0;
     while (pending.size() - pos >= 5) {
         const std::size_t body = (static_cast<std::size_t>(pending[pos + 3]) << 8) | pending[pos + 4];
+        if (body > kMaxTlsRecordBody) break;
         if (pending.size() - pos < 5 + body) break;
         pos += 5 + body;
     }

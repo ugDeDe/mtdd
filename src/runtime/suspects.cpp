@@ -176,7 +176,8 @@ bool SuspectTable::recently_real(const protocol::Endpoint& peer, Clock::time_poi
     if (slot == 0 || (slot >> 32) != ((hash >> 32) | 1U)) return false;
     const auto minute = static_cast<std::uint32_t>(slot);
     const auto now_minute = static_cast<std::uint32_t>(steady_minutes(now));
-    return static_cast<std::uint32_t>(now_minute - minute) <= kRealMinutes;
+    const auto elapsed = static_cast<std::int32_t>(now_minute - minute);
+    return elapsed <= kRealMinutes;
 }
 
 bool SuspectTable::watch_budget(Clock::time_point now) noexcept {
@@ -398,11 +399,12 @@ void Runtime::Impl::suspect(Client& client, control::SuspectSignal signal, std::
     stats_.suspect_event(signal);
     detail::SuspectTable::Context context;
     context.peer = &client.peer;
-    context.syn = &client.syn;
+    context.syn = client.hs ? &client.hs->syn : nullptr;
     context.platform = client.platform;
+    context.tls = client.tls_template;
     context.user = client.user_name;
     context.sni = sni;
-    context.ja4 = client.ja4;
+    context.ja4 = client.hs ? std::string_view(client.hs->ja4) : std::string_view{};
     const auto recorded = shared_->suspects.record(context, signal, Clock::now(), suspect_unix_now(),
                                                    static_cast<double>(config_.suspect_watch_score));
     if (client.watched) {
@@ -425,7 +427,7 @@ void Runtime::Impl::suspect(Client& client, control::SuspectSignal signal, std::
         // The rest of this connection is logged stage by stage too.
         if (!client.watched) {
             client.watched = true;
-            client.watch_start = client.accepted_at;
+            client.ensure_hs().watch_start = client.accepted_at;
         }
     }
 }
@@ -436,8 +438,9 @@ void Runtime::Impl::suspect_first_bytes(Client& client) {
     // (left in the socket) to tell a secret sent as text from a raw
     // obfuscated2 header or other junk.
     std::array<std::uint8_t, 96> head{};
-    std::size_t have = std::min(client.hello.size(), head.size());
-    std::memcpy(head.data(), client.hello.data(), have);
+    const auto& hello = client.hello_view();
+    std::size_t have = std::min(hello.size(), head.size());
+    std::memcpy(head.data(), hello.data(), have);
     if (client.fd.valid() && have < head.size()) {
         const ssize_t peeked = ::recv(client.fd.get(), head.data() + have, head.size() - have,
                                       MSG_PEEK | MSG_DONTWAIT);
@@ -459,7 +462,7 @@ void Runtime::Impl::suspect_first_bytes(Client& client) {
 void Runtime::Impl::suspect_close(Client& client, Time now) {
     if (!config_.suspects) return;
     if (client.paced_drop) return;  // closed by hello_pace_*, not by the client
-    if (client.phase == Client::Phase::tls_hello && client.hello.empty() && client.read_eof) {
+    if (client.phase == Client::Phase::tls_hello && client.hello_empty() && client.read_eof) {
         // F: TCP connect and close with nothing sent.
         suspect(client, control::SuspectSignal::port_check);
         return;

@@ -148,6 +148,8 @@ public:
     Uplink apply_message(std::span<const std::uint8_t> message);
     // The next BATCH (journaled) appended to `out`; call when has_downlink().
     void append_message(std::vector<std::uint8_t>& out);
+    // For carriers that send directly from the replay journal.
+    void journal_message();
     // An ACK of the uplink is owed: at least `min_bytes` of client batch
     // bytes applied since the last acknowledgment (0: any).
     bool ack_due(std::size_t min_bytes) const;
@@ -162,6 +164,8 @@ public:
     std::span<const std::uint8_t> journal(std::size_t i) const { return journal_[i].bytes; }
     std::uint64_t journal_sequence(std::size_t i) const { return journal_[i].seq; }
     std::size_t journal_bytes() const { return journal_bytes_; }
+    // The oldest unacknowledged batch: what the peer waits for next.
+    std::size_t journal_head_bytes() const { return journal_.empty() ? 0 : journal_.front().bytes.size(); }
     std::uint64_t last_down_seq() const { return down_seq_; }
 
     // --- striped sessions (several WebSockets at once) ------------------------
@@ -193,8 +197,24 @@ public:
 
     // Ends every stream (hooks.closed for each).
     void close_all();
+    // Idle phase of a resumable session (web.idle_grace_seconds): ends every
+    // stream (hooks.closed for each), drops queued and early data, and keeps
+    // only the sequence state. Every unacknowledged batch keeps its seq with
+    // no relay frames (the bridge accepts only seq == last + 1), and one more
+    // batch CLOSEs the streams the client may still think open. False, with
+    // nothing changed, if more than `max_journal` batches are unacknowledged
+    // or the pending CLOSE ids would exceed the tombstone budget.
+    bool shed(std::size_t max_journal);
+    void set_batch_limits(std::size_t batch_bytes, std::size_t data_frame) noexcept {
+        limits_.batch_bytes = batch_bytes;
+        limits_.data_frame = data_frame;
+    }
     std::size_t uplink_pending() const { return uplink_pending_; }
     std::size_t downlink_pending() const { return downlink_pending_; }
+    std::size_t queue_bytes() const {
+        return uplink_pending_ + downlink_pending_ + early_bytes_ + journal_bytes_ +
+               (unacked_ ? unacked_->size() : 0);
+    }
 
 private:
     friend struct SessionProbe;  // tests: uplink storage (web_cases_uplink.cpp)
@@ -205,7 +225,8 @@ private:
         std::uint64_t recv_credit{kInitialCredit};  // client may still send
         std::uint64_t send_credit{kInitialCredit};  // relay may still send
         std::uint32_t window_due{0};      // credit to return in WINDOW
-        std::size_t down_queued{0};       // its DATA bytes in down_
+        std::size_t down_queued{0};       // its DATA bytes in urgent_down_ + bulk_down_
+        std::size_t bulk_frames{0};       // its DATA frames currently in bulk_down_
     };
     struct Queued {
         std::vector<std::uint8_t> bytes;
@@ -215,12 +236,13 @@ private:
 
     void remember_closed(std::uint32_t stream);
     bool tombstoned(std::uint32_t stream) const { return closed_.count(stream) != 0; }
-    void queue_frame(FrameType type, std::uint32_t stream, std::span<const std::uint8_t> payload);
+    void queue_frame(FrameType type, std::uint32_t stream, std::span<const std::uint8_t> payload, bool bulk = false);
     void flush_windows();
     std::vector<std::uint8_t> build_batch();
     void build_batch_into(std::vector<std::uint8_t>& out, std::size_t max_bytes = 0);
     void begin_message(std::vector<std::uint8_t>& out, std::size_t& start);
-    void end_message(std::vector<std::uint8_t>& out, std::size_t start, std::uint64_t carrier, TimePoint at);
+    void end_message(std::vector<std::uint8_t>& out, std::size_t start, std::uint64_t carrier, TimePoint at,
+                     bool journal_only = false);
     void track(std::uint64_t carrier, std::size_t bytes, bool add);
 
     SessionLimits limits_;
@@ -228,7 +250,8 @@ private:
     std::unordered_map<std::uint32_t, Stream> streams_;
     std::set<std::uint32_t> closed_;
     std::deque<std::uint32_t> closed_order_;
-    std::deque<Queued> down_;
+    std::deque<Queued> urgent_down_;
+    std::deque<Queued> bulk_down_;
     std::map<std::uint32_t, std::uint32_t> windows_due_;  // ordered for determinism
     std::size_t uplink_pending_{0};
     std::size_t downlink_pending_{0};

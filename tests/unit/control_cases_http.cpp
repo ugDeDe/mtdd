@@ -5,7 +5,7 @@ namespace {
 TEST(HttpAuthTest, AllRoutesRequireBearerTokenAndDoNotMutate) {
   Harness h;
   const std::vector<std::string> routes = {
-      "/v1/health", "/v1/ready", "/v1/status", "/v1/users",
+      "/v1/health", "/v1/ready", "/v1/ready/dns", "/v1/status", "/v1/users",
       "/v1/users/alice", "/v1/users/alice/links", "/metrics"};
   for (const auto& route : routes) {
     auto missing = h.req("GET", route, {}, "");
@@ -117,16 +117,25 @@ TEST(HttpWebTest, ReportsGatewayStateWhenItRuns) {
   EXPECT_FALSE(off["enabled"]);
   mtdd::control::Statistics::WebStats stats;
   stats.sessions_live = 3;
+  stats.queue_bytes = 12345;
   stats.sessions_websocket = 2;
   stats.decoy_requests = 7;
+  stats.ws_errors = {{"reset", 4}};
+  stats.session_gone = {{"ws_4404", 2}};
   h.stats().set_web_lister([stats] { return stats; });
   const auto on = parse_json(h.req("GET", "/v1/web"))["data"];
   EXPECT_TRUE(on["enabled"]);
   EXPECT_EQ(on["hosts"][0], "proxy.example.org");
   EXPECT_EQ(on["stats"]["sessions_live"], 3);
+  EXPECT_EQ(on["stats"]["queue_bytes"], 12345);
+  EXPECT_EQ(on["stats"]["ws_errors"]["reset"], 4);
+  EXPECT_EQ(on["stats"]["session_gone"]["ws_4404"], 2);
   EXPECT_EQ(h.req("POST", "/v1/web").status, 405);
   const auto metrics = h.stats().prometheus_text();
   EXPECT_NE(metrics.find("mtdd_web_sessions{carrier=\"websocket\"} 2"), std::string::npos);
+  EXPECT_NE(metrics.find("mtdd_web_ws_errors_total{cause=\"reset\"} 4\n"), std::string::npos);
+  EXPECT_NE(metrics.find("mtdd_web_session_gone_total{request=\"ws_4404\"} 2\n"), std::string::npos);
+  EXPECT_NE(metrics.find("mtdd_web_queue_bytes 12345\n"), std::string::npos);
   EXPECT_NE(metrics.find("mtdd_web_sessions{carrier=\"https\"} 1"), std::string::npos);
   EXPECT_NE(metrics.find("mtdd_web_decoy_requests_total 7"), std::string::npos);
   h.stats().set_web_lister(nullptr);
@@ -170,6 +179,7 @@ TEST(HttpHealthTest, HealthAndReadiness) {
   EXPECT_EQ(health_json["data"]["status"], "ok");
   EXPECT_EQ(health_json["data"]["revision"], 0);
 
+  EXPECT_EQ(h.req("GET", "/v1/ready/dns").status, 503);
   auto ready_initial = h.req("GET", "/v1/ready");
   EXPECT_EQ(ready_initial.status, 503);
   EXPECT_EQ(parse_json(ready_initial)["data"]["ready"], false);
@@ -178,6 +188,31 @@ TEST(HttpHealthTest, HealthAndReadiness) {
   auto ready = h.req("GET", "/v1/ready");
   EXPECT_EQ(ready.status, 200);
   EXPECT_EQ(parse_json(ready)["data"]["ready"], true);
+}
+
+TEST(HttpHealthTest, DnsRequiresFreshWorkersAndExactRequestedRoute) {
+  Harness h;
+  auto& stats = h.stats();
+  stats.configure_workers(2);
+  stats.set_ready(0, true);
+  stats.set_ready(1, true);
+  const auto probe = [&] { return h.req("GET", "/v1/ready/dns?dc=-2"); };
+  EXPECT_EQ(probe().status, 503);
+  stats.set_worker_heartbeat(0);
+  stats.set_worker_heartbeat(1);
+  EXPECT_EQ(h.req("GET", "/v1/ready/dns").status, 200);
+  mtdd::control::MeWorkerSnapshot route;
+  route.ready_connections = 1;
+  stats.me_worker(0, -2, route);
+  stats.me_worker(1, 2, route);
+  EXPECT_EQ(probe().status, 503);
+  stats.me_worker(1, -2, route);
+  EXPECT_EQ(probe().status, 200);
+  stats.set_worker_heartbeat_at(1, 1);
+  EXPECT_EQ(probe().status, 503);
+  EXPECT_EQ(h.req("GET", "/v1/ready").status, 200);
+  EXPECT_EQ(h.req("GET", "/v1/ready/dns?dc=other").status, 400);
+  EXPECT_EQ(h.req("POST", "/v1/ready/dns").status, 405);
 }
 
 TEST(HttpStatusTest, StatusReportsActualRuntimeStatistics) {
@@ -647,7 +682,8 @@ TEST(HttpLimitsTest, ConnectionCapPausesAcceptanceUntilCapacityReturns) {
   int raw = connect_localhost(h.port(), 1000);
   ASSERT_GE(raw, 0);
   const std::string keep_alive =
-      "GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+      std::string("GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ") +
+      kToken + "\r\n\r\n";
   ASSERT_TRUE(send_all(raw, keep_alive, 1000));
   std::this_thread::sleep_for(150ms);
 
@@ -888,5 +924,143 @@ TEST(HttpLifecycleTest, ConcurrentRequestsAreSerializedSafely) {
   EXPECT_EQ(ok.load(), 12);
 }
 
+TEST(HttpSecurityHardeningTest, RejectsUnauthForbiddenAndRateLimitedWithConnectionClose) {
+  HttpOptions options;
+  options.rate_limit_per_second = 0.01;
+  options.rate_limit_burst = 1.0;
+  Harness h({}, options);
+
+  const auto unauth = h.req("GET", "/v1/health", {}, "");
+  ASSERT_EQ(unauth.status, 401);
+  EXPECT_EQ(unauth.headers.count("connection"), 1u);
+  EXPECT_EQ(ascii_lower(unauth.headers.at("connection")), "close");
+
+  // Second request from same source hits 429 before auth and closes connection.
+  const auto limited = h.req("GET", "/v1/health", {}, kToken);
+  ASSERT_EQ(limited.status, 429);
+  EXPECT_EQ(limited.headers.count("connection"), 1u);
+  EXPECT_EQ(ascii_lower(limited.headers.at("connection")), "close");
+}
+
+TEST(HttpSecurityHardeningTest, AllowlistCheckedBeforeRateLimitAndReturnsConnectionClose) {
+  HttpOptions options;
+  options.allow_networks = {"203.0.113.0/24"};
+  options.rate_limit_per_second = 0.01;
+  options.rate_limit_burst = 1.0;
+  options.global_rate_limit_per_second = 0.01;
+  options.global_rate_limit_burst = 1.0;
+  Harness h({}, options);
+
+  for (int i = 0; i < 4; ++i) {
+    const auto response = h.req("GET", "/v1/health");
+    ASSERT_EQ(response.status, 403) << "attempt " << i << ": " << response.body;
+    ASSERT_EQ(response.headers.count("connection"), 1u);
+    EXPECT_EQ(ascii_lower(response.headers.at("connection")), "close");
+  }
+}
+
+TEST(HttpSecurityHardeningTest, RejectsMalformedContentLengthHeaders) {
+  Harness h;
+  for (const std::string cl : {"-1", "10abc", "+5", "99999999999999999999999"}) {
+    int fd = connect_localhost(h.port(), 1000);
+    ASSERT_GE(fd, 0);
+    const std::string raw =
+        "POST /v1/users HTTP/1.1\r\n"
+        "Host: 127.0.0.1\r\n"
+        "Authorization: Bearer " + std::string(kToken) + "\r\n"
+        "Content-Type: application/json\r\n"
+        "Content-Length: " + cl + "\r\n"
+        "Connection: close\r\n\r\n";
+    ASSERT_TRUE(send_all(fd, raw, 1000));
+    std::string reply;
+    char buf[512];
+    const auto deadline = std::chrono::steady_clock::now() + 1000ms;
+    while (std::chrono::steady_clock::now() < deadline) {
+      pollfd pfd{fd, POLLIN, 0};
+      if (::poll(&pfd, 1, 50) <= 0) continue;
+      const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+      if (n <= 0) break;
+      reply.append(buf, static_cast<size_t>(n));
+    }
+    ::close(fd);
+    EXPECT_TRUE(reply.find(" 400 ") != std::string::npos ||
+                reply.find(" 413 ") != std::string::npos ||
+                reply.empty())
+        << "Content-Length: " << cl << " -> " << reply;
+  }
+}
+
+TEST(HttpSecurityHardeningTest, MetricsHasNosniffAndPreconditionFailedHasEtag) {
+  Harness h;
+  const auto metrics = h.req("GET", "/metrics");
+  ASSERT_EQ(metrics.status, 200);
+  ASSERT_EQ(metrics.headers.count("x-content-type-options"), 1u);
+  EXPECT_EQ(ascii_lower(metrics.headers.at("x-content-type-options")), "nosniff");
+
+  const auto created = h.req("POST", "/v1/users", R"({"name":"alice"})");
+  ASSERT_EQ(created.status, 201);
+  const auto conflict = h.req("PATCH", "/v1/users/alice",
+                              R"({"enabled":false})", kToken,
+                              {{"If-Match", "\"999\""}});
+  ASSERT_EQ(conflict.status, 412) << conflict.body;
+  ASSERT_EQ(conflict.headers.count("etag"), 1u);
+  EXPECT_EQ(conflict.headers.at("etag"), "\"1\"");
+}
+
+TEST(HttpSecurityHardeningTest, ConfigViewHookServesDynamicConfig) {
+  std::atomic<int> version{1};
+  HttpOptions options;
+  options.config_view_hook = [&version] {
+    return std::string(R"({"reload_version":)") + std::to_string(version.load()) + "}";
+  };
+  Harness h({}, options);
+  auto first = h.req("GET", "/v1/config");
+  ASSERT_EQ(first.status, 200);
+  EXPECT_EQ(parse_json(first)["data"]["config"]["reload_version"], 1);
+  version.store(2);
+  auto second = h.req("GET", "/v1/config");
+  ASSERT_EQ(second.status, 200);
+  EXPECT_EQ(parse_json(second)["data"]["config"]["reload_version"], 2);
+}
+
+TEST(HttpSecurityHardeningTest, DevicesAndResetQuotaDoNotAllocateStatsForUntrackedUser) {
+  // Seed "idle" directly in the store (as when loaded from users.json at startup)
+  // so Statistics has no entry for it yet.
+  Harness h;
+  CreateUserRequest create;
+  create.name = "idle";
+  ASSERT_TRUE(h.store().create_user(create).ok());
+  EXPECT_EQ(h.stats().find_user("idle"), nullptr);
+  ASSERT_EQ(h.req("GET", "/v1/users/idle/devices").status, 200);
+  EXPECT_EQ(h.stats().find_user("idle"), nullptr);
+  ASSERT_EQ(h.req("POST", "/v1/users/idle/reset-quota", "{}").status, 200);
+  EXPECT_EQ(h.stats().find_user("idle"), nullptr);
+}
+
+TEST(HttpLimitsTest, KeepAliveConnectionIsReclaimedOnStalledSecondRequest) {
+  HttpOptions options;
+  options.max_connections = 1;
+  options.request_deadline = 300ms;
+  Harness h({}, options);
+
+  int raw = connect_localhost(h.port(), 1000);
+  ASSERT_GE(raw, 0);
+  const std::string first =
+      std::string("GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ") +
+      kToken + "\r\n\r\n";
+  ASSERT_TRUE(send_all(raw, first, 1000));
+  // Drain the 200 response then stall without sending a second request.
+  char buf[512];
+  pollfd pfd{raw, POLLIN, 0};
+  ASSERT_GT(::poll(&pfd, 1, 1000), 0);
+  ASSERT_GT(::recv(raw, buf, sizeof(buf), 0), 0);
+
+  // After the re-armed per-request deadline expires, the server must close the
+  // idle keep-alive slot so a fresh client succeeds without closing raw.
+  std::this_thread::sleep_for(600ms);
+  const auto fresh = h.req("GET", "/v1/health", {}, kToken, {}, 1500ms);
+  EXPECT_EQ(fresh.status, 200) << fresh.body;
+  ::close(raw);
+}
 
 }  // namespace

@@ -22,13 +22,17 @@ const std::string& Runtime::Impl::client_ja4(Client& client,
                                              std::span<const std::uint8_t> record) {
     if (!client.ja4_done) {
         client.ja4_done = true;
-        if (auto value = protocol::client_hello_ja4(record)) client.ja4 = std::move(*value);
+        if (auto value = protocol::client_hello_ja4(record)) {
+            client.ensure_hs().ja4 = std::move(*value);
+        }
     }
-    return client.ja4;
+    static const std::string kEmpty;
+    return client.hs ? client.hs->ja4 : kEmpty;
 }
 
 void Runtime::Impl::record_ja4(Client& client, std::span<const std::uint8_t> record,
                                control::Ja4Outcome outcome) {
+    if (!config_.ja4) return;
     auto& table = stats_.ja4();
     const std::int64_t now = ja4_unix_now();
     const bool failed = outcome == control::Ja4Outcome::unauthenticated ||

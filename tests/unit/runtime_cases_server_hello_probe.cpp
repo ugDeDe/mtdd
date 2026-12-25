@@ -64,6 +64,7 @@ struct ServerTls {
     const char* groups{nullptr};
     // Held before answering each ClientHello: the server's processing time.
     std::chrono::milliseconds processing{0};
+    bool compress{false};
 };
 
 // TLS 1.3-only OpenSSL server on 127.0.0.1, one connection at a time. It
@@ -95,6 +96,11 @@ public:
         }
         SSL_CTX_use_certificate(ctx_.get(), global_cert_.get());
         SSL_CTX_use_PrivateKey(ctx_.get(), global_key_.get());
+#ifdef SSL_OP_NO_TX_CERTIFICATE_COMPRESSION
+        if (tls.compress && SSL_CTX_compress_certs(ctx_.get(), 0) != 1) {
+            throw std::runtime_error("SSL_CTX_compress_certs");
+        }
+#endif
         SSL_CTX_set_tlsext_servername_callback(ctx_.get(), &LocalTlsServer::on_servername);
         SSL_CTX_set_tlsext_servername_arg(ctx_.get(), this);
 
@@ -114,6 +120,7 @@ public:
 
     std::uint16_t port() const { return port_; }
     std::uint64_t accepted() const { return accepted_.load(); }
+    int compression() const { return compression_.load(); }
     std::optional<std::size_t> flight_for(std::string_view sni) const {
         const std::lock_guard lock{mutex_};
         const auto found = flights_.find(std::string(sni));
@@ -134,6 +141,7 @@ public:
 
 private:
     struct Flight {
+        int compression{0};
         std::size_t bodies{0};
         std::size_t records{0};
         bool done{false};
@@ -152,6 +160,10 @@ private:
     static void on_record(int write_p, int, int content_type, const void* buf, std::size_t len,
                           SSL*, void* arg) {
         auto* flight = static_cast<Flight*>(arg);
+        if (write_p && content_type == SSL3_RT_HANDSHAKE && len >= 6) {
+            const auto* message = static_cast<const std::uint8_t*>(buf);
+            if (message[0] == 25) flight->compression = message[4] * 256 + message[5];
+        }
         if (content_type != SSL3_RT_HEADER || len < 5 || flight->done) return;
         const auto* header = static_cast<const std::uint8_t*>(buf);
         if (write_p == 0) {
@@ -189,6 +201,7 @@ private:
         SSL_set_msg_callback_arg(ssl.get(), &flight);
         SSL_set_fd(ssl.get(), fd);
         if (SSL_accept(ssl.get()) != 1) return;
+        compression_.store(flight.compression);
         const char* name = SSL_get_servername(ssl.get(), TLSEXT_NAMETYPE_host_name);
         {
             const std::lock_guard lock{mutex_};
@@ -213,6 +226,7 @@ private:
     std::uint16_t port_{0};
     std::atomic<bool> stop_{false};
     std::atomic<std::uint64_t> accepted_{0};
+    std::atomic<int> compression_{0};
     std::vector<int> stalled_;  // accept thread only, then the destructor
     mutable std::mutex mutex_;
     std::map<std::string, std::size_t> flights_;
@@ -477,6 +491,22 @@ TEST(ServerHelloProbe, CapturesTheServerHelloOfADefaultOpenSslServer) {
         EXPECT_EQ(probe->pq, PqAnswer::unknown);
     }
 }
+
+#if defined(SSL_OP_NO_RX_CERTIFICATE_COMPRESSION) && !defined(OPENSSL_NO_COMP) && \
+    !defined(OPENSSL_NO_BROTLI) && !defined(OPENSSL_NO_ZLIB)
+TEST(ServerHelloProbe, MeasuresCompressedCertificatesSeparatelyFromThePlainFlight) {
+    using mtdd::protocol::CertCompression;
+    LocalTlsServer server(LocalTlsServer::Mode::serve, ServerTls{.compress = true});
+    for (const auto codec : {CertCompression::brotli, CertCompression::zlib, CertCompression::none}) {
+        const auto sample = mtdd::detail::probe_server(
+            "127.0.0.1", server.port(), std::string(kDomain), 5s, {}, true, {}, codec);
+        ASSERT_TRUE(sample);
+        EXPECT_EQ(server.compression(), static_cast<int>(codec));
+        EXPECT_EQ(sample->flight, server.flight_for(kDomain));
+        EXPECT_EQ(sample->cipher, codec == CertCompression::zlib ? 0x1302 : 0x1301);
+    }
+}
+#endif
 
 TEST(ServerHelloProbe, CapturesServerCipherPreferenceAndAClassicalOnlyServer) {
     LocalTlsServer server(LocalTlsServer::Mode::serve, ServerTls{kChachaFirst, true, "X25519"});

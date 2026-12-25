@@ -11,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -56,8 +57,8 @@ class TokenBucket {
   bool initialized_{false};
 };
 
-// Fixed-capacity, least-recently-used-evicted per-source limiter. The table is
-// bounded, so a flood of distinct source addresses cannot grow memory.
+// Fixed-capacity, O(1) least-recently-used-evicted per-source limiter. The
+// table is bounded, so a flood of distinct source addresses cannot grow memory.
 class SourceRateLimiter {
  public:
   SourceRateLimiter(size_t capacity, double rate, double burst);
@@ -65,21 +66,32 @@ class SourceRateLimiter {
   bool allow(uint64_t key, SteadyClock::time_point now);
 
  private:
+  static constexpr size_t kNone = ~size_t{0};
+
   struct Entry {
     uint64_t key{0};
     double tokens{0.0};
     SteadyClock::time_point last{};
-    bool used{false};
+    size_t prev{kNone};
+    size_t next{kNone};
   };
 
+  void move_to_front(size_t idx) noexcept;
+
   std::vector<Entry> entries_;
+  std::unordered_map<uint64_t, size_t> index_;
   size_t capacity_;
+  size_t used_{0};
+  size_t head_{kNone};
+  size_t tail_{kNone};
   double rate_;
   double burst_;
 };
 
 // Stable hash of the source address only (never the port), used as the bounded
 // limiter key. Falls back to the textual peer if no sockaddr is available.
+uint64_t hash_ipv4(uint32_t host_order_addr) noexcept;
+uint64_t hash_ipv6(const uint8_t bytes[16]) noexcept;
 uint64_t peer_key(evhttp_request* request);
 
 // IPv4-mapped IPv6 network; IPv4 prefixes are stored offset by 96 bits.
@@ -123,6 +135,7 @@ std::optional<HttpError> parse_policy_patch(const json& body, UserPolicyPatch& o
 UserPolicy apply_policy_patch(const UserPolicyPatch& patch);
 json policy_json(const UserPolicy& policy);
 
+json user_json(const UserRecord& user, const UserMetricsSnapshot& metrics);
 json user_json(const UserRecord& user, const StatisticsSnapshot& stats);
 
 // Query string as key -> value. Unknown keys, duplicates and malformed

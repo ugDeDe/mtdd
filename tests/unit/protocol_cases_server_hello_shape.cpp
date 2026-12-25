@@ -259,14 +259,14 @@ namespace {
 // A ClientHello with the given key shares (group, key length) in order and
 // the given cipher-suite list, sealed with kSecret at kNow.
 Bytes hello_with(std::initializer_list<std::pair<std::uint16_t, std::size_t>> shares,
-                 const Bytes& ciphers) {
+                 const Bytes& ciphers, const Bytes& extra = {}) {
   Bytes entries;
   for (const auto& [group, length] : shares) {
     entries = cat({entries, be16(group), be16(static_cast<std::uint16_t>(length)), Bytes(length, 0x80)});
   }
   const Bytes key_share = cat({be16(static_cast<std::uint16_t>(entries.size())), entries});
   const Bytes exts = cat({Bytes{0x00, 0x2b, 0x00, 0x02, 0x03, 0x04}, Bytes{0x00, 0x33},
-                          be16(static_cast<std::uint16_t>(key_share.size())), key_share});
+                          be16(static_cast<std::uint16_t>(key_share.size())), key_share, extra});
   const Bytes body = cat({Bytes{0x03, 0x03}, Bytes(32, 0x21), Bytes{0x20}, Bytes(32, 0x41),
                           be16(static_cast<std::uint16_t>(ciphers.size())), ciphers, Bytes{0x01, 0x00},
                           be16(static_cast<std::uint16_t>(exts.size())), exts});
@@ -282,6 +282,21 @@ Bytes hello_with(std::initializer_list<std::pair<std::uint16_t, std::size_t>> sh
 // The Telegram/Chrome shape: GREASE, then X25519MLKEM768 and X25519 shares;
 // GREASE, 1301, 1302, 1303 suites.
 const Bytes kChromeSuites{0x7a, 0x7a, 0x13, 0x01, 0x13, 0x02, 0x13, 0x03, 0xc0, 0x2b};
+TEST(ServerHelloShape, CertificateCompressionFollowsTheOfferedAlgorithms) {
+  ClientHelloInfo info;
+  const auto parse = [&](const Bytes& ext) {
+    const auto hello = hello_with({{0x001d, 32}}, kChromeSuites, ext);
+    return validate_client_hello(hello, kSecret, kNow, 120, info);
+  };
+  ASSERT_EQ(parse({0, 27, 0, 3, 2, 0, 2}), HelloStatus::Ok);
+  EXPECT_EQ(info.cert_compression, CertCompression::brotli);
+  ASSERT_EQ(parse({0, 27, 0, 5, 4, 0, 99, 0, 1}), HelloStatus::Ok);
+  EXPECT_EQ(info.cert_compression, CertCompression::zlib);
+  ASSERT_EQ(parse({}), HelloStatus::Ok);
+  EXPECT_EQ(info.cert_compression, CertCompression::none);
+  EXPECT_EQ(parse({0, 27, 0, 3, 4, 0, 2}), HelloStatus::Invalid);
+}
+
 Bytes both_shares_hello(const Bytes& ciphers = kChromeSuites) {
   return hello_with({{0x2a2a, 1}, {0x11ec, kPqClientKeyShare}, {0x001d, 32}}, ciphers);
 }
