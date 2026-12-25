@@ -5,6 +5,7 @@
 #include "mtdd/web.hpp"
 #include "mtdd/web_gateway.hpp"
 
+#include <random>
 #include <poll.h>
 #include <sys/epoll.h>
 #include <sys/resource.h>
@@ -1793,10 +1794,15 @@ std::string run_command(const std::string& command, int& status) {
     return output;
 }
 
+// Below the range outgoing connections take their ports from: one of those
+// could occupy the port before the gateway binds it.
 std::uint16_t free_port() {
-    auto probe = mtdd::io::listen_tcp("127.0.0.1", 0);
-    const auto local = mtdd::io::local_endpoint(probe.fd.get());
-    return local ? local->port : 0;
+    std::random_device random;
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        const auto port = static_cast<std::uint16_t>(16384U + random() % 16384U);
+        if (mtdd::io::listen_tcp("127.0.0.1", port).ok()) return port;
+    }
+    return 0;
 }
 
 void run_bridge_under_node(const std::string& carrier, const std::string& boundary = "webview",
